@@ -42,22 +42,9 @@ make_ytdlp() {
     cat >"${path}" <<EOF_YTDLP
 #!/usr/bin/env bash
 set -euo pipefail
-operation=''
-seen_ignore_config=false
-seen_no_plugin_dirs=false
-seen_no_update=false
-for argument in "\$@"; do
-    case \${argument} in
-    --ignore-config) seen_ignore_config=true ;;
-    --no-plugin-dirs) seen_no_plugin_dirs=true ;;
-    --no-update) seen_no_update=true ;;
-    --version | --help | --list-impersonate-targets) operation=\${argument} ;;
-    *) exit 64 ;;
-    esac
-done
-[[ \${seen_ignore_config} == true && \${seen_no_plugin_dirs} == true &&
-    \${seen_no_update} == true && \${YTDLP_NO_PLUGINS:-} == 1 ]] || exit 68
-case \${operation} in
+[[ \$# == 4 && \$1 == --ignore-config && \$2 == --no-plugin-dirs &&
+    \$3 == --no-update && \${YTDLP_NO_PLUGINS:-} == 1 ]] || exit 68
+case \$4 in
 --version)
     [[ -z \${MOCK_RUNTIME_PROBE_LOG:-} ]] \
         || printf '%s\n' 'yt-dlp:--version' >>"\${MOCK_RUNTIME_PROBE_LOG}"
@@ -117,7 +104,15 @@ case \${operation} in
 --list-impersonate-targets)
     [[ -z \${MOCK_RUNTIME_PROBE_LOG:-} ]] \
         || printf '%s\n' 'yt-dlp:--list-impersonate-targets' >>"\${MOCK_RUNTIME_PROBE_LOG}"
-    printf '%s\\n' 'Chrome-140 Linux curl_cffi'
+    targets="\${MOCK_RUNTIME_SOURCE-Chrome-140 Linux curl_cffi}"
+    if [[ -n \${MOCK_RUNTIME_PROBE_LOG:-} && -v MOCK_RUNTIME_SOURCE ]]; then
+        printf '%s\\n' "\${targets}" >>"\${MOCK_RUNTIME_PROBE_LOG}.targets"
+    fi
+    if [[ \${targets} == 'WARNING missing curl_cffi' ]]; then
+        printf '%s\\n' "\${targets}" >&2
+    else
+        printf '%s\\n' "\${targets}"
+    fi
     ;;
 *)
     exit 64
@@ -136,6 +131,7 @@ make_deno() {
 set -euo pipefail
 case \${1:-} in
 --version)
+    [[ \$# == 1 ]] || exit 68
     [[ -z \${MOCK_RUNTIME_PROBE_LOG:-} ]] \
         || printf '%s\n' 'deno:--version' >>"\${MOCK_RUNTIME_PROBE_LOG}"
     printf '%s\\n' 'deno ${version} (stable, release, x86_64-unknown-linux-gnu)'
@@ -208,7 +204,7 @@ EOF_CURL
     ln -s -- '2.8.0' "${deno_root}/previous"
 
     runtime_env=(
-        env
+        env -u MOCK_RUNTIME_SOURCE
         HOME="${HOME_DIR}"
         XDG_DATA_HOME="${DATA_HOME}"
         PATH="${MOCK_BIN}:${PATH}"
@@ -231,6 +227,7 @@ test_runtime_registry_path_safety() {
     local unsafe_registry="${TEST_ROOT}/unsafe-registry"
     local unsafe_registry_root="${unsafe_registry}/yt-dlp-aria2-downloader"
     local registry_marker='.package-runtime-data-home-v1'
+    local owner_mode='' owner_record="${DATA_HOME}/yt-dlp-aria2-downloader/.package-runtime-owner-v1"
     local curl_reference='' status=0
     local registry_mode=''
 
@@ -240,12 +237,22 @@ test_runtime_registry_path_safety() {
     ln -s -- "${safe_registry}" "${physical_home}/.local/share"
     : >"${CURL_LOG}"
     curl_reference=$(capture_empty_mock_logs "${CURL_LOG}")
-    "${runtime_env[@]}" HOME="${registry_home}" "${RUNTIME_MANAGER}" prepare require \
+    "${runtime_env[@]}" HOME="${registry_home}/" "${RUNTIME_MANAGER}" prepare require \
         >"${TEST_ROOT}/safe-registry.stdout" || status=$?
     ((status == 0)) || fail "Safe registry preparation failed (status=${status})."
     assert_runtime_attestation "${TEST_ROOT}/safe-registry.stdout" 'safe registry preparation'
     assert_mock_receipt "${safe_registry}/yt-dlp-aria2-downloader/${registry_marker}" \
         "${DATA_HOME}" 'safe registry marker'
+    [[ -f ${owner_record} && ! -L ${owner_record} && -O ${owner_record} ]] \
+        || fail 'runtime ownership record is not an owned regular file'
+    owner_mode=$(LC_ALL=C stat -c '%a' -- "${owner_record}") || fail 'cannot stat runtime ownership record'
+    [[ ${owner_mode} == 600 ]] \
+        || fail 'runtime ownership record is not private'
+    assert_file_text_lf "${owner_record}" \
+        "app=yt-dlp-aria2-downloader
+uid=${EUID}
+home=${registry_home}
+data=${DATA_HOME}" 'registry ownership records differ' 'cannot read registry ownership records'
     assert_mock_logs_stayed_empty "${curl_reference}" 'safe registry validation invoked the network' "${CURL_LOG}"
 
     # A custom runtime root must not authorize writes through an independently
@@ -281,6 +288,7 @@ test_runtime_signal_cleanup() {
     # its files. DEBUG injection covers the smaller allocation/identity window.
     python3 -I -B - "${RUNTIME_MANAGER}" "${TEST_ROOT}" <<'EOF_RUNTIME_SIGNAL_TEST'
 from pathlib import Path
+import errno
 import fcntl
 import os
 import shutil
@@ -362,7 +370,7 @@ inject_runtime_signal() {
         kill -s "${requested_signal}" -- "${BASHPID}"
     fi
 }
-if [[ ${phase} != foreground ]]; then
+if [[ ${phase} != foreground && ${phase} != retirement ]]; then
     set -T
     trap inject_runtime_signal DEBUG
 fi
@@ -398,17 +406,27 @@ try:
         cases.extend((component,slot,'creation',name) for name in ('HUP','INT','TERM'))
         cases.extend((component,slot,phase,'TERM') for phase in ('repeat','replacement'))
     cases.extend((component,'work','foreground',name) for component in ('yt-dlp','deno') for name in ('HUP','INT','TERM'))
+    cases.extend(('yt-dlp','gpg','retirement',name) for name in ('HUP','INT','TERM'))
     for number,(component,slot,phase,name) in enumerate(cases):
         case = root/f'{number}-{component}-{slot}-{phase}-{name}'
         case.mkdir(mode=0o700)
+        identity = None
         bin_dir=case/'bin';bin_dir.mkdir(mode=0o700)
         gpgconf=bin_dir/'gpgconf'
         gpgconf.write_text(r'''#!/usr/bin/env bash
 printf 'gpg-start\n' >>"${MOCK_SIGNAL_CASE}/events"
+if [[ -f ${MOCK_SIGNAL_CASE}/interrupt-shutdown && ! -f ${MOCK_SIGNAL_CASE}/ack ]]; then
+    : >"${MOCK_SIGNAL_CASE}/ready"
+    while [[ ! -f ${MOCK_SIGNAL_CASE}/ack ]]; do sleep 0.01; done
+    printf 'gpg-failed\n' >>"${MOCK_SIGNAL_CASE}/events"
+    exit 37
+fi
 sleep 0.15
 printf 'gpg-done\n' >>"${MOCK_SIGNAL_CASE}/events"
 ''')
         gpgconf.chmod(0o755)
+        if phase == 'retirement':
+            (case/'interrupt-shutdown').touch()
         (case/'writer.sh').write_text(r'''#!/usr/bin/env bash
 trap '' HUP INT TERM
 printf 'ready\n' >"${1}/ready"
@@ -420,14 +438,21 @@ exit 7
         env=dict(os.environ,PATH=str(bin_dir)+os.pathsep+os.environ['PATH'],MOCK_SIGNAL_CASE=str(case))
         process=subprocess.Popen(['bash',str(harness),str(source),str(case),name,slot,phase,component,str(runtime_manager.parent)],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True)
         try:
-            if phase == 'foreground':
+            if phase in ('foreground', 'retirement'):
                 deadline=time.monotonic()+3
                 while not (case/'ready').exists():
                     assert process.poll() is None, (component,slot,phase,name,'exited before readiness')
                     assert time.monotonic()<deadline, 'foreground readiness timeout'
                     time.sleep(.005)
                 assert not lock_is_available(case/'runtime/update.lock'), 'runtime lock not held before signal'
-                os.kill(process.pid,getattr(signal,'SIG'+name))
+                if phase == 'retirement':
+                    work, home = map(Path, (case/'paths').read_text().splitlines()[:2])
+                    assert work.is_dir() and home.is_dir() and not home.is_symlink()
+                    identity = home.lstat()
+                process.send_signal(getattr(signal,'SIG'+name))
+                if phase == 'retirement':
+                    (case/'ack').touch()
+            if phase == 'foreground':
                 time.sleep(.05)
                 assert not lock_is_available(case/'runtime/update.lock'), 'runtime lock released while child was writing'
                 if component == 'yt-dlp':
@@ -441,6 +466,14 @@ exit 7
             assert process.returncode==expected, (component,slot,phase,name,process.returncode,stdout,stderr)
             assert lock_is_available(case/'runtime/update.lock'), 'runtime lock was not released after cleanup'
             paths=[Path(line) for line in (case/'paths').read_text().splitlines() if line]
+            if phase == 'retirement':
+                # A second shutdown would succeed and hide the original refusal.
+                events = (case/'events').read_text().splitlines()
+                assert events == ['gpg-start', 'gpg-failed'], events
+                assert 'preserving the temporary GnuPG home because agent shutdown failed' in stderr
+                assert not stdout and paths == [work, home]
+                assert not home.is_symlink() and os.path.samestat(identity, home.stat())
+                paths = [work]
             replacement=Path((case/'replacement').read_text().strip()) if phase=='replacement' else None
             for path in paths:
                 if path==replacement:
@@ -462,7 +495,20 @@ exit 7
                 for line in (case/'paths').read_text().splitlines():
                     if line.startswith('/tmp/.yt-dlp-gpg.'):
                         path=Path(line)
-                        if path.is_dir() and not path.is_symlink():shutil.rmtree(path)
+                        if phase == 'retirement':
+                            # The mock agent leaves an empty home. Never sweep a replacement.
+                            primary = sys.exception()
+                            try:
+                                if identity is not None and os.path.samestat(identity, path.lstat()):
+                                    path.rmdir()
+                            except FileNotFoundError:
+                                pass
+                            except OSError as exc:
+                                if primary is None:
+                                    raise
+                                primary.add_note(f'GnuPG fixture cleanup failed: {exc}')
+                        elif path.is_dir() and not path.is_symlink():
+                            shutil.rmtree(path)
     partial_case = root/'partial-install'
     partial_case.mkdir(mode=0o700)
     occupied = partial_case/'.occupied.new'
@@ -471,7 +517,206 @@ exit 7
     directory.mkdir()
     dangling = partial_case/'.dangling.new'
     dangling.symlink_to('absent')
-    identities = [path.lstat() for path in (occupied, directory, dangling)]
+    linked = partial_case/'linked'
+    linked.symlink_to('candidate')
+    fifo = partial_case/'fifo'
+    os.mkfifo(fifo, 0o600)
+    loop = partial_case/'loop'
+    loop.symlink_to('loop')
+    entries = (occupied, directory, dangling, linked, fifo, loop)
+    identities = [path.lstat() for path in entries]
+    lookup = r'''source "$1" || exit 78
+resolved_home=untouched active_target=untouched
+chain_status=0 home_status=0 current_status=0 previous_status=0 recovery_status=0
+validate_runtime_path_chain "$2/child" || chain_status=$?
+canonicalize_runtime_data_home "$2/child" resolved_home || home_status=$?
+read_runtime_link "$2" current active_target || current_status=$?
+# Inspect previous itself without an earlier failure on a candidate directory.
+publish_activation_previous "$2" '' '' || previous_status=$?
+recover_activation_transaction "$2" || recovery_status=$?
+printf '%s\0' "${chain_status}" "${home_status}" "${current_status}" \
+    "${previous_status}" "${recovery_status}" "${resolved_home}" "${active_target}"
+'''
+
+    temporary_lookup = r'''source "$1" || exit 78
+register_runtime_temporary work "$PWD/parent/work" directory || exit 79
+fd=${RUNTIME_TEMP_FDS[work]}
+if [[ $2 == absent ]]; then
+    rmdir -- parent/work || exit 80
+else
+    mv -- parent saved && ln -s parent parent || exit 81
+fi
+status=0
+remove_runtime_temporary work || status=$?
+[[ ! -L /proc/$$/fd/$fd && -z ${RUNTIME_TEMP_PATHS[work]+x} &&
+    -z ${RUNTIME_TEMP_IDENTITIES[work]+x} && -z ${RUNTIME_TEMP_FDS[work]+x} &&
+    -z ${RUNTIME_TEMP_KINDS[work]+x} ]] || exit 82
+exit "$status"
+'''
+    for condition, code, fault in (('absent', 0, errno.ENOENT), ('loop', 1, errno.ELOOP)):
+        case = partial_case / ('temporary-' + condition)
+        work = case / 'parent' / 'work'
+        work.mkdir(parents=True, mode=0o700)
+        original = work.lstat()
+        result = subprocess.run(['bash', '-c', temporary_lookup, 'bash', str(source), condition],
+                                cwd=case, capture_output=True, timeout=5)
+        try:
+            work.lstat()
+        except OSError as error:
+            if error.errno != fault:
+                raise
+        else:
+            raise AssertionError('temporary lookup fault was not reached')
+        message = b'Warning: unable to confirm removal of a runtime temporary path.\n' if code else b''
+        if (result.returncode, result.stdout, result.stderr) != (code, b'', message):
+            raise AssertionError(('temporary cleanup verdict', condition, result.returncode, result.stderr))
+        if code and not os.path.samestat(original, (case / 'saved' / 'work').lstat()):
+            raise AssertionError('temporary lookup error changed the registered directory')
+
+    def check_runtime_lookup(parent, expected_errno):
+        for leaf in ('child', 'current', 'previous', '.activation-journal'):
+            try:
+                (parent / leaf).lstat()
+            except OSError as error:
+                if error.errno != expected_errno:
+                    raise
+            else:
+                raise AssertionError('runtime lookup fault was not reached')
+        if expected_errno == errno.ENOENT:
+            expected = ('0', '0', '0', '0', '0', str(parent / 'child'), '')
+        else:
+            expected = ('73', '73', '1', '1', '1', 'untouched', 'untouched')
+        result = subprocess.run(['bash', '-c', lookup, 'bash', str(source), str(parent)],
+                                capture_output=True, timeout=5)
+        if result.returncode or result.stdout != b''.join(os.fsencode(value) + b'\0' for value in expected):
+            raise AssertionError(f'unexpected runtime lookup result for {errno.errorcode[expected_errno]}')
+
+    parent = partial_case.resolve(strict=True) / 'lookup'
+    parent.mkdir(mode=0o700)
+    check_runtime_lookup(parent, errno.ENOENT)
+    # A looping parent forces a lookup error even with permission to bypass mode bits.
+    check_runtime_lookup(parent.parent / 'loop', errno.ELOOP)
+    (parent / 'child').mkdir(mode=0o700)
+    links = (parent / 'current', parent / 'previous')
+    for link in links:
+        link.symlink_to('child')
+    saved = [link.lstat() for link in links]
+    journal = parent / '.activation-journal'
+    payload = b'old=-\nprevious=child\nnew=child\n'
+    journal.write_bytes(payload)
+    original_journal = journal.lstat()
+    parent.chmod(0o600)
+    try:
+        if os.geteuid() != 0 or not os.access(parent, os.X_OK):
+            check_runtime_lookup(parent, errno.EACCES)
+    finally:
+        parent.chmod(0o700)
+    for link, before in zip(links, saved, strict=True):
+        if not os.path.samestat(before, link.lstat()) or os.readlink(link) != 'child':
+            raise AssertionError('runtime lookup changed an activation link')
+    if not os.path.samestat(original_journal, journal.lstat()) or journal.read_bytes() != payload:
+        raise AssertionError('runtime lookup changed the activation journal')
+    # The component directory and the two links remain searchable. Only
+    # the complete path of the existing rollback target exceeds PATH_MAX.
+    deep = parent.parent / 'long'
+    deep.mkdir(mode=0o700)
+    remaining = os.pathconf(deep, 'PC_PATH_MAX') - 100 - len(os.fsencode(deep))
+    while remaining > 0:
+        step = min(180, remaining)
+        if remaining - step == 1:
+            step -= 1
+        deep /= 'd' * (step - 1)
+        deep.mkdir(mode=0o700)
+        remaining -= step
+    target = 'v' * 146
+    descriptor = os.open(deep, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.mkdir(target, 0o700, dir_fd=descriptor)
+        version = os.stat(target, dir_fd=descriptor, follow_symlinks=False)
+        try:
+            (deep / target).lstat()
+        except OSError as error:
+            if error.errno != errno.ENAMETOOLONG:
+                raise
+        else:
+            raise AssertionError('rollback target inspection fault was not reached')
+        (deep / 'active').mkdir(mode=0o700)
+        pointers = (deep / 'current', deep / 'previous')
+        for link, value in zip(pointers, ('active', target), strict=True):
+            link.symlink_to(value)
+        journal_path = deep / '.activation-journal'
+        records = f'old=-\nprevious={target}\nnew=active\n'.encode('ascii')
+        journal_path.write_bytes(records)
+        receipts = [path.lstat() for path in (*pointers, journal_path)]
+        probe = 'source "$1" || exit 78; recover_activation_transaction "$2"'
+        result = subprocess.run(['bash', '-c', probe, 'bash', source, deep], capture_output=True, timeout=5)
+        diagnostic = b'Error: unable to confirm that the previous runtime target is unusable.\n'
+        if result.returncode != 1 or result.stdout or result.stderr != diagnostic:
+            raise AssertionError('unexpected rollback inspection verdict')
+        for path, receipt in zip((*pointers, journal_path), receipts, strict=True):
+            if not os.path.samestat(receipt, path.lstat()):
+                raise AssertionError('rollback inspection replaced an activation entry')
+        if (journal_path.read_bytes() != records or tuple(map(os.readlink, pointers)) != ('active', target)
+                or not os.path.samestat(version, os.stat(target, dir_fd=descriptor, follow_symlinks=False))):
+            raise AssertionError('rollback inspection changed the recorded state')
+    finally:
+        os.close(descriptor)
+    # Keep the root searchable while even the shortest reserved name
+    # exceeds PATH_MAX. Relative access independently proves it exists.
+    tight = deep / ('e' * 93)
+    tight.mkdir(mode=0o700)
+    descriptor = os.open(tight, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        for name in ('current', 'previous'):
+            os.symlink('existing', name, dir_fd=descriptor)
+        with os.fdopen(os.open('.activation-journal', os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                               0o600, dir_fd=descriptor), 'wb') as stream:
+            stream.write(payload)
+        saved = {}
+        for name in ('current', 'previous', '.activation-journal'):
+            saved[name] = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+            try:
+                (tight / name).lstat()
+            except OSError as error:
+                if error.errno != errno.ENAMETOOLONG:
+                    raise
+            else:
+                raise AssertionError(f'lookup fault missed for {name}')
+        reserved = r'''source "$1" || exit 78
+[[ -d $2 && ! -L $2 && -x $2 ]] || exit 82
+active_target=untouched
+read_runtime_link "$2" current active_target
+[[ $? == 1 && ${active_target} == untouched ]] || exit 83
+publish_activation_previous "$2" '' ''
+[[ $? == 1 ]] || exit 84
+recover_activation_transaction "$2"
+[[ $? == 1 ]] || exit 85
+'''
+        result = subprocess.run(['bash', '-c', reserved, 'bash', source, tight], capture_output=True, timeout=5)
+        if result.returncode or result.stdout or result.stderr:
+            raise AssertionError(('uninspectable runtime entry', result.returncode, result.stderr))
+        for name, receipt in saved.items():
+            if not os.path.samestat(receipt, os.stat(name, dir_fd=descriptor, follow_symlinks=False)):
+                raise AssertionError(f'lookup fault replaced {name}')
+        with os.fdopen(os.open('.activation-journal', os.O_RDONLY, dir_fd=descriptor), 'rb') as stream:
+            if stream.read() != payload:
+                raise AssertionError('lookup fault changed journal bytes')
+    finally:
+        os.close(descriptor)
+    # A symlink to a real directory is inspectable but never eligible.
+    fallback = parent.parent / 'fallback'
+    fallback.mkdir(mode=0o700)
+    for name in ('active', 'usable'):
+        (fallback / name).mkdir(mode=0o700)
+    (fallback / 'indirect').symlink_to('active')
+    (fallback / 'current').symlink_to('active')
+    (fallback / 'previous').symlink_to('indirect')
+    record = fallback / '.activation-journal'
+    record.write_bytes(b'old=indirect\nprevious=usable\nnew=active\n')
+    result = subprocess.run(['bash', '-c', probe, 'bash', source, fallback], capture_output=True, timeout=5)
+    if (result.returncode or result.stdout or result.stderr or os.path.lexists(record)
+            or os.readlink(fallback / 'previous') != 'usable' or os.readlink(fallback / 'current') != 'active'):
+        raise AssertionError('rollback recovery lost the eligible direct target')
     partial_install = r'''source "${1}"
 RUNTIME_ROOT=${2}
 trap cleanup_runtime_manager EXIT
@@ -535,6 +780,20 @@ install() {
     ((install_calls != 1))
 }
 printf 'candidate bytes\n' >"${RUNTIME_ROOT}/candidate" || exit 80
+# A loop in a parent component forces a real lookup error even as root.
+# A link at the final name, including one to identical bytes, is replaceable.
+# Fail immediately if a regression would let cmp block on the FIFO.
+cmp() { exit 106; }
+for entry in absent linked .dangling.new fifo loop/asset .directory.new; do
+    status=0
+    retain_identical_runtime_file "${RUNTIME_ROOT}/candidate" \
+        "${RUNTIME_ROOT}/${entry}" || status=$?
+    case ${entry} in
+        loop/asset | .directory.new) [[ ${status} == 2 ]] || exit 103 ;;
+        *) [[ ${status} == 1 ]] || exit 104 ;;
+    esac
+done 2>"${RUNTIME_ROOT}/inspection-errors" || exit 105
+unset -f cmp
 for entry in .occupied.new .directory.new .dangling.new; do
     status=0
     install_runtime_staged_file "${RUNTIME_ROOT}/candidate" \
@@ -559,9 +818,13 @@ printf 'staging cleanup complete\n' || exit 100
         raise AssertionError(('staging admission and cleanup',completed.returncode,completed.stderr))
     if completed.stdout != 'staging cleanup complete\n':
         raise AssertionError('missing or invalid final staging cleanup marker')
-    for path, before in zip((occupied, directory, dangling), identities, strict=True):
+    if (partial_case/'inspection-errors').read_bytes() != (
+            b'Error: unable to inspect the installed runtime entry.\n'
+            b'Error: refusing to replace an unsupported installed runtime entry.\n'):
+        raise AssertionError('unexpected runtime inspection diagnostics')
+    for path, before in zip(entries, identities, strict=True):
         if not os.path.samestat(before, path.lstat()):
-            raise AssertionError('staging entry was replaced')
+            raise AssertionError('existing runtime entry was replaced')
     if occupied.read_bytes() != b'old staged file\n' or list(directory.iterdir()) or os.readlink(dangling) != 'absent':
         raise AssertionError('staging collision changed an existing entry')
     print(f'{len(cases)} runtime temporary-lifecycle cases and partial-install cleanup passed')
@@ -588,6 +851,106 @@ assert_runtime_attestation() {
         1) fail "${label} differs from the five expected records" ;;
         *) test_error "Cannot compare ${label} (status=${compare_status})." ;;
     esac
+}
+
+test_runtime_admission() {
+    local no_chmod="${TEST_ROOT}/no-chmod" no_timeout="${TEST_ROOT}/no-timeout"
+    local empty_home="${TEST_ROOT}/admission-home"
+    local refused="${TEST_ROOT}/refused.stdout" diagnostic="${TEST_ROOT}/admission.stderr"
+    local attestation="${TEST_ROOT}/admission.stdout"
+    local required='Error: verified managed yt-dlp and Deno runtimes are required but are missing or invalid.'
+    local unavailable='Error: yt-dlp runtime validation failed: no usable curl_cffi impersonation target.'
+    local targets="${PROBE_LOG}.targets"
+    local probes=$'yt-dlp:--version\nyt-dlp:--help\nyt-dlp:--list-impersonate-targets'
+    local command_name command_path row quiet status=0
+    local -a isolated=(
+        env -i
+        TMPDIR="${TEST_ROOT}"
+        MOCK_CURL_LOG="${CURL_LOG}"
+        MOCK_LOCK_LEAK_MARKER="${LOCK_LEAK_MARKER}"
+        MOCK_RUNTIME_PROBE_LOG="${PROBE_LOG}"
+    )
+
+    # Restrict only the manager's PATH. The test driver still uses timeout
+    # to bound the independent path lookup under a held lock.
+    mkdir -- "${no_chmod}" "${no_timeout}" "${empty_home}"
+    for command_name in \
+        bash chmod cmp curl flock gpg gpgconf grep head install ln mkdir mktemp mv readlink realpath rm \
+        python3 rpm sha256sum stat timeout uname unzip; do
+        if [[ ${command_name} == curl ]]; then
+            command_path="${MOCK_BIN}/curl"
+        else
+            command_path=$(type -P "${command_name}") || test_error "Cannot resolve ${command_name}."
+        fi
+        [[ ${command_path} == /* && -f ${command_path} && -x ${command_path} ]] \
+            || test_error "Invalid command fixture for ${command_name}."
+        if [[ ${command_name} != chmod ]]; then
+            ln -s -- "${command_path}" "${no_chmod}/${command_name}"
+        fi
+        if [[ ${command_name} != timeout ]]; then
+            ln -s -- "${command_path}" "${no_timeout}/${command_name}"
+        fi
+    done
+    : >"${CURL_LOG}"
+    : >"${PROBE_LOG}"
+    : >"${refused}"
+    quiet=$(capture_empty_mock_logs "${CURL_LOG}" "${PROBE_LOG}" "${refused}")
+    "${isolated[@]}" PATH="${no_chmod}" HOME="${empty_home}" XDG_DATA_HOME="${empty_home}/data" \
+        "${RUNTIME_MANAGER}" require >>"${refused}" 2>"${diagnostic}" || status=$?
+    assert_equals 127 "${status}" 'missing chmod must fail before storage setup'
+    assert_mock_receipt "${diagnostic}" 'Error: required runtime-manager command is absent: chmod' \
+        'missing chmod diagnostic'
+    [[ ! -e ${empty_home}/data && ! -L ${empty_home}/data &&
+        ! -e ${empty_home}/.local && ! -L ${empty_home}/.local ]] \
+        || fail 'missing chmod allowed runtime storage or registry creation'
+
+    status=0
+    "${isolated[@]}" PATH="${no_timeout}" HOME="${empty_home}" XDG_DATA_HOME="${empty_home}/data" \
+        "${RUNTIME_MANAGER}" require >>"${refused}" 2>"${diagnostic}" || status=$?
+    assert_equals 69 "${status}" 'require without timeout reaches the empty runtime store'
+    assert_mock_receipt "${diagnostic}" "${required}" 'empty runtime store diagnostic'
+    [[ -d ${empty_home}/data/yt-dlp-aria2-downloader/runtime ]] \
+        || fail 'require without timeout did not initialize runtime storage'
+    assert_mock_logs_stayed_empty "${quiet}" 'unexpected network, probe or stdout before runtime discovery' \
+        "${CURL_LOG}" "${PROBE_LOG}" "${refused}"
+
+    # A usable row can follow an unavailable target in a padded table.
+    # Require the complete attestation and every supervised probe without timeout.
+    quiet=$(capture_empty_mock_logs "${CURL_LOG}" "${refused}")
+    : >"${targets}"
+    row=$'Client  OS  Source\nChrome-140 Linux curl_cffi (unavailable)\n  Safari-18.0\tMacos-15  curl_cffi\t'
+    "${isolated[@]}" PATH="${no_timeout}" HOME="${HOME_DIR}" XDG_DATA_HOME="${DATA_HOME}" \
+        MOCK_RUNTIME_SOURCE="${row}" "${RUNTIME_MANAGER}" prepare require >"${attestation}" 2>"${diagnostic}" \
+        || fail 'usable impersonation target rejected without timeout'
+    [[ -f ${diagnostic} && ! -s ${diagnostic} ]] || fail 'unexpected usable target diagnostic'
+    assert_runtime_attestation "${attestation}" 'mixed impersonation targets'
+    assert_mock_receipt "${targets}" "${row}" 'mixed target table emitted by the selected mock'
+    assert_mock_receipt "${PROBE_LOG}" "${probes}"$'\ndeno:--version' 'successful runtime probe order'
+
+    for row in \
+        'WARNING: missing curl_cffi' \
+        'WARNING missing curl_cffi' \
+        'Chrome-140 Linux: curl_cffi' \
+        'Chrome-140 Linux other_curl_cffi' \
+        'Chrome-140 Linux curl_cffi_other' \
+        'Chrome-140 Linux curl_cffi>=0.11' \
+        'Chrome-140 Linux curl_cffi (unavailable)' \
+        'Chrome-140 Linux curl_cffi (not available)' \
+        'Chrome-140 Linux curl_cffi>=0.11 (unavailable)' \
+        'Chrome-140 Linux curl_cffi extra'; do
+        : >"${PROBE_LOG}"
+        : >"${targets}"
+        status=0
+        "${runtime_env[@]}" MOCK_RUNTIME_SOURCE="${row}" "${RUNTIME_MANAGER}" prepare require \
+            >>"${refused}" 2>"${diagnostic}" || status=$?
+        assert_equals 69 "${status}" "reject invalid impersonation target: ${row}"
+        assert_mock_receipt "${targets}" "${row}" "selected impersonation target for ${row}"
+        assert_mock_receipt "${diagnostic}" "${unavailable}"$'\n'"${row}"$'\n'"${required}" \
+            "target validation diagnostic for ${row}"
+        assert_mock_receipt "${PROBE_LOG}" "${probes}" "rejection before Deno for ${row}"
+    done
+    assert_mock_logs_stayed_empty "${quiet}" 'network request or stdout on target refusal' \
+        "${CURL_LOG}" "${refused}"
 }
 
 test_runtime_paths_and_locking() {
@@ -795,6 +1158,7 @@ main() {
     prepare_runtime_manager_fixture
     test_runtime_registry_path_safety
     test_runtime_signal_cleanup
+    test_runtime_admission
     test_runtime_paths_and_locking
     test_runtime_offline_and_rollback
     test_runtime_bootstrap_and_architecture

@@ -7,6 +7,8 @@
 # ==============================================================================
 
 set -Eeuo pipefail
+# GnuPG primary and aggregate capabilities (s and S) are distinct tokens.
+shopt -u nocasematch
 umask 022
 
 readonly PACKAGE_NAME='yt-dlp-aria2-downloader-gui'
@@ -75,6 +77,8 @@ run_root() {
 }
 
 root_stage_path_is_safe() {
+    # Match the allocator's ASCII alphabet regardless of the caller's locale.
+    local LC_ALL=C
     local stage_path=${1:-}
 
     [[ ${stage_path} =~ ^/tmp/yt-dlp-aria2-downloader-(application|rpmfusion)\.[[:alnum:]]{8}$ ]]
@@ -265,7 +269,6 @@ inspect_rpm_signature() {
     local allow_unsigned_dev=$2
     local output_variable=$3
     local execution_context=${4:-user}
-    local emit_warning=${5:-true}
     local detected_state=''
     local -a command_prefix=()
 
@@ -288,9 +291,6 @@ inspect_rpm_signature() {
                 error 'RPM has no OpenPGP signature; refusing release-style installation.'
                 error 'Use only an official signed release RPM, or pass --allow-unsigned-dev explicitly for a local development build.'
                 exit 65
-            fi
-            if [[ ${emit_warning} == true ]]; then
-                printf '%s\n' 'Warning: installing an explicitly allowed unsigned development RPM; OpenPGP verification is disabled for this transaction.' >&2
             fi
             ;;
         *)
@@ -532,7 +532,7 @@ prepare_application_rpm() {
     validate_rpm_identity "${STAGED_APPLICATION_RPM}"
     inspect_rpm_signature \
         "${STAGED_APPLICATION_RPM}" "${allow_unsigned_dev}" \
-        staged_signature_state root true
+        staged_signature_state root
     if [[ ${staged_signature_state} != "${expected_signature_state}" ]]; then
         error 'RPM signature state changed while entering root-owned staging.'
         exit 65
@@ -542,6 +542,10 @@ prepare_application_rpm() {
             "${STAGED_APPLICATION_RPM}" \
             "${STAGED_APPLICATION_KEY}" \
             "${ROOT_APPLICATION_STAGE}"
+    else
+        # Check for a staging mismatch first. A development installation
+        # still requires a successful warning before any transaction.
+        (printf '%s\n' 'Warning: installing an explicitly allowed unsigned development RPM; OpenPGP verification is disabled for this transaction.' >&2) || exit 74
     fi
 }
 
@@ -624,6 +628,60 @@ validate_rpm_fusion_release_identity() {
     fi
 }
 
+cleanup_rpm_fusion() {
+    local status=$?
+    local stage=$1 bootstrap=$2
+
+    trap '' HUP INT TERM
+    trap - EXIT
+    if [[ -n ${stage} ]]; then
+        # shellcheck disable=SC2310 # Keep an earlier transaction failure.
+        if ! remove_root_stage "${stage}"; then
+            error 'unable to remove root-owned RPM Fusion staging.'
+            ((status != 0)) || status=70
+        fi
+    fi
+    if [[ -n ${bootstrap} ]] && ! rm -rf -- "${bootstrap}"; then
+        error 'unable to remove the RPM Fusion verification directory.'
+        ((status != 0)) || status=70
+    fi
+    exit "${status}"
+}
+
+# An empty RPM database is not evidence that an optional package is absent.
+# Query a known Fedora package in the same selection, in either output order.
+read_installed_rpm() {
+    local package=$1 output_variable=$2
+    local reply='' record='' found='' witness=false
+    local identity_pattern='^[A-Za-z0-9._+-]+:[0-9]+:[^:[:space:]]+:[A-Za-z0-9_]+$'
+
+    if ! reply=$(LC_ALL=C rpm -qa --qf '%{NAME}:%{EPOCHNUM}:%{VERSION}:%{ARCH}\n' \
+        name=rpm "name=${package}" 2>&1 && printf '.'); then
+        error "unable to query installed package ${package}."
+        exit 69
+    fi
+    while [[ ${reply} == *$'\n'* ]]; do
+        record=${reply%%$'\n'*}
+        [[ ${record} =~ ${identity_pattern} ]] || break
+        if builtin test "${record%%:*}" = rpm; then
+            [[ ${witness} == false ]] || break
+            witness=true
+        else
+            [[ -z ${found} ]] || break
+            if builtin test "${package}" = ffmpeg-free && ! builtin test "${record%%:*}" = ffmpeg-free; then
+                break
+            fi
+            found=${record}
+        fi
+        reply=${reply#*$'\n'}
+    done
+    if [[ ${reply} != . || ${witness} != true ]]; then
+        error "incomplete installed package query for ${package}."
+        exit 65
+    fi
+    printf -v "${output_variable}" '%s' "${found}"
+}
+
 enable_rpm_fusion() {
     local fedora_version=$1
     local installed_id=''
@@ -632,9 +690,8 @@ enable_rpm_fusion() {
         error "no authenticated RPM Fusion bootstrap is pinned for Fedora ${fedora_version}."
         exit 69
     }
-    if installed_id=$(LC_ALL=C rpm -q --qf \
-        '%{NAME}:%{EPOCHNUM}:%{VERSION}:%{ARCH}\n' \
-        rpmfusion-free-release 2>/dev/null); then
+    read_installed_rpm rpmfusion-free-release installed_id
+    if [[ -n ${installed_id} ]]; then
         builtin test "${installed_id}" = "${RPM_FUSION_RELEASE_ID}" || {
             error "installed RPM Fusion release package is outside the qualified contract: ${installed_id:-missing}"
             exit 65
@@ -657,7 +714,7 @@ enable_rpm_fusion() {
         local gpg_home=''
         local rpm_verify_keyring=''
 
-        trap 'trap "" HUP INT TERM; trap - EXIT; if [[ -n ${root_stage:-} ]]; then remove_root_stage "${root_stage}" || true; fi; if [[ -n ${bootstrap_root:-} ]]; then rm -rf -- "${bootstrap_root}"; fi' EXIT
+        trap 'cleanup_rpm_fusion "${root_stage:-}" "${bootstrap_root:-}"' EXIT
         trap 'request_shutdown 129' HUP
         trap 'request_shutdown 130' INT
         trap 'request_shutdown 143' TERM
@@ -705,7 +762,7 @@ enable_rpm_fusion() {
             "${staged_key}" "${gpg_home}" gpg_output
         validate_rpm_fusion_certificate "${gpg_output}"
         # Inspect the staged RPM independently of the application developer policy.
-        inspect_rpm_signature "${staged_rpm}" true signature_state root false
+        inspect_rpm_signature "${staged_rpm}" true signature_state root
         if [[ ${signature_state} != signed ]]; then
             error 'RPM Fusion bootstrap package has no OpenPGP signature.'
             exit 65
@@ -720,14 +777,15 @@ enable_rpm_fusion() {
         printf 'Enabling authenticated RPM Fusion Free...\n'
         run_root dnf install --assumeyes \
             --setopt=localpkg_gpgcheck=True "${staged_rpm}"
-        remove_root_stage "${root_stage}"
-        root_stage=''
     )
 }
 
 install_media_dependencies() {
+    local free_id=''
+
+    read_installed_rpm ffmpeg-free free_id
     PACKAGE_TRANSACTION_STARTED=true
-    if rpm -q ffmpeg-free >/dev/null 2>&1; then
+    if [[ -n ${free_id} ]]; then
         printf 'Replacing Fedora ffmpeg-free with RPM Fusion ffmpeg...\n'
         run_root dnf swap --assumeyes --allowerasing ffmpeg-free ffmpeg
     else
@@ -752,11 +810,13 @@ install_application_rpm() {
 validate_installed_system() {
     local output_variable=$1
     local detected_ffmpeg_vendor=''
+    local free_id=''
     local command_name=''
 
     rpm -q "${PACKAGE_NAME}" >/dev/null
     rpm -q ffmpeg >/dev/null
-    if rpm -q ffmpeg-free >/dev/null 2>&1; then
+    read_installed_rpm ffmpeg-free free_id
+    if [[ -n ${free_id} ]]; then
         error 'ffmpeg-free is still installed.'
         exit 65
     fi
@@ -790,7 +850,7 @@ update_managed_runtimes() {
         exit 65
     }
 
-    printf 'Installing/updating verified yt-dlp stable and Deno stable runtimes for the current user...\n'
+    printf 'Installing/updating verified yt-dlp and Deno runtimes for the current user...\n'
     "${runtime_manager}" update
 
     managed_ytdlp=$("${runtime_manager}" path yt-dlp)
@@ -869,7 +929,7 @@ install_fedora() {
     require_fedora_installer_commands
     initialize_fedora_paths "${rpm_argument}" rpm_path
     inspect_rpm_signature \
-        "${rpm_path}" "${allow_unsigned_dev}" signature_state user false
+        "${rpm_path}" "${allow_unsigned_dev}" signature_state user
     resolve_rpm_signing_key "${signature_state}" key_path
     prepare_application_rpm \
         "${rpm_path}" "${key_path}" "${signature_state}" "${allow_unsigned_dev}"

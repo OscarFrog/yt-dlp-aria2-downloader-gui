@@ -1361,8 +1361,7 @@ collect_completed_static_validation() {
     # Preserve every category result while continuing to collect independent
     # read-only validators.
     # shellcheck disable=SC2310
-    test_runner_wait_any completed_slot || status=$?
-    [[ -n ${completed_slot} ]] || return "${status}"
+    test_runner_collect_slot completed_slot status STATIC_VALIDATION_STATUSES || return
     validation_index=${STATIC_VALIDATION_SLOT_INDEX[${completed_slot}]}
     # Missing completion metadata falls back to the conservative reap time.
     STATIC_VALIDATION_CLOCK_STATUSES[validation_index]=0
@@ -1444,7 +1443,8 @@ run_static_validations() {
         done
 
         if ((active_count > 0)); then
-            collect_completed_static_validation
+            # shellcheck disable=SC2310 # The collector handles wait, timing and progress errors explicitly.
+            collect_completed_static_validation || return
             active_count=$((active_count - 1))
         fi
     done
@@ -1546,8 +1546,7 @@ collect_completed_integration_suite() {
     # Nonzero child statuses are recorded and reported after every scheduled
     # suite has been reaped.
     # shellcheck disable=SC2310
-    test_runner_wait_any completed_slot || status=$?
-    [[ -n ${completed_slot} ]] || return "${status}"
+    test_runner_collect_slot completed_slot status INTEGRATION_SUITE_STATUSES || return
     suite_index=${INTEGRATION_SLOT_SUITE_INDEX[${completed_slot}]}
     # A missing record falls back to the conservative observed completion time.
     INTEGRATION_SUITE_CLOCK_STATUSES[suite_index]=0
@@ -1613,7 +1612,8 @@ run_integration_suites() {
         done
 
         if ((active_count > 0)); then
-            collect_completed_integration_suite
+            # shellcheck disable=SC2310 # The collector handles wait, timing and progress errors explicitly.
+            collect_completed_integration_suite || return
             active_count=$((active_count - 1))
         fi
     done

@@ -24,7 +24,6 @@ import fcntl
 import os
 import re
 import secrets
-import select
 import shutil
 import signal
 import stat
@@ -33,6 +32,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
+from selectors import EVENT_READ, PollSelector
 
 
 APP_ID = "yt-dlp-aria2-downloader"
@@ -97,24 +97,35 @@ class LauncherInterruptedError(BaseException):
         super().__init__(f"launcher transaction interrupted by signal {signal_number}")
 
 
-def report_diagnostic(message: str) -> None:
-    """Keep stderr failure secondary to the transaction and pending signals."""
-    stream = sys.stderr
+def write_report(message: str, *, diagnostic: bool) -> None:
+    """Keep reporting failures secondary to the transaction and pending signals."""
+    stream = sys.stderr if diagnostic else sys.stdout
     if stream is None:
         return
     with suppress(OSError, ValueError):
-        if stream is not sys.__stderr__:
+        original = sys.__stderr__ if diagnostic else sys.__stdout__
+        if stream is not original:
             print(message, file=stream)
             return
         # A buffered retry at interpreter shutdown can replace the selected
         # exit status with 120. Keep partial writes on the same descriptor.
         descriptor = stream.fileno()
-        remaining = memoryview((message + "\n").encode(stream.encoding or "utf-8", "backslashreplace"))
+        errors = "backslashreplace" if diagnostic else (stream.errors or "strict")
+        remaining = memoryview((message + "\n").encode(stream.encoding or "utf-8", errors))
         while remaining:
             written = os.write(descriptor, remaining)
             if written <= 0:
                 break
             remaining = remaining[written:]
+
+
+def report_diagnostic(message: str) -> None:
+    write_report(message, diagnostic=True)
+
+
+def report_success(message: str) -> None:
+    """A failed summary must not turn a committed result into a file error."""
+    write_report(message, diagnostic=False)
 
 
 def raise_pending_shutdown() -> None:
@@ -757,32 +768,74 @@ def validator_child_has_exited(process: subprocess.Popen[bytes]) -> bool:
     return result is not None
 
 
-def validator_group_has_live_member(group_id: int) -> bool:
-    """Observe same-session processes while the unreaped leader anchors PGID."""
+def validator_process_fields(pid: str) -> list[str] | None:
+    """Retry one transient reap observation without treating it as absence."""
+    message = "unable to inspect desktop-file-validate group"
+    for attempt in (0, 1):
+        try:
+            with open(
+                f"/proc/{pid}/stat", encoding="ascii", errors="surrogateescape", newline=""
+            ) as process_file:
+                raw = process_file.read()
+        except FileNotFoundError:
+            return None
+        except ProcessLookupError as exc:
+            if attempt:
+                raise LauncherError(message) from exc
+            continue
+        # A partial SID can look like a different, valid session. Keep
+        # embedded newlines in comm and require the complete kernel record.
+        if not raw.startswith(f"{pid} (") or not raw.endswith("\n"):
+            raise LauncherError(message)
+        record = raw.rsplit(") ", 1)
+        if len(record) != 2:
+            raise LauncherError(message)
+        fields = record[1].split()
+        if len(fields) < 20 or not fields[19].isdecimal():
+            raise LauncherError(message)
+        if fields[2].isdecimal() and fields[3].isdecimal():
+            return fields
+        if fields[0] not in {"R", "S", "D", "T", "t", "X", "Z", "P", "I"} or fields[1:4] != ["0", "-1", "-1"]:
+            raise LauncherError(message)
+    raise LauncherError(message)
 
+
+def stop_validator_subgroup_member(pid: str, session: str, start: str) -> None:
+    """Pin one observed member and recheck its generation before delivery."""
+    try:
+        descriptor = os.pidfd_open(int(pid))
+    except ProcessLookupError:
+        return
+    with owned_descriptor(descriptor):
+        current = validator_process_fields(pid)
+        if current is None or current[3] != session or current[19] != start:
+            return
+        with suppress(ProcessLookupError):
+            signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+
+
+def retire_validator_members(session_id: int) -> bool:
+    """Return whether a member still needs observation under the pinned SID."""
+
+    session = str(session_id)
+    busy = False
     with os.scandir("/proc") as entries:
         for entry in entries:
             if not entry.name.isdigit():
                 continue
-            try:
-                with open(
-                    f"/proc/{entry.name}/stat", encoding="ascii", errors="replace"
-                ) as process_file:
-                    record = process_file.read().rsplit(") ", 1)
-            except (FileNotFoundError, ProcessLookupError):
+            fields = validator_process_fields(entry.name)
+            if fields is None or fields[3] != session:
                 continue
-            if len(record) != 2:
-                raise LauncherError("unable to inspect desktop-file-validate group")
-            fields = record[1].split()
-            if len(fields) < 4:
-                raise LauncherError("unable to inspect desktop-file-validate group")
-            if (
-                fields[0] not in {"Z", "X"}
-                and fields[2] == str(group_id)
-                and fields[3] == str(group_id)
-            ):
-                return True
-    return False
+            # A terminal leader can still have a thread using the directory.
+            # Field 20 counts the entire thread group, including the leader.
+            if fields[0] in {"Z", "X"} and fields[17] == "1":
+                continue
+            busy = True
+            # A descendant can leave the initial process group without
+            # leaving this session. Its new PGID is never a signal target.
+            if fields[2] != session:
+                stop_validator_subgroup_member(entry.name, session, fields[19])
+    return busy
 
 
 def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
@@ -831,33 +884,34 @@ def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
             else:
                 descriptor = process.stdout.fileno()
                 os.set_blocking(descriptor, False)
-                while True:
-                    if shutdown_requested():
-                        operation_interrupted = True
-                        break
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        timed_out = True
-                        break
-                    readable, _writable, _exceptional = select.select(
-                        [descriptor], [], [], min(0.1, remaining)
-                    )
-                    if not readable:
-                        continue
-                    try:
-                        chunk = os.read(descriptor, 65536)
-                    except BlockingIOError:
-                        continue
-                    if not chunk:
-                        break
-                    retained = chunk[
-                        : max(0, MAX_VALIDATOR_OUTPUT_BYTES - output_size)
-                    ]
-                    if retained:
-                        output_chunks.append(retained)
-                        output_size += len(retained)
-                    if len(retained) != len(chunk):
-                        output_truncated = True
+                # A session may inherit descriptors beyond select(2)'s fd set.
+                # Poll the pipe without allocating another kernel descriptor.
+                with PollSelector() as selector:
+                    selector.register(descriptor, EVENT_READ)
+                    while True:
+                        if shutdown_requested():
+                            operation_interrupted = True
+                            break
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            timed_out = True
+                            break
+                        if not selector.select(min(0.1, remaining)):
+                            continue
+                        try:
+                            chunk = os.read(descriptor, 65536)
+                        except BlockingIOError:
+                            continue
+                        if not chunk:
+                            break
+                        retained = chunk[
+                            : max(0, MAX_VALIDATOR_OUTPUT_BYTES - output_size)
+                        ]
+                        if retained:
+                            output_chunks.append(retained)
+                            output_size += len(retained)
+                        if len(retained) != len(chunk):
+                            output_truncated = True
         except BaseException:
             operation_interrupted = True
             raise
@@ -893,16 +947,23 @@ def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
                         # reaping an exited leader. Its PID/PGID cannot be
                         # recycled before the collective termination below.
                         validator_child_has_exited(process)
-                        os.killpg(process.pid, signal.SIGKILL)
+                        # Even an absent original group cannot exclude a
+                        # descendant in another group of this private SID.
+                        with suppress(ProcessLookupError):
+                            os.killpg(process.pid, signal.SIGKILL)
                         stop_deadline = time.monotonic() + 2
-                        while validator_group_has_live_member(process.pid):
+                        empty_scans = 0
+                        while empty_scans < 2:
+                            if retire_validator_members(process.pid):
+                                empty_scans = 0
+                            else:
+                                empty_scans += 1
+                                continue
                             if time.monotonic() >= stop_deadline:
                                 raise TemporaryLauncherError(
                                     "desktop-file-validate group did not stop after termination"
                                 )
                             time.sleep(0.01)
-                    except ProcessLookupError:
-                        pass
                     except (LauncherError, OSError) as exc:
                         # A capture exception may still be unwinding through
                         # this finally block. The timeout is reported below.
@@ -963,16 +1024,22 @@ def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
 
 def descriptor_mount_id(descriptor: int) -> int | None:
     try:
+        # Preserve CR and read through EOF before trusting the single mount ID.
+        mount_id = None
         with open(
-            f"/proc/self/fdinfo/{descriptor}", encoding="ascii"
+            f"/proc/self/fdinfo/{descriptor}", encoding="ascii", newline="\n"
         ) as descriptor_info:
             for line in descriptor_info:
-                key, separator, value = line.partition(":")
-                if separator and key == "mnt_id":
-                    return int(value.strip())
+                if not line.endswith("\n") or "\r" in line:
+                    raise ValueError("incomplete or malformed descriptor information")
+                if line.startswith("mnt_id:"):
+                    field = re.fullmatch(r"mnt_id:[ \t]*([0-9]+)\n", line)
+                    if field is None or mount_id is not None:
+                        raise ValueError("invalid or duplicate mount identity")
+                    mount_id = int(field[1])
+        return mount_id
     except (OSError, ValueError):
         return None
-    return None
 
 
 def remove_nondirectory_at(parent_fd: int, name: str) -> None:
@@ -1010,7 +1077,9 @@ def create_backup_link(
         )
 
     for _attempt in range(32):
-        backup_name = f"{prefix}{secrets.token_hex(12)}.backup"
+        # A failed restore can leave the only copy here. Keep it outside
+        # the stale-file namespace from the start, even if rename fails.
+        backup_name = f"{prefix}recovery.{secrets.token_hex(12)}.backup"
         try:
             os.link(
                 source_name,
@@ -1376,7 +1445,7 @@ def install_launcher(
                 launcher_temporary_fd = open_child_directory(
                     launcher_fd,
                     launcher_temporary,
-                    child_display_path(data_home, launcher_temporary),
+                    child_display_path(child_display_path(data_home, APP_ID), launcher_temporary),
                     create=False,
                 )
                 if launcher_temporary_fd is None:
@@ -1543,10 +1612,10 @@ def install_launcher(
     icon_path = child_display_path(
         child_display_path(data_home, "icons/hicolor/scalable/apps"), ICON_NAME
     )
-    print(f"Launcher installed: {desktop_path}")
-    print(f"Launcher target:    {launcher_target}")
-    print(f"Application icon:   {icon_path}")
-    print("Reinstall the launcher if the project directory is moved.")
+    report_success(f"Launcher installed: {desktop_path}")
+    report_success(f"Launcher target:    {launcher_target}")
+    report_success(f"Application icon:   {icon_path}")
+    report_success("Reinstall the launcher if the project directory is moved.")
     raise_pending_shutdown()
 
 
@@ -1569,7 +1638,7 @@ def uninstall_launcher(
             stack=stack,
         )
         if data_fd is None:
-            print(f"No launcher is installed at: {desktop_path}")
+            report_success(f"No launcher is installed at: {desktop_path}")
             return
 
         if after_anchor is not None:
@@ -1734,9 +1803,9 @@ def uninstall_launcher(
 
     raise_pending_shutdown()
     if launcher_removed:
-        print(f"Launcher removed: {desktop_path}")
+        report_success(f"Launcher removed: {desktop_path}")
     else:
-        print(f"No launcher is installed at: {desktop_path}")
+        report_success(f"No launcher is installed at: {desktop_path}")
     raise_pending_shutdown()
 
 

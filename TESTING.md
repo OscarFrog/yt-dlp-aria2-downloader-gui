@@ -972,11 +972,13 @@ Arguments with the same static type can still have different units or owners.
 Use behavioral tests for process identity, exceptions, timeouts and cleanup.
 The Fedora checkout jobs run the complete suite with four workers on the native
 interpreters. The Git-free archive exercises the packaged source separately.
-Both checkout jobs have a ten-minute cap. Each allows eight minutes for FULL
-and ten seconds for termination, leaving 110 seconds for the other steps,
-including setup, additional checks and cleanup. Individual tests keep
-their own deadlines. The native
-runner events retain each suite's start, completion, status and monotonic time
+Both checkout jobs allow ten minutes for FULL within twelve minutes.
+Elapsed time can vary across runners even with high worker-slot occupancy.
+The non-root job also exercises ordinary-user observer and signal regressions.
+Each job reserves ten seconds for termination and 110 seconds for setup,
+other checks and cleanup.
+Individual tests keep their own deadlines. The native runner events retain
+each suite's start, completion, status and monotonic time
 in the Actions log without additional instrumentation. Integration log bodies
 are emitted after the phase completes; an interrupted suite without a completion
 event remains unqualified even when other suites have succeeded. The existing
@@ -997,7 +999,7 @@ including timeout 124, is preserved; missing diagnostic evidence must not turn
 into a successful qualification. Compare monotonic observations within their
 actual run and keep earlier failures distinct from later successful executions.
 The diagnostic's tests run in the canonical CI-validation integration suite.
-Its reader has a separate finite 510-second, 511-sample ceiling, allowing
+Its reader has a separate finite 630-second, 631-sample ceiling, allowing
 20 seconds after the command and its termination grace period.
 
 Absolute and PATH-based interpreter lookups must reach the native Fedora RPMs. The non-root job runs the full observer and signal regressions under a separate ordinary UID.
@@ -1255,8 +1257,17 @@ python3 -B tests/process-supervision-integration.py YtdlpDiagnosticTests YtdlpRe
 ```
 
 The synthetic checks cover bounded lines/output under a memory ceiling, continued
-drainage, descendant-held stderr, filter failure, exact producer status/stdout,
+drainage, descendant-held stderr, filter failure with and without inherited
+`errexit`, exact producer status/stdout, and diagnostic writes returning
+no count, zero, all but the last byte, or the complete count. Verify the
+write receipt, exact emitted bytes and filter status with producers exiting
+0 and 23. Also cover
 Unicode and control bytes, and HUP/INT/TERM through the engine supervisor.
+The process suite also injects `noglob` through `SHELLOPTS` and requires both
+entry points and a fresh child shell to find their own procfs stat records.
+For each entry point, admit a synthetic request with an inherited exported
+`URL` and separately under `allexport`. Require the exact value in the parent
+and check that the child receives neither the request nor its parsed host.
 The real-tool suite requires the loopback Unsupported URL, Generic identifier
 and HTTP reason witnesses for its selected yt-dlp binary, including each pinned
 CI matrix version. Raw witness output is inspected in memory only; regression
@@ -1383,6 +1394,7 @@ use the fixed maintenance action for the exact branch.
 | `fix/test-oracle-verdicts` | `./scripts/git-inspect.sh attest-test-oracles` |
 | `audit/tests-apres-fusion` | `./scripts/git-inspect.sh attest-test-audit` |
 | `audit/fonctions-production` | `./scripts/git-inspect.sh attest-production-audit` |
+| `audit/contrats-production` | `./scripts/git-inspect.sh attest-production-contracts` |
 
 Submit each action for explicit review before its first use on a real checkout.
 After approval, invoke it without additional arguments from the physical root
@@ -1779,6 +1791,9 @@ sourced-shell inventories, so syntax, headers, formatting, ShellCheck and
 unchanged caller-state checks apply in Git checkouts and Git-free archives.
 The static harness runs the actual entrypoint with unrelated families inert
 to reject a missing module, definition, load or call, and a duplicated call.
+Skill discovery checks both the reader and the producer before inspecting
+any entry. The harness injects a failed producer after one valid path, a
+missing terminator, an empty inventory and a failed reader.
 Existing standalone/source-only replay and security negative controls remain
 separate. This organization adds no task, process supervisor or runtime package
 dependency.
@@ -1815,12 +1830,22 @@ signals that have yet to enter a handler.
 The runner integration suite qualifies this transition, pending fatal signals,
 status/output preservation and rejection of provisional group identity. It
 also sends real terminal Ctrl-C during scheduler polling, incomplete identity
-handoff and handoff-file removal. It verifies the worker's received INT,
+handoff and handoff-file removal. In the four-slot terminal poll cases,
+hold the other three mock commands under their real supervisors. An
+already finished neighbour would cause collection and another launch
+before the first poll. Verify the three distinct sibling sessions before
+the terminal interrupt and their disappearance afterwards. The version
+probe stays outside that barrier. The test verifies the worker's received INT,
 descendant shutdown and cleanup after a second Ctrl-C, including an explicitly
 handled poll status 130 and the EXIT path that bypasses Bash’s ordinary INT
 trap. This regression was first observed on Bash 4.4 and is qualified on
 Fedora 45 x86_64 with its native Bash. Failed or missing scheduler polls must preserve their exact
 status and clean active children without consuming a nonexistent completion slot.
+The runner suite also waits for real children exiting 0 and 17 and refuses group confirmation in
+each scheduler. Even under a conditional call, the scheduler must return 70
+or 17 respectively before reading the receipt. EXIT must still see the original
+slot mapping and warn when cleanup cannot confirm group shutdown.
+A confirmed 23 before a retained slot must remain the scheduler result.
 The runner fixtures observe an incomplete identity record before releasing its
 writer and check the final start tick after the writer exits. A stopped
 launcher must be observed in state T before TERM. At the two monitor handoff
@@ -1854,7 +1879,11 @@ The run-all signal integration shell fixture checks its private directory
 and parent identities before removal. It verifies absence under that same
 parent afterwards. Its EXIT trap preserves an earlier controller status and
 returns infrastructure status 70 when removal or observation fails after a
-successful run.
+successful run. A lost diagnostic reader must preserve that status and any
+earlier error. The progress-monitor fixture must still collect the monitor,
+remove its scratch directory after collection and report cleanup status 2
+if no earlier failure takes precedence. Exercise both EXIT handlers with a
+reader and a broken pipe, checking the identity probe and child wait directly.
 The GUI progress mock similarly retains
 only allowlisted failure categories before removing its private logs; it does
 not expose raw requests or replace the original exit status.
@@ -1922,6 +1951,10 @@ preserves the fixture directory and remains a failure. Runner integration
 qualifies timeout, HUP/INT/TERM, signal registration and preservation using the
 actual engine supervision functions. Preservation is established before launch;
 a capture error during cleanup keeps both that state and the original failure.
+Exercise the descriptor error after TERM with a readable diagnostic stream
+and with the reader lost at either shutdown warning. Both warnings must be
+attempted. Preserve undelivered warnings as exception notes, keeping the
+original timeout, command and captured bytes intact.
 The fixture driver uses isolated Python
 so PYTHONOPTIMIZE cannot silently remove its no-overwrite assertions.
 Its isolation mutation must reach a unique, deliberately failing encoder
@@ -2086,6 +2119,15 @@ from the verdict and uses revalidated pidfds. The independent observer also
 supplies test-only token predicates to runner cancellation fixtures; production
 supervision does not import this test module. A never-observed orphan that has
 removed its token remains outside this attribution guarantee.
+
+The bounded mock shutdown assertion pins its roots and admitted generations
+in one observer. Sample up to 50 times, waiting 100 ms only between live
+polls. After a nonempty result, confirm the first empty census immediately
+even at the bound, since retirement can free a PID for a new descendant.
+Recheck detached blockers on each pass. Never repeat a refused observation.
+Keep the last positive sample separately for fresh authentication during
+rescue if a later check fails. Verify this handoff, replacement children,
+refused registration, quiescence and confirmation in the runner fixture.
 
 The live worker and orphan checks each require exactly one matching PID
 line. Preserve duplicate lines when comparing results because rescue visits
@@ -2263,6 +2305,16 @@ private receipts. Each must contain exactly one line. The GUI must return
 130 for explicit cancellation and 0 with fresh, nonempty media for a late
 cancel. The simulated monitor status does not establish signal delivery.
 
+In the coordination suite, refuse an unavailable progress channel before
+launching either child. Also deny the write end of a readable FIFO under
+an unprivileged account. Reject missing paths, regular files and links.
+Require shutdown before the channel diagnostic and no pending registration.
+An uncertain stop must retain the worker for EXIT instead of opening a
+dialog. For an admitted FIFO, close it after 100 and make the
+dialog acknowledge EOF. Release the producer for natural statuses 0 and 42,
+then withhold release and require observed TERM and a technical failure.
+The fixture's fallback exit must never stand in for observed shutdown.
+
 In the runtime dependency scenarios, use a private destination and verify
 each refusal diagnostic. For unavailable and unsupported Deno cases,
 also require one exact version-probe receipt with the exit status and
@@ -2369,6 +2421,16 @@ pinned upstream binary is absent from the local managed tool directory, the
 bootstrap downloads the exact GitHub release asset and verifies its SHA-256
 before execution.
 
+The formatter bootstrap and both Deno qualification steps include refused
+connections in curl's existing three retries. Their fixtures check the actual
+arguments. Persistent failures still stop provisioning. Digest and version
+checks run outside the retry loop. A failed checkout happens earlier and
+requires separate diagnosis before rerunning a workflow.
+
+The bootstrap test makes `sha256sum` print the pinned digest and exit 74.
+Both cache probes must refuse execution and preserve the entry without a
+download. Post-install verification must remove the new entry before use.
+
 The scheduled `.github/workflows/shfmt-update.yml` workflow detects a newer
 stable upstream release, preserves the source version while
 executing the candidate formatter, updates the pin/checksums, reformats all
@@ -2445,14 +2507,23 @@ The automated suite checks, among other things:
 - standardized Bash headers on every canonical shell script, including the canonical interpreter line, an SPDX MIT tag, project name, repository-relative file name and purpose;
 - argument validation, terminal `--`, and exactly one URL per run;
 - preservation of URLs containing shell metacharacters;
+- a failed runtime attestation allocation must preserve a named bystander
+  and stop before managed preparation, even when the allocator emits a path;
+- private request admission with and without a final newline, name replacement
+  after descriptor admission, a witnessed read failure after a usable prefix
+  and refusal of missing Python, short input, a lost record terminator or an
+  extra line before runtime preparation;
 - rejection of raw URL control bytes while preserving Unicode and percent
   escapes; byte-oriented redaction of malformed UTF-8 diagnostic URL tokens;
 - graceful-signal deferral during private result-record creation, including
   repeated signals and preservation of a replaced record inode;
 - HUP/INT/TERM during staging/remux allocation, permissions, identity, descriptor
   and marker registration, with authenticated cleanup before transport starts
-  and conservative preservation after acquisition failures or replacement;
-  directory replacement between descriptor open and path-identity capture must
+  and conservative preservation after acquisition failures or replacement.
+  Reject failed or malformed remux allocations and unsafe neighboring files before
+  chmod or FFmpeg. Preserve their bytes, identities and the workspace on
+  refusal, including a deferred TERM during allocation.
+  Directory replacement between descriptor open and path-identity capture must
   not grant deletion authority for metadata, media workspaces or aria2 staging.
   Require the specific identity error and status, a non-symlink directory
   at the original-directory path, exactly one matching replacement under
@@ -2503,7 +2574,10 @@ The automated suite checks, among other things:
 - with one component still empty, check a reduced byte estimate, native
   completion without counters, a percentage without completion, and excess
   native and aria2 counters. Check the component label and the aggregate
-  gauge independently; no excess can count toward the other component;
+  gauge independently. No excess can count toward the other component.
+  Without an aria2 video plan, check the first component at 99% and 100%,
+  a late two-item plan and two unequal sizes without a plan. Exact byte
+  weighting needs a known total for each expected item.
 - late native, exact Unicode and count-only plans bind prior observations to
   component positions; mixed GIDs, byte totals, repeated and conflicting plans
   exercise stable numbering and weighting. With Bash `nocasematch` both on
@@ -2518,7 +2592,17 @@ The automated suite checks, among other things:
   byte counts on either side of publication before stopping its worker. A
   completion record between those counts has indeterminate order. The terminal
   oracle rejects incomplete lines, invalid percentages, regressions and a
-  completion percentage or success message from an incomplete download;
+  completion percentage or success message from an incomplete download.
+  Run the monitor with normal and inherited ignored SIGPIPE. Check the
+  exact capture, a closed reader (0), and both `/dev/full` and a saturated
+  nonblocking pipe with its reader still open (74). Confirm saturation
+  before launch and require the specific output diagnostic on failure;
+- in the coordination suite, interrupt the monitor alone from its foreground
+  idle timer with HUP, INT and TERM. Confirm the parent is still alive through
+  the pause, standard streams are isolated and log descriptor 3 is absent.
+  Require statuses 129, 130 and 143, exactly one pause and no completion.
+  Independently fail that pause with 37 and check the diagnostic and status.
+  The accelerated monitor in the parsing suite still changes only the delay;
 - deletion of successful-download logs and retention of failure logs, with
   shared View log/Close actions for every interactive failure that has a safely
   sanitized diagnostic and fail-closed refusal to open the raw live log;
@@ -2586,7 +2670,10 @@ The automated suite checks, among other things:
 - rejection of non-sticky shared destination/result ancestors, safe fallback
   from hostile runtime/TMPDIR/XDG roots, acceptance of sticky shared parents,
   and descriptor-first HLS/result publication with no-clobber rename fallback
-  when the filesystem does not support hard links;
+  when the filesystem does not support hard links. The coordination suite
+  refuses the link, then makes the parent metadata read fail. Both paths
+  must refuse the rename and preserve the original media. The result
+  record also requires a fresh parent identity after the link refusal.
 - parallel independent writers in one canonical destination, and refusal of
   overlapping filename families; legacy exclusive-lock compatibility during
   supervised shutdown, without a guarantee after external SIGKILL removes the
@@ -2602,6 +2689,11 @@ The automated suite checks, among other things:
 - complete staging-inventory admission, including empty/error, partial/error,
   unknown files and a file introduced after acquisition; the last file must
   survive because deletion never rescans for new entries;
+- `DiagnosticStatusTests.test_inventory_wait_requires_a_new_producer` limits
+  descriptors only at EXIT inventory acquisition. With and without an earlier
+  child, require no wait after pipe allocation failure and exactly one new
+  child reaped after reader redirection failure. Both preserve the media and
+  status 42. A working pipe must permit normal cleanup with the same status;
 - active staging replacement with a structurally eligible file so that the
   directory identity check determines preservation. For metadata mutations,
   require one complete PLAN receipt and matching NUL-framed PLAN and aria2
@@ -2616,6 +2708,15 @@ The automated suite checks, among other things:
   post-restoration readiness barrier exercised at the pre-`env` race window,
   immediate repeated-signal escalation, exact 129/130/143 status, and proof of
   the signal received by the runtime manager;
+- interrupt a real bounded version probe with HUP, INT and TERM delivered
+  to the manager's group. A local stand-in verifies the probe arguments,
+  reports the received signal and waits for release. Require a direct
+  supervisor child, a held lock and accessible workspace until its last
+  read. Check the manager's exact exit status, terminal probe and supervisor
+  pidfds and absence of live consumers before pipe drain, released lock and
+  removal of the workspace and capture. Deliver TERM during successful
+  capture allocation too. Require the injection, no probe launch, capture
+  removal and status 143 through the manager's own traps;
 - requested-signal status preservation when a supervised child exits during
   process-group discovery;
 - process identity, stale-generation refusal and signal destinations with
@@ -2647,13 +2748,24 @@ The automated suite checks, among other things:
   to claim shutdown (both bounded waits return 1, with matching intermediate
   and final receipts), preservation of private state and the inherited lock,
   no signal attempt through Bash or either pidfd helper, and cleanup after the
-  descendant actually exits. An unresolved shutdown must also reject the next
+  descendant actually exits. The ordinary signals group, including FULL, uses
+  real delays throughout. The stress group checks the same retry sequence
+  with the [pipe-held descendant](#stress-validation).
+  An unresolved shutdown must also reject the next
   command with status 125 and the specific tracking refusal. The cleanup
   fixture compares the complete active files and ownership marker byte for
   byte. A dangling symlink does not establish removal;
 - positive zombie-only quiescence without requiring an external reaper: after
   lost leader authority, two complete matching PGID/SID inventories and final
-  PID/start/state revalidation are required; live members, changed inventories
+  PID/start/state and membership revalidation are required. Exercise both
+  embedded predicates with a controlled signal-zero probe. Confirm a stable
+  witness by group or session alone, then reject short rows, signed, padded
+  or separated IDs and a witness that changes membership at the last read.
+  With `failglob` set, remove the task list before either scan. Require the engine,
+  sentinel and GUI to retain ownership. With `nocasematch` also set, verify
+  the exact GUI marker in the leader and in a sibling separately. Reject a
+  case-only change after witnessing its read, with no simulated delivery.
+  Require each injected row to be consumed. Live members, changed inventories
   and read/parse/permission errors cannot authorize cleanup;
 - Zenity timeout and unexpected-error handling;
 - folder-chooser fallback behavior on Zenity 4;
@@ -2662,7 +2774,9 @@ The automated suite checks, among other things:
   for aria2 with GnuTLS, exercise mixed-case prereleases and build metadata
   alongside a distribution suffix and a word that only starts with `pre`;
 - aria2 help lines containing short-option aliases and builds that omit the
-  optional netrc capability;
+  optional netrc capability. Check the actual direct arguments with and
+  without support. Force a search failure after finding the option and
+  require the capability diagnostic before transfer;
 - the portable installer test waits for the stable launcher's marker when GIO is
   available. `GIO_LAUNCH_TIMEOUT` accepts 1 through 9223372036854775807 seconds in
   ASCII decimal without leading zeroes, with a default of 20 for an unset or
@@ -2672,6 +2786,10 @@ The automated suite checks, among other things:
   broken stderr. Confirm each diagnostic on the working stream, preserve
   status 2 for usage, 127 for a missing command, 69 for an unsupported
   platform and 1 for an invalid data path, with no stdout or installation.
+- Under inherited Bash job control, stop a disposable launcher helper after
+  its PID and the waiter's PID argument agree. Observe the stopped state,
+  resume the same helper by pidfd and require its completion message before
+  the collected PID and status zero. A stop status cannot finish the wrapper.
 - After installer cancellation, check the exit status and rollback separately
   from the captured diagnostics. Require a readable regular log without a
   symlink. An empty log is valid. A traceback in the wrapper or process-group
@@ -2688,10 +2806,21 @@ The automated suite checks, among other things:
   The child with mismatched ticks must accept a release and exit normally.
   The delayed helper shim must let the isolated signal sender run directly.
   A missing log or failed search is a harness error (exit 2).
+  Move the validator's real capture pipe above descriptor 1023 when the
+  hard limit allows. Check the exact 64 KiB prefix, truncation notice,
+  collected status 9 and closed pipe before fixture cleanup. Report a
+  restrictive hard limit explicitly and retain the output checks.
   Check the Python launcher's validation status 65 on a broken pipe and
   with stderr absent. Require empty stdout. Inject HUP followed by TERM
   during a diagnostic write with and without a write failure. Both paths
   must return 129, and a working stream must receive the complete message.
+  Compare captured and broken stdout for installation, removal and absence.
+  Check the messages on a working stream, quiet stderr and all three leaves.
+  On an absent root, check buffered and unbuffered Python exits with and
+  without TERM at main's return (143 and 0 respectively), and the wrapper's
+  ordinary success. Also close stdout before starting the helper. A launcher
+  I/O error with absent stdout must retain
+  status 70 and its diagnostic.
 - `.desktop` launcher installation through a stable private link, exact Exec
   escaping, restrictive-path handling, validation, permissions, reinstall, and
   removal. Compare every byte of the stable link target after reinstall
@@ -2714,6 +2843,10 @@ The automated suite checks, among other things:
   cases preserved. A real staging `mkdir` collision after stale cleanup must preserve the
   original directory, link and target while removing owned temporary files.
   An open failure after successful creation must remove the new stage.
+  Inject a failure after the last removal and refuse all three restores.
+  Require the original exception, reverse restoration order and all three
+  diagnostics. Check each surviving inode and its content or link target
+  before and after the next removal, reinstallation and removal.
   Overlapping install/uninstall transactions must follow a serial order, each
   publication/removal fault must restore the prior three-leaf state, late root
   or executable-target replacement must reject success, lock/validator waits
@@ -2725,6 +2858,23 @@ The automated suite checks, among other things:
   The bounded validator fixture combines capture, group inspection and wait
   faults with a real child. It checks the first exception by identity, the
   injection order, reaping and pipe closure before fixture cleanup.
+  For each descendant case, wait for the real child marker and match the
+  inherited directory before injecting TERM or advancing the validator
+  clock. Only the timeout case advances that clock, after a real poll on
+  the open pipe. Require the exact timeout diagnostic, the requested
+  signal status or a natural success after pipe closure. The independent
+  wall-clock bound and the real termination and reaping checks still apply.
+  Include a descendant in a second process group and one with a terminal
+  thread-group leader but a live sibling. Observe the directory FD on the
+  surviving task before cleanup. Check KILL and adoption before fixture
+  reaping. Verify two idle scans on success and the order of pidfd acquisition,
+  identity recheck, delivery and closure. A missing member, changed start time
+  or changed session must prevent delivery without any numeric fallback.
+  Simulate a cut SID, a missing start tick, a mismatched PID and malformed
+  ticks alongside intact foreign and local members with a multiline name.
+  A short record must never establish that the group is empty. ESRCH and
+  the kernel reap tuple share a single retry. Check the observed calls and
+  file closure for confirmation, disappearance and repeated uncertainty.
   Wrapper-only and foreground-group HUP/INT/TERM must return
   129/130/143 only after validator reaping and rollback, including deterministic
   retained-non-child PID rejection, already-reaped validator-group rejection,
@@ -2733,6 +2883,10 @@ The automated suite checks, among other things:
   entrypoint-return windows while preserving the first request through a
   flag-only asynchronous handler; an absent managed branch must never redirect
   backup, removal, or rollback operations to same-named working-directory decoys;
+- construct the native RPM with phase scripts confined to the private build
+  workspace. Verify the extracted package license is a regular file matching
+  the source bytes with mode `0644`. A failing install-tree command must stop
+  the RPM install phase before copying the license.
 - package install-tree layout, stable command symlinks, system desktop entry,
   dedicated hicolor icon, documentation permissions, positive inclusion of the
   native aria2 helper, and exclusion of tests, obsolete images, and the
@@ -2746,7 +2900,12 @@ The automated suite checks, among other things:
   the three strict direct-Exec comment variants (including an exact 302-byte
   fixture) and the later stable-link variant, while preserving portable target
   links and any current, modified, out-of-HOME, symbolic-link, mode-changed,
-  or non-regular launcher candidate observed during validation;
+  case-mismatched or non-regular launcher candidate observed during validation.
+  Run the 302-byte fixture under a short private `TMPDIR` that leaves room for
+  its fixed 81-byte target. Exercise inherited `nocasematch` on both exact
+  legacy launchers and near matches. The portable installer must reject
+  uppercase actions with usage status 2 under the same option. Missing cleanup
+  arguments must also keep status 2 with inherited errexit and closed stderr.
 - real privileged installation and removal of the generated RPM in Fedora 45
   `fresh` and `ffmpeg-free` GitHub Actions environments, including launcher and
   icon cleanup;
@@ -2760,7 +2919,9 @@ The automated suite checks, among other things:
 - release-RPM verification against an isolated OscarFrog trust domain,
   with the consumer bootstrap using a private RPM 6 filesystem keyring and
   independently pinning the full primary and dedicated signing-subkey
-  fingerprints through GnuPG;
+  fingerprints through GnuPG. With Bash `nocasematch` initially enabled,
+  accept the aggregate signing capability `S` in `cSC`. Continue rejecting
+  a primary with its own lowercase signing capability `s`;
 - a package-CI negative test that imports a different ephemeral signer into
   the host RPM database, signs the unsigned PR RPM with that key, and proves
   the production bootstrap still rejects it before merge. Require both the
@@ -2771,21 +2932,37 @@ The automated suite checks, among other things:
   `--disable` first to curl. The ordered source check covers the same two
   downloads in media CI. Personal curl settings must not change either transfer.
 - the installer probes each managed runtime once after updating. The fixture
-  checks the arguments, first lines and both displays. A nonzero probe keeps
+  checks the channel passed to the mock update, the order of path requests
+  and probes, the arguments, the neutral announcement and both displays of
+  the first lines for stable and nightly yt-dlp. A nonzero probe keeps
   its status even after printing a version. An empty first line fails with 65.
   Neither case may print a success report.
 - root-owned Fedora staging mutation tests that replace the original
   application and RPM Fusion key/package inputs immediately after copying, then
   prove that isolated verification, system key import, and DNF all consume only
   the unchanged staged bytes;
+- exercise both orders of the installed-package query. Reject a failed query
+  even after a plausible record, as well as truncated, empty, missing or
+  duplicate records. Verify the exact pre- and post-transaction queries for
+  `ffmpeg-free`, the swap request and refusal if that package remains;
 - simulate failed RPM Fusion, dependency and application transactions (73)
   and a failed system application key import (74). Check the isolated signature
   verification, exact operation order, failure marker, stage-specific warnings,
   original status and staging cleanup without changing any system package;
+- check both root staging prefixes under `C` and `C.UTF-8`. Accept mixed
+  ASCII letters and digits, reject an accented suffix with status 1 and
+  check the caller's character width again after each pair of probes;
 - RPM Fusion staging tests that emit an unowned directory on an allocator
   failure or return success without a name. Require the exact injection,
   diagnostic and status 70, no acquisition and an intact unrelated file.
   Keep the HUP, INT and TERM checks for successful allocation separate;
+- combine an RPM Fusion download failure with a failed local removal and
+  require the original status 69. After successful mock DNF, fail the
+  privileged removal and check the ordered arguments, successful local
+  cleanup and status 70. Recover only the recorded empty directory after
+  checking its identity again. Also exercise the EXIT handler in isolation.
+  A local removal failure after success must return 70. A privileged
+  removal failure must preserve status 73 and still allow local cleanup.
 - a resolved target ending in `.rpm` followed by LF must not select the
   neighbouring `.rpm` file. A valid RPM below a parent ending in LF must
   still resolve to the requested inode;
@@ -2842,14 +3019,34 @@ The automated suite checks, among other things:
   Reject malformed private and coordination root replies with 73. Fail the
   shell's end marker after a successful build and require 65. Only the
   helper's actual collision may report an existing destination and exit 1.
+  Refuse each private capture before worker launch by substituting a
+  directory. Require 70 for runtime attestation, 13 for planning and 73
+  for publication even with a stale worker status. Check the publication
+  error event, recovery advice and the original local file. Repeat the
+  publication refusal with a hard link to that file and a dangling symlink.
+  Neither may change the source or create the missing target. After a
+  successful worker write, substitute an identical receipt on another inode
+  and require 73 even if closing the capture also fails. Check the original
+  descriptor identity, unchanged result path and metadata cleanup veto.
   Exercise usage,
   dependency and platform refusals, a failed runtime probe with nonempty
   output, dialog fallback and EXIT cleanup with ordinary stderr, closed
-  stderr, `/dev/full` and a pipe without readers. Require the GUI to continue
+  stderr, `/dev/full` and a pipe without readers. Refuse an unavailable
+  runtime lock, move the activation journal or cleanup marker after stat,
+  and change the staged signature state. Require the original failures or
+  continued best-effort cleanup and the exact staging cleanup trace.
+  For matching unsigned development inputs, require the warning or
+  status 74 before the transaction.
+  Require the GUI to continue
   after a settings write refusal or a log pruning veto in each case.
+  Fail the state or expired log metadata read after assigning all fields.
+  Require the log to survive, a warning and continued startup. Verify normal
+  removal of the same expired fixture without the injected failure.
   Fail each preference write separately after a partial write and require
   the old inode and contents to survive without a staging file. Check both
-  records and mode 0600 on success.
+  records and mode 0600 on success. Refuse the staging open with a
+  readerless stderr pipe and require status 1 from the settings writer,
+  the original preferences and a directory still present at the refused path.
   Exercise the real folder capture with a synthetic Zenity reply. Preserve
   Unicode, require the terminating LF, and reject NUL and size mismatches.
   At the same capture boundary, change stdout just after measuring
@@ -2861,6 +3058,11 @@ The automated suite checks, among other things:
   GUI and the engine before handing off to the destination lock.
   For `--result-file`, reject a resolved parent containing CR or LF before
   allocating the receipt. Keep a valid sibling present to detect redirection.
+  Reject empty and unterminated allocator replies and a failed producer
+  naming an existing neighbour. Verify its inode and bytes after EXIT.
+  Require status 13 before opening the receipt and
+  verify that no internal allocation is attempted. An unrecognized internal
+  reply must preserve the metadata directory and its unrelated contents.
   Fail the URL batch allocator after it prints a neighbour's path. Replace a
   registered batch before normal removal and before EXIT. Verify the original
   status, neighbour inode and bytes, and normal disposal of an owned batch.
@@ -2869,6 +3071,13 @@ The automated suite checks, among other things:
   transfer statuses 0, 29 and 143 require engine exits 13, 29 and 143,
   respectively, the cleanup diagnostic, and only the untouched replacement
   and ownership marker in the metadata directory.
+  After a simulated successful transfer, send HUP, INT and TERM separately
+  to the real commit helper after it moves a component. Require the signal
+  marker, `PUB_INTERRUPTED`, rollback, metadata cleanup and engine status
+  129, 130 or 143 respectively. Refuse any attempt to run replay.
+  After a successful commit, interrupt the simulated yt-dlp replay at
+  startup and after success. Both must return 143 and remove the private
+  metadata. Only the latter may retain and report the local media.
   Occupy both build names in turn, then replace each after the real
   builder returns and before registration. With modes 0600 and 0640
   require no transfer, no chmod and no removal of the replacement.
@@ -2904,9 +3113,15 @@ The automated suite checks, among other things:
   A symlink in place of the media file or a multiline resolved path must
   not authorize a remux, success dialog or 100% progress. Include a valid
   directory alias and require an unchanged receipt on rejection.
+  For both private directory checks, lose the second metadata read after a
+  successful first component. Require refusal on that loss or an extra line
+  and admission on a complete chain.
   Exercise GUI configuration and state aliases with a trailing LF and a
   valid sibling. Verify the HOME fallback and the same control-character
   policy for private GUI roots under C and C.UTF-8, leaving LC_ALL intact.
+  Substitute a readable and searchable directory for the engine and then
+  for the monitor. Require the precise startup error and status 1 before
+  any URL prompt or retained session log.
   A failed, NUL-containing, truncated or multiline XDG reply must never
   preselect an existing sibling. Require the exact probe sequence and the
   fallback directory after each refusal. Check the YouTube menu under C,
@@ -2937,7 +3152,10 @@ The automated suite checks, among other things:
   Exercise the engine, GUI and monitor against distinct sibling directories
   differing only in case under `nocasematch`. Reject a NUL in an otherwise
   valid media path before remux, success or 100% progress. Preserve valid
-  Unicode, trailing empty records and an unterminated last path. Check both
+  Unicode, trailing empty records and an unterminated last path. Inject a
+  distinct terminal read error with and without a final LF after returning
+  all bytes. Require evidence of the fault and refusal by all three readers.
+  Check both
   the record bytes and the original media inodes and contents.
   No install or download is attempted;
 - `DiagnosticStatusTests.test_zenity_diagnostic_rechecks_ownership_after_question`
@@ -2963,6 +3181,15 @@ The automated suite checks, among other things:
   and preserve status 66. Require the exact normal diagnostic on each path.
   The separate progress-reader tests still require a normal exit on a closed
   Zenity pipe;
+- For captured dialogs, track analysis and download progress, compare a
+  child that actually starts and cancels with a failed diagnostic open.
+  Bind the launched dialog to the registered PID. A setup failure must
+  produce a technical error without a dialog launch or a cancellation.
+- `DiagnosticStatusTests.test_exit_ignores_late_signal_before_retirement`
+  injects HUP, INT and TERM separately into each test shell immediately
+  after it disarms EXIT. Require both sides of the injection, the original
+  status and all expected shutdown actions, including GUI writer closure,
+  EOF on the analysis FIFO and runtime lock release.
 - `CoordinationTests` exercises the engine EXIT trap with normal stderr,
   `/dev/full` and a pipe without readers. The engine runs its shutdown
   routine with signal, identity and wait doubles. Check their call order,
@@ -2973,9 +3200,24 @@ The automated suite checks, among other things:
   shutdown. With two simulated active children, require both stop attempts
   and preserve the original URL inode and bytes if shutdown is uncertain.
   Simulate dialog cancellation with an unconfirmed worker and require the
-  notification and status 130. Check event order and normal warnings separately;
+  notification and status 130. Check event order and normal warnings separately.
+  An unconfirmed shutdown cannot establish signal delivery or child survival.
+  With no reader on stderr and a failed selection log open, require
+  the error dialog, status 73 and private URL cleanup without selector or move.
+  Refuse each checklist write and each catalogue reply open separately
+  under the same broken stderr. Check the reached dialogs and output,
+  status 73, actual worker collection (143), no handoff and session removal.
+  Repeat the broken stderr test when the diagnostic header or final newline
+  cannot be appended and when each Zenity capture file cannot be created.
+  Require the specific error, status 1, worker collection and session cleanup.
+  Pair this with the `gui-progress` mock group. Invalid audio and subtitle
+  replies must reach the validator with the exact selected bytes and retain
+  its fixed diagnostic after a successful reply open;
 - in that GUI case, fail the private diagnostic unlink after a successful
-  append and after both input read failures. Require the exact live log bytes,
+  append, both input read failures, missing, malformed or excessive
+  snapshot sizes and a failed trim. Check the log is intact on refusal.
+  Keep all 64 KiB at the limit. Grow the input during capture and require
+  only complete tail lines after the cut. Require the exact live log bytes,
   continuation to the dialog boundary, status 7 and eventual session removal.
   Exchange the staging or published inode before writing, after assembly,
   before rename and during successful or failed final validation. Require the
@@ -2990,7 +3232,10 @@ The automated suite checks, among other things:
   when `st_dev` is unchanged, including a mounted workspace root. Deterministic
   fdinfo fixtures verify no descent or deletion through such boundaries and
   preservation when mount identity is unavailable or changes between passes;
-  these fixtures perform no real mount;
+  these fixtures perform no real mount. Exercise both the launcher and
+  workspace readers with duplicate IDs, truncated ID and trailing lines,
+  CR, CRLF and nondecimal spellings. Check the launcher's unknown identity
+  and the planner's preservation error before any nested traversal.
 - real-tools refusal of pre-existing ordinary-video MKVs for direct two-stream,
   native HTTP (single and merged streams), HLS and DASH transfers. Repeated runs
   and changed metadata preserve bytes, inode and modification/change timestamps,
@@ -3020,10 +3265,21 @@ The automated suite checks, among other things:
   an empty field or a complete prefix missing one argument. Require the exact helper invocation, evidence of the
   reply, the remux diagnostic and status 65 before the existing MKV can
   cause status 13. The complete reply must still reach the collision.
+  With an admissible source, inject FFmpeg status 9 after checking the
+  duration probe and remux arguments. Require the exact machine events,
+  the original status and a profile-neutral recovery hint. A missing file
+  must not be attributed to FFprobe before the probe runs.
   Verify preserved media, private metadata removal and no publication.
+  Load the real signal library in the source-only recovery and diagnostic
+  fixtures. A vanished process must allow both inventories to finish.
+  Distinguish an early exit from a timeout before the post-reap marker,
+  without logging the captured streams.
 - a private media handoff requiring the ordered selector, a separate summary
   and exactly six NUL-terminated arguments. Reject the old subtitle embedding
-  vector, a changed selector or a substituted flag without emitting a prefix;
+  vector, a changed selector or a substituted flag without emitting a prefix.
+  Inject a terminal read failure after all six fields, the five runtime
+  records and the valid transport pair. Also fail while assigning a duplicate
+  transport. No failed read may authorize the next operation;
 - an in-memory subtitle catalogue and resume check covering explicit empty header tables, origin-bound inheritance, conflicting master scopes and refusal before native transfer of a subtitle requiring private headers;
 - source and redirect admission with public headers, including an empty
   user field, invalid ports, preserved IPv6 targets, no opener or cache
@@ -3037,7 +3293,11 @@ The automated suite checks, among other things:
   private live diagnostics kept under the runtime temporary directory;
 - GUI configuration acceptance at the exact 64 KiB and 128-line limits,
   atomic fallback above either limit, and non-blocking replacement of FIFO or
-  symbolic-link configuration paths. Round-trip a Unicode folder ending in
+  symbolic-link configuration paths. For both special files, require a
+  recorded first URL dialog and clean cancellation within ten seconds
+  with the fixture intact and no planning or POST calls. Then use the usual GUI deadline for
+  the complete request, including settings replacement, one POST call
+  and the exact published media bytes. Round-trip a Unicode folder ending in
   `=` beside its shorter sibling. Check CRLF, legacy profiles, an absent
   final LF, trailing empty lines, case-sensitive keys and values, embedded
   NULs, a changed byte count and an oversized decimal size response;
@@ -3069,7 +3329,16 @@ The automated suite checks, among other things:
   must return 13 without publishing or claiming verification. Also inject
   TERM during that failed lookup and during the late collision diagnostic.
   Require 143 and preservation under the unverified and retained names,
-  respectively;
+  respectively. Check the original collision inode and its contents too.
+  Interrupt both ordinary and HLS native transfers after simulated success
+  but before returning to the caller. Reject a NUL in either path record.
+  Require retention in each case and cleanup on interruption at ordinary
+  startup with a stale successful planning status.
+  Refuse an invalid record before remux, lose the record or fail the first
+  source lookup and interrupt that lookup with and without remux. Replace
+  the final name just after linking, with and without TERM, then separately
+  between remux and validation. Require the exact status, injection marker,
+  preserved source and substitute inodes, and no validation of a replacement;
 - hermetic real-tool direct HTTP, AAC/M4A, Opus/WebM, combined-source audio,
   attached-cover audio, HLS and DASH transfers using generated media and loopback HTTP servers, with
   transparent shims proving that real aria2c is used for direct transfers and
@@ -3098,11 +3367,24 @@ The automated suite checks, among other things:
   strict zero-network `require` mode, exact-tag stable/nightly/stable switching,
   isolation from personal curl/yt-dlp configuration and yt-dlp plugins, exact
   executable-version binding to the resolved yt-dlp and Deno release tags,
-  bounded runtime-probe output and invalid-version diagnostics, refusal of
+  bounded runtime-probe output and invalid-version diagnostics, including
+  a successful Deno probe with a NUL inside the installed version, refusal of
   each missing fragment or private media switch with status 69, the exact
   diagnostic and no attestation despite misleading help text, including
   wrapped examples that start with an exact option name. The external
   engine must also refuse those examples before planning or transfer.
+  Interrupt each help reader on the last, leftmost option. Require the
+  incomplete-list diagnostic even if the earlier examples cover all switches.
+  Require it again when the last option was read successfully but the
+  following read reports a distinct error instead of end of input.
+  Run the manager with a private PATH missing only `chmod` and require exit
+  127 before storage or registry creation. Without GNU `timeout`, require
+  the ordinary empty-store refusal and a complete five-line attestation
+  with installed fixtures. The test driver still uses GNU `timeout` for the
+  lock-contention check. For invalid impersonation tables, compare the
+  selected reply, the three yt-dlp probe records and the exact diagnostic.
+  Require exit 69 before the Deno probe, with empty stdout and curl logs.
+  A mixed table with a usable target must also reach the Deno version probe.
   Inject a write failure in turn at every version and attestation field and
   verify the exact prefix, the failure status and the priority of a failed
   probe over a secondary write failure. Further checks cover rejection of
@@ -3118,6 +3400,25 @@ The automated suite checks, among other things:
   exact single-line registry markers without symlinks, offline preparation
   with unchanged empty curl logs and a five-record stdout attestation even
   when an unsafe optional registry triggers a warning on stderr.
+  Compare absent directory, link and journal entries with lookup failures
+  confirmed by `lstat`. Exercise a looping parent even as root. Where mode
+  0600 denies traversal, preserve both link identities and targets and the
+  journal inode and bytes. For these lookup failures require status 73 from path
+  validation and canonicalization, status 1 from reading `current`, inspecting
+  `previous` and replaying the journal, and unchanged output variables.
+  A searchable directory with no journal must still return success on replay.
+  For a registered temporary, compare confirmed absence after removal with
+  a looping parent. Require an explicit cleanup failure and preservation of
+  the original directory on uncertainty. Both paths must close the held
+  descriptor and retire the registration.
+  Force ENAMETOOLONG only on the rollback target during replay. Confirm its
+  identity relative to the open component directory, status 1 from the failed
+  inspection and intact link identities, targets and journal bytes. An
+  indirect old target must still allow recovery to a real earlier directory.
+  Then extend the searchable root until lookup of each activation link and
+  the journal fails with ENAMETOOLONG. Prove existence by directory descriptor,
+  require status 1 from each operation and preserve the output variable,
+  entry identities and journal bytes.
   The `runtime-compat` mock group exercises versioned paths containing spaces,
   Unicode and `=`. It requires status 69 and the parser diagnostic before
   planning or downloading on unsupported records, NUL, missing or extra LF,
@@ -3134,16 +3435,27 @@ The automated suite checks, among other things:
   (three cycles in ordinary validation and ten per dedicated stress run),
   interrupted-activation recovery with a regular journal retained on interruption
   and no journal entry (even a dangling symlink) after direct replay or public
-  recovery, explicit/automatic rollback, and
+  recovery. Reject empty, truncated, NUL-containing or miscapitalized records
+  without altering the journal or links. Preserve both links and the journal
+  when the active name is only a prefix of the recorded new target and the
+  old link was absent. Check case-sensitive cleanup under inherited glob
+  options, explicit/automatic rollback, and
   x86_64 asset names and refusal before provisioning on unsupported platforms.
 - runtime bootstrap cleanup on HUP/INT/TERM, including creation/registration
   windows, preservation of the first signal status and replaced inodes, partial
   install recovery, and lock retention until foreground writes and GnuPG cleanup
   finish; SIGKILL and probe-capture residue collection are outside this guarantee.
+  Deliver each signal while the agent shutdown command holds its response.
+  Release it with a failure and require exactly one attempt, the preservation
+  warning, the original home inode, work directory removal, lock release and
+  the signal status. A second attempt would succeed and must fail the test.
   At the staging boundary, require status 73 without invoking install for
   an existing file, directory or dangling link. Verify identities and contents
   after EXIT and exercise both a partial and a successful install on fresh names.
   Inject the first failure only after verifying the installed file and bytes.
+  At the final executable name, require retention status 1 for absence, a
+  live or dangling link and a FIFO. A directory or a loop in a parent component
+  must return 2 with distinct diagnostics that omit the path.
   Under a UTF-8 caller locale, require the C locale for runtime identity
   probes. Refuse an unreadable component list with status 73 between two
   successful checks of the same path. Reject stat calls that return an
@@ -3162,13 +3474,20 @@ The automated suite checks, among other things:
 - package-cleanup integration coverage for a custom `XDG_DATA_HOME`, exact
   legacy `-gui` paths, preservation of unrelated similarly named files, and
   preservation of a portable ZIP/Git launcher;
+- the runtime registry test passes `HOME` with a trailing slash and requires
+  the complete ownership record with the same home spelling used by cleanup;
 - automatic launcher migration skips disabled-login and maintenance shells
   while retaining root, low-UID users, custom homes, and empty or unknown login
   shells. Final erase still considers accounts with disabled logins. In both
   automatic passes, missing and foreign-owned homes must not invoke a worker
   or warn. Verify one dispatch for a matching UID, distinct diagnostics on
   timeout, a symlink loop and owner lookup failure, and an explicit missing-home
-  warning. Neither worker may enter its action after observing a missing home
+  warning. Fail a read after the HOME field of a service record in each
+  source (status 74 or apparent EOF) and a split after valid assignments.
+  Keep earlier complete records and the other source, including an empty
+  shell. Check a complete local last line without LF. No failed record
+  or later line from the interrupted source may reach a worker.
+  Neither worker may enter its action after observing a missing home
   or uncertain owner. Empty passwd and NSS sources must produce a warning;
 - adversarial cleanup coverage for forged, multi-line, NUL-containing and oversized
   custom-XDG metadata, symlinked ownership sentinels, missing homes, terminal
@@ -3176,7 +3495,10 @@ The automated suite checks, among other things:
   for a non-root HOME. Break each diagnostic pipe before launching the
   helper. Check that the warning cannot replace status 64 for an invalid
   HOME. Test both excluded home names with and without a trailing slash
-  through the predicate alone. Include a non-UTF-8 byte in both an allowed
+  through the predicate alone. Exercise cleanup and migration on owned homes
+  with one trailing slash. Require their normal effects and preserve unrelated
+  files. Reject double separators before normalization.
+  Include a non-UTF-8 byte in both an allowed
   name and one with a control character. Check both UTF-8 line separators.
   Under `C` and `C.UTF-8`, a root containing
   U+0085 must be preserved even with an otherwise valid sentinel. Verify
@@ -3216,6 +3538,22 @@ python3 -B tests/art-media-integration.py --real-tools
 ./tests/private-aria2-plan-integration.sh
 ```
 
+Require the GUI to refuse a truncated audio or subtitle choice even if the
+first ID is valid. Keep the successful two-track handoff as a control.
+For media validation, distinguish missing or unavailable stream origins from
+invalid ones at duration, packet probing and final comparison. Exercise flags
+and packet presence with Boolean and fractional impostors as well as integers.
+Check both saved and extracted cue times against integer 0 and 1, equal
+Boolean and floating values, and malformed metadata or cue maps. Require
+parser import and child setup failures to retain their causes without a
+cleanup attempt on a process that was never acquired.
+Inject a selector failure after FFmpeg startup and refuse signal delivery.
+Check both a collected nonzero exit and two expired waits. Only the latter
+retains the cue files for the enclosing supervisor. Both must preserve the
+original exception and close the selector and output pipe.
+An interrupted launch retains a pending owner even without a returned
+child handle. A confirmed pre-exec limit failure clears that reservation.
+
 The language fixtures keep script and region through selection, independently
 and together. For script-only tags, check full and forced choices alongside
 adapted siblings identified only by filename or title. Verify the ordinary
@@ -3232,10 +3570,16 @@ Check that a rejected component record leaves both files intact. Distinguish
 an omitted source tag from null and keep final omissions specific to audio
 selected as `und`.
 
-The GUI selection fixture models unconfirmed shutdown during a channel
-open failure and a stalled analysis dialog. Both paths must report the
-specific error, retain the dialog PID through EXIT and avoid a replacement
-window. The fixture reaps its own child and checks the raw wait status.
+The GUI selection fixture delays the reader until the parent has sent
+both progress records and closed the FIFO. Require 0, 100 and EOF in order.
+A failed channel open must report the specific error before any dialog
+child is registered, even if stderr is a pipe without readers.
+For a stalled analysis dialog, require the specific
+error, retain the dialog PID through EXIT and avoid a replacement window.
+Fail each polling pause independently with a live child. Check the channel
+state at injection and its closure before shutdown, the technical status
+and the fixed diagnostic when shutdown remains unconfirmed.
+The fixture reaps its own child and checks the raw wait status.
 Exercise the stalled dialog with both known and unavailable identity.
 While a registered PID still responds to a liveness probe, failed stat
 reads must prevent both signal delivery and an unbounded wait. Check the
@@ -3271,6 +3615,12 @@ Excessive metadata nesting in either an expectation or a probe must yield
 a controlled media refusal. Check the original classifier exception internally
 and a single fixed diagnostic with status 65 and empty stdout at the CLI.
 Generic `transcribes-spoken-dialog` does not exclude a full translation.
+Check inherited, overridden and explicitly unknown download durations
+against component-specific seconds. Replaying a missing, Boolean or changed
+duration must fail for video and every audio, even when the plan is unchanged.
+Accept the inclusive media clock boundary of 9,000,000,000 seconds. Reject
+both integer and fractional excess at selection and on a retained source
+with a recomputed plan digest, before any measured-duration fallback.
 Automatic-selection regressions cover identified French/foreign originals,
 single-language sources, unknown or ambiguous originals, deterministic fallback,
 missing complete French subtitles, and multiple audio defaults. Independent
@@ -3278,16 +3628,43 @@ selection modes retain explicit choices and reject obsolete selection states.
 Discovery must fetch only master metadata. Exercise ordinary audio and
 subtitle aliases with and without URL fragments before display. Check the
 selected format and original URL, distinct queries and header scopes, and
-separate DASH representations on a master with a fragment.
+separate DASH representations on a master with a fragment. Check mixed
+spellings of one master with and without a fragment. Expect one request,
+preserved replay URLs and the same role exclusions. Reject conflicting
+headers before fetching, including an upper-case scheme. A different query
+still requires its own request. Exercise both orders of unknown and known
+keys for one request, including repeated DASH representations. Keep separate
+representations, quarantine conflicting primary languages and reject an
+excluded alias in either order. Reject private v5 through v8 catalogues and replays.
 Reject the preceding private catalogue policy at apply and during video and
 audio-only replay, including otherwise consistent saved metadata.
+Reject empty audio and subtitle labels before selection. Pass Unicode
+titles through the resource writer in both modes with a scaled 64 KiB
+reader limit. Check the replay size, exact title and source provenance
+without changing the 16 MiB production limit.
+Exercise null rows, missing IDs, exchanged private rows, changed labels and
+replacement sources under the original catalogue ID for audio and subtitles.
+Require status 65 before any fetch or output, including when both copies of a
+label change. On replay, exchange only the frozen IDs, sources or identities
+and recompute the plan digest. Require the exact provenance refusal.
+Also reject a missing or exchanged private video source and a different
+expected video or audio format ID. On replay, remove or change
+the delivered HLS protocol across the selected tables and recompute the plan
+digest. Require refusal even if the recorded original is changed too.
+Also change only the private catalogue protocol before selection and verify
+that no subtitle fetch occurs. Exercise both HLS protocol spellings.
 Unknown or contradictory subtitle languages are retained
 in private quarantine, never selected or fetched. Consistent distinct resources
 remain available, with selected alias content compared after confirmation.
 For content-based aliases, exercise direct WebVTT resources and HLS segments
 with a valid signature, an invalid signature and invalid UTF-8. Compare
-the original bytes. Resuming a plan that removed an alias must verify a
-content proof issued under this admission rule.
+the original bytes. Preserve distinct timelines across clock changes,
+reject unsupported directives in each alias candidate before requesting
+its segments, and check that malformed rendition quotes stop discovery.
+Resuming a plan
+that removed an alias must verify a proof that binds the segment timeline.
+For copy-only media comparisons, reject matching missing or placeholder
+codec names even when packet timestamps match.
 The none mode must make no subtitle resource requests. Regression coverage
 includes obsolete/forged provenance attempting to restore a quarantined track.
 The GUI mock requires exactly two checklists, Cancel/Continue only, and No
@@ -3303,6 +3680,9 @@ For malformed choices it checks a digest of the response actually read by
 the validator, then checks the specific refusal. Public catalogue failures
 must carry the helper's expected reason. A failed or canceled
 selection must leave no handoff entry, even a dangling symbolic link.
+Block the initial draft move and the log open separately. Require the full
+fixture path in the filesystem diagnostic, status 73, empty stdout and no checklist.
+Only the failed move may leave a valid recommendation in the draft.
 Public-document
 assertions in `test-static.sh` check the equivalent generic English/French
 guidance without restricting technical fixtures or historical release records.
@@ -3400,10 +3780,18 @@ packet span, including negative AAC priming timestamps. That value is derived
 from the actual packets, never a fixed offset or a larger clock tolerance.
 Missing terminal packets, changed clocks, packet identities or inconsistent duration
 metadata must fail; real copy mutations also exercise truncation.
+Exercise malformed decode times in both packet windows and the explicit
+unavailable value. Reject invalid single-stream indices before selecting
+packets. Check component helper import failures and require exact integers
+in the recorded directory and file identities before removing components.
 Network-destination regressions preserve completed multitrack components
 and intermediates on validation refusal while cleaning private authentication
 metadata, and retain normal cleanup for incomplete transfers and successful
 publication. Replaced paths and independent cleanup refusals remain protected.
+Rename a retained file during either root listing. Require a refusal and
+preserve both its contents and the untouched scratch file. Exercise malformed
+completion markers across registries, an unrelated final name in the same
+reserved family, and integer-valued floats in both manifest identity pairs.
 A barrier after a real successful worker reap checks the cancellation handoff;
 an old successful planning status cannot preserve an interrupted new transfer.
 
@@ -3423,7 +3811,47 @@ therefore checks a metadata-parseable truncated fixture at publication.
 Final publication still checks the expected content-video/audio streams and
 retains the HLS-specific duration guard. One bounded FFprobe JSON summary now
 supplies stream types, attached-picture dispositions, `start_time` and
-`duration`; attached cover art therefore remains distinct from content video.
+`duration`. In the ordinary summary, every stream must be an object. Each
+video requires an explicit integer `attached_pic` of 0 (content) or 1
+(cover). Check both orders, audio without a disposition, missing or malformed
+flags including booleans and floats, and a bad entry after a valid pair.
+For immediate FFprobe exits 124 and 137, require status 65, no published
+result and the stable `probe-timeout` reason. The diagnostic must leave
+both a timeout and an early process exit possible.
+For track validation, interrupt the helper alone with HUP, INT and
+TERM in the source, remux, final and audio-only paths. Require the
+injection marker, child status, unchanged input, no publication and
+engine status 129, 130 or 143 respectively. A separate refusal at 23
+must still yield 65. After a successful final probe and validation, inject
+the same four outcomes into local `share-media` alone. Check its source,
+identity and state arguments, preserve the three interruption statuses
+and require 73 with the read-access diagnostic for the ordinary refusal.
+Refuse the source identity separately and require 73 without a sharing
+call. In each final case, authenticate the private record and its parent,
+then verify that cleanup removes the temporary and no result appears.
+The coordination test substitutes the tools and supervisor, signals a real
+child and exercises the actual engine consumers.
+For converted local audio, reserve a WebM name and supply an Opus result.
+Use both registries and the real result-file setup. Substitute the media
+validation and interrupt only the sharing helper at the read-mode change,
+once with the file present and once after moving it away. Require the
+injection, status 143, no receipt and two passive records naming the Opus
+file. In the moved case, require the checkpoint warning and absent resume
+binding, then restore the file before retrying. An uninterrupted control
+must publish the exact path and grant read access. All three retries must
+refuse the completed name before admission without changing either record
+or the media bytes.
+
+Exercise the FFprobe summary, duration and stream-tail paths with
+interruption statuses from the probe and both Python parsers. Confirm
+the exact probe and parser sequence, no fallback after interruption,
+and priority of the engine's own INT request over a child status of 143.
+At the Bash boundary, exercise a read that assigns values but returns failure.
+Reject missing fields, another record and out-of-range or malformed times.
+Preserve explicit unknown times and bounded signed starts and nonnegative durations.
+Malformed evidence must produce `probe-error` and status 65 before the
+tail check or publication. Keep the retained file intact. The real-tool
+mutant changes only the decision on already validated integer flags.
 When finite timeline metadata is available, a second probe seeks near the
 declared end and requires the final required A/V timeline to reach within 2% of
 that timeline, with a one-second floor. Audio mode requires audio to reach that
@@ -3715,7 +4143,12 @@ both A06 trees. A successful wheel qualification applies to the wheel.
 The controlled
 aria2 behavior suite repeats
 Range/no-Range/redirect/error three times, the silent-active quiescence
-negative control ten times, and interrupted resume ten times. A separate weekly
+negative control ten times, and interrupted resume ten times. A failed
+polling sleep while waiting for the silent response to become active
+or for the server to become idle is an observation error (70).
+The silent-response control must still stop and wait for its client.
+The fixture suite injects both failures and checks the requested signal
+and actual wait against the launched child. A separate weekly
 scheduled job resolves and logs the current stable yt-dlp
 version and runs the same qualification, including shared-destination GUI/CLI
 cycles, without changing PR pins. A manual `workflow_dispatch` also runs this
@@ -4207,20 +4640,23 @@ controlled consumers; real-media cycles are qualified separately:
 | Orphan observer and intentional external viewer | The actual Zenity harness rejects a marked orphan in another SID. Match the synthetic argv URL and both live samples to that orphan's generation. The explicitly opened viewer must remain alive and excluded without being signaled. Verify its external identity, running state and absence of a TERM marker before fixture cleanup. |
 | Timed command with early leader exit | A resistant descendant in another process group retains its pipe/resource until the helper signals the pinned private SID and returns 137 after KILL |
 | Runtime timed probe | The actual runtime capture path retains the original manager's update lock and registered temporary through the child's last access, then cleans up and returns 124 |
+| Timed session escalation | Hold the same leader status across mocked timeouts. Verify 124 if no KILL is accepted, including inventory or delivery failures. Require 137 after one accepted KILL even if close or another send fails. Check exact handles, all attempts, final quiescence and one leader reap. |
 | Engine wrapper exit, GUI and CLI modes | Keep the resource and lock after the producer exits and through cancellation. Require last access, status 143 and a terminal consumer pidfd immediately after the engine wait, before draining inherited pipes. Check the fixture's exact 143 receipt with one newline and absence of the resource entry. Leave adopted zombies unreaped until after the production verdict. |
-| Engine FFprobe cancellation, GUI and CLI paths | Authenticate the controlled FFprobe leader in the actual `capture_media_probe` path and verify its exit at 23 before TERM. Keep the original capture until the resistant consumer's pidfd is terminal. Only then allow fixture removal. Require 143, no surviving marked consumer and no remaining capture. In GUI mode verify the engine's collected 143 separately from the wrapper exit, successful CONT delegation and the force call from that trap. Reject any direct GUI escalation attempt even if its marker write failed. |
+| Engine FFprobe cancellation, GUI and CLI paths | Authenticate the controlled FFprobe leader in the actual `capture_media_probe` path and verify its exit at 23 before TERM. Require a fresh TERM timestamp within five seconds. Observe the exact stop receipt within five seconds for GUI delegation or seven for CLI including the two-second supervisor grace, always before the probe's independent 15-second timeout. Record elapsed time, TERM presence, consumer readiness and launcher status on observation failure. Keep the original capture until the resistant consumer's pidfd is terminal. Only then allow fixture removal. Require 143, no surviving marked consumer and no remaining capture. In GUI mode verify the engine's collected 143 separately from the wrapper exit, successful CONT delegation and the force call from that trap. Reject any direct GUI escalation attempt even if its marker write failed. |
 | Uncertain stop with closed consumer lock FDs | With KILL failure injected only for that consumer, the admitted engine remains alive, preserves its resource and denies an old-style exclusive lock; an independent lock remains available and release occurs only after the consumer stops |
-| CLI escalation before sentinel retirement | Explicit escalation reaches the helper's private command session while its leader is pinned, before the outer sentinel can be retired |
+| CLI escalation before sentinel retirement | Explicit escalation reaches the helper's private command session while its leader is pinned, before the outer sentinel can be retired. Authenticate the private group through the engine, sentinel, supervisor and consumer before TERM. After the verdict, include terminal children adopted between samples only in that group and session, with a matching generation on collection. Leave unrelated statuses untouched. |
 | GUI shutdown after worker leader exit | A token-bearing GNU-timeout subgroup remains observable. Verify that the admitted consumer's pidfd is terminal immediately after waiting for the GUI wrapper, before draining inherited pipes. |
 | Zombie leader with surviving threads | Real orphan and direct-child witnesses retain a pipe after pthread_exit; observer, GUI/CLI predicates and timed supervisor must still detect and stop the live thread before return. A revalidated consumer pidfd must be readable immediately after helper wait, before pipe draining; a premature-return mutant fails this assertion before rescue |
 | Timed command registration | Hold the real forked child before or after creating its SID. Confirm the barrier, interrupt the first parent or let the second deadline expire, then require 130 or 137 respectively and an actual KILL wait result for the held child before rescue. |
 | Capability admission and degraded observation | Exercise the real private-child pidfd/WNOWAIT probe and pre-launch refusals. Witness denial of the non-consuming waitid for the admitted child and the task read failure between STOP and CONT. An unrelated error cannot substitute for either injection. Errors never authorize cleanup. |
+| Final timed child status | After quiescence, inject failure of the consuming wait. Verify a single recovery for the same PID, exit and signal decoding, no new lookup after ECHILD and preservation of the first cancellation. An unconfirmed result cannot be success. |
 | Observer procfs failure | The real Zenity harness rejects an incomplete observation, including when an older success file exists. Native tests exercise identity binding, permission and I/O errors, and distinct thread and group readiness. |
 | GUI signal target after token validation | Observe the token read and refuse a different token even for a stable process. Change the modeled stat after the token and its first recheck. A name with an embedded newline or a replacement with a new start time and no token must prevent individual delivery and let shutdown continue. Stable controls check the exact TERM and escalation arguments, including leader retirement. No kernel signal is sent. |
 | GUI cancellation with a failed field split | Exercise the predicate context used by `stop_worker`. Require an injection marker and no delivery after a failed token recheck, subgroup split or wrapper SID split, even with usable fields. A truncated SID from an unmarked consumer must veto leader retirement before reading its token. Verify the stable wrapper still reaches the recording helper with the expected PID, ticks and SID. |
 | GUI process names and generation changes | Read the entire procfs stat record. Verify a member with LF and a closing delimiter, a rename between reads and a multiline direct wrapper. Require unchanged ticks and SID. Reject missing final LF, short fields, replacement, missing token and an ambiguous token-only leader. Veto escalation while an unmarked consumer has a live sibling. Verify retirement after two matching terminal task inventories and a generation check. Reject a replacement wrapper. |
 | Launch identity and early exit | Exercise the engine and GUI with a direct or forked session, a marker or a child list, and distinct parent and child start ticks. Require the original launch, reject missing, stale and changing identities, and witness the replacement. Cover urgent discovery and both GUI fallback targets. A live child before setsid must veto a blocking wait. A possible session after early exit must veto GUI cleanup without granting signal authority. |
-| Bash quiescence decisions | A private procfs model changes an enumerated parent to a zombie and adds a live child before its stat is read; GUI session reuse, GUI observation and the CLI sentinel retain supervision. Removing the second inventory fails each oracle without creating or signaling the modeled processes |
+| Bash quiescence decisions | A private procfs model changes an enumerated parent to a zombie and adds a live child before its stat is read; GUI session reuse, GUI observation and the CLI sentinel retain supervision. Removing the second inventory fails each oracle without creating or signaling the modeled processes. After glob expansion and after a failed read, a directory lookup loop vetoes cleanup and GUI leader retirement while an independently confirmed disappearance permits it |
+| Bash session and start fields | Keep malformed ticks stable across reads and vary the member and task independently. Require all three inventories to retain supervision for either fault and for malformed or zero-padded SIDs. A foreign SID, including 0, permits release even if foreign ticks are unusable. Check that bad member ticks suppress individual TERM and KILL and that uncertain consumer SIDs veto GUI leader retirement. |
 
 The orphan control starts a marked worker in another session, waits for its
 parent to exit, and requires the real Zenity harness verdict to fail before
@@ -4267,7 +4703,10 @@ A held foreign stat descriptor produces real ESRCH after reaping: retirement mus
 refuse, resume the authenticated parent and leave its sibling/pipe alive until
 the test releases its own barrier after the verdict.
 Confirmed zombie-only state requires stable inventories of every
-thread; a zombie leader alone is insufficient. It means no live consumer can
+thread. The timed supervisor and the three embedded predicates must reject
+a repeated nondecimal start tick on the leader or a sibling. The valid case
+must read both full inventories. A zombie leader alone is insufficient.
+Quiescence means no live consumer can
 use a descriptor, not that the application reaped every descendant. Production engine/GUI
 lost-authority checks require two complete, stable inventories and identity/state
 revalidation, with uncertain observations preserving state. Timed helpers also
@@ -4312,6 +4751,25 @@ share a two-read limit. Tests cover every known kernel state sampled before
 reap, a fresh valid identity, disappearance, persistent/transposed transient
 errors, permission/I/O errors and malformed identity fields. Refusals precede
 even the disposable capability probe; invalid tuples cannot request a retry.
+An exit before the initial stop must wake the non-consuming probe wait,
+fail admission and still reach child retirement, close and mask restoration.
+Reject ignored or handled SIGCHLD before forking the probe. Inject ECHILD
+at the stop, poll and exit observations independently. Require no further
+signal or wait on that PID, but still close the pidfd and restore the mask.
+When both releases fail, retain ECHILD and both cleanup notes in order.
+Check session and start identities before and after opening a simulated
+pidfd. A malformed generation must not authorize delivery.
+If its final kill fails, the disposable probe must attempt a nonblocking
+wait on the owned PID. Keep that failure primary even if reaping also fails.
+A still-live child must not be reported as reaped.
+If the blocking waitpid fails after the probe's retained exit, inject EIO
+and check one consuming waitid on the same PID with WEXITED and WNOHANG.
+Keep the original error even on successful collection. A refusal, no event
+or a different PID leaves collection unconfirmed. ECHILD forbids another
+lookup. Verify pidfd closure and mask restoration in each case. Combine
+the failed wait with an earlier send failure and later cleanup errors.
+Check the collection note on the wait error separately from the original
+send error and its cleanup notes.
 The disposable capability probe retires its child, attempts pidfd closure and
 restores the caller's signal mask even after a failed close. A cleanup OS error
 keeps an earlier failure primary. A Python interrupt delivered while restoring
@@ -4326,6 +4784,10 @@ identity in the first case. In the second, require the injection marker,
 the child's actual KILL wait result before the original timeout, status 69,
 an allowlisted diagnostic and no surviving consumer. With SIGINT already
 recorded before blocking, require the same collection followed by 130.
+During timed command retirement, refuse the polling sleep after TERM and
+after KILL. Interrupt the first fallback delay. Require both fallback calls,
+the original escalation deadline, one final collection and status 137 for
+the accepted KILL even when the child status is zero.
 A named-thread witness covers ASCII, valid UTF-8 and kernel truncation inside a
 multibyte name. Readiness precedes the real stat read; an independent byte oracle
 checks SID/start while admission, presence and quiescence ignore name encoding,
@@ -4345,15 +4807,35 @@ a different start time. No modeled PID receives a kernel signal.
 The engine must route both TERM and forced escalation for the multiline
 member to the recording helpers with the expected PID, ticks and SID.
 Change the ticks after discovery and require that revalidation vetoes delivery.
+At escalation, reject a nondecimal parent or session even when integer
+conversion would recover the expected ID. Resume an already stopped parent
+on refusal and close every acquired pidfd.
 In both PGID recovery paths and the GUI's TERM fallback, model a procfs
 children file with a trailing space and no newline. Remove just the final
 space so the truncated PID still names an otherwise eligible child. Reject
 that token and an injected failed read that left an array populated.
 Require direct TERM fallback to the authenticated wrapper in both refusals.
-For the engine's direct KILL fallback, require the exact PID, start ticks
-and SID on a normal wrapper and one with a multiline name. A failed SID
+Require pidfd delivery to the verified leader's group. Check the order of
+open, identity read, signal with the group flag and close. Reject a changed
+generation, PGID or SID, unexpected scope and group KILL. Simulate group
+refusal and a close failure after sending. Check exact transcripts for the
+CLI primary group and subgroup, GUI member, known and newly discovered
+leaders and wrapper. Only a definite refusal permits individual fallback
+to a group member. Never retry by numeric PID or PGID. Check the SID
+independently of the PID and group. For the engine's direct TERM and KILL
+fallbacks, require the exact PID, start ticks and SID. Include a multiline
+wrapper for KILL. A failed SID
 split or a generation change on the final read must prevent escalation
 without changing the supervisor's status.
+Fail the 10 ms startup pause in both engine registration modes. Require
+two isolated timer recoveries before the fixture announces readiness.
+If both timers fail, reject even a marker written during the failed pause.
+After collecting the fixture command, fail the engine, GUI and sentinel polling
+pauses. Require the isolated timer fallback only after the late child vetoed
+retirement, with errexit active in the sentinel and the original status 23.
+With unreadable GUI child and worker identities, fail each polling pause
+and check both a successful and a refused fallback. Neither permits a
+blocking wait, a fabricated status or removal of the PID.
 For each shell inventory (engine, GUI and standalone sentinel), retain
 the second-enumeration fork witness and its single-pass counterexample.
 With no new child, require retirement despite a multiline name in a foreign
@@ -4361,13 +4843,44 @@ session or in the zombie and its task. Remove only the final newline or
 fail one field split after assignment, isolating the process inventory,
 first task read and final leader recheck. Each fault must be observed
 and veto retirement.
+For Zenity and the monitor, verify that the delivery helper receives the
+registered start ticks, current SID and intended signal. Reject a changed
+generation under the same parent, a different parent and missing launch
+ticks. Refusing pidfd delivery must never lead to a numeric retry.
+For each GUI child slot, a refused signal-zero probe with a visible process
+or a terminal leader with a live sibling must exhaust both shutdown phases
+without entering wait. Confirm collection after all tasks terminate or
+the process directory disappears.
 Exercise the GUI worker wait before PGID publication with missing ticks
-and an unreadable identity. The bounded attempt must retain the worker
+and an unreadable identity. Refuse the signal-zero probe with a live worker,
+a non-directory entry and an absent PID. Only the last permits collection
+when there is no group veto. In the first two cases the bounded attempt must retain the worker
 without entering wait. After a terminal state, exercise the independent
 group veto, collection of status 23 and preservation of an earlier 143.
+For the engine, distinguish an interrupted wait from an attributed child
+status 143. Reject a different returned PID. A child exit of 127 must remain
+distinct from a missing result, which requires independent procfs proof of
+absence or a changed generation before tracking can be released without a child status.
 The monitor and its fixture must continue observing a live worker even when
 its name looks like a zombie state, and stop on real Z or X states despite
-a successful simulated kill -0. Inject a failed field split with a
+a successful simulated kill -0. Refuse the probe for a visible worker, a
+looping entry and a missing PID. Without a recorded generation, only
+the missing PID permits a final drain in those cases. Exercise a stale
+generation on the live test parent and require the complete last record
+without a success verdict. Check the GUI passes the registered ticks and
+preserves the independent session veto. Separate an attributed 127 or 143
+from an unavailable, interrupted or foreign wait. A different direct
+child must never be collected as the original worker. Exercise replacement
+before group publication and retain a same-generation zombie without a wait
+result until the process directory is confirmed absent.
+Simulate an absence reader that prints 1 then fails. Require one
+retry, a final drain only after recovery, and a technical failure without
+a drain on persistent faults. Exercise a progress event split across
+worker exit without a final newline. The complete event must render.
+A distinct read error during polling or final drain must drop the pending
+prefix and report unavailable progress without skipping result verification.
+For the engine, forbid wait on the looping entry and require the
+worker to remain tracked. Inject a failed field split with a
 plausible prefix of the start ticks. Require a marker for each injection
 and refuse both assignment and identity confirmation from that prefix.
 Refusal diagnostics retain status 69 and expose only a bounded category/errno;
@@ -4440,8 +4953,14 @@ weekly entry resolves the selected stable wheel's own extra and checks Deno
 compatibility as described above.
 Its managed-runtime admission requires a usable `curl_cffi` target: successful
 `--version`, `--help` or `--list-impersonate-targets` exit statuses alone do not
-satisfy that contract. A wheel without those dependencies is refused with 69;
-the fixture does not bypass admission or fabricate an impersonation target.
+satisfy that contract. At least one complete Client, OS and Source row
+must name exactly `curl_cffi`. Require a versioned client and an OS token
+or the placeholder `-`. A three-word warning without a client version,
+a longer provider name or an unavailable dependency cannot establish
+support. This bounded probe combines both streams and assumes the vetted
+executable uses that row format only for an available target.
+A wheel without those dependencies is refused with 69.
+This real-media fixture uses the wheel's own impersonation table.
 It uses real yt-dlp, aria2, FFprobe and FFmpeg,
 a loopback media server and scripted Zenity answers. It shares HOME, all XDG
 roots, preferences and managed runtimes between instances. HTTP barriers prove
@@ -4629,7 +5148,10 @@ old records, alias convergence and refusal when handle identity is unavailable.
 A bounded real inode-reuse experiment complements the deterministic checkpoint
 oracle; failure to obtain reuse is inconclusive, not a successful witness.
 Keep the media digest fixed and vary the checkpoint's directory, family,
-incarnation and schema type independently. For current and legacy records,
+incarnation and schema type independently. For version 1, keep the accepted
+legacy filename and binding when varying directory identity or family.
+Test a current binding on its own and a version 1 record carrying the
+current incarnation separately. For current and legacy records,
 substitute JSON `true` and `1.0` for a one-byte size. Require the precise
 ambiguity refusal before any write, with valid positive controls and vetoes
 from the other registry still exercised. Reject invalid stat types at both
@@ -4874,8 +5396,16 @@ local deadline clock once non-consuming pidfd observations show that the
 intended child alone survives. They check the injection, deadline check,
 terminal `EBUSY`, independent rescue and cleanup. They exercise an expired
 deadline without measuring the physical grace period. Real signals, kernel
-observations and the owner's final collection still run. Other cases and the
-application retain their real clocks and deadlines.
+observations and the owner's final collection still run.
+
+In the three lost-leader cases, only the controller can release the descendant
+by pipe after checking the live process, retained files and destination lock.
+Only in `stress-signals`, after collecting the leader and before release,
+the fixture records the engine's 100 ms wait requests without sleeping.
+It checks the two initial polls, both 30 + 20 shutdown budgets (direct and
+EXIT) and the persistent force state. A missing or extra pause fails the case.
+All process scans, refusal checks, lock attempts, release and final reaping
+remain real. The application and other cases keep their clocks and deadlines.
 
 The FULL and every stress iteration use the same diagnostic policy in
 `ProcessTests`. Observations of real fixture consumers use
@@ -4887,6 +5417,25 @@ registered child processes. The final independent rescue check retains its
 ordinary observer settings. The
 consumer's ready marker establishes its own progress. Helpers and descendants
 can still exit or change parent while procfs is sampled.
+
+For the GUI and CLI engine-wrapper cases, park the producer on a private
+FIFO instead of spawning polling children. Park the engine at its first
+ordinary worker delay on a second FIFO. Observe consumer readiness and the
+engine barrier before sampling. The controller releases the authenticated
+producer with `R`, confirms its exit by pidfd and checks its reply before
+releasing the engine. Keep the actual engine delays, lock checks, TERM,
+last resource access and final status. The timed FFprobe cases retain their
+file handshake and sample after producer exit.
+
+Record the consumer generation for possible adoption before the required
+registration. This never authorizes a signal. If admission or the first
+sample fails, send `C` on each pending gate and let the owner shut down
+its subtree. Inject both refusals in both modes. Only the sample refusal
+emits the public sample diagnostic. Withhold a cleanup receipt separately.
+Require both release bytes, the original exception, terminal pidfds before
+independent rescue and collected children afterwards. A later HLS case
+still requires an idle controller. A missing reply, failed shutdown or
+secondary teardown error cannot make a refused observation successful.
 
 In the GUI timeout subgroup case, two private FIFOs keep the worker and
 its owner from spawning polling children during the first sample. The
@@ -5018,7 +5567,10 @@ can establish an engine match. A missed required read on authenticated
 exit increments `argv_exit_gaps`. A read error remains a refusal even
 after a successful early observation. Positive URL detections from either
 read persist. An error before stat carries no sampled state or flags.
-The environment-marker lookup retains its own admission path.
+The environment-marker lookup retains its own admission path. A bound exit
+between a live stat and marker open gives no admission. Cover both unreaped
+and reaped exits. A failed marker open or read stays fatal even if the group
+has terminated by the time the failure is handled.
 
 A successful cmdline open can be followed by ESRCH on the first read or after
 a prefix. The native qualification observer retains positive URL detections
@@ -5067,8 +5619,11 @@ when the verified rollback target is already active.
 The cache-identity fixture simulates boot changes in private manager copies.
 Check both components across repeated activations, active-file replacement,
 receipt refresh and a subsequent stable boot. Compare the entire directory
-inventory before and after. Only the two obsolete marked executables and
-their empty directories may disappear. A host without local receipt support
+inventory before and after. Inject a truncated mount ID for one obsolete
+executable and a duplicate ID for the other. Require both injection markers,
+an unchanged inventory and refreshed active receipts. Only a subsequent
+healthy boot may collect those two marked executables and their empty
+directories. A host without local receipt support
 reports preservation-only coverage.
 
 The cache-identity fixture fails only the second version probe of an active
@@ -5090,6 +5645,10 @@ removal sequence, preserves any initial signature failure and requires
 status 1 with an empty receipt. After activation, verify the current
 links and require a cleanup diagnostic without declaring the newly
 installed runtime invalid.
+For each component, also fail the absence probe after it emits the real
+staging result. Check the exact event order, cleanup diagnostic, status 1,
+empty receipt, renamed executable and absence of a new active link. A Deno
+failure must preserve the already activated yt-dlp version.
 The recovery group replays both old and previous links named `-` or `v=`
 with a real `v` sibling. It checks both links and the journal after replay.
 Duplicate fields across spellings and invalid literal values must return 1
@@ -5180,6 +5739,9 @@ repetition and metadata changes must preserve hashes, inodes and
 timestamps without new GET requests; a changed native input extension must be
 refused before GET or postprocessing. Literal dollar/percent destinations cover
 both native and direct transport with defined and undefined environment names.
+The runtime directory also contains a literal environment reference. Keep
+transfer metadata outside that directory, check the batch path before replacing
+the extraction input and exercise the real cookie and plan paths.
 The real-tool runner requires one complete LF-terminated result path, a
 nonempty source codec for codec comparisons and an intact invocation log
 when proving that HLS or DASH bypassed aria2. Simulated staging must report
@@ -5188,7 +5750,7 @@ Both local and simulated cases check for destination staging, path and
 publication residues. The simulation does not reproduce
 SMB caching, reconnects, Unix-extension behavior or kernel-blocked syscalls.
 For negative media cases, require status 65, no published result entry,
-the FFprobe validation diagnostic and exactly one matching validation reason.
+the final media validation diagnostic and exactly one matching validation reason.
 Truncation expects `tail-inconsistent`, a video without audio expects
 `missing-audio`, and the cover and unextracted audio mutations expect
 `unexpected-content-video`. An earlier refusal cannot qualify the case.
@@ -5254,6 +5816,11 @@ return 77 with `CIFS qualification: NOT EXECUTED`; mixed
 write. Ordinary and simulated real-tool runs explicitly report real CIFS as
 not executed. A successful real-share verdict covers only the exercised media
 flows, not server outages, quotas or mount configurations left untested below.
+Before starting the engine, flush and reopen each HLS preservation witness.
+CIFS may refresh timestamps on the first read. Verify the created identity,
+size and bytes and require two matching snapshots after that read. Compare
+device, inode, size, mtime, ctime and digest against this same reference
+after refusal and retry. Never refresh the reference after an engine attempt.
 An operator may prepare a Fedora 45 mount with SMB Unix extensions disabled
 and fixed `file_mode=0755,dir_mode=0755` (or an equivalent test configuration).
 A media file must be writable while `chmod 600` leaves its visible mode

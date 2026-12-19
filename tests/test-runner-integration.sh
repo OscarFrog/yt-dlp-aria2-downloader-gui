@@ -812,6 +812,132 @@ with tempfile.TemporaryDirectory(prefix="ffmpeg-group-regression-") as directory
 PY_FFMPEG_GROUP
 }
 
+test_retained_scheduler_slots() {
+    local fixture="${TEST_RUNNER_LOG_DIR}/retained/tests"
+    local driver body entry="main \"\$@\"" scheduler outcome expected trace
+    local -a retained=()
+    # A failed poll never returns a slot. Its exact status remains authoritative.
+    assert_status_split 127 'poll failure after a confirmed child failure' \
+        timeout --signal=KILL 5s bash -s -- "${SCRIPT_DIR}/lib/test-runner.sh" <<'BASH_SLOT_POLL'
+set -eu
+source "$1"
+TEST_RUNNER_CHILD_PIDS[0]=$BASHPID
+test_runner_slot_has_identity() { [[ $1 == 0 ]]; }
+sleep() {
+    [[ $# == 1 && $1 == 0.01 ]] || exit 98
+    printf 'poll\n' >&2
+    return 127
+}
+confirmed=([1]=23)
+completed_slot=''
+status=0
+test_runner_collect_slot completed_slot status confirmed
+BASH_SLOT_POLL
+    assert_equals poll "${ASSERT_STDERR}" 'missing or repeated scheduler poll'
+
+    mkdir -p -- "${fixture}/lib"
+    cp -- "${SCRIPT_DIR}/lib/project-files.sh" "${SCRIPT_DIR}/lib/test-runner.sh" "${fixture}/lib/"
+    for driver in run-all.sh repeat-qualification.sh; do
+        body=$(<"${SCRIPT_DIR}/${driver}")
+        [[ ${body} == *$'\n'"${entry}" ]] || fail "Unexpected entry point in ${driver}"
+        printf '%s\n' "${body%"${entry}"}" >"${fixture}/${driver}"
+    done
+
+    for scheduler in run_static_validations run_integration_suites run_repetitions; do
+        driver=run-all.sh
+        [[ ${scheduler} != run_repetitions ]] || driver=repeat-qualification.sh
+        for outcome in 0 17 prior; do
+            case ${outcome} in
+                0) expected=70 ;;
+                17) expected=17 ;;
+                prior) expected=23 ;;
+                *) test_error 'Unknown retained-slot fixture.' ;;
+            esac
+            assert_status_split "${expected}" "${scheduler} keeps an unconfirmed slot (wait ${outcome})" \
+                timeout --signal=KILL 5s bash -s -- "${fixture}/${driver}" "${scheduler}" "${outcome}" <<'BASH_RETAINED'
+source "$1"
+export TMPDIR="${1%/*}"
+paths="$TMPDIR/$2-$3"
+JOBS=1
+outcome=$3
+prior=false
+if [[ $outcome == prior ]]; then
+    prior=true
+    outcome=23
+fi
+case $2 in
+    run_static_validations) declare -n slots=STATIC_VALIDATION_SLOT_INDEX ;;
+    run_integration_suites) declare -n slots=INTEGRATION_SLOT_SUITE_INDEX ;;
+    run_repetitions) declare -n slots=SLOT_ITERATIONS ;;
+esac
+test_runner_start_timed_child() {
+    [[ $1 == 0 && -z ${TEST_RUNNER_CHILD_PIDS[0]+x} ]] || exit 91
+    registered=${slots[0]}
+    (exit "$outcome") &
+    child=$!
+    TEST_RUNNER_CHILD_PIDS[0]=$child
+    TEST_RUNNER_CHILD_COMPLETIONS[0]=$3
+    printf 'worker\n' >"$2" || exit 92
+    printf '1\n' >"$3" || exit 92
+    printf '%s\0%s\0' "$2" "$3" >"$paths" || exit 92
+}
+# Observe the real wait, then refuse the group proof after collection.
+wait() {
+    [[ $# == 1 && $1 == "$child" ]] || exit 95
+    local status=0
+    builtin wait "$1" || status=$?
+    printf 'wait=%s\n' "$status" >&2
+    return "$status"
+}
+test_runner_group_is_quiescent() {
+    [[ $1 == "$child" && $2 == false ]] || exit 96
+    if [[ $prior == true ]]; then
+        printf 'confirmed\n' >&2
+        return 0
+    fi
+    printf 'unconfirmed\n' >&2
+    return 1
+}
+test_runner_read_completion() {
+    [[ $prior == true ]] || exit 93
+    prior=false
+    outcome=0
+    printf -v "$2" '%s' 1
+}
+test_runner_terminate_children() {
+    [[ ${slots[0]} == "$registered" && -s ${TEST_RUNNER_CHILD_COMPLETIONS[0]} ]] || exit 94
+    [[ ${TEST_RUNNER_CHILD_PIDS[0]} == "$child" ]] || exit 97
+    printf 'cleanup=%s/retained\n' "$1" >&2
+}
+test_runner_initialize
+trap test_runner_exit_cleanup EXIT
+# A conditional caller disables errexit throughout the schedule.
+observed=0
+"$2" || observed=$?
+printf 'returned=%s\n' "$observed" >&2
+exit "$observed"
+BASH_RETAINED
+            if [[ ${outcome} == prior ]]; then
+                trace=$'wait=23\nconfirmed\nwait=0\nunconfirmed\nreturned=23\ncleanup=TERM/retained\n'
+            else
+                printf -v trace 'wait=%s\nunconfirmed\nreturned=%s\ncleanup=TERM/retained\n' "${outcome}" "${expected}"
+            fi
+            trace+='Warning: preserving runner logs while child-group shutdown remains unconfirmed.'
+            assert_equals "${trace}" "${ASSERT_STDERR}" "${scheduler} preserves the original slot through EXIT"
+            if [[ ${outcome} != prior || ${scheduler} == run_repetitions ]]; then
+                assert_text_not_contains "${ASSERT_STDOUT}" 'event=complete' 'an unconfirmed group cannot complete'
+            else
+                [[ ${ASSERT_STDOUT} == *'event=complete '*' status=23'* &&
+                    ${ASSERT_STDOUT} != *'event=complete '*'event=complete '* ]] \
+                    || fail 'Only the confirmed failure can be reported complete.'
+            fi
+            mapfile -d '' -t retained <"${fixture}/${scheduler}-${outcome}"
+            assert_runner_receipt "${retained[0]}" worker 'EXIT lost the retained log.'
+            assert_runner_receipt "${retained[1]}" 1 'EXIT lost the retained completion record.'
+        done
+    done
+}
+
 test_recycled_child_identity_guard() {
     local runner_library="${SCRIPT_DIR}/lib/test-runner.sh"
     local sleep_path=''
@@ -2045,15 +2171,32 @@ finally:
 ''', encoding="ascii")
         terminal_bin = root / "terminal-bin"
         terminal_bin.mkdir()
+        # A finished neighbour is collected before the scheduler polls. Hold
+        # the other three mock commands under their real supervisors until INT
+        # so reaching the poll cannot require launching the entire manifest.
+        terminal_peer = terminal_bin / "hold-peer"
+        terminal_peer.write_text('''#!/bin/bash
+[[ $TERMINAL_STAGE == poll ]] || exit 0
+printf '%s' "$$" >"$TERMINAL_CASE/peer-$1"
+exec /usr/bin/sleep 15
+''', encoding="ascii")
+        terminal_check = terminal_bin / "shellcheck"
+        terminal_check.write_text('''#!/bin/bash
+[[ $# == 1 && $1 == --version ]] && exit 0
+[[ $1 == -x && $2 == -o && $3 == all && $4 == -- ]] || exit 91
+exec hold-peer shellcheck
+''', encoding="ascii")
         terminal_bash = terminal_bin / "bash"
         terminal_bash.write_text('''#!/bin/bash
 if [[ ${2:-} == ./scripts/check-shell-format.sh ]]; then
     exec /usr/bin/python3 "$TERMINAL_FIXTURE" "$TERMINAL_CASE"
 fi
+if [[ ${2:-} == ./test-static.sh ]]; then exec hold-peer static; fi
 exit 0
 ''', encoding="ascii")
         terminal_python = terminal_bin / "python3"
         terminal_python.write_text('''#!/bin/bash
+if [[ ${1:-} == -B && ${2:-} == ./tests/ci-validation-integration.py ]]; then exec hold-peer ci; fi
 if [[ ${1:-} == -B && ${2:-} == ./tests/*-integration.py ]]; then exit 0; fi
 exec /usr/bin/python3 "$@"
 ''', encoding="ascii")
@@ -2088,7 +2231,7 @@ exec /usr/bin/rm "$@"
     fi
 }
 ''', encoding="ascii")
-        for executable in (terminal_bash, terminal_python, terminal_sleep, terminal_rm):
+        for executable in (terminal_bash, terminal_python, terminal_sleep, terminal_rm, terminal_peer, terminal_check):
             executable.chmod(0o700)
 
         for entrypoint in ("run-all.sh", "repeat-qualification.sh"):
@@ -2139,7 +2282,15 @@ exec /usr/bin/rm "$@"
                         raise AssertionError("terminal fixture lacks a private supervised session")
                     poll_pid = int(wait_marker(case / "foreground", process)[0])
                     deadline = time.monotonic() + 3
+                    peers = [case / f"peer-{name}" for name in ("static", "shellcheck", "ci")] \
+                        if entrypoint == "run-all.sh" and stage == "poll" else []
+                    pending_peers = peers
                     while time.monotonic() < deadline:
+                        pending_peers = [path for path in pending_peers
+                                         if not path.is_file() or not path.stat().st_size]
+                        if pending_peers:
+                            time.sleep(0.001)
+                            continue
                         foreground = os.tcgetpgrp(master)
                         record = identity(foreground)
                         try:
@@ -2151,11 +2302,23 @@ exec /usr/bin/rm "$@"
                         if (record and record[3] == process.pid and
                                 foreground == poll_pid and
                                 argv[:2] == [b"/usr/bin/sleep", b"5"]):
+                            groups = {pgid}
+                            for path in peers:
+                                peer = identity(int(path.read_text(encoding="ascii")))
+                                leader = identity(peer[3]) if peer else None
+                                if (not peer or not leader or peer[2] in ("X", "Z") or
+                                        leader[3] != process.pid or leader[0] in groups or
+                                        peer[4:] != (leader[0], leader[0]) or leader[4:] != peer[4:]):
+                                    raise AssertionError(f"unconfirmed terminal peer {path.name}")
+                                groups.add(leader[0])
+                                records.extend((leader, peer))
                             events.append((time.monotonic_ns(), "terminal-int", foreground))
                             os.write(master, b"\x03")
                             break
                         time.sleep(0.001)
                     else:
+                        if pending_peers:
+                            raise AssertionError(f"terminal peer marker missing: {pending_peers[0].name}")
                         raise AssertionError("terminal runner never exposed a foreground scheduler poll")
                     wait_marker(case / "finally", process)
                     events.append((time.monotonic_ns(), "fixture-finally-ready"))
@@ -2545,8 +2708,6 @@ while True:
     if result.returncode or not (root / "preserve-active-engine").exists():
         raise AssertionError("outer real-tool cleanup removed an unconfirmed engine's state")
 
-    shutdown_fault = OSError(24, "controlled capture failure during shutdown")
-
     class FailedCaptureProcess(UnresponsiveProcess):
         communications = 0
 
@@ -2556,22 +2717,44 @@ while True:
                 raise subprocess.TimeoutExpired(["inert"], timeout, output=b"fixture out", stderr=b"fixture err")
             raise shutdown_fault
 
-    root = base / "capture-error"
-    root.mkdir()
+    warnings = [
+        "Error: engine shutdown observation failed.",
+        "Error: engine shutdown remains unconfirmed; retaining its fixtures.",
+    ]
+
+    class CaptureDiagnostics:
+        def write(self, text):
+            if text.strip():
+                attempts.append(text.rstrip("\n"))
+                if len(attempts) > readable:
+                    raise BrokenPipeError("controlled loss of the diagnostic reader")
+            return len(text)
+
     controlled.Popen = FailedCaptureProcess
-    namespace = dict(signal=signal, subprocess=controlled, root=root, sys=sys, time=time)
-    exec(implementation, namespace)
-    try:
-        namespace["capture_engine"](["inert"], os.environ.copy(), timeout=0, grace=0)
-    except subprocess.TimeoutExpired as first:
-        if (first.cmd, first.timeout, first.output, first.stderr) != (["inert"], 0, b"fixture out", b"fixture err"):
-            raise AssertionError("shutdown capture lost the original timeout or its captured output") from first
-    else:
-        raise AssertionError("shutdown capture failure replaced the original timeout")
-    if shutdown_fault.__traceback__ is None:
-        raise AssertionError("shutdown capture did not raise the injected descriptor error")
-    if not (root / "preserve-active-engine").exists():
-        raise AssertionError("shutdown capture failure discarded the live engine's state")
+    for readable in (2, 0, 1):
+        root = base / f"capture-error-{readable}"
+        root.mkdir()
+        shutdown_fault = OSError(24, "controlled capture failure during shutdown")
+        attempts = []
+        delivered.clear()
+        streams = types.SimpleNamespace(stderr=CaptureDiagnostics())
+        namespace = dict(signal=signal, subprocess=controlled, root=root, sys=streams, time=time)
+        exec(implementation, namespace)
+        try:
+            namespace["capture_engine"](["inert"], os.environ.copy(), timeout=0, grace=0)
+        except subprocess.TimeoutExpired as first:
+            if (first.cmd, first.timeout, first.output, first.stderr) != (["inert"], 0, b"fixture out", b"fixture err"):
+                raise AssertionError("shutdown capture lost the original timeout or its captured output") from first
+            if getattr(first, "__notes__", []) != warnings[readable:]:
+                raise AssertionError("undelivered shutdown warnings were not retained") from first
+        else:
+            raise AssertionError("shutdown capture failure replaced the original timeout")
+        if shutdown_fault.__traceback__ is None or delivered != [signal.SIGTERM]:
+            raise AssertionError("shutdown capture did not raise the injected descriptor error after TERM")
+        if attempts != warnings:
+            raise AssertionError("shutdown capture skipped or changed a diagnostic")
+        if not (root / "preserve-active-engine").is_file():
+            raise AssertionError("shutdown capture failure discarded the live engine's state")
 
     started_without_preservation = []
 
@@ -3330,10 +3513,51 @@ class Observer:
         self.samples = 0
         self.refusal = None
         self.fault = os.environ['MOCK_OBSERVATION_FAULT']
-    def stat(self, pid): return {'start': 1}
+    def stat(self, pid):
+        return {'start': 1 if self.fault in ('detached', 'veto') and pid == 41 else 777}
     def register_root(self, pid, start): return True
+    def register(self, pid, start):
+        if self.fault == 'retained' and (pid, start) == (41, 1):
+            self.refusal = observer.ObservationError(13, dict(schema=3, complete=True, errno=13,
+                operation='environ_open', phase='attribution', source='registered'), origin='native')
+            raise self.refusal
+        if self.fault in ('detached', 'veto') and (pid, start) == (41, 1):
+            return False
+        if self.fault == 'rescue' and (pid, start) == (42, 2):
+            self.reauthenticated = True
+            return True
+        raise AssertionError('unexpected marker re-admission')
+    def quiescent(self, pid, start):
+        if self.fault == 'veto' and (pid, start) == (41, 1):
+            self.refusal = PermissionError(13, 'private retained failure')
+            raise self.refusal
+        if self.fault != 'detached' or (pid, start) != (41, 1):
+            raise AssertionError('unexpected quiescence request')
+        return self.samples >= 2
     def sample(self):
         self.samples += 1
+        if self.fault == 'rescue':
+            if not self.reauthenticated:
+                raise AssertionError('rescue did not reauthenticate')
+            return {'live': {'42': {'start': 2}}}
+        if self.fault == 'veto':
+            return {'live': {'42': {'start': 2}}}
+        if self.fault in ('new-child', 'confirmation'):
+            if self.samples == 1:
+                return {'live': {'41': {'start': 1}}}
+            if self.samples == 3:
+                if self.fault == 'confirmation':
+                    self.refusal = PermissionError(13, 'private confirmation failure')
+                    raise self.refusal
+                return {'live': {'42': {'start': 2}}}
+            return {'live': {}}
+        if self.fault in ('settle', 'second', 'detached'):
+            if self.fault == 'second' and self.samples == 2:
+                self.refusal = OSError(5, 'private second sample')
+                raise self.refusal
+            if self.fault == 'detached' or self.samples > 2:
+                return {'live': {}}
+            return {'live': {str(40 + self.samples): {'start': self.samples}}}
         if self.fault in ('native', 'malformed'):
             detail = dict(schema=3, complete=True, errno=3, operation='inventory',
                           phase='attribution', source='registered', pid=9876, tid=9876,
@@ -3349,7 +3573,9 @@ class Observer:
         active = sys.exception()
         caught = active.__context__ if isinstance(active, SystemExit) and active.code == 70 else None
         with open(__file__ + '.samples', 'a', encoding='ascii') as proof:
-            if isinstance(caught, OSError) and caught is self.refusal:
+            if active is None and self.fault in ('settle', 'detached', 'rescue', 'new-child'):
+                print(self.samples, 'closed', file=proof)
+            elif isinstance(caught, OSError) and caught is self.refusal:
                 print(self.samples, type(caught).__name__, caught.errno, file=proof)
             else:
                 print('unrelated refusal', file=proof)
@@ -3375,6 +3601,48 @@ class Observer:
         expected_samples.append(f'1 {name} {number}')
         if not receipt.is_file() or receipt.read_text(encoding='ascii').splitlines() != expected_samples:
             raise AssertionError("scanner did not handle the requested sample exception exactly once")
+
+    # A new descendant can replace the first. A refused later sample must
+    # keep the last positive identities for rescue, never for a verdict.
+    settle = "set -euo pipefail\n" + function + '''
+PROJECT_DIR=$1
+TEST_PROCESS_PIDS=()
+TEST_PROCESS_IDENTITIES=()
+TEST_RESCUE_IDENTITIES=()
+if [[ $2 == retained || $2 == detached || $2 == veto ]]; then
+    TEST_PROCESS_PIDS=(41)
+    TEST_PROCESS_IDENTITIES=(41:1)
+fi
+status=0
+if [[ $2 == rescue ]]; then
+    TEST_RESCUE_IDENTITIES=(42:2)
+    find_test_processes || status=$?
+else
+    find_test_processes --settle || status=$?
+fi
+printf '%s\\n' "$status" "${TEST_PROCESS_PIDS[*]}" "${TEST_PROCESS_IDENTITIES[*]}" "${TEST_RESCUE_IDENTITIES[*]}"
+'''
+    for mode, proof, rows, failure in (
+            ('settle', '4 closed', ['0', '', '', ''], None),
+            ('detached', '3 closed', ['0', '', '', ''], None),
+            ('new-child', '5 closed', ['0', '', '', ''], None),
+            ('veto', '1 PermissionError 13', ['70', '41', '41:1', '42:2'], {'stage': 'retained', 'errno': 13}),
+            ('rescue', '1 closed', ['0', '42', '42:2', ''], None),
+            ('confirmation', '3 PermissionError 13', ['70', '', '', '41:1'], {'stage': 'sample', 'errno': 13}),
+            ('second', '2 OSError 5', ['70', '', '', '41:1'], {'stage': 'sample', 'errno': 5}),
+            ('retained', '0 ObservationError 13', ['70', '41', '41:1', ''],
+             dict(stage='retained', errno=13, diagnostic=dict(schema=3, complete=True, errno=13,
+                  operation='environ_open', phase='attribution', source='registered')))):
+        result = subprocess.run(["bash", "-c", settle, "settle", str(fake_project), mode],
+                                env=dict(os.environ, MOCK_OBSERVATION_FAULT=mode, YTDLP_ARIA2_MOCK_PROCESS_TOKEN=token),
+                                capture_output=True, text=True, timeout=5, check=True)
+        expected_samples.append(proof)
+        diagnostic = '' if failure is None else (
+            json.dumps({'mock_scan_failure': failure}, separators=(',', ':')) +
+            '\nFAIL: mock process observation is incomplete.\n')
+        if (result.stdout.splitlines() != rows or result.stderr != diagnostic
+                or receipt.read_text(encoding='ascii').splitlines() != expected_samples):
+            raise AssertionError(f"incorrect bounded observation or rescue for {mode}")
 
     # Substitute only the observer's stdout protocol. A malformed record
     # anywhere in that stream must leave both prior identity arrays intact.
@@ -5133,6 +5401,7 @@ main() {
     test_repeat_report_preserves_child_failure
     test_repeat_clock_preserves_child_failure
     test_ffmpeg_cancellation_group_registration
+    test_retained_scheduler_slots
     test_recycled_child_identity_guard
     test_delayed_child_identity_handshake
     test_child_identity_record_bytes

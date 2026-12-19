@@ -114,6 +114,8 @@ read_pin() {
     printf -v "${amd64_variable}" '%s' "${pin_amd64_sha}"
 }
 
+# Only a miss or mismatch (1) permits provisioning. A failed digest probe
+# (2) may still have printed the expected hash and cannot authorize execution.
 verified_binary() {
     local binary=$1
     local expected_sha=$2
@@ -123,7 +125,7 @@ verified_binary() {
 
     [[ -f ${binary} && ! -L ${binary} ]] || return 1
 
-    actual_sha=$(sha256sum -- "${binary}")
+    actual_sha=$(sha256sum -- "${binary}") || return 2
     actual_sha=${actual_sha%% *}
     [[ ${actual_sha} == "${expected_sha}" ]] || return 1
 
@@ -261,6 +263,7 @@ download_shfmt_asset() {
         --connect-timeout 15 \
         --max-time 120 \
         --retry 3 \
+        --retry-connrefused \
         --retry-delay 1 \
         --retry-max-time 180 \
         --silent \
@@ -327,6 +330,9 @@ main() {
     if verified_binary "${binary}" "${expected_sha}" "${version}"; then
         printf '%s\n' "${binary}"
         return 0
+    elif (($? != 1)); then
+        fail 'unable to compute cached shfmt SHA-256' 69
+        return $?
     fi
 
     prepare_shfmt_cache "${version_dir}"
@@ -354,6 +360,9 @@ main() {
     if verified_binary "${binary}" "${expected_sha}" "${version}"; then
         printf '%s\n' "${binary}"
         return 0
+    elif (($? != 1)); then
+        fail 'unable to compute cached shfmt SHA-256' 69
+        return $?
     fi
 
     # Retain the old entry until a complete authenticated replacement is ready;

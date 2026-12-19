@@ -54,7 +54,7 @@ class SubtitleError(Exception):
 
 def timestamp_ms(value: str, *, srt: bool = False) -> int:
     match = TIMESTAMP.fullmatch(value)
-    if match is None or (not srt and (not value.isascii() or match[4] != ".")):
+    if match is None or not value.isascii() or (not srt and match[4] != "."):
         raise SubtitleError("Subtitle timestamp is invalid")
     return ((int(match[1] or 0) * 60 + int(match[2])) * 60 + int(match[3])) * 1000 + int(match[5])
 
@@ -171,7 +171,7 @@ def parse_webvtt(payload: bytes | str) -> dict:
                 if not separator or key in entries:
                     raise SubtitleError("Subtitle timestamp map is invalid")
                 entries[key] = data
-            if set(entries) != {"LOCAL", "MPEGTS"} or not re.fullmatch(r"\d{1,10}", entries["MPEGTS"]):
+            if set(entries) != {"LOCAL", "MPEGTS"} or not re.fullmatch(r"[0-9]{1,10}", entries["MPEGTS"]):
                 raise SubtitleError("Subtitle timestamp map is invalid")
             ticks = int(entries["MPEGTS"])
             if ticks >= MPEGTS_WRAP:
@@ -272,24 +272,13 @@ def serialize_srt(cues: list[dict]) -> bytes:
 def playlist_structure(manifest: str) -> dict:
     if len(manifest.encode()) > TRACKS.MAX_MANIFEST:
         raise SubtitleError("Subtitle requires a frozen finite HLS playlist")
-    unsupported = ("#EXT-X-KEY", "#EXT-X-MAP", "#EXT-X-BYTERANGE", "#EXT-X-GAP")
     try:
-        lines = TRACKS.subtitle_playlist_lines(manifest)
+        segments = TRACKS.subtitle_segments(manifest)
     except TRACKS.ArteError as error:
         raise SubtitleError(str(error)) from error
-    if any(line.partition(":")[0] in unsupported for line in lines):
-        raise SubtitleError("Subtitle playlist uses an unsupported encrypted, mapped, ranged or missing segment")
-    segments, discontinuities, discontinuity = [], [], False
-    for line in lines:
-        if line == "#EXT-X-DISCONTINUITY":
-            discontinuity = True
-        elif line and not line.startswith("#"):
-            segments.append(line)
-            discontinuities.append(discontinuity)
-            discontinuity = False
     if not 1 <= len(segments) <= MAX_FRAGMENTS:
         raise SubtitleError("Subtitle fragment count is unsupported")
-    return {"count": len(segments), "discontinuities": discontinuities}
+    return {"count": len(segments), "discontinuities": [flag for _, flag in segments]}
 
 
 def normalize_fragments(fragments: list[dict], discontinuities=None) -> tuple[list[dict], dict]:

@@ -200,6 +200,47 @@ sys.exit(72)
                 self.assertEqual(response, payload if case in ("complete", "end-fails") else b"")
                 self.assertEqual((self.base / "active").read_bytes(), b"0\n")
 
+    def test_aria2_control_poll_failure_still_waits_for_its_client(self):
+        source = (SOURCE_ROOT / "tests/aria2-real-behavior-integration.sh").read_text(encoding="utf-8")
+        functions = []
+        for name in ("wait_for_server_quiescence", "test_aria2_server_quiescence"):
+            marker = name + "() {\n"
+            self.assertEqual(source.count(marker), 1)
+            body, end, _ = source.split(marker)[1].partition("\n}\n")
+            self.assertTrue(end)
+            functions.append(marker + body + end)
+        # A finite child and a real wait. The signal double records intent only.
+        driver = r"""
+QUIESCENCE_RUNS=1 WAIT_SECONDS=5 PORT=1 SERVER_LOG=/dev/null checks=0
+python3() { printf '%s\n' "$BASHPID" >"$READY"; }
+kill() { [[ $# == 3 && $1 == -TERM && $2 == -- ]] && printf 'stop %s\n' "$3" >>"$OBSERVED_ROOT"; }
+wait() { [[ $# == 1 ]] && builtin wait "$1" && printf 'wait %s\n' "$1" >>"$OBSERVED_ROOT"; }
+server_is_active() { (( ++checks == 2 || checks == 3 )); }
+sleep() {
+    printf 'pause %s\n' "$1" >>"$OBSERVED_ROOT"
+    [[ $1 != "$FAULT" ]]
+}
+test_aria2_server_quiescence
+"""
+        for fault in ("none", "0.01", "0.05"):
+            with self.subTest(fault=fault):
+                ready_path = self.base / "ready"
+                ready_path.unlink(missing_ok=True)
+                self.observed.unlink(missing_ok=True)
+                result = self.shell("".join(functions) + driver, env={"FAULT": fault})
+                events = self.observed.read_text(encoding="ascii").splitlines()
+                if fault != "none":
+                    self.assertIn("pause " + fault, events)
+                self.assertEqual(result.returncode, 0 if fault == "none" else 70, (events, result.stderr))
+                child = ready_path.read_text(encoding="ascii").strip()
+                self.assertRegex(child, r"^[1-9][0-9]*$")
+                expected = ["pause 0.01"]
+                if fault != "0.01":
+                    expected.append("pause 0.05")
+                if fault != "none":
+                    expected.append("stop " + child)
+                self.assertEqual(events, expected + ["wait " + child])
+
     def test_numeric_admissions_reject_non_ascii_digits_before_the_test_action(self):
         binary = self.base / 'numeric-bin'
         binary.mkdir()
@@ -1276,6 +1317,57 @@ assert_directory_empty "${TARGET}" probe
         self.addCleanup(os.close, writer)
         os.close(reader)
         return writer
+
+    def test_signal_fixture_cleanup_survives_a_lost_diagnostic_reader(self):
+        writer = self.broken_pipe_writer()
+        for script, start, end, fault, message, setup in (
+            ("run-all-signal", "remove_test_root", "main", 70,
+             "Error: unable to confirm run-all signal fixture identity before removal.\n", r"""
+TEST_ROOT_IDENTITY=original
+exec 3>&1
+_test_runner_log_state() {
+    [[ $# == 2 && $1 == "$TEST_ROOT" && $2 == original ]] || return 96
+    printf 'probe\n' >&3
+    printf 'different\n'
+}
+trap cleanup EXIT
+"""),
+            ("progress-monitor", "poll_child_exit", "wait_for_text", 2,
+             "TEST ERROR: progress monitor exited with status 17 during cleanup.\n", r"""
+ACTIVE_WORKER=""
+process_is_running() { return 1; }
+wait() {
+    local status=0
+    [[ $# == 1 && $1 == "$ACTIVE_MONITOR" ]] || return 96
+    builtin wait "$1" || status=$?
+    printf 'wait %s\n' "$status"
+    return "$status"
+}
+(exit 17) &
+ACTIVE_MONITOR=$!
+trap 'cleanup_progress_test "$?"' EXIT
+"""),
+        ):
+            source = (SOURCE_ROOT / f"tests/{script}-integration.sh").read_text(encoding="utf-8")
+            begin = source.index("\n" + start + "() {")
+            funcs = source[begin:source.index("\n" + end + "() {", begin)]
+            for primary in (0, 23):
+                for broken in (False, True):
+                    with (self.subTest(script=script, primary=primary, broken=broken),
+                          tempfile.TemporaryDirectory(dir=self.tmp) as sandbox):
+                        owned = Path(sandbox) / "owned"
+                        owned.mkdir()
+                        result = subprocess.run(
+                            ["bash", "-c", "set -Eeuo pipefail\n" + funcs + setup + '\nexit "$1"',
+                             "cleanup", str(primary)], cwd=self.checkout,
+                            env=dict(self.environment, TEST_ROOT=str(owned)), timeout=5,
+                            stdout=subprocess.PIPE, stderr=writer if broken else subprocess.PIPE, text=True,
+                        )
+                        self.assertEqual(result.returncode, primary or fault, result.stderr)
+                        retained = script == "run-all-signal"
+                        self.assertEqual(result.stdout, "probe\n" if retained else "wait 17\n")
+                        self.assertEqual(result.stderr, None if broken else message)
+                        self.assertEqual(list(Path(sandbox).iterdir()), [owned] if retained else [])
 
     def test_runner_rejections_survive_diagnostic_failure(self):
         """A missing diagnostic sink must not change CLI or startup refusals."""

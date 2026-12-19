@@ -344,6 +344,9 @@ for tool in ("python3", "realpath", "grep", "rpm"):
 (bin_dir / "uname").symlink_to("/usr/bin/false")
 check([], 2, b"Usage:")
 check(["unknown"], 2, b"Usage:")
+env["BASHOPTS"] = "nocasematch"
+check(["UNINSTALL"], 2, b"Usage:")
+del env["BASHOPTS"]
 check(["install"], 69, b"requires Fedora 45")
 env["XDG_DATA_HOME"] = "relative"
 check(["uninstall"], 1, b"must resolve to an absolute path")
@@ -1214,7 +1217,6 @@ import inspect
 import io
 import os
 import pathlib
-import runpy
 import signal
 import stat
 import sys
@@ -1440,6 +1442,70 @@ for failure_step in (1, 2, 3):
     assert_no_private_artifacts(data_home)
 
 
+# If removal and then restoration both fail, the remaining links can be
+# the only copies. A later transaction must not sweep them as stale stages.
+recovery_home = test_root / "failed-restoration"
+module.install_launcher(str(recovery_home), str(old_target), str(old_icon))
+originals = (
+    recovery_home / "applications" / module.DESKTOP_NAME,
+    recovery_home / module.APP_ID / "launch",
+    recovery_home / "icons/hicolor/scalable/apps" / module.ICON_NAME,
+)
+saved = {leaf.name: (leaf, leaf.lstat(), path_state(leaf)) for leaf in originals}
+backups: dict[str, pathlib.Path] = {}
+primary = OSError(errno.EIO, "injected after final removal")
+real_unlink = module.unlink_known_file
+real_replace = module.os.replace
+
+
+def interrupt_after_removal(directory_fd: int, name: str, label: str) -> bool:
+    removed = real_unlink(directory_fd, name, label)
+    if name == module.ICON_NAME and removed:
+        raise primary
+    return removed
+
+
+def refuse_restore(source: str, target: str, **_kwargs: object) -> None:
+    backups[target] = saved[target][0].with_name(source)
+    raise OSError(errno.EIO, "injected restoration failure")
+
+
+def check_recovery_copies() -> None:
+    for name, copy in backups.items():
+        _, identity, state = saved[name]
+        if not os.path.lexists(copy) or not os.path.samestat(identity, copy.lstat()):
+            raise RuntimeError(f"lost original launcher backup for {name}")
+        if path_state(copy) != state:
+            raise RuntimeError(f"changed original launcher backup for {name}")
+
+
+diagnostics = io.StringIO()
+module.unlink_known_file = interrupt_after_removal
+module.os.replace = refuse_restore
+try:
+    with contextlib.redirect_stderr(diagnostics):
+        module.uninstall_launcher(str(recovery_home))
+except OSError as error:
+    if error is not primary:
+        raise
+else:
+    raise RuntimeError("final removal injection was not observed")
+finally:
+    module.os.replace = real_replace
+    module.unlink_known_file = real_unlink
+if list(backups) != list(reversed(saved)) or any(map(os.path.lexists, originals)):
+    raise RuntimeError("rollback did not attempt all three removed leaves in reverse")
+if diagnostics.getvalue().count("injected restoration failure") != 3:
+    raise RuntimeError("missing rollback diagnostics")
+check_recovery_copies()
+module.uninstall_launcher(str(recovery_home))
+check_recovery_copies()
+module.install_launcher(str(recovery_home), str(new_target), str(new_icon))
+check_recovery_copies()
+module.uninstall_launcher(str(recovery_home))
+check_recovery_copies()
+
+
 def expect_interrupted_install(
     data_home: pathlib.Path,
     signal_number: int,
@@ -1600,7 +1666,8 @@ validator_finally_line = next(
 )
 validator_processes = []
 validator_finally_hit = False
-original_select = module.select.select
+original_select = module.PollSelector.select
+validator_read_fault = False
 
 
 def capture_validator(*args: object, **kwargs: object) -> object:
@@ -1610,6 +1677,8 @@ def capture_validator(*args: object, **kwargs: object) -> object:
 
 
 def force_validator_finally(*_args: object, **_kwargs: object) -> object:
+    global validator_read_fault
+    validator_read_fault = True
     raise RuntimeError("injected validator read failure")
 
 
@@ -1632,7 +1701,7 @@ def signal_at_validator_finally(
 
 
 module.subprocess.Popen = capture_validator
-module.select.select = force_validator_finally
+module.PollSelector.select = force_validator_finally
 data_home = test_root / "signal-validator-finally"
 sys.settrace(signal_at_validator_finally)
 try:
@@ -1645,10 +1714,10 @@ try:
     )
 finally:
     sys.settrace(None)
-    module.select.select = original_select
+    module.PollSelector.select = original_select
     module.subprocess.Popen = real_popen
-if not validator_finally_hit:
-    raise RuntimeError("validator-finally signal was not injected")
+if not validator_read_fault or not validator_finally_hit:
+    raise RuntimeError("validator capture failure or finally signal was not injected")
 if not validator_processes or any(
     process.poll() is None for process in validator_processes
 ):
@@ -1774,6 +1843,10 @@ def fail_main_uninstall(_data_home: str) -> None:
     raise module.LauncherError("injected diagnostic failure")
 
 
+def fail_main_io(_data_home: str) -> None:
+    raise OSError(errno.EIO, "injected launcher I/O failure")
+
+
 class SignalDuringDiagnostic(io.StringIO):
     injected = False
 
@@ -1808,6 +1881,10 @@ try:
                 raise RuntimeError("diagnostic return masked or replaced the first signal")
             if not fail_write and sink.getvalue() != "Error: injected diagnostic failure.\n":
                 raise RuntimeError("incomplete launcher diagnostic")
+    module.uninstall_launcher = fail_main_io
+    with contextlib.redirect_stdout(None), contextlib.redirect_stderr(io.StringIO()) as errors:
+        if module.main() != 70 or "injected launcher I/O failure" not in errors.getvalue():
+            raise RuntimeError("missing stdout masked a launcher I/O failure")
 finally:
     module.build_argument_parser = original_parser_builder
     module.uninstall_launcher = original_uninstall
@@ -1851,15 +1928,22 @@ if not immediate_delivery_hit:
 if main_return_status != 128 + signal.SIGTERM:
     raise RuntimeError("main final return window lost the shutdown signal")
 
-# The process entrypoint catches the still-later window on main's actual return
-# event and converts it to SystemExit with the same conventional signal status.
+# Observe both the SystemExit selected on main's return and the real process
+# status after interpreter shutdown, when buffered output could still fail.
+entrypoint_probe = """
+import os
+import pathlib
+import runpy
+import signal
+import sys
+
+sys.argv = sys.argv[1:]
+helper_resolved = pathlib.Path(sys.argv[0]).resolve()
 entrypoint_signal_hit = False
-entrypoint_data_home = test_root / "signal-entrypoint-return"
-helper_resolved = pathlib.Path(helper_path).resolve()
 
 
 def signal_at_entrypoint_return(
-    frame: object, event: str, _argument: object
+    frame: object, event: str, return_value: object
 ) -> object:
     global entrypoint_signal_hit
     if (
@@ -1868,6 +1952,8 @@ def signal_at_entrypoint_return(
         and pathlib.Path(frame.f_code.co_filename).resolve() == helper_resolved
         and not entrypoint_signal_hit
     ):
+        if return_value != 0:
+            raise RuntimeError("absent launcher failed before the return signal")
         entrypoint_signal_hit = True
         sys.settrace(None)
         os.kill(os.getpid(), signal.SIGTERM)
@@ -1875,28 +1961,84 @@ def signal_at_entrypoint_return(
     return signal_at_entrypoint_return
 
 
-saved_argv = sys.argv[:]
-sys.argv = [
-    str(helper_resolved),
-    "uninstall",
-    "--data-home",
-    str(entrypoint_data_home),
-]
 sys.settrace(signal_at_entrypoint_return)
 try:
-    try:
-        runpy.run_path(str(helper_resolved), run_name="__main__")
-    except SystemExit as error:
-        entrypoint_status = error.code
-    else:
-        raise RuntimeError("launcher entrypoint did not terminate with SystemExit")
+    runpy.run_path(str(helper_resolved), run_name="__main__")
+except SystemExit as error:
+    if not entrypoint_signal_hit:
+        raise RuntimeError("entrypoint return signal was not injected")
+    if error.code != 128 + signal.SIGTERM:
+        raise RuntimeError("entrypoint return lost the shutdown signal")
+    raise
+else:
+    raise RuntimeError("launcher entrypoint did not terminate with SystemExit")
+"""
+
+
+def check_launcher_reports(home: pathlib.Path, output: int) -> None:
+    def check(command: list[str], expected: str, status: int = 0) -> None:
+        result = module.subprocess.run(
+            command, stdout=output, stderr=module.subprocess.PIPE,
+            env={**os.environ, "XDG_DATA_HOME": str(home),
+                 "PATH": str(report_bin) + os.pathsep + os.environ["PATH"]},
+            timeout=15, check=False,
+        )
+        if result.returncode != status or result.stderr:
+            raise RuntimeError(
+                f"{home.name} expected status {status} and quiet stderr, got "
+                f"{result.returncode} and {len(result.stderr)} diagnostic bytes"
+            )
+        if output == module.subprocess.PIPE and result.stdout != os.fsencode(expected):
+            raise RuntimeError("launcher report changed on a working stdout")
+
+    python = [sys.executable, "-I", "-B"]
+    uninstall = [helper_path, "uninstall", "--data-home", str(home)]
+    desktop = home / "applications" / module.DESKTOP_NAME
+    icon = home / "icons/hicolor/scalable/apps" / module.ICON_NAME
+    absent = f"No launcher is installed at: {desktop}\n"
+    for options in ([], ["-u"]):
+        check([*python, *options, *uninstall], absent)
+        check([*python, *options, "-c", entrypoint_probe, *uninstall], absent, 143)
+    if output == module.subprocess.PIPE:
+        check(["/usr/bin/bash", "-c", 'exec 1>&-; exec "$@"', "close-stdout",
+               *python, *uninstall], "")
+    wrapper = pathlib.Path(helper_path).with_name("install-gui.sh")
+    check(["/usr/bin/bash", str(wrapper), "uninstall"], absent)
+    if os.path.lexists(home):
+        raise RuntimeError("an absent launcher report created the data home")
+
+    check(
+        [*python, helper_path, "install", "--data-home", str(home),
+         "--launcher-target", str(new_target), "--icon-source", str(new_icon)],
+        f"Launcher installed: {desktop}\nLauncher target:    {new_target}\n"
+        f"Application icon:   {icon}\n"
+        "Reinstall the launcher if the project directory is moved.\n",
+    )
+    if launcher_state(home) != (
+        ("file", 0o644, module.build_desktop_content(str(home))),
+        ("symlink", str(new_target)),
+        ("file", 0o644, new_icon.read_bytes()),
+    ):
+        raise RuntimeError("launcher report left an incomplete installation")
+    assert_no_private_artifacts(home)
+    check([*python, *uninstall], f"Launcher removed: {desktop}\n")
+    if launcher_state(home) != (("absent",),) * 3:
+        raise RuntimeError("launcher report left an incomplete removal")
+    assert_no_private_artifacts(home)
+    check([*python, *uninstall], absent)
+
+
+# A known validator avoids optional-tool diagnostics in the stderr oracle.
+report_bin = test_root / "report-bin"
+report_bin.mkdir(mode=0o700)
+write_executable(report_bin / "desktop-file-validate", "successful validator")
+check_launcher_reports(test_root / "stdout-captured", module.subprocess.PIPE)
+reader, writer = os.pipe()
+os.close(reader)
+try:
+    check_launcher_reports(test_root / "stdout-broken", writer)
 finally:
-    sys.settrace(None)
-    sys.argv = saved_argv
-if not entrypoint_signal_hit:
-    raise RuntimeError("entrypoint return signal was not injected")
-if entrypoint_status != 128 + signal.SIGTERM:
-    raise RuntimeError("entrypoint return lost the shutdown signal")
+    os.close(writer)
 
 # Descriptor-close diagnostics are secondary to the transaction error.
 module.shutil.which = lambda _name: None
@@ -2159,6 +2301,7 @@ from pathlib import Path
 import signal
 import sys
 import time
+from types import SimpleNamespace
 
 spec = importlib.util.spec_from_file_location("launcher_descendants", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
@@ -2173,24 +2316,41 @@ applications.mkdir(mode=0o700)
 (applications / "candidate.desktop").write_text("[Desktop Entry]\nType=Application\nName=Fixture\nExec=true\n")
 validator = root / "desktop-file-validate"
 validator.write_text('''#!/usr/bin/python3
-import os, sys, time
+import ctypes, os, threading, time
+from pathlib import Path
 child = os.fork()
 if child:
     while not os.path.exists(os.environ["VALIDATOR_CHILD_MARKER"]):
         time.sleep(0.01)
     os._exit(0)
-if os.environ["VALIDATOR_CHILD_MODE"] == "closed-output":
+mode = os.environ["VALIDATOR_CHILD_MODE"]
+if mode in ("new-group", "thread"):
+    os.setpgid(0, 0)
+if mode in ("closed-output", "new-group", "thread"):
     os.close(1)
     os.close(2)
-with open(os.environ["VALIDATOR_CHILD_MARKER"] + ".tmp", "w") as marker:
-    marker.write(str(os.getpid()))
-os.rename(os.environ["VALIDATOR_CHILD_MARKER"] + ".tmp", os.environ["VALIDATOR_CHILD_MARKER"])
-time.sleep(30)
+def hold_directory():
+    marker = Path(os.environ["VALIDATOR_CHILD_MARKER"])
+    if mode == "thread":
+        deadline = time.monotonic() + 2
+        while Path("/proc/self/stat").read_text().rsplit(") ", 1)[1].split()[0] != "Z":
+            if time.monotonic() >= deadline:
+                os._exit(90)
+            time.sleep(0.001)
+        marker.with_suffix(".tid").write_text(str(threading.get_native_id()))
+    temporary = marker.with_suffix(".tmp")
+    temporary.write_text(str(os.getpid()))
+    temporary.replace(marker)
+    time.sleep(30)
+if mode == "thread":
+    threading.Thread(target=hold_directory).start()
+    ctypes.CDLL(None).pthread_exit(None)
+else:
+    hold_directory()
 ''')
 validator.chmod(0o700)
 module.shutil.which = lambda _name: str(validator)
-module.VALIDATOR_TIMEOUT_SECONDS = 0.3
-real_select = module.select.select
+real_select = module.PollSelector.select
 application_fd = os.open(applications, os.O_RDONLY | os.O_DIRECTORY)
 
 def live(pid):
@@ -2201,7 +2361,7 @@ def live(pid):
     return fields[0] not in {"Z", "X"}
 
 try:
-    for mode in ("timeout", "signal", "closed-output"):
+    for mode in ("timeout", "signal", "closed-output", "new-group", "thread"):
         marker = root / (mode + ".pid")
         os.environ["VALIDATOR_CHILD_MARKER"] = str(marker)
         os.environ["VALIDATOR_CHILD_MODE"] = mode
@@ -2209,36 +2369,65 @@ try:
         child = 0
         descendant_reaped = False
         interrupted = False
-        descriptor_observed = False
+        deadline_advanced = False
 
         def observe_child(*args):
-            global child, interrupted, descriptor_observed
-            if marker.exists():
+            global child, interrupted, deadline_advanced
+            if not child:
+                # Admission is a separate, bounded condition. A cold Python
+                # start must not consume the simulated timeout or skip TERM.
+                while time.monotonic() - started < 2:
+                    if marker.exists():
+                        break
+                    time.sleep(0.01)
+                else:
+                    raise AssertionError(f"validator {mode} missed the admission deadline")
                 child = int(marker.read_text())
-                descriptor_observed = Path(f"/proc/{child}/fd/{application_fd}").is_dir()
-                if mode == "signal" and not interrupted:
+                owner = child
+                if mode == "thread":
+                    owner = int(marker.with_suffix(".tid").read_text())
+                    if owner == child or live(child) or not live(owner):
+                        raise AssertionError("validator sibling was not alive after leader exit")
+                    os.stat(f"/proc/{child}/task/{owner}")
+                inherited = os.stat(f"/proc/{owner}/fd/{application_fd}")
+                if not os.path.samestat(inherited, os.fstat(application_fd)):
+                    raise AssertionError(f"validator {mode} inherited the wrong directory")
+                if mode in ("new-group", "thread") and (os.getpgid(child) != child or os.getsid(child) == child):
+                    raise AssertionError("validator child did not change groups inside the session")
+                if mode == "signal":
                     interrupted = True
                     os.kill(os.getpid(), signal.SIGTERM)
-            return real_select(*args)
+            result = real_select(*args)
+            if mode == "timeout" and not deadline_advanced:
+                if result:
+                    raise AssertionError("validator timeout fixture did not hold the pipe open")
+                deadline_advanced = True
+                module.time = SimpleNamespace(
+                    monotonic=lambda: time.monotonic() + module.VALIDATOR_TIMEOUT_SECONDS,
+                    sleep=time.sleep,
+                )
+            return result
 
-        module.select.select = observe_child
+        module.PollSelector.select = observe_child
         started = time.monotonic()
         try:
             try:
                 module.validate_desktop_file(application_fd, "candidate.desktop")
-            except module.TemporaryLauncherError:
-                if mode != "timeout":
+            except module.TemporaryLauncherError as error:
+                if (mode != "timeout" or not deadline_advanced
+                        or str(error) != "desktop-file-validate exceeded the ten-second safety limit"):
                     raise
             except module.LauncherInterruptedError as error:
-                if mode != "signal" or error.exit_status != 143:
+                if mode != "signal" or not interrupted or error.exit_status != 143:
                     raise
             else:
-                if mode != "closed-output":
+                if mode not in ("closed-output", "new-group", "thread"):
                     raise AssertionError("validator did not report its bounded interruption")
             if time.monotonic() - started > 3:
                 raise AssertionError("validator descendant cleanup exceeded its bound")
-            child = int(marker.read_text())
-            if live(child):
+            if not child or child != int(marker.read_text()):
+                raise AssertionError(f"validator {mode} child was not observed before cleanup")
+            if live(child) or (mode == "thread" and live(int(marker.with_suffix(".tid").read_text()))):
                 raise AssertionError(f"validator {mode} left its descendant alive with inherited directory FD")
             # A stopped adopted child can retain a procfs entry whose FD view
             # returns EACCES until reaping. Authenticate its wait ownership
@@ -2246,20 +2435,21 @@ try:
             observation = os.waitid(os.P_PID, child, os.WEXITED | os.WNOHANG | os.WNOWAIT)
             if observation is None or observation.si_pid != child:
                 raise AssertionError("stopped validator descendant is not an exited owned child")
-            reaped_pid, _wait_status = os.waitpid(child, os.WNOHANG)
+            reaped_pid, wait_status = os.waitpid(child, os.WNOHANG)
             if reaped_pid != child:
                 raise AssertionError("stopped validator descendant was not reaped")
             descendant_reaped = True
+            if not os.WIFSIGNALED(wait_status) or os.WTERMSIG(wait_status) != signal.SIGKILL:
+                raise AssertionError(f"validator {mode} ended without the expected group cleanup")
             try:
                 os.stat(f"/proc/{child}/fd/{application_fd}")
             except FileNotFoundError:
                 pass
             else:
                 raise AssertionError("stopped validator descendant retained its directory FD")
-            if mode != "closed-output" and not descriptor_observed:
-                raise AssertionError("validator fixture never observed the inherited directory FD")
         finally:
-            module.select.select = real_select
+            module.time = time
+            module.PollSelector.select = real_select
             if marker.exists() and not descendant_reaped:
                 child = int(marker.read_text())
                 try:
@@ -2290,6 +2480,102 @@ test_installer_signal_supervision() {
     local python_shim_bin real_python shim_pid validator_bin validator_pid validator_started
     local -a signal_names=(HUP INT TERM)
     local -a signal_statuses=(129 130 143)
+
+    # A stopped job reports a status and PID to a plain wait under job
+    # control. Require the resumed helper's own success and collection.
+    python3 -I -B - "${COPIED_PROJECT}/install-gui.sh" "${TEST_ROOT}" <<'PY_STOPPED_HELPER'
+from contextlib import suppress
+from pathlib import Path
+import os
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+# The helper cannot exit successfully until the controller resumes it.
+helper = """
+import os, signal, sys
+if sys.argv[1:] != ['uninstall', '--data-home', os.getcwd()]:
+    sys.exit(80)
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGCONT})
+print(os.getpid(), flush=True)
+if signal.sigtimedwait({signal.SIGCONT}, 8) is None:
+    sys.exit(81)
+print('resumed', flush=True)
+"""
+actor = r'''
+[[ $- == *m* ]] || exit 82
+wait() {
+    local rc=0
+    printf 'waiting %s\n' "${!#}"
+    builtin wait "$@" || rc=$?
+    printf 'wait %s %s\n' "${completed_pid:-missing}" "$rc"
+    # The fixture still owns a stopped job if the wrapper returns early.
+    if ((rc != 0)); then builtin wait -f "$INSTALLER_HELPER_PID" || :; fi
+    # If the controller resumes us before Bash handles STOP, also check
+    # the termination-only mode required with inherited job control.
+    if [[ $- == *m* && $1 != -f ]]; then exit 83; fi
+    return "$rc"
+}
+source ./install-gui.sh uninstall
+'''
+with tempfile.TemporaryDirectory(dir=sys.argv[2]) as work:
+    root = Path(work).resolve(strict=True)
+    (root / "install-gui.sh").write_bytes(Path(sys.argv[1]).read_bytes())
+    (root / "private-launcher-manager.py").write_text(helper, encoding="utf-8")
+    env = dict(os.environ, SHELLOPTS="monitor", XDG_DATA_HOME=str(root))
+    with subprocess.Popen(["bash", "-c", actor], cwd=work, env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, start_new_session=True) as wrapper:
+        try:
+            ready = []
+            for _ in range(2):
+                if not select.select([wrapper.stdout], [], [], 5)[0]:
+                    raise RuntimeError("helper or wait readiness missing")
+                ready.append(wrapper.stdout.readline())
+            line, wait_line = sorted(ready)
+            pid = int(line)
+            if wait_line != f"waiting {pid}\n".encode("ascii"):
+                raise RuntimeError("helper PID mismatch")
+            stat = Path(f"/proc/{pid}/stat")
+            descriptor = os.pidfd_open(pid)
+            try:
+                if int(stat.read_bytes().rsplit(b") ", 1)[1].split()[1]) != wrapper.pid:
+                    raise RuntimeError("unexpected launcher parent")
+                signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
+                try:
+                    deadline = time.monotonic() + 3
+                    while stat.read_bytes().rsplit(b") ", 1)[1].split()[0] != b"T":
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError("helper never stopped")
+                        time.sleep(0.005)
+                    early = bool(select.select([wrapper.stdout], [], [], 0.25)[0])
+                finally:
+                    try:
+                        signal.pidfd_send_signal(descriptor, signal.SIGCONT)
+                    except OSError:
+                        # A stopped helper cannot run its own timeout.
+                        with suppress(OSError):
+                            signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+                        raise
+            finally:
+                os.close(descriptor)
+            output, errors = wrapper.communicate(timeout=5)
+            if early or wrapper.returncode or output != f"resumed\nwait {pid} 0\n".encode("ascii") or stat.exists():
+                raise RuntimeError(("launcher did not collect the resumed helper", early, output, errors, wrapper.returncode))
+        finally:
+            if wrapper.poll() is None:
+                # Let the wrapper retire its own helper even if observation
+                # failed before its pidfd was available. The helper also
+                # bounds its own wait for CONT to eight seconds.
+                wrapper.terminate()
+                try:
+                    wrapper.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    wrapper.kill()
+                    wrapper.wait()
+PY_STOPPED_HELPER
 
     # A PID retained across a completed wait must never authorize signaling a
     # same-UID process that is not a direct child of the installer wrapper.
@@ -2902,6 +3188,9 @@ def fail_staging_open(
     missing_ok: bool = False,
 ) -> int | None:
     if name.startswith(".install."):
+        expected = data_home / module.APP_ID / name
+        if display_path != str(expected) or not expected.is_dir():
+            raise AssertionError("incorrect launcher staging diagnostic path")
         raise module.LauncherError("injected staging-open failure")
     return original_open_child(
         parent_fd,
@@ -3002,10 +3291,12 @@ test_installer_bounded_dependencies() {
         "${TEST_ROOT}/installer-bounded-dependencies" <<'PYTHON_BOUNDED_DEPENDENCIES'
 import contextlib
 import errno
+import fcntl
 import importlib.util
 import io
 import os
 import pathlib
+import resource
 import sys
 import time
 from unittest import mock
@@ -3077,6 +3368,75 @@ temporary_name = ".desktop-under-test"
 applications_fd = os.open(applications, module.directory_open_flags())
 original_which = module.shutil.which
 original_validator_timeout = module.VALIDATOR_TIMEOUT_SECONDS
+# A truncated session ID must not turn a live member into a foreign process.
+stat_prefix = "314 (name) with\nline) S 1 101 "
+stat_tail = " 0" * 15 + " 42\n"
+live = stat_prefix + "101" + stat_tail
+reaping = "314 (worker) S 0 -1 -1" + stat_tail
+for label, samples, expected_member in (
+    ("member", [live], True),
+    ("foreign", [stat_prefix + "102" + stat_tail], False),
+    ("cut-session", [stat_prefix + "10"], None),
+    ("short", [stat_prefix + "10\n"], None),
+    ("wrong-pid", ["315" + live[3:]], None),
+    ("invalid-start", [live[:-3] + "bad\n"], None),
+    ("reap-member", [reaping, live], True),
+    ("reap-removed", [reaping, FileNotFoundError()], False),
+    ("gone-member", [ProcessLookupError(), live], True),
+    ("gone-removed", [ProcessLookupError(), FileNotFoundError()], False),
+    ("persistent", [reaping, reaping], None),
+    ("persistent-error", [ProcessLookupError(), ProcessLookupError()], None),
+    ("mixed", [reaping, ProcessLookupError()], None),
+    ("mixed-reverse", [ProcessLookupError(), reaping], None),
+    ("malformed", ["314 (worker) S 1 -1 -1" + stat_tail], None),
+):
+    entry = pathlib.Path("/proc/314")
+    replies = [io.StringIO(x) if isinstance(x, str) else x for x in samples]
+    with mock.patch.object(module.os, "scandir", return_value=contextlib.nullcontext([entry])) as census, \
+            mock.patch.object(module, "open", create=True, side_effect=replies) as opened:
+        try:
+            member = module.retire_validator_members(101)
+        except module.LauncherError as error:
+            if expected_member is not None or str(error) != "unable to inspect desktop-file-validate group":
+                raise
+        else:
+            if expected_member is None or member is not expected_member:
+                raise AssertionError(f"unexpected validator census result for {label}: {member}")
+        census.assert_called_once_with("/proc")
+        if ([call.args for call in opened.call_args_list] != [("/proc/314/stat",)] * len(samples)
+                or any(not x.closed for x in replies if isinstance(x, io.StringIO))):
+            raise AssertionError(f"incomplete validator observation or cleanup for {label}")
+
+# Only the anchored session, followed by a matching pidfd reread, authorizes
+# a send outside the validator's initial group. Never signal a numeric PID.
+entry = pathlib.Path("/proc/314")
+member_fields = ["S", "1", "314", "101"] + ["0"] * 15 + ["42"]
+for label, current, expected in (
+    ("stable", member_fields, True),
+    ("gone", None, False),
+    ("new-ticks", [*member_fields[:-1], "43"], False),
+    ("other-session", [*member_fields[:3], "102", *member_fields[4:]], False),
+):
+    with (mock.patch.object(module.os, "scandir", return_value=contextlib.nullcontext([entry])),
+          mock.patch.object(module, "validator_process_fields", side_effect=[member_fields, current]) as read,
+          mock.patch.object(module.os, "pidfd_open", return_value=901) as pin,
+          mock.patch.object(module.signal, "pidfd_send_signal") as send,
+          mock.patch.object(module.os, "kill") as direct,
+          mock.patch.object(module.os, "killpg") as group,
+          mock.patch.object(module.os, "close") as close):
+        order = mock.Mock()
+        for action, name in ((read, "read"), (pin, "pin"), (send, "send"), (close, "close")):
+            order.attach_mock(action, name)
+        if not module.retire_validator_members(101):
+            raise AssertionError(f"validator {label} skipped the post-delivery census")
+        calls = [mock.call.read("314"), mock.call.pin(314), mock.call.read("314")]
+        if expected:
+            calls.append(mock.call.send(901, module.signal.SIGKILL))
+        direct.assert_not_called()
+        group.assert_not_called()
+        if order.mock_calls != calls + [mock.call.close(901)]:
+            raise AssertionError(f"unexpected validator subgroup handling for {label}: {order.mock_calls}")
+
 reaped_events: list[str] = []
 
 
@@ -3165,21 +3525,55 @@ output_validator.chmod(0o755)
 module.shutil.which = lambda _name: str(output_validator)
 module.VALIDATOR_TIMEOUT_SECONDS = 2
 validator_diagnostic = io.StringIO()
-try:
-    with contextlib.redirect_stderr(validator_diagnostic):
-        module.validate_desktop_file(applications_fd, temporary_name)
-except module.ReportedLauncherError:
-    pass
-else:
-    raise SystemExit(1)
+# Move just the real pipe above FD_SETSIZE. Never fill the descriptor table.
+limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+high_allowed = limits[1] == resource.RLIM_INFINITY or limits[1] > 1024
+if not high_allowed:
+    print("High validator descriptor unavailable under the hard NOFILE limit.", file=sys.stderr)
+with contextlib.ExitStack() as cleanup:
+    def output_child(*args, **kwargs):
+        child = cleanup.enter_context(original_popen(*args, **kwargs))
+        if high_allowed:
+            try:
+                if 0 <= limits[0] <= 1024:
+                    resource.setrlimit(resource.RLIMIT_NOFILE, (1025, limits[1]))
+                original = child.stdout
+                high = fcntl.fcntl(original.fileno(), fcntl.F_DUPFD_CLOEXEC, 1024)
+                try:
+                    child.stdout = os.fdopen(high, "rb")
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        os.close(high)
+                    raise
+                original.close()
+            finally:
+                if 0 <= limits[0] <= 1024:
+                    resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+            if child.stdout.fileno() < 1024:
+                raise AssertionError("validator pipe was not relocated")
+        observed.append(child)
+        return child
+
+    observed = []
+    with mock.patch.object(module.subprocess, "Popen", output_child), contextlib.redirect_stderr(validator_diagnostic):
+        try:
+            module.validate_desktop_file(applications_fd, temporary_name)
+        except module.ReportedLauncherError:
+            pass
+        else:
+            raise SystemExit(1)
+    child, = observed
+    if child.returncode != 9 or not child.stdout.closed:
+        raise AssertionError("validator output, wait or pipe closure was lost")
 diagnostic = validator_diagnostic.getvalue()
-if "validator output truncated at 64 KiB" not in diagnostic or len(diagnostic) > 70000:
+if ("validator output truncated at 64 KiB" not in diagnostic or len(diagnostic) > 70000
+        or "x" * 65536 not in diagnostic or "x" * 65537 in diagnostic):
     raise SystemExit(1)
 
 # Use the actual validator child and wait for it before simulating a late
 # wait error. Inspect its pipe before closing anything on the fixture's behalf.
 real_wait = original_popen.wait
-real_members = module.validator_group_has_live_member
+real_members = module.retire_validator_members
 for failure in ("capture", "group", "wait", "timeout-group", "timeout-wait"):
     capture_fault = OSError(errno.EMFILE, "injected capture failure")
     group_fault = module.LauncherError("injected group observation failure")
@@ -3204,7 +3598,8 @@ for failure in ("capture", "group", "wait", "timeout-group", "timeout-wait"):
         events.append("group")
         if failure in ("capture", "group", "timeout-group"):
             raise group_fault
-        return False
+        # A late member invalidates the first idle scan. Require two fresh ones.
+        return failure == "wait" and events.count("group") == 2
 
     def wait_then_fail(child, *, timeout):
         if child is not children[0]:
@@ -3221,11 +3616,11 @@ for failure in ("capture", "group", "wait", "timeout-group", "timeout-wait"):
         with contextlib.ExitStack() as patches:
             patches.enter_context(contextlib.redirect_stderr(io.StringIO()))
             if failure == "capture":
-                patches.enter_context(mock.patch.object(module.select, "select", fail_capture))
+                patches.enter_context(mock.patch.object(module.PollSelector, "select", fail_capture))
             if deadline:
                 patches.enter_context(mock.patch.object(module, "VALIDATOR_TIMEOUT_SECONDS", 0))
             patches.enter_context(mock.patch.object(module.subprocess, "Popen", launch))
-            patches.enter_context(mock.patch.object(module, "validator_group_has_live_member", inspect_group))
+            patches.enter_context(mock.patch.object(module, "retire_validator_members", inspect_group))
             patches.enter_context(mock.patch.object(original_popen, "wait", wait_then_fail))
             try:
                 module.validate_desktop_file(applications_fd, temporary_name)
@@ -3237,7 +3632,10 @@ for failure in ("capture", "group", "wait", "timeout-group", "timeout-wait"):
                     raise AssertionError(f"validator lost its first failure: {failure}") from error
             else:
                 raise AssertionError("validator accepted a failed wait")
-        if events != (["capture"] if failure == "capture" else []) + ["group", "wait"]:
+        scans = 1 if failure in ("capture", "group", "timeout-group") else 2
+        if failure == "wait":
+            scans = 4
+        if events != (["capture"] if failure == "capture" else []) + ["group"] * scans + ["wait"]:
             raise AssertionError(f"validator injections not reached in order: {events}")
         child, = children
         if child.returncode is None or not child.stdout.closed:
@@ -3302,9 +3700,11 @@ test_installer_stale_mount_boundaries() {
         "${TEST_ROOT}/installer-stale-mounts" \
         "${COPIED_PROJECT}/download-video-gui.sh" <<'PYTHON_STALE_MOUNTS'
 import importlib.util
+import io
 import os
 import pathlib
 import sys
+from unittest.mock import patch
 
 helper_path, test_root_raw, launcher_target = sys.argv[1:]
 test_root = pathlib.Path(test_root_raw)
@@ -3370,9 +3770,35 @@ def unknown_mount_id(descriptor: int) -> None:
 
 
 launcher_fd = os.open(launcher, module.directory_open_flags())
-module.descriptor_mount_id = unknown_mount_id
 try:
-    module.remove_stale_artifacts(None, launcher_fd, None)
+    # Model open's newline conversion so a default text reader would hide CR.
+    def fdinfo_open(filename, **options):
+        if filename != f"/proc/self/fdinfo/{launcher_fd}":
+            raise AssertionError("unexpected launcher descriptor")
+        return io.StringIO(record, newline=options.get("newline"))
+
+    for record, expected in (
+        ("pos:\t0\nmnt_id:\t17\nino:\t1\n", 17), ("mnt_id:\t0\n", 0),
+        ("ino:\t1\n", None), ("mnt_id:\t17", None), ("mnt_id:\t17\nino:\t1", None),
+        ("mnt_id:\t17\r", None), ("mnt_id:\t17\r\n", None), ("mnt_id:\t17\nino:\t1\r\n", None),
+        ("mnt_id:\t1_7\n", None), ("mnt_id:\t+17\n", None),
+        ("mnt_id:\t17\nmnt_id:\t17\n", None), ("mnt_id:\t0\nmnt_id:\t17\n", None),
+    ):
+        with patch.object(module, "open", fdinfo_open, create=True):
+            actual = module.descriptor_mount_id(launcher_fd)
+        if type(actual) is not type(expected) or actual != expected:
+            raise AssertionError(("unexpected launcher mount identity", record, actual))
+
+    module.descriptor_mount_id = unknown_mount_id
+    real_listdir = os.listdir
+
+    def checked_listdir(fd):
+        if os.path.samestat(os.fstat(fd), stage_identity):
+            raise AssertionError("inspected a stage with unknown mount identity")
+        return real_listdir(fd)
+
+    with patch.object(module.os, "listdir", checked_listdir):
+        module.remove_stale_artifacts(None, launcher_fd, None)
 finally:
     module.descriptor_mount_id = original_mount_id
     os.close(launcher_fd)

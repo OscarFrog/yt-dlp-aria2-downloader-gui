@@ -10,7 +10,7 @@
 # their existing readonly/export/array attributes, including function sourcing.
 declare -g \
     TEST_ROOT PROGRESS_CAPTURE GUI_UNDER_TEST \
-    XDG_STATE_HOME OUTPUT_DIR MOCK_ARG_LOG MOCK_POST_CALL_LOG \
+    XDG_STATE_HOME OUTPUT_DIR MOCK_ARG_LOG MOCK_PLAN_CALL_LOG MOCK_POST_CALL_LOG \
     MOCK_ARIA2_ARG_LOG PROJECT_DIR LIST_ARGS_LOG \
     YTDLP_PROGRESS_CAPTURE XDG_CONFIG_HOME RUNTIME_DIR \
     ASSERT_OUTPUT MOCK_GROUP
@@ -49,6 +49,7 @@ categories = {
     'family-lock': b'media resources are currently reserved by another download',
     'active-checkpoint': b'media resources remain reserved after an unconfirmed shutdown',
     'foreign-input': b'media destination already exists or contains an ambiguous input',
+    'legacy-roots': b'unable to authenticate every historical coordination directory',
 }
 observed = set()
 logs_read = 0
@@ -507,12 +508,52 @@ assert_gui_config_choice() {
         "${scenario}: cannot compare saved settings"
 }
 
+# Bound the path through load_settings to the first dialog. Reuse the
+# cancellation branch by priming its private marker before the first entry.
+# The separate complete download retains the normal GUI scenario deadline.
+assert_special_config_recovery() {
+    (($# == 2)) || test_error 'Expected configuration path and scenario.'
+    local config_file=$1 scenario=$2 activity
+    local entry="${TEST_ROOT}/${scenario}.entry"
+    local media="${OUTPUT_DIR}/Mock media [abc123].webm"
+
+    prepare_argument_log "${scenario}"
+    activity=$(capture_empty_mock_logs "${MOCK_PLAN_CALL_LOG}" "${MOCK_POST_CALL_LOG}") \
+        || test_error 'Cannot retain the GUI activity logs.'
+    : >"${entry}"
+    assert_status 0 "${scenario}: configuration must not block URL entry" \
+        env MOCK_GUI_SCENARIO_TIMEOUT_SECONDS=10 MOCK_USE_DEFAULT_PROFILE=1 \
+        MOCK_NEW_DOWNLOAD_ONCE_MARKER="${entry}" MOCK_CANCEL_ENTRY_AFTER_NEW_DOWNLOAD=1 \
+        "${GUI_UNDER_TEST}"
+    assert_mock_receipt "${entry}" cancelled-second-entry "${scenario} URL entry"
+    assert_mock_logs_stayed_empty "${activity}" "${scenario}: unexpected PLAN or POST activity during URL cancellation." \
+        "${MOCK_PLAN_CALL_LOG}" "${MOCK_POST_CALL_LOG}"
+    case ${scenario} in
+        config-fifo-fallback)
+            [[ -p ${config_file} && ! -L ${config_file} ]] \
+                || fail 'Cancelling URL entry changed the configuration FIFO.'
+            ;;
+        config-device-symlink-fallback)
+            assert_link_target "${config_file}" /dev/zero 'configuration link after cancellation'
+            ;;
+        *) test_error 'Unknown special configuration fixture.' ;;
+    esac
+
+    assert_status 0 "${scenario}: complete download after fallback" \
+        env MOCK_USE_DEFAULT_PROFILE=1 "${GUI_UNDER_TEST}"
+    [[ -f ${config_file} && ! -L ${config_file} ]] \
+        || fail "${scenario}: settings were not replaced safely."
+    assert_file_text_lf "${config_file}" "output_dir=${OUTPUT_DIR}"$'\n''profile=video' \
+        "${scenario}: expected the default video profile." "${scenario}: cannot check settings"
+    assert_mock_receipt "${MOCK_POST_CALL_LOG}" call "${scenario} post-processing"
+    assert_mock_receipt "${media}" 'mock media payload' "${scenario} publication"
+}
+
 test_mock_gui_config_recovery() {
     local config_file config_line_count config_padding_bytes config_prefix_bytes
     local config_profile_suffix=$'\nprofile=audio\n'
     local config_size line_number
     local remembered_dir="${TEST_ROOT}/remembered folder %"
-    local special_file_timeout_seconds=10
 
     # Scenario group: legacy and malformed configuration recovery.
     config_file="${XDG_CONFIG_HOME}/yt-dlp-aria2-downloader/gui.conf"
@@ -548,29 +589,11 @@ EOF_BAD_CONFIG
 
     rm -f -- "${config_file}" "${OUTPUT_DIR}/Mock media [abc123].webm"
     mkfifo -- "${config_file}"
-    prepare_argument_log 'config-fifo-fallback'
-    # Keep the read non-blocking contract bounded while leaving enough startup
-    # headroom for the four-way full-suite and CI stress profiles.
-    assert_status 0 'configuration FIFO is ignored without blocking the GUI' \
-        env MOCK_GUI_SCENARIO_TIMEOUT_SECONDS="${special_file_timeout_seconds}" \
-        MOCK_USE_DEFAULT_PROFILE=1 \
-        "${GUI_UNDER_TEST}"
-    [[ -f ${config_file} && ! -L ${config_file} ]] \
-        || fail 'The saved GUI configuration did not replace the FIFO safely.'
-    assert_file_has_line "${config_file}" 'profile=video' \
-        'configuration FIFO falls back to the default profile'
+    assert_special_config_recovery "${config_file}" 'config-fifo-fallback'
 
     rm -f -- "${config_file}" "${OUTPUT_DIR}/Mock media [abc123].webm"
     ln -s -- /dev/zero "${config_file}"
-    prepare_argument_log 'config-device-symlink-fallback'
-    assert_status 0 'configuration device symlink is ignored without blocking the GUI' \
-        env MOCK_GUI_SCENARIO_TIMEOUT_SECONDS="${special_file_timeout_seconds}" \
-        MOCK_USE_DEFAULT_PROFILE=1 \
-        "${GUI_UNDER_TEST}"
-    [[ -f ${config_file} && ! -L ${config_file} ]] \
-        || fail 'The saved GUI configuration did not replace the device symlink safely.'
-    assert_file_has_line "${config_file}" 'profile=video' \
-        'configuration device symlink falls back to the default profile'
+    assert_special_config_recovery "${config_file}" 'config-device-symlink-fallback'
 
     printf 'output_dir=%s\npadding=' "${remembered_dir}" >"${config_file}"
     config_prefix_bytes=$(stat -c '%s' -- "${config_file}")
@@ -1616,7 +1639,7 @@ for name, (payload, expect_redaction) in cases.items():
 RUNTIME_TMPDIR=$1
 raw_diagnostic=$2
 diagnostic_copy=$3
-zenity() { cat -- "${raw_diagnostic}" >&2; return 42; }
+exec_zenity() { cat -- "${raw_diagnostic}" >&2; return 42; }
 show_diagnostic_dialog() { cp -- "$5" "${diagnostic_copy}"; }
 run_zenity_capture captured --entry
 [[ ${ZENITY_STATUS} == 70 && -z ${captured} ]] || exit 72
@@ -1647,8 +1670,48 @@ test_mock_gui_state_initialization() {
     local unsafe_home_error_capture unsafe_home_parent unsafe_home_path
     local unsafe_tmp_dir unsafe_tmp_parent unsafe_xdg_config
     local unsafe_xdg_parent unsafe_xdg_state
+    local bundle peer requirement script_name
     # shellcheck disable=SC2034 # Read indirectly through nameref helpers.
     local -a mktemp_probe_arguments=()
+
+    # A searchable, readable directory satisfies both permission checks.
+    # An installation error must use the initial title and precede URL entry.
+    for script_name in download-video.sh progress-monitor.sh; do
+        if [[ ${script_name} == download-video.sh ]]; then
+            peer=progress-monitor.sh
+            requirement=executable
+        else
+            peer=download-video.sh
+            requirement=readable
+        fi
+        bundle=$(mktemp -d --tmpdir="${TEST_ROOT}" 'gui-admission.XXXXXXXX') \
+            || test_error 'Cannot isolate GUI startup files.'
+        install -m 0755 -- "${PROJECT_DIR}/download-video-gui.sh" \
+            "${PROJECT_DIR}/${peer}" "${bundle}/"
+        install -m 0644 -- "${PROJECT_DIR}/private-aria2-plan.py" \
+            "${PROJECT_DIR}/private-process-signals.sh" \
+            "${PROJECT_DIR}/private-process-supervisor.py" "${bundle}/"
+        mkdir -m 0700 -- "${bundle}/runtime" "${bundle}/config" \
+            "${bundle}/state" "${bundle}/dialogs"
+        mkdir -m 0755 -- "${bundle}/${script_name}"
+        [[ -d ${bundle}/${script_name} && -r ${bundle}/${script_name} && -x ${bundle}/${script_name} ]] \
+            || test_error "Cannot prepare the directory at ${script_name}."
+
+        prepare_argument_log "gui-directory-${script_name}"
+        assert_status 1 "GUI refuses a directory at ${script_name}" \
+            env MOCK_GUI_REAL="${bundle}/download-video-gui.sh" \
+            XDG_RUNTIME_DIR="${bundle}/runtime" XDG_CONFIG_HOME="${bundle}/config" \
+            XDG_STATE_HOME="${bundle}/state" MOCK_ERROR_CAPTURE="${bundle}/error" \
+            MOCK_ZENITY_BLOCK_MODE='' MOCK_CANCEL_ENTRY_AFTER_NEW_DOWNLOAD=0 \
+            MOCK_INVALID_URL_THEN_CANCEL=1 MOCK_ENTRY_ATTEMPT_MARKER="${bundle}/dialogs/entry" \
+            MOCK_QUESTION_ARGS_LOG="${bundle}/dialogs/question" \
+            MOCK_TEXT_INFO_ARGS_LOG="${bundle}/dialogs/viewer" "${GUI_UNDER_TEST}"
+        assert_mock_receipt "${bundle}/error" \
+            "--error --title=yt-dlp aria2 downloader --text=${script_name} is missing or not ${requirement}. --no-markup --ok-label=Close --width=520" \
+            "startup error for ${script_name}"
+        assert_directory_empty "${bundle}/dialogs" "${script_name} failure opened another dialog"
+        assert_directory_empty "${bundle}/state" "${script_name} failure created session logs"
+    done
 
     # Initialization failures must be visible when the GUI is launched without a terminal.
     home_error_capture="${TEST_ROOT}/home-init-error.txt"
@@ -1950,6 +2013,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -2090,7 +2154,8 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
             import hashlib
             print('Choice read:', hashlib.sha256(answer.encode('utf-8')).hexdigest(), file=sys.stderr)
 ''')
-    functions.write_text(source[:-len(entrypoint)], encoding='utf-8')
+    signals = (project / 'private-process-signals.sh').read_text(encoding='utf-8')
+    functions.write_text(source[:-len(entrypoint)] + signals, encoding='utf-8')
     binary = root / 'bin'
     binary.mkdir()
     zenity = binary / 'zenity'
@@ -2132,6 +2197,29 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
         lines = []
         if exit_code == 1:
             lines = ['The track selection dialog failed.']
+        elif exit_code == 73:
+            draft = directory / 'arte-selection-draft.json'
+            failed, diagnostic = {
+                'log-open': ('live.log', 'Unable to open the private track selection log.'),
+                'draft-move': ('arte-selection-confirmation.json', 'Unable to save the private track selection.'),
+            }[case_id]
+            # The shell and mv may localize their diagnostics. Identify the
+            # operation by the actual path and verify the selector's output.
+            detail, _, stderr = stderr.partition('\n')
+            path = directory / failed
+            if not path.is_dir() or not re.search(re.escape(str(path)) + r'(?![\w./-])', detail):
+                raise AssertionError(case_id + ': missing filesystem refusal')
+            if case_id == 'draft-move':
+                proposal = json.loads(draft.read_bytes())
+                if proposal != {
+                    'version': 2, 'catalogue_id': catalogue['id'], 'messages': [],
+                    'audio_mode': 'auto', 'audio': ['ja'], 'default_audio': 'ja',
+                    'subtitle_mode': 'auto', 'subtitles': ['fr'], 'default_subtitle': 'fr',
+                }:
+                    raise AssertionError(case_id + ': missing valid recommendation')
+            else:
+                verify_handoff(case_id, draft, exit_code)
+            lines = [diagnostic]
         elif exit_code == 65:
             if case_id == 'empty-audio':
                 lines = ['Select at least one audio track.']
@@ -2146,8 +2234,8 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
                 if (directory / 'live.log').read_bytes() != diagnostic:
                     raise AssertionError(case_id + ': wrong private catalogue refusal')
                 lines = ['Track selection failed',
-                         'A requested track is unavailable or the selection is no longer '
-                         'valid. Analyze the programme again and choose available tracks.']
+                         'Unable to prepare the track selection. Check available tracks '
+                         'and private storage, then analyze the programme again.']
             else:
                 kind = 'audio' if case_id.startswith('invalid-audio-') else 'subtitle'
                 digest = hashlib.sha256(choice.encode('utf-8')).hexdigest()
@@ -2176,6 +2264,10 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
         case.mkdir(mode=0o700)
         session = case / 'session'
         session.mkdir(mode=0o700)
+        if name == 'draft-move':
+            (session / 'arte-selection-confirmation.json').mkdir(mode=0o700)
+        elif name == 'log-open':
+            (session / 'live.log').mkdir(mode=0o700)
         payload = session / 'catalogue.json'
         payload.write_text(json.dumps(data if data is not None else catalogue), encoding='utf-8')
         payload.chmod(0o600)
@@ -2200,6 +2292,8 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
             stderr=subprocess.PIPE, timeout=20, check=False)
         if result.returncode != expected:
             raise AssertionError(f'{name}: expected {expected}, got {result.returncode}')
+        if expected == 73 and result.stdout:
+            raise AssertionError(name + ': unexpected output on storage failure')
         confirmed = session / ('second-selection.json' if second_data is not None else 'selection.json')
         verify_handoff(name, confirmed, expected)
         dialogs = [json.loads(x) for x in dialogs_path.read_bytes().splitlines()]
@@ -2226,6 +2320,8 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
             assert selected['audio_mode'] == 'custom' and selected['subtitle_mode'] in ('none', 'custom'), name
         return selected, dialogs, states
 
+    run('draft-move', {}, 73, count=0)
+    run('log-open', {}, 73, count=0)
     selected, dialogs, states = run('initial-vo-french', {}, 0)
     assert states[0]['selection']['audio_mode'] == 'auto'
     assert states[0]['selection']['audio'] == ['ja'] and states[0]['selection']['subtitles'] == ['fr']
@@ -2389,42 +2485,169 @@ while True:
 ''')
     # Model uncertain shutdown with a real, waitable child. A new message
     # would take over the slot needed by EXIT to retain the first dialog.
+    gate = root / 'analysis-release'
+    os.mkfifo(gate, 0o600)
     refusal = r'''
 source "$1"
-ZENITY_COMMAND=(true)
+exec {release_fd}<>"$4"
+exec_zenity() {
+    local message=''
+    IFS= read -r -t 4 -u "$release_fd" message && [[ $message == release ]] || exit 91
+}
 PROGRESS_PIPE="$2"
 PROGRESS_DIALOG_ERROR_FILE=/dev/null
 ARTE_CATALOG_FILE="$1"
 # A positive liveness probe does not always grant signal authority.
 identity="$3"
-gui_child_is_running() { [[ $1 == "$!" && $identity == known ]]; }
-process_is_running() { [[ $1 == "$!" ]]; }
+if [[ $identity == pause-open ]]; then ARTE_CATALOG_FILE="$4.pending"; fi
+writer_path=''
+gui_child_is_running() {
+    [[ $1 == "$!" && $PROGRESS_CHANNEL_FD =~ ^[0-9]+$ ]] || exit 86
+    writer_path=/proc/$BASHPID/fd/$PROGRESS_CHANNEL_FD
+    [[ $writer_path -ef $PROGRESS_PIPE ]] || exit 87
+    [[ $identity != unknown && $identity != denied ]]
+}
+require_writer_closed() {
+    [[ -n $writer_path && -z $PROGRESS_CHANNEL_FD && ! -e $writer_path && ! -L $writer_path ]] || exit 85
+}
+worker_pid_is_current() { [[ $# == 1 && $1 == false && $identity == pause-open ]] || exit 82; }
+probes=0
+kill() {
+    [[ $# == 3 && $1 == -0 && $2 == -- && $3 == "$!" && $ZENITY_PID == "$!" &&
+        -z $PROGRESS_MONITOR_PID && -z $PROGRESS_CHANNEL_FD ]] || exit 94
+    # The registered child is still alive even when its probe is refused.
+    builtin kill -0 -- "$3" || exit 95
+    ((probes += 1))
+    [[ $identity != denied ]]
+}
 wait() { exit 92; }
 pauses=0
-sleep() { [[ $# == 1 && $1 == 0.1 ]] || exit 93; ((pauses += 1)); }
+sleep() {
+    [[ $# == 1 ]] || exit 93
+    ((pauses += 1))
+    if [[ $identity == pause-open || $identity == pause-closed ]]; then
+        [[ $identity == pause-open && $1 == 0.2 && -n $PROGRESS_CHANNEL_FD ||
+           $identity == pause-closed && $1 == 0.1 && -z $PROGRESS_CHANNEL_FD ]] || exit 83
+        if [[ $identity == pause-closed ]]; then require_writer_closed; fi
+        builtin kill -0 -- "$ZENITY_PID" || exit 84
+        printf 'pause %s failed\n' "$1"
+        return 37
+    fi
+    [[ $1 == 0.1 ]] || exit 93
+}
 stop_gui_children() {
     [[ ${ZENITY_PID} == "$!" ]] || exit 81
-    printf 'refused %s\n' "$pauses"
+    require_writer_closed
+    printf 'refused %s %s\n' "$pauses" "$probes"
     return 1
 }
-show_error() { printf 'replacement\n'; }
-trap 'status=0; builtin wait "$!" || status=$?; [[ ${ZENITY_PID} == "$!" ]] && printf "retained %s\n" "$status"' EXIT
+show_error() {
+    [[ -z $ZENITY_PID && -z $PROGRESS_CHANNEL_FD && $SIGNAL_REGISTRATION_ACTIVE == false ]] || exit 97
+    printf 'message %s\n' "$1"
+}
+release_dialog() {
+    local status=0
+    if [[ -z $ZENITY_PID ]]; then
+        [[ -z ${!-} ]] || exit 98
+        printf 'no child\n'
+        return
+    fi
+    printf 'release\n' >&"$release_fd" || exit 96
+    builtin wait "$!" || status=$?
+    [[ $ZENITY_PID == "$!" ]] && printf 'retained %s\n' "$status"
+}
+trap release_dialog EXIT
 wait_for_arte_catalogue
 '''
     for channel, identity, child_status, reason in (
         ('/dev/null', 'known', 0, 'The track analysis dialog did not close.'),
         ('/dev/null', 'unknown', 0, 'The track analysis dialog did not close.'),
-        (str(root / 'absent' / 'fifo'), 'known', 1, 'Unable to open the track analysis progress channel.'),
+        ('/dev/null', 'denied', 0, 'The track analysis dialog did not close.'),
+        ('/dev/null', 'pause-open', 0, 'Unable to wait for the track analysis dialog.'),
+        ('/dev/null', 'pause-closed', 0, 'Unable to wait for the track analysis dialog.'),
+        (str(root / 'absent' / 'fifo'), 'known', None, 'Unable to open the track analysis progress channel.'),
     ):
-        result = subprocess.run(['bash', '-c', refusal, 'bash', str(functions), channel, identity],
+        result = subprocess.run(['bash', '-c', refusal, 'bash', str(functions), channel, identity, str(gate)],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5, check=False)
-        # A failed FIFO open can also write a shell diagnostic from the
-        # child, on either side of the parent's fixed message.
-        pauses = 20 if channel == '/dev/null' else 0
-        expected = f'refused {pauses}\nretained {child_status}\n'.encode('ascii')
+        if child_status is None:
+            expected = f'message {reason}\nno child\n'.encode('ascii')
+            if result.returncode != 1 or result.stdout != expected or result.stderr:
+                raise AssertionError(f'analysis dialog launched without a channel: {result.returncode} {result.stdout!r}')
+            reader, writer = os.pipe()
+            os.close(reader)
+            try:
+                broken = subprocess.run(result.args, stdout=subprocess.PIPE, stderr=writer, timeout=5, check=False)
+            finally:
+                os.close(writer)
+            if broken.returncode != 1 or broken.stdout != expected:
+                raise AssertionError(f'analysis channel error lost: {broken.returncode} {broken.stdout!r}')
+            continue
+        trace = {'pause-open': 'pause 0.2 failed\nrefused 1 0',
+                 'pause-closed': 'pause 0.1 failed\nrefused 1 1'}.get(identity, 'refused 20 21')
+        expected = f'{trace}\nretained {child_status}\n'.encode('ascii')
         if (result.returncode != 1 or result.stdout != expected
+                or len(result.stderr.splitlines()) != 1
                 or result.stderr.splitlines().count(f'Error: {reason}'.encode('ascii')) != 1):
             raise AssertionError(f'analysis shutdown lost ownership: {identity} {reason} {result.returncode} {result.stdout!r}')
+    # Delay only the child's stdin redirection until the parent has sent
+    # both records and closed its end. Check for the initial event and EOF.
+    opening = '<"${PROGRESS_PIPE}"'
+    start_dialog = source.index('wait_for_arte_catalogue() {')
+    finish_dialog = source.index('\n}', start_dialog)
+    dialog = source[start_dialog:finish_dialog + 2]
+    if dialog.count(opening) != 1:
+        raise AssertionError('unexpected analysis reader')
+    delayed = dialog.replace(opening, '<"$(reader_path)"')
+    early = r'''
+source "$1"
+exec {gate}<>"$2"
+exec 3>&2
+PROGRESS_PIPE="$3"
+PROGRESS_DIALOG_ERROR_FILE="$4"
+ARTE_CATALOG_FILE="$1"
+reader_path() {
+    local event=''
+    if ! IFS= read -r -t 3 -u "$gate" event || [[ $event != closed ]]; then
+        printf /dev/null
+        return
+    fi
+    printf 'delayed\n' >&3
+    printf '%s' "$PROGRESS_PIPE"
+}
+exec_zenity() {
+    local line='' status=0
+    for _ in 1 2; do
+        IFS= read -r -t 3 line || exit 91
+        printf '%s\n' "$line"
+    done
+    IFS= read -r -t 3 line || status=$?
+    [[ $status == 1 && -z $line ]] || exit 92
+    printf 'eof\n'
+}
+released=false
+gui_children_are_running() {
+    if [[ $released == false ]]; then
+        [[ -z $PROGRESS_CHANNEL_FD ]] || exit 93
+        released=true
+        printf 'closed\n' >&"$gate" || exit 94
+    fi
+    original_presence
+}
+show_error() { printf '%s\n' "$1" >&2; }
+''' + delayed + r'''
+wait_for_arte_catalogue
+[[ $released == true && -z $ZENITY_PID && -z $PROGRESS_CHANNEL_FD ]] || exit 95
+'''
+    presence = source.index('gui_children_are_running() {')
+    early = source[presence:source.index('\n}', presence) + 2].replace(
+        'gui_children_are_running()', 'original_presence()', 1) + '\n' + early
+    channel = root / 'fast-catalogue'
+    os.mkfifo(channel, 0o600)
+    result = subprocess.run(['bash', '-c', early, 'bash', str(functions), str(gate),
+                             str(channel), str(root / 'early.err')], capture_output=True, timeout=12, check=False)
+    if (result.returncode != 0 or result.stdout != b'0\n100\neof\n' or result.stderr != b'delayed\n'
+            or (root / 'early.err').read_bytes() != b''):
+        raise AssertionError(f'analysis late open: {result.returncode} {result.stdout!r} {result.stderr!r}')
     analysis_fixture = r'''
 source "$1"
 TEMP_DIR="$2/session"
@@ -2857,8 +3080,8 @@ EOF_GUI_CLEANUP_QUIESCENCE
         [[ ! -e ${session}/retention && ! -L ${session}/retention ]] \
             || fail 'GUI read a live producer log after unconfirmed shutdown.'
         case ${case_name} in
-            worker) reason='worker shutdown could not be confirmed after SIGKILL.' ;;
-            gui) reason='a GUI child did not terminate after SIGKILL.' ;;
+            worker) reason='worker shutdown could not be confirmed.' ;;
+            gui) reason='GUI child shutdown could not be confirmed.' ;;
             *) test_error 'Unknown mock GUI cleanup case.' ;;
         esac
         assert_text_contains "${ASSERT_OUTPUT}" "${reason}" "unconfirmed ${case_name} shutdown reason"

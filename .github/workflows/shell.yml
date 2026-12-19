@@ -65,7 +65,7 @@ jobs:
       volumes:
         - /tmp
         - /var/tmp
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
       - name: Verify Fedora 45 userspace
         shell: bash
@@ -152,7 +152,7 @@ jobs:
           validation_status=0
           umask "${validation_umask}"
           YTDLP_ARIA2_CI_DIAGNOSTICS_DIR=${diagnostic_dir} \
-            timeout --signal=TERM --kill-after=10s 8m bash ./tests/run-all.sh --jobs 4 \
+            timeout --signal=TERM --kill-after=10s 10m bash ./tests/run-all.sh --jobs 4 \
             || validation_status=$?
           finish_diagnostics "${validation_status}"
           FEDORA_FULL
@@ -167,7 +167,7 @@ jobs:
         - /var/tmp
     env:
       TMPDIR: /var/tmp
-    timeout-minutes: 10
+    timeout-minutes: 12
     defaults:
       run:
         shell: bash
@@ -201,4 +201,4 @@ jobs:
           [[ ${workspace} == "$(pwd -P)" && ${workspace} != / && ${workspace} != */\* ]]
           git config --global --add safe.directory "${workspace}"
       - name: Run validation
-        run: timeout --signal=TERM --kill-after=10s 8m bash ./tests/run-all.sh --jobs 4
+        run: timeout --signal=TERM --kill-after=10s 10m bash ./tests/run-all.sh --jobs 4

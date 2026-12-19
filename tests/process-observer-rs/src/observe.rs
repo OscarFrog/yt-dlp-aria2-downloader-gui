@@ -578,7 +578,6 @@ impl Group {
         let mut observe = |missed: &mut Option<Fault>| {
             self.inspect_live(
                 leader_row()?,
-                probe != LeaderProbe::Marker,
                 early.take(),
                 |dir: &Dir, row: Row, fd: Option<&PidFd>| -> Result<Option<Seen>> {
                     match field(dir) {
@@ -662,15 +661,13 @@ impl Group {
     fn inspect_live(
         &self,
         mut row: Row,
-        check_leader_before_open: bool,
         early: Option<Seen>,
         mut read: impl FnMut(&Dir, Row, Option<&PidFd>) -> Result<Option<Seen>>,
     ) -> Result<(State, Option<Seen>)> {
-        // Only a terminal group can use the current pre-stat observation.
-        // Live groups still require the post-stat read, including a sibling
-        // of a zombie leader. A second read failure is never excused.
-        if check_leader_before_open
-            && (!row.zombie() || early.is_some())
+        // A live stat row can outlast the bound group. Avoid opening a
+        // marker or argv for a confirmed exit. No marker is inferred and
+        // an attempted read still owns its error. Check zombie siblings below.
+        if (!row.zombie() || early.is_some())
             && let Some(state) = self.exit_state()?
         {
             return Ok((state, early));
@@ -2163,11 +2160,13 @@ mod tests {
 
     #[test]
     fn terminal_after_leader_stat_is_an_unread_gap_before_attribute_open() {
-        for (end_before_open, reap_before_open, exiting_bit) in [
-            (true, false, false),
-            (true, true, false),
-            (false, false, false),
-            (false, false, true),
+        for (probe, end_before_open, reap_before_open, exiting_bit) in [
+            (LeaderProbe::Arguments, true, false, false),
+            (LeaderProbe::Arguments, true, true, false),
+            (LeaderProbe::Arguments, false, false, false),
+            (LeaderProbe::Arguments, false, false, true),
+            (LeaderProbe::Marker, true, false, false),
+            (LeaderProbe::Marker, true, true, false),
         ] {
             let (root, group, mut child) = fixture();
             let mut sampled = 0;
@@ -2201,9 +2200,12 @@ mod tests {
                         }
                         Ok(row)
                     },
-                    LeaderProbe::Arguments,
+                    probe,
                     |dir| {
                         opens += 1;
+                        if probe == LeaderProbe::Marker {
+                            return Err(Fault::new("environ_open", 13));
+                        }
                         Field::Arguments(&group.url_observed, None).read(dir)
                     },
                 )
@@ -2229,6 +2231,42 @@ mod tests {
                 drop(child.process.stdin.take());
                 assert_eq!(child.process.wait().unwrap().code(), Some(37));
             }
+            group.close().unwrap();
+            root.close().unwrap();
+        }
+    }
+
+    #[test]
+    fn marker_refusal_after_a_live_poll_survives_group_exit() {
+        for (operation, exiting) in [("environ_open", false), ("environ_read", true)] {
+            let (root, group, mut child) = fixture();
+            let first = Fault::new(operation, 13);
+            let mut attempts = 0;
+            let failure = group
+                .inspect_with_leader_row(
+                    None,
+                    || {
+                        let mut row = group.row()?;
+                        if exiting {
+                            row.flags |= 4;
+                        }
+                        Ok(row)
+                    },
+                    LeaderProbe::Marker,
+                    |_| {
+                        attempts += 1;
+                        drop(child.process.stdin.take());
+                        assert_eq!(child.process.wait().unwrap().code(), Some(37));
+                        Err(first.clone())
+                    },
+                )
+                .err()
+                .unwrap();
+            assert_eq!(attempts, 1);
+            assert_eq!(
+                (failure.sequence, failure.op, failure.errno),
+                (first.sequence, operation, 13)
+            );
             group.close().unwrap();
             root.close().unwrap();
         }

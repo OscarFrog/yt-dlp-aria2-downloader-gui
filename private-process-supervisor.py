@@ -6,9 +6,11 @@ The caller supervises this process in its own session; no daemon or subreaper.
 """
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+import errno
 import os
 from pathlib import Path
+import select
 import signal
 import sys
 import time
@@ -38,12 +40,12 @@ def process_quiescent(pid: int | str, start: int | str) -> bool:
     previous = None
     for attempt in (0, 1):
         fields = process_stat(Path(f'/proc/{pid}/stat'))
-        if fields[19] != str(start) or fields[0] not in ('Z', 'X'):
+        if not fields[19].isdecimal() or fields[19] != str(start) or fields[0] not in ('Z', 'X'):
             return False
         tasks = set()
         for task in Path(f'/proc/{pid}/task').iterdir():
             row = process_stat(task / 'stat')
-            if row[0] not in ('Z', 'X'):
+            if row[0] not in ('Z', 'X') or not row[19].isdecimal():
                 return False
             tasks.add((task.name, row[19]))
         if not tasks or (attempt and tasks != previous):
@@ -78,32 +80,42 @@ def session_alive(session: int) -> bool:
     return False
 
 
-def signal_session(session: int, number: int, *, skip_leader: bool = False) -> None:
-    """The unreaped direct child pins this private SID, including subgroups."""
+def signal_session(session: int, number: int, *, skip_leader: bool = False) -> bool:
+    """Report any accepted send to this pinned SID, without inferring exit."""
     try:
         paths = process_paths()
     except OSError:
-        return
+        return False
+    sent = False
+    sid = str(session)
     for path in paths:
-        if skip_leader and path.parent.name == str(session):
+        if skip_leader and path.parent.name == sid:
             continue
         descriptor = None
         try:
             fields = process_stat(path)
-            if int(fields[3]) != session:
+            if fields[3] != sid or not fields[19].isdecimal():
                 continue
             # The SID anchor does not pin each member's numeric PID. Acquire
             # the signal handle before revalidating its observed membership.
             descriptor = os.pidfd_open(int(path.parent.name))
             current = process_stat(path)
-            if current[19] == fields[19] and int(current[3]) == session:
+            # Both fields must still match the validated decimal strings.
+            if current[19] == fields[19] and current[3] == sid:
                 signal.pidfd_send_signal(descriptor, number)
+                sent = True
         except (AttributeError, OSError, ValueError, IndexError):
             # Failure grants neither disappearance nor cleanup permission.
             continue
         finally:
             if descriptor is not None:
-                os.close(descriptor)
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    # A late close failure cannot undo an accepted signal or
+                    # cancel delivery to other members. Never retry this fd.
+                    pass
+    return sent
 
 
 @contextmanager
@@ -127,6 +139,10 @@ def probe_cleanup(phase, release):
 
 def check_capabilities() -> None:
     """Probe APIs and kernel permissions using only our own unreaped child."""
+    # SIG_IGN permits automatic collection. A competing handler could also
+    # release the PID before this single-threaded supervisor retires it.
+    if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise ChildProcessError(errno.ECHILD, 'exclusive child collection is unavailable')
     for module, names in ((os, ('pidfd_open', 'waitid', 'WNOWAIT', 'WEXITED',
                                'WSTOPPED', 'waitstatus_to_exitcode')),
                           (signal, ('pidfd_send_signal', 'pthread_sigmask'))):
@@ -175,30 +191,66 @@ def check_capabilities() -> None:
                 os._exit(1)
             os._exit(0)
 
+        owned = True
+
+        def observe_child(options: int):
+            nonlocal owned
+            try:
+                return os.waitid(os.P_PID, pid, options | os.WNOWAIT)
+            except ChildProcessError:
+                # Even a non-consuming wait can report lost ownership.
+                owned = False
+                raise
+
         def close_descriptor():
             if descriptor is not None:
                 os.close(descriptor)
 
         def retire_child():
-            # Only this parent may reap the probe; until then its PID is pinned.
+            if not owned:
+                return
             try:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            os.waitpid(pid, 0)
+            except OSError as primary:
+                # The pidfd path may already have observed exit without
+                # reaping. A failed kill cannot justify a blocking wait.
+                try:
+                    os.waitpid(pid, os.WNOHANG)
+                except OSError:
+                    primary.add_note('capability probe nonblocking reap failed')
+                raise
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                # ECHILD ends our ownership. Never look up that PID again.
+                raise
+            except OSError as primary:
+                # WNOWAIT may have left an exit available. Make one consuming
+                # attempt without blocking or turning failed admission into success.
+                try:
+                    event = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG)
+                except OSError:
+                    event = None
+                if event is None or event.si_pid != pid:
+                    primary.add_note('capability probe collection unconfirmed')
+                raise
 
         with probe_cleanup('pidfd close', close_descriptor), probe_cleanup('child retirement', retire_child):
             descriptor = os.pidfd_open(pid)
             signal.pidfd_send_signal(descriptor, 0)
             signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
-            stopped = os.waitid(os.P_PID, pid, os.WSTOPPED | os.WNOWAIT)
+            # The probe can exit before STOP takes effect. Observe that exit
+            # without reaping it and reject it instead of awaiting a later stop.
+            stopped = observe_child(os.WSTOPPED | os.WEXITED)
             if stopped is None or stopped.si_code != os.CLD_STOPPED:
                 raise OSError('unable to observe the supervision probe stop')
-            if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+            if observe_child(os.WEXITED | os.WNOHANG) is not None:
                 raise OSError('the stopped supervision probe unexpectedly exited')
             signal.pidfd_send_signal(descriptor, signal.SIGCONT)
             signal.pidfd_send_signal(descriptor, signal.SIGKILL)
-            exited = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+            exited = observe_child(os.WEXITED)
             if exited is None:
                 raise OSError('unable to retain the supervision probe status')
 
@@ -225,6 +277,30 @@ def report_capability_error(error: Exception) -> None:
             stream.write(message)
     except (OSError, ValueError):
         return
+
+
+def collect_exit_status(pid: int) -> int:
+    """Reap the quiescent session leader. A missing child has no status."""
+    try:
+        _, status = os.waitpid(pid, 0)
+    except ChildProcessError:
+        # No owned child remains. Never try another lookup after ECHILD.
+        raise
+    except OSError as primary:
+        # The earlier WNOWAIT observations did not consume this child.
+        # Try one consuming wait for this PID only, never another signal.
+        try:
+            event = os.waitid(os.P_PID, pid, os.WEXITED)
+        except (AttributeError, OSError):
+            raise primary from None
+        if event is not None and event.si_pid == pid:
+            if event.si_code == os.CLD_EXITED:
+                return event.si_status
+            if event.si_code in (os.CLD_KILLED, os.CLD_DUMPED):
+                return 128 + event.si_status
+        raise
+    result = os.waitstatus_to_exitcode(status)
+    return result if result >= 0 else 128 - result
 
 
 def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float) -> int:
@@ -296,7 +372,7 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
     timed_out = False
     sent_count = 0
     queued = None
-    killed = False
+    kill_sent = False
     while True:
         # WNOWAIT pins the direct child's PID even after early leader exit.
         # A pinned session leader authenticates signaling its private session;
@@ -330,16 +406,20 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
             except (OSError, ValueError, IndexError):
                 alive = True
         if not alive:
-            _, status = os.waitpid(pid, 0)
+            try:
+                result = collect_exit_status(pid)
+            except OSError as error:
+                if mask_failure is None:
+                    report_capability_error(error)
+                result = 69
             if requested:
                 return 128 + requested
             if mask_failure is not None:
                 report_capability_error(mask_failure)
                 return 69
             if timed_out:
-                return 137 if killed else 124
-            result = os.waitstatus_to_exitcode(status)
-            return result if result >= 0 else 128 - result
+                return 137 if kill_sent else 124
+            return result
         now = time.monotonic()
         delivery = None
         skip_leader = False
@@ -370,17 +450,25 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
                     try:
                         signal.pidfd_send_signal(descriptor, delivery)
                         queued = delivery
+                        if delivery == signal.SIGKILL:
+                            kill_sent = True
                     finally:
                         os.close(descriptor)
                 else:
-                    signal_session(session, delivery, skip_leader=skip_leader)
+                    sent = signal_session(session, delivery, skip_leader=skip_leader)
+                    if sent and delivery == signal.SIGKILL:
+                        kill_sent = True
             except OSError:
                 pass
-            if delivery == signal.SIGKILL and (not starting or queued == delivery):
-                killed = True
         # If KILL cannot stop an uninterruptible consumer, stay alive and keep
         # inherited resource reservations. Returning would authorize cleanup.
-        time.sleep(0.02)
+        try:
+            time.sleep(0.02)
+        except OSError:
+            # A delay is only pacing. Keep the child and monotonic deadlines
+            # even if both kernel waits fail. Never sleep on a borrowed fd.
+            with suppress(OSError):
+                select.select([], [], [], 0.02)
 
 
 def main() -> int:

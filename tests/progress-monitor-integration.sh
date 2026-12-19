@@ -12,6 +12,8 @@ PROJECT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly PROJECT_DIR
 # shellcheck disable=SC1090
 source "${PROJECT_DIR}/tests/lib/assert.sh"
+# shellcheck disable=SC1090 # Use the project-owned child absence check before wait.
+source "${PROJECT_DIR}/private-process-signals.sh"
 
 for required_command in awk bash cmp grep head mkdir mkfifo mktemp python3 rm sed sleep stat tail timeout tr wc; do
     require_test_command "${required_command}"
@@ -100,18 +102,19 @@ fast_poll_count=0
 short_poll_count_before=0
 fast_poll_count_after=0
 short_poll_count_after=0
-count_progress_lines fast_poll_count -Fxc '            sleep 0.4' "${MONITOR}"
+readonly POLL_SUFFIX='3<&- 0<>/dev/null 1>&0 2>&0 || {'
+count_progress_lines fast_poll_count -Fxc "            sleep 0.4 ${POLL_SUFFIX}" "${MONITOR}"
 assert_equals '1' "${fast_poll_count}" \
     'production progress monitor has one expected idle-poll sleep'
 
-count_progress_lines short_poll_count_before -Fxc '            sleep 0.05' "${MONITOR}"
+count_progress_lines short_poll_count_before -Fxc "            sleep 0.05 ${POLL_SUFFIX}" "${MONITOR}"
 
 sed \
-    's/^            sleep 0[.]4$/            sleep 0.05/' \
+    's#^            sleep 0[.]4 \('"${POLL_SUFFIX}"'\)$#            sleep 0.05 \1#' \
     "${MONITOR}" >"${FAST_MONITOR}"
 
-count_progress_lines fast_poll_count_after -Fxc '            sleep 0.4' "${FAST_MONITOR}"
-count_progress_lines short_poll_count_after -Fxc '            sleep 0.05' "${FAST_MONITOR}"
+count_progress_lines fast_poll_count_after -Fxc "            sleep 0.4 ${POLL_SUFFIX}" "${FAST_MONITOR}"
+count_progress_lines short_poll_count_after -Fxc "            sleep 0.05 ${POLL_SUFFIX}" "${FAST_MONITOR}"
 
 assert_equals '0' "${fast_poll_count_after}" \
     'fast progress monitor contains no production idle-poll sleep'
@@ -136,7 +139,11 @@ process_is_running() {
     local process_state=''
 
     [[ ${pid} =~ ^[1-9][0-9]*$ ]] || return 1
-    kill -0 -- "${pid}" 2>/dev/null || return 1
+    if ! kill -0 -- "${pid}" 2>/dev/null && [[ ! -d /proc/${pid} ]]; then
+        # shellcheck disable=SC2310 # Uncertainty must retain the worker.
+        process_directory_is_absent "/proc/${pid}" || return 0
+        return 1
+    fi
     if [[ -r /proc/${pid}/stat ]]; then
         if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
             || [[ ${stat_record[0]-} != *$'\n' ]]; then
@@ -178,8 +185,8 @@ poll_child_exit() {
             esac
         fi
         if ((interval_status != 0)); then
-            printf 'TEST ERROR: progress-monitor polling interval failed with status %d (%s wait status %s).\n' \
-                "${interval_status}" "${role}" "${WAITED_PROCESS_STATUS:-unobserved}" >&2
+            (printf 'TEST ERROR: progress-monitor polling interval failed with status %d (%s wait status %s).\n' \
+                "${interval_status}" "${role}" "${WAITED_PROCESS_STATUS:-unobserved}" >&2) || :
             return 2
         fi
         [[ -z ${WAITED_PROCESS_STATUS} ]] || return 0
@@ -228,12 +235,12 @@ stop_process_bounded() {
     # shellcheck disable=SC2310
     poll_child_exit "${pid}" 20 || after_kill=$?
     if [[ -z ${WAITED_PROCESS_STATUS} ]]; then
-        printf 'FAIL: process %s could not be collected after SIGKILL\n' "${pid}" >&2
+        (printf 'FAIL: process %s could not be collected after SIGKILL\n' "${pid}" >&2) || :
     fi
     if ((after_term == 2)); then
         if ((after_kill != 2)); then
-            printf 'TEST ERROR: child wait status after the polling error and SIGKILL attempt was %s.\n' \
-                "${WAITED_PROCESS_STATUS:-unobserved}" >&2
+            (printf 'TEST ERROR: child wait status after the polling error and SIGKILL attempt was %s.\n' \
+                "${WAITED_PROCESS_STATUS:-unobserved}" >&2) || :
         fi
         return 2
     fi
@@ -256,15 +263,15 @@ stop_active_processes() {
         fi
         if [[ -z ${WAITED_PROCESS_STATUS} ]]; then
             if ((observation == 1)); then
-                printf '%s\n' 'TEST ERROR: progress monitor exit was unobserved within the polling limit.' >&2
+                (printf '%s\n' 'TEST ERROR: progress monitor exit was unobserved within the polling limit.' >&2) || :
             fi
             # shellcheck disable=SC2310 # Retain this child's status independently of the first observation.
             stop_process_bounded "${ACTIVE_MONITOR}" || cleanup_status=2
-            printf 'TEST ERROR: progress monitor child status after rescue attempt was %s.\n' \
-                "${WAITED_PROCESS_STATUS:-unobserved}" >&2
+            (printf 'TEST ERROR: progress monitor child status after rescue attempt was %s.\n' \
+                "${WAITED_PROCESS_STATUS:-unobserved}" >&2) || :
             cleanup_status=2
         elif ((observation == 0 && WAITED_PROCESS_STATUS != 0)); then
-            printf 'TEST ERROR: progress monitor exited with status %d during cleanup.\n' "${WAITED_PROCESS_STATUS}" >&2
+            (printf 'TEST ERROR: progress monitor exited with status %d during cleanup.\n' "${WAITED_PROCESS_STATUS}" >&2) || :
             cleanup_status=2
         fi
     fi
@@ -279,10 +286,10 @@ cleanup_progress_test() {
     # shellcheck disable=SC2310 # Preserve the initial failure and finish fixture cleanup.
     stop_active_processes || cleanup_status=$?
     if [[ -n ${ACTIVE_WORKER} || -n ${ACTIVE_MONITOR} ]]; then
-        printf '%s\n' 'TEST ERROR: retaining the progress-monitor test directory for an unreaped child.' >&2
+        (printf '%s\n' 'TEST ERROR: retaining the progress-monitor test directory for an unreaped child.' >&2) || :
         cleanup_status=2
     elif ! rm -rf -- "${TEST_ROOT}"; then
-        printf '%s\n' 'TEST ERROR: could not remove the progress-monitor test directory.' >&2
+        (printf '%s\n' 'TEST ERROR: could not remove the progress-monitor test directory.' >&2) || :
         cleanup_status=2
     fi
     if ((primary != 0)); then
@@ -775,6 +782,8 @@ PY_FILL_PROGRESS_FIFO
 test_monitor_reader_lifecycle() {
     local partial_capture_lines pipe_log pipe_result pipe_scenario_dir
     local pipe_status pipe_worker reader_value_count
+    local probe="${TEST_ROOT}/drain-reader.sh" capture="${TEST_ROOT}/drain-capture"
+    local scenario maximum expected
 
     # Final output attests that the monitor observed the worker's exit during cleanup.
     start_scenario early-cleanup audio
@@ -882,6 +891,79 @@ test_monitor_reader_lifecycle() {
     finish_success '/tmp/final-log-drain.mkv'
     assert_file_contains "${CAPTURE_FILE}" 'Downloading the media - 75%' \
         'final log bytes are drained after worker exit'
+
+    # The prefix alone is a valid postprocessor event. Only a genuine EOF
+    # may commit it. Append the suffix after the first read to isolate the
+    # final drain from the active reader without relying on a sleep.
+    sed '$d' "${MONITOR}" >"${probe}"
+    cat >>"${probe}" <<'EOF_FINAL_DRAIN'
+scenario=$1
+prefix='YTDLP_POSTPROCESS|started|FFmpeg'
+stage=prefix
+exec 4>&1
+process_is_running() {
+    if [[ ${stage} == prefix ]]; then
+        [[ ${pending_data} == "${prefix}" ]] || exit 81
+        printf '%s' Metadata >>"${LOG_FILE}" || exit 82
+        stage=suffix
+        if [[ ${scenario} == active || ${scenario} == recover ]]; then return 0; fi
+    elif [[ ${scenario} == recover && ${stage} == observed ]]; then
+        printf 'suffix\n%sMetadata\n' "${prefix}" >>"${LOG_FILE}" || exit 85
+        stage=resumed
+        return 0
+    fi
+    return 1
+}
+read() {
+    local status=0 route=active
+    if [[ ${stage} == suffix && $# == 4 && $2 == -N ]]; then
+        stage=observed
+        builtin read "$@" || status=$?
+        [[ ${status} == 1 && ${chunk} == Metadata ]] || exit 83
+        if [[ ${FUNCNAME[*]} == *drain_progress_log* ]]; then route=drain; fi
+        if [[ ${scenario} == drain ]]; then chunk=''; fi
+        if [[ ${scenario} != complete ]]; then status=74; fi
+        printf '%s %s\n' "${route}" "${status}" >&4 || exit 84
+        return "${status}"
+    fi
+    builtin read "$@"
+}
+if [[ ${scenario} == recover ]]; then
+    printf '%sMetadata\n%s' "${prefix}" "${prefix}" >"$2/drain-log"
+else
+    printf '%s' "${prefix}" >"$2/drain-log"
+fi
+main "$2/drain-log" 1 "$2/no-result" video "$2" >"$2/drain-capture"
+EOF_FINAL_DRAIN
+    for scenario in complete drain active recover; do
+        assert_status_split 0 "progress fragment ${scenario}" \
+            timeout 5s bash "${probe}" "${scenario}" "${TEST_ROOT}"
+        expected="${scenario} 74"
+        if [[ ${scenario} == complete ]]; then
+            expected='drain 1'
+        elif [[ ${scenario} == recover ]]; then
+            expected='active 74'
+        fi
+        assert_equals "${expected}" "${ASSERT_STDOUT}" "progress read witness ${scenario}"
+        assert_equals '' "${ASSERT_STDERR}" "progress read diagnostic ${scenario}"
+        assert_terminal_progress incomplete 0 0 3<"${capture}"
+        assert_file_has_line "${capture}" '# Download ended before the final file was confirmed.' \
+            "progress fragment ${scenario} reaches final verification"
+        maximum=$(max_percentage "${capture}")
+        if [[ ${scenario} == complete ]]; then
+            assert_equals 92 "${maximum}" 'complete unterminated record reaches postprocessing'
+            assert_file_has_line "${capture}" '# Writing media metadata...' 'final drain joined both fragments'
+        elif [[ ${scenario} == recover ]]; then
+            assert_file_has_line "${capture}" '# Progress information is unavailable; the download continues...' \
+                'interrupted fragment was discarded before recovery'
+            count_progress_lines reader_value_count -Fc '# Writing media metadata...' "${capture}"
+            assert_equals 2 "${reader_value_count}" 'repeated complete event restored the message after resynchronization'
+        else
+            ((maximum <= 3)) || fail "failed ${scenario} read advanced beyond analysis"
+            assert_file_has_line "${capture}" '# Progress information is unavailable; the download continues...' \
+                "failed ${scenario} read reports unavailable progress"
+        fi
+    done
 }
 
 test_monitor_planning_progress() {
@@ -1461,7 +1543,8 @@ ESTIMATES
 
     # Keep one component at zero. The other can contribute at most its
     # own size, including after size revisions and counterless completion.
-    for variant in revised finished percent native-overrun aria-overrun; do
+    for variant in revised finished percent native-overrun aria-overrun \
+        aria-unplanned aria-partial aria-late-plan aria-unplanned-pair; do
         caption='# Downloading item 1/2 - 100%'
         case ${variant} in
             revised | finished | percent)
@@ -1492,6 +1575,27 @@ ESTIMATES
                 caption='# Downloading item 2/2 - 100% (aria2c)'
                 printf '%s\n' 'ARIA2_PLAN|2' '[#a 0B/90B(0%)]' '[#b 100B/10B(100%)]' >"${dir}/log"
                 ;;
+            aria-unplanned)
+                expected=50
+                caption+=' (aria2c)'
+                printf '%s\n' '[#a 10B/10B(100%)]' >"${dir}/log"
+                ;;
+            aria-partial)
+                # Round down the item average before mapping it to Zenity.
+                expected=49
+                caption='# Downloading item 1/2 - 99% (aria2c)'
+                printf '%s\n' '[#a 99B/100B(99%)]' >"${dir}/log"
+                ;;
+            aria-late-plan)
+                expected=80
+                caption+=' (aria2c)'
+                printf '%s\n' '[#a 99B/100B(99%)]' 'ARIA2_PLAN|2' '[#a 100B/100B(100%)]' >"${dir}/log"
+                ;;
+            aria-unplanned-pair)
+                expected=10
+                caption='# Downloading item 2/2 - 100% (aria2c)'
+                printf '%s\n' '[#a 0B/90B(0%)]' '[#b 10B/10B(100%)]' >"${dir}/log"
+                ;;
             *) test_error 'Unknown byte-weighting variant.' ;;
         esac
         timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/absent" video "${dir}" >"${dir}/out"
@@ -1503,7 +1607,7 @@ ESTIMATES
         fi
         ((weighted_cases += 1))
     done
-    assert_equals 5 "${weighted_cases}" 'all byte-weighting variants are exercised'
+    assert_equals 9 "${weighted_cases}" 'all byte-weighting variants are exercised'
     ((${#mismatches[@]} == 0)) || fail "byte weighting (actual/expected): ${mismatches[*]}"
 }
 

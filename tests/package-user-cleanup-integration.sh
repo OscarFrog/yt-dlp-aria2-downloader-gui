@@ -211,6 +211,23 @@ test_legacy_portable_launcher_migration() {
     assert_absent "${desktop_path}"
     write_portable_desktop \
         "${desktop_path}" "${data_home}" video-x-generic
+    assert_status_split 0 'migration with a trailing HOME separator' \
+        bash "${HELPER}" --user-home-migrate-launcher "${home}/"
+    assert_absent "${desktop_path}"
+    assert_equals "Removed obsolete launcher override: ${desktop_path}" \
+        "${ASSERT_STDOUT}" 'canonical migration announcement'
+    assert_equals '' "${ASSERT_STDERR}" 'no warning with a trailing separator'
+    ln -s -- "${home}" "${home}-alias"
+    write_portable_desktop \
+        "${desktop_path}" "${home}-alias/.local/share" video-x-generic
+    assert_status_split 0 'migration rejects a linked HOME with a trailing slash' \
+        bash "${HELPER}" --user-home-migrate-launcher "${home}-alias/"
+    assert_equals "Warning: refusing launcher migration through a symbolic-link HOME: ${home}-alias" \
+        "${ASSERT_STDERR}" 'migration checks the normalized HOME itself'
+    assert_equals '' "${ASSERT_STDOUT}" 'no migration through a linked HOME'
+    assert_present "${desktop_path}"
+    write_portable_desktop \
+        "${desktop_path}" "${data_home}" video-x-generic
     check_cleanup_broken_pipe stdout --user-home-migrate-launcher "${home}" 0
     assert_absent "${desktop_path}"
     assert_present "${launcher_dir}/launch"
@@ -249,7 +266,7 @@ test_historical_direct_launcher_migration() {
                 'French direct-Exec historical desktop fixture size'
         fi
 
-        bash "${HELPER}" --user-home-migrate-launcher "${home}"
+        env BASHOPTS=nocasematch bash "${HELPER}" --user-home-migrate-launcher "${home}"
         assert_absent "${desktop_path}"
     done
 }
@@ -260,12 +277,15 @@ test_direct_launcher_migration_rejects_ambiguous_exec() {
     local desktop_path=''
     local direct_target=''
 
-    for case_name in wrong-basename noncanonical escaped-metacharacter; do
+    for case_name in wrong-basename noncanonical escaped-metacharacter wrong-case; do
         home="${root}/home-ambiguous-direct-${case_name}"
         desktop_path="${home}/.local/share/applications/${APP_ID}.desktop"
         case ${case_name} in
             wrong-basename)
                 direct_target="${home}/source/not-the-gui.sh"
+                ;;
+            wrong-case)
+                direct_target="${home}/source/DOWNLOAD-VIDEO-GUI.SH"
                 ;;
             noncanonical)
                 direct_target="${home}/source/../download-video-gui.sh"
@@ -278,7 +298,7 @@ test_direct_launcher_migration_rejects_ambiguous_exec() {
         write_historical_portable_desktop \
             "${desktop_path}" "${direct_target}" video-x-generic french
 
-        bash "${HELPER}" --user-home-migrate-launcher "${home}"
+        env BASHOPTS=nocasematch bash "${HELPER}" --user-home-migrate-launcher "${home}"
         assert_present "${desktop_path}"
     done
 }
@@ -485,6 +505,28 @@ test_valid_custom_xdg_cleanup() {
         "${default_data}/icons/hicolor/scalable/apps/${APP_ID}.svg"
     [[ -f ${home}/yt-dlp-aria2-downloader-gui-NOTES.txt ]] \
         || fail 'similarly named unrelated file was removed unexpectedly'
+
+    mkdir -p -- "${app_root}/runtime/another-probe"
+    assert_status_split 0 'cleanup with a trailing HOME separator' \
+        bash "${HELPER}" --user-home "${home}/"
+    assert_absent "${app_root}/runtime"
+    assert_present "${app_root}/launch"
+    assert_present "${home}/yt-dlp-aria2-downloader-gui-NOTES.txt"
+
+    # A direct user invocation can inherit options that the RPM worker clears.
+    local icons="${default_data}/icons/hicolor/scalable/apps"
+    local hidden="${default_data}/icons/hicolor/.cache/apps/yt-dlp-aria2-downloader-gui.svg"
+    mkdir -p -- "${hidden%/*}"
+    touch -- "${hidden}"
+    touch -- "${icons}/yt-dlp-aria2-downloader-gui.svg" "${icons}/YT-DLP-ARIA2-DOWNLOADER-GUI.svg"
+    env SHELLOPTS=noglob BASHOPTS=nocaseglob:failglob:dotglob bash "${HELPER}" --user-home "${home}"
+    assert_absent "${icons}/yt-dlp-aria2-downloader-gui.svg"
+    assert_present "${icons}/YT-DLP-ARIA2-DOWNLOADER-GUI.svg"
+    assert_present "${hidden}"
+    touch -- "${icons}/yt-dlp-aria2-downloader-gui.svg"
+    env GLOBIGNORE='*.svg' bash "${HELPER}" --user-home "${home}"
+    assert_absent "${icons}/yt-dlp-aria2-downloader-gui.svg"
+    assert_present "${hidden}"
 }
 
 test_forged_marker_preservation() {
@@ -692,6 +734,10 @@ PY_MARKER_CHANNELS
             "${ASSERT_STDERR}" 'invalid HOME diagnostic on stderr'
         assert_equals '' "${ASSERT_STDOUT}" 'no announcement for invalid HOME'
         check_cleanup_broken_pipe stderr "${mode}" relative 64
+        assert_status_split 64 'empty component refused before normalization' \
+            bash "${HELPER}" "${mode}" "${home}//"
+        assert_equals "Warning: refusing invalid HOME: ${home}//" "${ASSERT_STDERR}" \
+            'double separator must not be repaired'
     done
 
     # Even matching ownership records cannot authorize a root containing U+0085.
@@ -717,6 +763,15 @@ test_unavailable_home() {
     local home="${root}/owned home"
     local missing="${root}/does-not-exist"
     local mode='' expected=''
+    local usage_status=0 usage_stdout=''
+
+    assert_status_split 2 'missing HOME argument with inherited errexit' \
+        env SHELLOPTS=errexit bash "${HELPER}" --user-home
+    assert_text_contains "${ASSERT_STDERR}" '--user-home ABSOLUTE_HOME' 'cleanup usage on stderr'
+    assert_equals '' "${ASSERT_STDOUT}" 'cleanup usage leaves stdout empty'
+    usage_stdout=$(env SHELLOPTS=errexit bash "${HELPER}" --user-home 2>&-) || usage_status=$?
+    assert_equals 2 "${usage_status}" 'closed stderr preserves the cleanup usage status'
+    assert_equals '' "${usage_stdout}" 'closed stderr does not redirect usage to stdout'
 
     assert_status_split 0 'explicit missing HOME' bash "${HELPER}" --user-home "${missing}"
     assert_equals "Warning: HOME is unavailable or not mounted; skipping: ${missing}" \
@@ -844,28 +899,121 @@ test_numeric_identity_bounds() {
 
 test_launcher_migration_account_selection() {
     local cleanup_source_copy="${root}/package-user-enumeration-source-only.sh"
-    local empty_copy="${root}/empty-account-sources.sh"
+    local account_copy="${root}/synthetic-account-sources.sh"
     local fixture_root="${root}/account-selection"
+    local fault=''
+    local injection=''
     local helper_mode=''
     local expected=''
 
     sed '$d' "${HELPER}" >"${cleanup_source_copy}"
     chmod 0600 -- "${cleanup_source_copy}"
 
+    # Keep both the local source and NSS under fixture control. Preserve the
+    # literal /etc/passwd in the diagnostic and check both substitution sites.
+    sed -e 's| -r /etc/passwd | -r /dev/stdin |' -e 's|</etc/passwd|</dev/stdin|' \
+        "${cleanup_source_copy}" >"${account_copy}"
+    assert_file_contains "${account_copy}" ' -r /dev/stdin ' 'local account readability probe'
+    assert_file_contains "${account_copy}" '</dev/stdin' 'local account input redirection'
+
     # A readable but empty local source plus an empty NSS result must not
     # suppress the diagnostic. Never dispatch a real account in this fixture.
-    sed -e 's| -r /etc/passwd | -r /dev/null |' -e 's|</etc/passwd|</dev/null|' \
-        "${cleanup_source_copy}" >"${empty_copy}"
     # shellcheck disable=SC2016 # Positional arguments belong to the child.
     assert_status_split 0 'no account records' bash -c '
         source "$1"
         getent() { return 0; }
         timeout() { shift; "$@"; }
         run_as_user() { exit 95; }
-        enumerate_users
-    ' bash "${empty_copy}"
+        enumerate_users </dev/null
+    ' bash "${account_copy}"
     assert_equals 'Warning: unable to enumerate users from /etc/passwd or getent; skipping all-user cleanup' \
         "${ASSERT_STDERR}" 'lack of account records is reported'
+
+    # A failed line read can leave a service record ending just after HOME:.
+    # A failed field split can leave all seven assignments looking valid.
+    # Observe the injection and every dispatch, including the independent source.
+    for fault in none passwd nss split short local-eof nss-eof no-lf; do
+        # shellcheck disable=SC2016 # Inject only in the isolated helper shell.
+        assert_status_split 0 "account read status (${fault})" bash -c '
+            set +e
+            source "$1" || exit 78
+            fixture_root=$2
+            fault=$3
+            observed=none
+            local_row="ordinary:x:1001:1011::${fixture_root}/ordinary:/bin/bash"
+            nss_row="empty-shell:x:1002:1012::${fixture_root}/empty:"
+            service="service:x:2100:2100::${fixture_root}/service:/sbin/nologin"
+            prefix="prior:x:1003:1013::${fixture_root}/prior:/bin/bash"
+            suffix="later:x:1004:1014::${fixture_root}/later:/bin/bash"
+            case ${fault} in
+                passwd) local_row=${service} ;;
+                nss) nss_row=${service} ;;
+                local-eof) printf -v local_row "%s\n%s\n%s" "$prefix" "$service" "$suffix" ;;
+                nss-eof) printf -v nss_row "%s\n%s\n%s" "$prefix" "$service" "$suffix" ;;
+                short) local_row=${local_row%:*} ;;
+                none | split | no-lf) ;;
+                *) exit 96 ;;
+            esac
+
+            getent() {
+                [[ $# == 1 && $1 == passwd ]] || return 2
+                printf "%s\n" "${nss_row}"
+            }
+            timeout() { shift; "$@"; }
+            read() {
+                builtin read "$@" || return $?
+                if [[ ${fault} == split ]]; then
+                    [[ ${IFS} == : && $# == 8 && $1 == -r &&
+                        ${!4} == 1001 && ${!5} == 1011 &&
+                        ${!7} == "${fixture_root}/ordinary" && ${!8} == /bin/bash ]] || return 0
+                else
+                    [[ -z ${IFS} && $# == 2 && $1 == -r && ${!2} == "${service}" ]] || return 0
+                    printf -v "$2" "%s:" "${service%:*}" || exit 92
+                fi
+                [[ ${observed} == none ]] || exit 93
+                observed=${fault}
+                if [[ $fault == *-eof ]]; then return 1; fi
+                return 74
+            }
+            run_as_user() {
+                [[ $# == 5 && $4 == --user-home-migrate-launcher && $5 == enumerated ]] || exit 94
+                printf "%s:%s:%s\n" "$1" "$2" "$3" || exit 95
+            }
+
+            if [[ $fault == no-lf ]]; then
+                printf "%s" "$local_row" >"$1.nonl" || exit 97
+            else
+                printf "%s\n" "$local_row" >"$1.nonl" || exit 98
+            fi
+            enumerate_users --user-home-migrate-launcher <"$1.nonl" || exit $?
+            printf "observed %s\n" "${observed}"
+        ' bash "${account_copy}" "${fixture_root}" "${fault}"
+        case ${fault} in
+            none | no-lf)
+                assert_equals '' "${ASSERT_STDERR}" 'valid account sources are silent'
+                expected="1001:1011:${fixture_root}/ordinary"$'\n'"1002:1012:${fixture_root}/empty"
+                ;;
+            passwd | local-eof)
+                expected="1002:1012:${fixture_root}/empty"
+                if [[ ${fault} == local-eof ]]; then expected="1003:1013:${fixture_root}/prior"$'\n'"${expected}"; fi
+                assert_equals 'Warning: unable to finish reading local account records' "${ASSERT_STDERR}" 'local read error'
+                ;;
+            nss | nss-eof)
+                expected="1001:1011:${fixture_root}/ordinary"
+                if [[ ${fault} == nss-eof ]]; then expected+=$'\n'"1003:1013:${fixture_root}/prior"; fi
+                assert_equals 'Warning: unable to finish reading getent account records' "${ASSERT_STDERR}" 'NSS read error'
+                ;;
+            split | short)
+                expected="1002:1012:${fixture_root}/empty"
+                assert_equals 'Warning: unable to parse an account record, skipping it' "${ASSERT_STDERR}" 'account split failure'
+                ;;
+            *) test_error "unknown account reader fault: ${fault}" ;;
+        esac
+        injection=${fault}
+        if [[ ${fault} == short || ${fault} == no-lf ]]; then injection=none; fi
+        assert_equals "${expected}"$'\n'"observed ${injection}" "${ASSERT_STDOUT}" \
+            "only successfully read and split accounts are dispatched (${fault})"
+    done
 
     for helper_mode in --user-home-migrate-launcher --user-home; do
         # Mock every account operation, including records from the host passwd

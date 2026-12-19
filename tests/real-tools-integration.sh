@@ -310,7 +310,7 @@ import sys
 
 log = Path(sys.argv[1])
 expected = sys.argv[2].encode("ascii")
-prefix = b"Error: the final media file failed FFprobe validation: "
+prefix = b"Error: the final media file failed validation: "
 matches = 0
 previous = b""
 with log.open("rb") as stream:
@@ -622,6 +622,7 @@ test_real_existing_assembled_output() {
     python3 -I -B - "${PROJECT_DIR}" "${TEST_ROOT}" "${MEDIA_ROOT}" "${PORT}" \
         "${SIMULATE_NETWORK}" "${SERVER_PID}" <<'PY_EXISTING_ASSEMBLED'
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -639,7 +640,9 @@ shim.write_text(
     "#!/usr/bin/python3\nimport os, sys\n"
     "args = sys.argv[1:]\n"
     "if '--batch-file' in args:\n"
-    "    index = args.index('--batch-file'); del args[index:index + 2]\n"
+    "    index = args.index('--batch-file')\n"
+    "    if '$' in args[index + 1]: raise SystemExit('expandable batch path')\n"
+    "    del args[index:index + 2]\n"
     "    seed_key = 'ASSEMBLED_SEED' if '--dump-single-json' in args else 'ASSEMBLED_NATIVE_SEED'\n"
     "    args += ['--load-info-json', os.environ.get(seed_key, os.environ['ASSEMBLED_SEED'])]\n"
     "os.execv(os.environ['ASSEMBLED_REAL_YTDLP'], [os.environ['ASSEMBLED_REAL_YTDLP'], *args])\n",
@@ -713,7 +716,17 @@ def capture_engine(arguments, environment, *, timeout=60, grace=20, cancellation
                 cancellation.verify_completed(process, stdout, stderr)
             preservation.unlink()
             return subprocess.CompletedProcess(arguments, process.returncode, stdout, stderr)
-    except BaseException:
+    except BaseException as first:
+        def shutdown_warning(message):
+            # Keep diagnostics on the original failure if stderr disappears.
+            if sys.stderr is not None:
+                try:
+                    print(message, file=sys.stderr)
+                    return
+                except (OSError, ValueError):
+                    pass
+            first.add_note(message)
+
         # Keep the first failure authoritative while the engine performs its
         # bounded cleanup. A repeated signal asks it to escalate its own groups.
         for number in managed:
@@ -731,10 +744,9 @@ def capture_engine(arguments, environment, *, timeout=60, grace=20, cancellation
                     except subprocess.TimeoutExpired:
                         pass
             except Exception:
-                print("Error: engine shutdown observation failed.", file=sys.stderr)
+                shutdown_warning("Error: engine shutdown observation failed.")
             if preservation.exists():
-                print("Error: engine shutdown remains unconfirmed; retaining its fixtures.",
-                      file=sys.stderr)
+                shutdown_warning("Error: engine shutdown remains unconfirmed; retaining its fixtures.")
         raise
     finally:
         for number, handler in previous.items():
@@ -758,6 +770,31 @@ def final_snapshot(final):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
             info.st_ctime_ns,
             hashlib.sha256(final.read_bytes()).hexdigest())
+
+def check_hls_witness(path, reference):
+    assert not path.is_symlink(), "HLS witness replaced by a link"
+    current = final_snapshot(path)
+    fields = ("device", "inode", "size", "mtime", "ctime", "digest")
+    changed = [key for key, old, new in zip(fields, reference, current, strict=True) if old != new]
+    assert not changed, ("HLS witness changed", changed)
+
+def create_hls_witness(path, payload):
+    with path.open("xb") as stream:
+        written = stream.write(payload)
+        assert written == len(payload)
+        stream.flush()
+        os.fsync(stream.fileno())
+        created = os.fstat(stream.fileno())
+    # A CIFS client can refresh the write timestamps on the first read.
+    # Reopen before freezing the baseline, never after starting the engine.
+    assert not path.is_symlink()
+    observed = path.read_bytes()
+    assert observed == payload
+    reference = final_snapshot(path)
+    assert reference[:3] == (created.st_dev, created.st_ino, len(payload))
+    assert reference[-1] == hashlib.sha256(payload).hexdigest()
+    check_hls_witness(path, reference)
+    return reference
 
 def two_http_streams():
     return [
@@ -944,6 +981,10 @@ for extension, codec, resource in (("m4a", "aac", "audio.m4a"),
 # The destination is literal data, not an environment-variable/template input.
 environment["A2_DEFINED"] = "EXPANDED_DESTINATION_MUST_NOT_EXIST"
 environment.pop("A2_UNDEFINED", None)
+literal_runtime = root / "runtime-${A2_DEFINED}"
+literal_runtime.mkdir(mode=0o700)
+previous_environment = environment
+environment = dict(previous_environment, XDG_RUNTIME_DIR=str(literal_runtime))
 for index, literal in enumerate(("$HOME", "${A2_DEFINED}", "$A2_DEFINED",
                                  "${A2_UNDEFINED}", "$A2_UNDEFINED", "100%",
                                  "%(title)s-${A2_DEFINED}-$A2_UNDEFINED-100%")):
@@ -967,6 +1008,9 @@ for index, literal in enumerate(("$HOME", "${A2_DEFINED}", "$A2_DEFINED",
         final = Path(result.read_text().strip())
         assert final.is_file() and final.parent == output.resolve(), (literal, final)
         assert sorted(output.parent.iterdir()) == [output], "download created an expanded destination"
+environment = previous_environment
+assert not os.path.lexists(literal_runtime / f"yt-dlp-aria2-downloader-{os.geteuid()}"), "metadata under expandable root"
+assert not (root / f"runtime-{environment['A2_DEFINED']}").exists(), "unexpected metadata expansion"
 print("Real native/direct downloads preserve literal dollar/percent destinations.")
 # Native-video negative controls contain a different valid medium, with the
 # MKV absent. Neither a completed input nor a lone .part conveys ownership.
@@ -985,7 +1029,8 @@ for extension, codecs in (("mp4", ["-c:v", "libx264", "-c:a", "aac"]),
                 "formats": [{"format_id": "av", "url": base + "/av.mp4", "ext": extension,
                              "protocol": "http", "vcodec": "h264", "acodec": "aac",
                              "http_headers": {"X-Fixture-Native": "1"}}]}
-    seed.write_text(json.dumps(metadata)); seed.chmod(0o600)
+    seed.write_text(json.dumps(metadata))
+    seed.chmod(0o600)
     before = len(media_requests())
     result, completed = run(scenario, "foreign-input", output)
     assert completed.returncode == 1, (completed.returncode, completed.stdout, completed.stderr)
@@ -1097,8 +1142,7 @@ for label, url, headers, status_only in (
     if sys.argv[5] == "true":
         output.chmod(0o777)
     witness = output / "unrelated-user-file.txt"
-    witness.write_bytes(b"Pre-existing user bytes must remain unchanged.\n")
-    initial = final_snapshot(witness)
+    initial = create_hls_witness(witness, b"Pre-existing user bytes must remain unchanged.\n")
     metadata = hls_metadata("live-" + label, url, headers, live=True)
     if status_only:
         metadata.pop("is_live")
@@ -1116,7 +1160,7 @@ for label, url, headers, status_only in (
     assert len(media_requests()) == before, "refused live HLS requested media"
     assert not result.exists(), "refused live HLS published a success record"
     assert sorted(output.iterdir()) == [witness], "refused live HLS left or removed destination files"
-    assert final_snapshot(witness) == initial, "refused live HLS changed a pre-existing user file"
+    check_hls_witness(witness, initial)
     assert not any(secret.encode() in completed.stdout + completed.stderr
                    for secret in (url_token, auth_token, cookie_token)), "live refusal disclosed a private diagnostic value"
 print("Real HLS selection exposes the controlled baseline; live refusal precedes FFmpeg, while private VOD stays native.")
@@ -1135,8 +1179,7 @@ output.mkdir(mode=0o700)
 if sys.argv[5] == "true":
     output.chmod(0o777)
 witness = output / "unrelated-user-file.txt"
-witness.write_bytes(b"unchanged user file\n")
-original_witness = final_snapshot(witness)
+original_witness = create_hls_witness(witness, b"unchanged user file\n")
 result = root / "missing-fragment.result"
 missing.rename(saved)
 try:
@@ -1154,7 +1197,7 @@ try:
     assert not list(output.glob("*.mkv")), "missing HLS fragment published final media"
     if local_hls_output:
         assert list(output.glob("*.part")) and list(output.glob("*.ytdl")), "resumable HLS state was not retained"
-    assert final_snapshot(witness) == original_witness
+    check_hls_witness(witness, original_witness)
 finally:
     saved.rename(missing)
 restart_before = len(media_requests())
@@ -1169,7 +1212,7 @@ assert "/hls/" + missing.name in restart_requests
 if local_hls_output:
     assert "/hls/" + segments[0].name not in restart_requests, "completed fragment was fetched again"
 assert Path(result.read_text().strip()).is_file()
-assert final_snapshot(witness) == original_witness
+check_hls_witness(witness, original_witness)
 print("Missing middle HLS fragment fails after retries; repaired source succeeds and preserves user data.")
 if local_hls_output:
     print("Local HLS retry resumes its previously acquired fragment.")
@@ -1215,7 +1258,6 @@ print("Missing terminal video and audio HLS fail; temporary audio loss succeeds 
 
 # Keep a real retry outstanding while observing its owned native consumer.
 # Subreaping belongs only to this sequential test controller, not the engine.
-import importlib.util
 witness_spec = importlib.util.spec_from_file_location(
     "hls_cancellation_witness", project / "tests/hls-cancellation-witness.py")
 witness_module = importlib.util.module_from_spec(witness_spec)
@@ -1367,8 +1409,8 @@ import sys
 
 path = Path(sys.argv[1])
 text = path.read_text(encoding="utf-8")
-old_guard = '        and disposition.get("attached_pic", 0) != 1\n'
-new_guard = '        and disposition.get("attached_pic", 0) >= 0\n'
+old_guard = '        if attached_pic == 0:\n'
+new_guard = '        if attached_pic >= 0:\n'
 if text.count(old_guard) != 1:
     raise SystemExit(
         "expected exactly one attached-picture summary guard; "

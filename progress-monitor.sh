@@ -19,23 +19,55 @@ monitor_stderr() {
 }
 
 usage() {
-    monitor_stderr "Usage: ${0##*/} LOG_FILE WORKER_PID RESULT_FILE PROFILE OUTPUT_DIR"
+    monitor_stderr "Usage: ${0##*/} LOG_FILE WORKER_PID RESULT_FILE PROFILE OUTPUT_DIR [WORKER_START_TIME]"
 }
 
 process_is_running() {
     local pid=$1
-    local -a stat_record=()
-    local process_state=''
+    local expected_start=${2-}
+    local -a stat_record=() fields=()
 
-    kill -0 -- "${pid}" 2>/dev/null || return 1
+    if ! kill -0 -- "${pid}" 2>/dev/null && [[ ! -d /proc/${pid} ]]; then
+        # This monitor also runs standalone. Only a confirmed missing entry
+        # permits the final drain after a failed presence probe.
+        local absent=''
+        if ! absent=$(
+            python3 -I -S -B - "/proc/${pid}" 2>/dev/null <<'PY_MONITOR_ABSENCE'
+import os
+import sys
+
+try:
+    os.lstat(sys.argv[1])
+except FileNotFoundError:
+    print(1)
+except OSError:
+    raise SystemExit(1) from None
+else:
+    print(0)
+PY_MONITOR_ABSENCE
+        ); then
+            return 2
+        fi
+        case ${absent} in
+            0) return 0 ;;
+            1) return 1 ;;
+            *) return 2 ;;
+        esac
+    fi
     if [[ -r /proc/${pid}/stat ]]; then
         if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
-            || [[ ${stat_record[0]-} != *$'\n' ]]; then
+            || [[ ${stat_record[0]-} != "${pid} ("*") "*$'\n' ]]; then
             return 0
         fi
-        process_state=${stat_record[0]##*) }
-        process_state=${process_state%% *}
-        [[ ${process_state} != Z && ${process_state} != X ]] || return 1
+        IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
+        [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 0
+        # A sibling cannot wait for the worker. A different generation
+        # permits the final drain, never a successful worker verdict.
+        if [[ -n ${expected_start} && ${fields[19]} != "${expected_start}" ]]; then
+            [[ ${expected_start} =~ ^[1-9][0-9]*$ ]] || return 0
+            return 1
+        fi
+        [[ ${fields[0]} != Z && ${fields[0]} != X ]] || return 1
         return 0
     fi
     return 0
@@ -126,8 +158,25 @@ emit_progress() {
     local percent=$1
     local message=$2
 
-    printf '%d\n' "${percent}" 2>/dev/null || return 1
-    printf '# %s\n' "${message}" 2>/dev/null || return 1
+    if printf '%d\n' "${percent}" 2>/dev/null \
+        && printf '# %s\n' "${message}" 2>/dev/null; then
+        return 0
+    fi
+
+    # Bash cannot trap PIPE if its parent ignored it. Only a pipe with
+    # no reader may end the monitor normally after a failed write.
+    if [[ -p /proc/self/fd/1 ]] && python3 -I -S -B - 2>/dev/null <<'PY_PROGRESS_READER'
+import select
+
+poller = select.poll()
+poller.register(1, 0)
+raise SystemExit(0 if poller.poll(0) == [(1, select.POLLERR)] else 1)
+PY_PROGRESS_READER
+    then
+        exit 0
+    fi
+    monitor_stderr 'Error: unable to write progress output.'
+    exit 74
 }
 
 postprocess_message() {
@@ -468,6 +517,10 @@ calculate_download_percent() {
         keys=("${PLANNED_KEYS[@]}")
     else
         keys=("${!ITEM_PERCENT[@]}")
+    fi
+    # Without a plan, video counts a second item before its GID arrives.
+    if ((${#keys[@]} != item_count)); then
+        all_totals_known=false
     fi
     for key in "${keys[@]}"; do
         sum_percent=$((sum_percent + ${ITEM_PERCENT[${key}]:-0}))
@@ -954,7 +1007,12 @@ result_file_confirms_output() {
     # a shortened record cannot silently name a different existing file.
     [[ -f ${RESULT_FILE} && -s ${RESULT_FILE} ]] || return 1
     record_size=$(LC_ALL=C stat -Lc '%s' -- "${RESULT_FILE}" 2>/dev/null) || return 1
-    while IFS= read -r candidate; do
+    # A loop's status loses the final read error, even with errexit.
+    while :; do
+        IFS= read -r candidate || {
+            (($? == 1)) || return 1
+            break
+        }
         bytes=$((bytes + ${#candidate} + 1))
         if [[ -n ${candidate} ]]; then
             final_path=${candidate}
@@ -1024,12 +1082,12 @@ consume_log_data() {
     # complete >1 MiB string is unnecessarily expensive. pending_data therefore
     # contains only a bounded unterminated prefix.
     while [[ -n ${chunk} ]]; do
-        if [[ ${discarding_oversized_record} == true ]]; then
+        if [[ ${discarding_record} == true ]]; then
             if [[ ${chunk} != *$'\n'* ]]; then
                 return 0
             fi
             chunk=${chunk#*$'\n'}
-            discarding_oversized_record=false
+            discarding_record=false
             continue
         fi
 
@@ -1051,7 +1109,7 @@ consume_log_data() {
 
         if ((${#pending_data} + ${#chunk} > MAX_PENDING_CHARS)); then
             pending_data=''
-            discarding_oversized_record=true
+            discarding_record=true
             message='Progress information contained an oversized record; the download continues...'
             return 0
         fi
@@ -1082,7 +1140,7 @@ initialize_progress_inputs() {
     readonly ARIA_SPEED_PATTERN='^[0-9]{1,10}([.][0-9]{1,2})?(B|[KMG]iB?)$'
     readonly ARIA_ETA_PATTERN='^([0-9]{1,6}h)?([1-5]?[0-9]m)?([1-5]?[0-9]s)?$'
 
-    if (($# != 5)); then
+    if (($# != 5 && $# != 6)); then
         usage
         exit 2
     fi
@@ -1104,6 +1162,10 @@ initialize_progress_inputs() {
         monitor_stderr "Error: invalid worker PID: ${worker_pid}"
         exit 2
     fi
+    if (($# == 6)) && [[ ! ${6} =~ ^[1-9][0-9]*$ ]]; then
+        monitor_stderr 'Error: invalid worker start time.'
+        exit 2
+    fi
     case ${profile} in
         video | audio) ;;
         *)
@@ -1118,6 +1180,7 @@ initialize_progress_inputs() {
 
     readonly LOG_FILE=${log_file}
     readonly WORKER_PID=${worker_pid}
+    readonly WORKER_START_TIME=${6-}
     readonly RESULT_FILE=${result_file}
     readonly PROFILE=${profile}
     readonly OUTPUT_DIR=${output_dir}
@@ -1148,7 +1211,7 @@ initialize_progress_state() {
     RESOLVED_KEY=''
     SANITIZED_IDENTIFIER=''
     pending_data=''
-    discarding_oversized_record=false
+    discarding_record=false
     video_audio_fallback_plan=false
     plan_kind=none
 }
@@ -1166,12 +1229,27 @@ open_progress_log() {
     fi
 }
 
+# Never join fragments across a failed read. Resume at the next delimiter
+# if the worker is still writing. Completion depends on its separate receipt.
+discard_damaged_progress_record() {
+    pending_data=''
+    # A repeated valid event must be able to replace the error message.
+    last_line=''
+    discarding_record=true
+    message='Progress information is unavailable; the download continues...'
+}
+
 drain_progress_log() {
-    local chunk=''
+    local chunk='' read_status
 
     while true; do
         chunk=''
-        IFS= read -r -N 65536 chunk <&3 || true
+        read_status=0
+        IFS= read -r -N 65536 chunk <&3 || read_status=$?
+        if ((read_status != 0 && read_status != 1)); then
+            discard_damaged_progress_record
+            return 0
+        fi
         [[ -n ${chunk} ]] || break
         consume_log_data "${chunk}"
     done
@@ -1184,43 +1262,55 @@ drain_progress_log() {
 monitor_worker_progress() {
     local chunk=''
     local read_status=0
+    local pause_status=0
+    local observation_failed=false
 
     while true; do
         chunk=''
         read_status=0
         IFS= read -r -N 65536 chunk <&3 || read_status=$?
-        if [[ -n ${chunk} ]]; then
-            consume_log_data "${chunk}"
-        fi
-
         # A regular file reports status 1 at its current EOF. That is expected
         # while the worker is still appending; poll at a bounded rate rather than
         # spinning. Any other read failure is surfaced but does not abort the
         # download worker.
         if ((read_status != 0 && read_status != 1)); then
-            message='Progress information is unavailable; the download continues...'
-        elif [[ ! -r ${LOG_FILE} ]]; then
+            discard_damaged_progress_record
+            chunk=''
+        elif [[ -n ${chunk} ]]; then
+            consume_log_data "${chunk}"
+        fi
+        if [[ ! -r ${LOG_FILE} ]]; then
             message='Progress information is unavailable; the download continues...'
         fi
 
-        # process_is_running is deliberately used as a liveness predicate.
-        # shellcheck disable=SC2310
-        if ! process_is_running "${WORKER_PID}"; then
+        # shellcheck disable=SC2310 # Only confirmed exit permits a final drain.
+        if process_is_running "${WORKER_PID}" "${WORKER_START_TIME-}"; then
+            observation_failed=false
+        elif (($? == 1)); then
             # The worker has stopped, but it may have appended bytes after the read
             # at the top of this iteration. Drain the regular file to its final EOF
             # before processing a last unterminated record.
             drain_progress_log
-            # A closed Zenity pipe ends the monitor normally.
-            # shellcheck disable=SC2310
-            render_tick || exit 0
+            render_tick
             break
+        elif [[ ${observation_failed} == true ]]; then
+            monitor_stderr 'Error: unable to confirm download worker presence.'
+            exit 1
+        else
+            # One fresh observation on the next progress tick. A persistent
+            # reader failure must not hold the progress dialog open forever.
+            observation_failed=true
         fi
 
-        # A closed Zenity pipe ends the monitor normally.
-        # shellcheck disable=SC2310
-        render_tick || exit 0
+        render_tick
         if [[ -z ${chunk} ]]; then
-            sleep 0.4
+            # Isolate only the timer. The monitor must retain its live output
+            # and its log offset for the whole pause.
+            sleep 0.4 3<&- 0<>/dev/null 1>&0 2>&0 || {
+                pause_status=$?
+                monitor_stderr 'Error: progress polling delay failed.'
+                exit "${pause_status}"
+            }
         fi
     done
 }
@@ -1232,10 +1322,10 @@ report_progress_completion() {
     if result_file_confirms_output; then
         phase='verifying'
         message='Verifying the final media file...'
-        emit_progress "${VERIFY_PERCENT}" "${message}" || exit 0
-        emit_progress 100 'Download complete.' || exit 0
+        emit_progress "${VERIFY_PERCENT}" "${message}"
+        emit_progress 100 'Download complete.'
     else
-        emit_progress "${display_percent}" 'Download ended before the final file was confirmed.' || exit 0
+        emit_progress "${display_percent}" 'Download ended before the final file was confirmed.'
     fi
 }
 
@@ -1247,6 +1337,11 @@ main() {
     shopt -u nocasematch
     trap cleanup EXIT
     trap 'exit 0' PIPE
+    # Bash defers caught signals until it has waited for the foreground
+    # command. Do not leave an idle timer behind when the GUI stops us.
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 
     initialize_progress_inputs "$@"
     initialize_progress_state
