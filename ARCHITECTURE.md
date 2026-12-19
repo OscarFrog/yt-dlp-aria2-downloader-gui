@@ -304,6 +304,13 @@ claiming post-return immutability.
    100 ms pauses and a final observation before bounded shutdown. Collect
    its natural status only after confirmed termination. Failure to confirm
    exit or to pause is a technical error even if cleanup later succeeds.
+   The monitor waits for its foreground 400 ms idle timer before handling
+   HUP, INT or TERM (129, 130 or 143). The GUI requests TERM. The timer
+   inherits neither the open log nor the progress channel. A failed timer
+   preserves its own status. After normal dialog closure the GUI reports
+   the monitor failure. Otherwise the dialog outcome retains priority.
+   This ordering covers signals Bash can catch, excluding forced KILL and
+   dispositions already ignored on entry.
    Graceful delivery targets the authenticated session leader's group
    through its pidfd, with independent checks for other members. KILL
    escalation is delegated with CONT to the authenticated engine launched with

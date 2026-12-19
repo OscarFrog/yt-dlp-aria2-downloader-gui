@@ -2597,6 +2597,12 @@ The automated suite checks, among other things:
   exact capture, a closed reader (0), and both `/dev/full` and a saturated
   nonblocking pipe with its reader still open (74). Confirm saturation
   before launch and require the specific output diagnostic on failure;
+- in the coordination suite, interrupt the monitor alone from its foreground
+  idle timer with HUP, INT and TERM. Confirm the parent is still alive through
+  the pause, standard streams are isolated and log descriptor 3 is absent.
+  Require statuses 129, 130 and 143, exactly one pause and no completion.
+  Independently fail that pause with 37 and check the diagnostic and status.
+  The accelerated monitor in the parsing suite still changes only the delay;
 - deletion of successful-download logs and retention of failure logs, with
   shared View log/Close actions for every interactive failure that has a safely
   sanitized diagnostic and fail-closed refusal to open the raw live log;

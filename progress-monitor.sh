@@ -1262,6 +1262,7 @@ drain_progress_log() {
 monitor_worker_progress() {
     local chunk=''
     local read_status=0
+    local pause_status=0
     local observation_failed=false
 
     while true; do
@@ -1303,7 +1304,13 @@ monitor_worker_progress() {
 
         render_tick
         if [[ -z ${chunk} ]]; then
-            sleep 0.4
+            # Isolate only the timer. The monitor must retain its live output
+            # and its log offset for the whole pause.
+            sleep 0.4 3<&- 0<>/dev/null 1>&0 2>&0 || {
+                pause_status=$?
+                monitor_stderr 'Error: progress polling delay failed.'
+                exit "${pause_status}"
+            }
         fi
     done
 }
@@ -1330,6 +1337,11 @@ main() {
     shopt -u nocasematch
     trap cleanup EXIT
     trap 'exit 0' PIPE
+    # Bash defers caught signals until it has waited for the foreground
+    # command. Do not leave an idle timer behind when the GUI stops us.
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 
     initialize_progress_inputs "$@"
     initialize_progress_state

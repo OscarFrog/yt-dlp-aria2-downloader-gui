@@ -2274,6 +2274,58 @@ esac
                             self.assertEqual(result.stdout, b'92\n# Copying the validated media to the destination...\n'
                                              b'92\n# Download ended before the final file was confirmed.\n')
 
+    def test_monitor_collects_its_idle_delay(self):
+        """A foreground pause must retire before the monitor reports termination."""
+        actor = r'''
+exec 9>&1
+paused=false
+sleep() {
+    [[ $paused == false && $# == 1 && $1 == 0.4 ]] || exit 81
+    paused=true
+    python3 -I -B delay.py "$BASHPID" "$1" "$cause"
+}
+cause=$1
+monitor=$2
+shift 2
+source "$monitor"
+'''
+        # A separate witness descriptor keeps communicate() open even if the
+        # monitor disappears early. Never send a signal to an unverified PID.
+        delay = r'''
+import os, select, signal, sys
+pid, seconds, cause = sys.argv[1:]
+assert os.getppid() == int(pid)
+private = not os.path.exists('/proc/self/fd/3') and all(
+    os.path.samefile(f'/proc/self/fd/{fd}', '/dev/null') for fd in (0, 1, 2))
+parent = os.pidfd_open(int(pid))
+try:
+    assert os.getppid() == int(pid)
+    if cause != 'failure':
+        signal.pidfd_send_signal(parent, getattr(signal, 'SIG' + cause))
+    early = bool(select.select([parent], [], [], float(seconds) if cause != 'failure' else 0)[0])
+    os.write(9, f'delay {cause} {private} {early}\n'.encode('ascii'))
+finally:
+    os.close(parent)
+sys.exit(37 if cause == 'failure' else 0)
+'''
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / 'delay.py').write_text(delay, encoding='utf-8')
+            (root / 'log').touch()
+            for cause, status in (('HUP', 129), ('INT', 130), ('TERM', 143), ('failure', 37)):
+                with self.subTest(cause=cause):
+                    result = subprocess.run(
+                        ['env', '--default-signal=HUP', '--default-signal=INT', '--default-signal=TERM',
+                         'bash', '-c', actor, 'fixture', cause,
+                         str(PROJECT / 'progress-monitor.sh'),
+                         'log', str(os.getpid()), 'result', 'video', work],
+                        cwd=work, input=b'', capture_output=True, timeout=6)
+                    self.assertEqual(result.stdout, b'1\n# Analyzing the webpage...\n'
+                                     + f'delay {cause} True False\n'.encode('ascii'))
+                    self.assertEqual(result.returncode, status)
+                    self.assertEqual(result.stderr, b'Error: progress polling delay failed.\n'
+                                     if cause == 'failure' else b'')
+
     def test_inventory_wait_requires_a_new_producer(self):
         """Constrain only the EXIT inventory, after validating its directory."""
         source = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')

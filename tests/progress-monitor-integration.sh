@@ -102,18 +102,19 @@ fast_poll_count=0
 short_poll_count_before=0
 fast_poll_count_after=0
 short_poll_count_after=0
-count_progress_lines fast_poll_count -Fxc '            sleep 0.4' "${MONITOR}"
+readonly POLL_SUFFIX='3<&- 0<>/dev/null 1>&0 2>&0 || {'
+count_progress_lines fast_poll_count -Fxc "            sleep 0.4 ${POLL_SUFFIX}" "${MONITOR}"
 assert_equals '1' "${fast_poll_count}" \
     'production progress monitor has one expected idle-poll sleep'
 
-count_progress_lines short_poll_count_before -Fxc '            sleep 0.05' "${MONITOR}"
+count_progress_lines short_poll_count_before -Fxc "            sleep 0.05 ${POLL_SUFFIX}" "${MONITOR}"
 
 sed \
-    's/^            sleep 0[.]4$/            sleep 0.05/' \
+    's#^            sleep 0[.]4 \('"${POLL_SUFFIX}"'\)$#            sleep 0.05 \1#' \
     "${MONITOR}" >"${FAST_MONITOR}"
 
-count_progress_lines fast_poll_count_after -Fxc '            sleep 0.4' "${FAST_MONITOR}"
-count_progress_lines short_poll_count_after -Fxc '            sleep 0.05' "${FAST_MONITOR}"
+count_progress_lines fast_poll_count_after -Fxc "            sleep 0.4 ${POLL_SUFFIX}" "${FAST_MONITOR}"
+count_progress_lines short_poll_count_after -Fxc "            sleep 0.05 ${POLL_SUFFIX}" "${FAST_MONITOR}"
 
 assert_equals '0' "${fast_poll_count_after}" \
     'fast progress monitor contains no production idle-poll sleep'
