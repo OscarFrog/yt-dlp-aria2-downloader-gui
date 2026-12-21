@@ -412,7 +412,7 @@ when practical if combining them would obscure review.
 ## shfmt version updates
 
 `.github/workflows/shfmt-update.yml` checks the latest stable upstream GitHub
-release every Monday and can also be run manually.
+release on manual dispatch only.
 
 When a newer stable release exists, the workflow preserves three durable trust
 boundaries:
