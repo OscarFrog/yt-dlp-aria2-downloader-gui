@@ -1836,13 +1836,14 @@ Separate permanent checks qualify native media compatibility and shared-destinat
 GUI/CLI behavior with one upstream wheel. Both record its pinned SHA-256.
 The shared check also requires the hash-verified impersonation prerequisites.
 
-Scheduled evidence independently requires the complete current-stable job,
-including its runtime prerequisites, resolved versions, shared-destination
-verdicts and diagnostic upload. The read-only verifier binds the selected
-schedule's source identity, repository, workflow, main branch and exact
-run/attempt, then rechecks the run before accepting it. Its pinned shared-destination job must be skipped. A green older schedule lacking a required
-step cannot establish the extended qualification; the collector's creation-date
-freshness window and successful-schedule selection remain unchanged.
+Post-release verification reads successful manual or historical scheduled
+runs of real-tools and the shfmt updater on main. Each must satisfy the
+same creation-date window. The verifier binds the real-tools event,
+repository, workflow, branch, source and run attempt, then rereads the
+run after checking its jobs. Manual runs require both the pinned and
+current-stable jobs to complete all prerequisites, media tests, shared
+checks and evidence uploads. Historical scheduled runs must have skipped
+the pinned job. Neither workflow has a timer.
 
 The final source ZIP is read as data and checked against exact Git blob contents,
 paths and extraction modes. Native release builds remain separate because their

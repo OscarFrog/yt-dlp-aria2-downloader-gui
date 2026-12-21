@@ -2380,7 +2380,9 @@ explicitly: copying it into a private host build context under `umask 077`
 must not prevent the non-root container user from executing it. Static mutation
 tests protect that mode and each container's non-root execution.
 Validation mounts the source read-only and cannot access
-the host handoff. The verifier destroys its container before rechecking the
+the host handoff. The synthetic multi-instance worker uses its private fixture as
+`HOME` even if the container UID has no account entry.
+The verifier destroys its container before rechecking the
 canonical tree and producing the data-only handoff. Canonical comparison uses
 the clean immutable source as its baseline; only the pin and canonical shell
 files may change, and their source-version declarations must remain unchanged. Only the final publisher receives repository
@@ -3721,8 +3723,8 @@ job resolves and logs the current stable yt-dlp
 version and runs the same qualification, including shared-destination GUI/CLI
 cycles, without changing PR pins. A manual `workflow_dispatch` runs this
 job alongside the pinned shared-destination job, allowing a candidate commit to
-be checked before merge. Such a diagnostic dispatch does not substitute for
-PR proof or scheduled-main evidence. It first selects the published stable version
+be checked before merge. Only dispatches on main qualify as post-release
+evidence. PR proof remains independent. The job selects the published stable version
 from `https://pypi.org/pypi/yt-dlp/json`, with an eight-MiB response bound and a
 30-second request timeout. Redirects, prereleases, malformed versions and
 withdrawn releases fail explicitly. Its isolated pip installation then requires
@@ -4781,7 +4783,19 @@ particular release actually passed those checks.
 After publication, `scripts/release-evidence-qualification.sh` independently
 binds the immutable public release, its assets, checksums and attestations to an
 expected tag commit. It also requires the exact-SHA successful release run, the complete PR tree
-qualification proof described above, and fresh scheduled `real-tools.yml` and `shfmt-update.yml` evidence:
+qualification proof described above, and recent successful runs of
+`real-tools.yml` and `shfmt-update.yml` on `main`.
+
+When fresh evidence is needed, start both workflows from Actions on `main` or
+use the following commands. The shfmt workflow can prepare a review branch
+when it finds a newer formatter. Wait for both workflows to succeed.
+
+```bash
+gh workflow run real-tools.yml --ref main
+gh workflow run shfmt-update.yml --ref main
+```
+
+Then run the read-only verification in the repository checkout.
 
 ```bash
 release_sha=$(git rev-parse 'vX.Y.Z^{}')
@@ -4793,22 +4807,26 @@ former optional extended-qualification flag no longer changes this contract.
 By default, the generated Markdown report is written below `qualification-evidence/`, an ignored local output.
 Supply a third path to place it in a separately managed evidence archive.
 
-Automatic runs of both workflows are paused. Manual runs do not count as scheduled
-evidence. The report will fail once the last successful scheduled runs expire.
+For each workflow the collector takes the first eligible run in GitHub's
+newest-first list of the last 20 successes on `main`. It accepts
+`workflow_dispatch` and historical `schedule` events. Both timers remain
+disabled. The report lists each event and run URL. A failed freshness or
+proof check stops collection without falling back to an older run.
 
-The selected current-stable schedule additionally passes
-`scripts/ci-validation.py verify-schedule`: its canonical repository, main
-branch, workflow path, source-identity job and current run/attempt must agree.
-Every weekly prerequisite, version record, media qualification, shared GUI/CLI
-run and evidence upload must appear exactly once and succeed. An omitted,
-failed or skipped required step refuses a nominally green schedule, including
-an older run predating this contract. The verifier rereads run metadata before
-acceptance and the report records the verified attempt and source tree. This
-binds the schedule's selected `headSha`; scheduled diagnostics remain separate
-from exact-release-SHA and PR-tree qualification.
+For real-tools, `scripts/ci-validation.py verify-dispatch` requires the source
+identity job, pinned shared-destination job and current-stable job to succeed.
+The current-stable job retains its historical name, `Scheduled current stable
+yt-dlp`, even for manual dispatches. For historical timer runs,
+`verify-schedule` requires the pinned job to have been skipped.
+The verifier checks the selected event, canonical repository, main branch,
+workflow path, source identity and exact attempt twice around job inspection.
+All required steps of each executed job must occur exactly once and succeed,
+including prerequisites, media checks, shared GUI/CLI tests and evidence
+uploads. The report records the verified attempt and source tree.
+These checks remain separate from release and PR qualification.
 
-Scheduled evidence uses the original `createdAt` timestamp exported by GitHub
-CLI, never a rerun's update time. The collector requires a complete absolute
+Both triggers use the same `MAX_SCHEDULE_AGE_DAYS` setting. The collector uses
+the original `createdAt` timestamp exported by GitHub CLI, never a rerun's update time. The collector requires a complete absolute
 RFC3339 string with a timezone (`Z` or a numeric offset), allows optional
 fractional seconds through nanosecond precision, and checks calendar validity.
 It validates the JSON value before shell extraction can discard trailing LF or
@@ -4819,14 +4837,12 @@ Both date conversions must succeed and produce canonical signed decimal
 seconds with at most 18 digits. A failed clock probe is a refusal even if
 it printed a plausible time. The comparison handles large positive day
 limits without multiplying a value that could overflow. A collection
-failure must stop before either schedule is handed to the report writer,
+failure must stop before either run is handed to the report writer,
 including when the caller tests the function in a conditional.
 `ScheduleDateTests` in `tests/ci-validation-integration.py` exercises these
 boundaries with an independent fixed clock, timezone variants and a mutation
 that removes the JSON date guard. The test clock does not change the host clock
-or provide a production override. Schedule selection, attempts and job evidence
-retain their existing contracts; strict date parsing adds no new provenance
-claim.
+or provide a production override.
 
 ## Real-world checks on Fedora 45
 
