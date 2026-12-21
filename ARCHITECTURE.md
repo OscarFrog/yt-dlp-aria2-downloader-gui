@@ -1774,9 +1774,10 @@ architecture document. The source ZIP contains the tracked source tree.
 
 | Workflow | Responsibility |
 | --- | --- |
+| `codeql.yml` | CodeQL for GitHub Actions, Python and Rust on main pushes, pull requests targeting main and manual dispatch |
 | `shell.yml` | Fedora 45 checkout identity, x86_64 root and non-root FULL, pinned actionlint, Ruff and ty |
 | `packages.yml` | Git-free source archive, RPM construction, lifecycle, authentication, and previous-release upgrade |
-| `real-tools.yml` | Pinned real-tool behavior and shared-destination qualification on both the latest pin and scheduled current-stable yt-dlp |
+| `real-tools.yml` | Pinned real-tool behavior and shared-destination qualification on both the latest pin and manually requested current-stable yt-dlp |
 | `qualification.yml` | Fedora RPM Fusion FFmpeg/FFprobe media compatibility with the pinned wheel |
 | `stress.yml` | Twenty signal timing tuples and ten runtime transaction cycles; existing required check aggregates all five PR workflows |
 | `promotion.yml` | Main-only authenticated verification of the complete PR source qualification, without suite execution |
@@ -1820,7 +1821,7 @@ stress check still waits for all four complementary workflows and its own local
 shards/runtime. The four Fedora job names include the target release. Moving
 them to Fedora 45 requires a coordinated update of the protected branch checks
 after the replacement jobs have succeeded on a published revision.
-Only `promotion.yml` runs on main pushes. It verifies source proof; release
+On main pushes, `codeql.yml` analyzes the code and `promotion.yml` verifies source proof. Release
 independently repeats this inexpensive identity check before building and after
 final package testing. Every release checkout directly uses `${{ github.sha }}`;
 tag validation requires its target to equal that immutable event commit before
@@ -1873,7 +1874,7 @@ four hash-pinned `pin-curl-cffi` dependencies before exercising the shared
 destination. The CI wheel and the application's authenticated standalone binary
 have distinct identities and qualification evidence.
 
-The weekly job first reads the current stable version from a bounded HTTPS PyPI
+The manual current-stable job first reads the current stable version from a bounded HTTPS PyPI
 metadata response, refusing redirects, prereleases and withdrawn releases. It
 then installs that exact version's `pin-curl-cffi` extra through isolated pip
 against HTTPS PyPI. Unavailable dependencies or an incompatible interpreter
@@ -1884,7 +1885,7 @@ that runtime against the selected wheel's `deno` compatibility requirement.
 Missing, unsupported or incompatible metadata fails qualification rather than
 reusing an older wheel's requirements. The selected executable version is bound
 to the shared run, and its tool/dependency versions accompany the same selective
-pre-rescue evidence. This weekly resolution does not replace the approved PR
+pre-rescue evidence. This on-demand resolution does not replace the approved PR
 wheel hashes or claim their reproducibility.
 
 Runtime hardening is split into independent validation, rollback-admission,

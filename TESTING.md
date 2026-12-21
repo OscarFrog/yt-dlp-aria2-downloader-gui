@@ -2369,7 +2369,7 @@ pinned upstream binary is absent from the local managed tool directory, the
 bootstrap downloads the exact GitHub release asset and verifies its SHA-256
 before execution.
 
-The scheduled `.github/workflows/shfmt-update.yml` workflow detects a newer
+The manually started `.github/workflows/shfmt-update.yml` workflow detects a newer
 stable upstream release, preserves the source version while
 executing the candidate formatter, updates the pin/checksums, reformats all
 canonical shell files, runs the complete validation suite, and prepares a
@@ -3504,9 +3504,10 @@ The tradeoff improves successful PR latency rather than minimizing work on
 every failing PR.
 
 The stress aggregator requires all four shards, ten runtime-manager cycles and the other qualified workflows. For a protection migration, require the new Fedora non-root and Git-free archive checks after both have actually passed on the candidate.
-revisions. Scheduled current-stable tools remain independent diagnostics.
+Manual current-stable checks remain independent diagnostics.
 
-`promotion.yml` is the only source workflow triggered by `push main`. It checks
+`codeql.yml` checks GitHub Actions, Python and Rust on main pushes, PRs targeting main and manual dispatch.
+`promotion.yml` runs on main pushes and checks
 qualification identity without running the suites again. `release.yml`
 independently requires the same proof before building, even if the main
 promotion run was skipped, cancelled or failed. No successful main status,
@@ -3539,7 +3540,7 @@ A historical qualification of immutable content does not expire merely because
 time passes. Obsolescence is concrete: changed tree/base/head/parameters,
 workflow identity, newer failing or unfinished run, or withdrawn/unavailable
 GitHub evidence. Timestamps must remain well formed, non-future and consistent
-with the run. Scheduled current-stable diagnostics still detect upstream
+with the run. Manual current-stable diagnostics detect upstream
 movement; release installation, signer checks and previous-release verification
 inspect current external inputs independently. Latest run/attempt identities
 are re-read before accepting the proof; an older success never masks a newer
@@ -3715,10 +3716,10 @@ both A06 trees. A successful wheel qualification applies to the wheel.
 The controlled
 aria2 behavior suite repeats
 Range/no-Range/redirect/error three times, the silent-active quiescence
-negative control ten times, and interrupted resume ten times. A separate weekly
-scheduled job resolves and logs the current stable yt-dlp
+negative control ten times, and interrupted resume ten times. A separate manual
+job resolves and logs the current stable yt-dlp
 version and runs the same qualification, including shared-destination GUI/CLI
-cycles, without changing PR pins. A manual `workflow_dispatch` also runs this
+cycles, without changing PR pins. A manual `workflow_dispatch` runs this
 job alongside the pinned shared-destination job, allowing a candidate commit to
 be checked before merge. Such a diagnostic dispatch does not substitute for
 PR proof or scheduled-main evidence. It first selects the published stable version
@@ -3730,17 +3731,17 @@ PyPI index instead of copying the earlier wheel's four dependency pins. Only
 wheels are accepted. Unavailable dependencies or an incompatible interpreter
 must fail; resolver backtracking cannot silently select an older yt-dlp.
 The version installed in the same venv must match the selected package version.
-The weekly/manual and pinned jobs use the reviewed Deno 2.9.8 archive and
-official SHA-256. The weekly job checks the dynamically resolved wheel's Deno
+The manual current-stable and pinned jobs use the reviewed Deno 2.9.8 archive and
+official SHA-256. The manual job checks the dynamically resolved wheel's Deno
 compatibility metadata and refuses a newer minimum or missing constraint.
 Pip's bundled PEP 508 parser evaluates markers and version constraints in this
-disposable venv; it is not a new dependency of the local test suite. The weekly
+disposable venv; it is not a new dependency of the local test suite. The manual
 run records the PyPI source, observation time and selected package version in
 `stable-resolution.json`, records every resolved tool/package version, checks
 the selected yt-dlp version again before the shared fixture, and retains these
 records and allowlisted
 pre-rescue diagnostics under a source/run/attempt-specific artifact name.
-Fedora media jobs use the shared authenticated RPM Fusion bootstrap and DNF with a six-minute command budget. Each media test retains its own existing deadline. In the pinned job, native Python installs the exact reviewed CPython 3.15 cffi wheel. The scheduled stable job checks its own exact resolved upstream dependencies.
+Fedora media jobs use the shared authenticated RPM Fusion bootstrap and DNF with a six-minute command budget. Each media test retains its own existing deadline. In the pinned job, native Python installs the exact reviewed CPython 3.15 cffi wheel. The manual stable job checks its own exact resolved upstream dependencies.
 
 `.github/workflows/release.yml` is triggered by tags matching `v*`. It runs
 the exact-source qualification proof and release-specific identity checks, verifies
@@ -4434,9 +4435,9 @@ python3 -B tests/multi-instance-real.py
 ```
 
 This local qualification also runs in the required latest pinned yt-dlp CI
-entry and the weekly current-stable job. Both provision verified Deno first;
+entry and the manual current-stable job. Both provision verified Deno first;
 the pinned entry keeps its hash-pinned impersonation prerequisites, while the
-weekly entry resolves the selected stable wheel's own extra and checks Deno
+manual entry resolves the selected stable wheel's own extra and checks Deno
 compatibility as described above.
 Its managed-runtime admission requires a usable `curl_cffi` target: successful
 `--version`, `--help` or `--list-impersonate-targets` exit statuses alone do not
@@ -4791,6 +4792,9 @@ All five source workflows, including `qualification.yml`, are mandatory; the
 former optional extended-qualification flag no longer changes this contract.
 By default, the generated Markdown report is written below `qualification-evidence/`, an ignored local output.
 Supply a third path to place it in a separately managed evidence archive.
+
+Automatic runs of both workflows are paused. Manual runs do not count as scheduled
+evidence. The report will fail once the last successful scheduled runs expire.
 
 The selected current-stable schedule additionally passes
 `scripts/ci-validation.py verify-schedule`: its canonical repository, main
