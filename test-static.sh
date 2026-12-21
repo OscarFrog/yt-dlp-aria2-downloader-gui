@@ -4134,10 +4134,11 @@ test_static_release_contracts() {
         resolve_release_identity \
         download_and_verify_release_assets \
         collect_exact_sha_runs \
-        collect_scheduled_runs \
+        fetch_tool_run \
+        collect_tool_runs \
         resolve_qualification_report \
         write_exact_sha_run_line \
-        write_scheduled_run_line \
+        write_tool_run_line \
         write_qualification_report; do
         assert_file_contains "${SCRIPT_DIR}/scripts/release-evidence-qualification.sh" \
             "${evidence_phase}() {" \

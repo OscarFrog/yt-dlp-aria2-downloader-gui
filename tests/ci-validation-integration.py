@@ -703,7 +703,7 @@ SCHEDULED_STEPS = {
 
 
 class ScheduledProofTests(unittest.TestCase):
-    """A green historical schedule cannot omit current shared qualification."""
+    """Manual and historical runs must prove the expected shared qualification."""
 
     def setUp(self):
         self.api = FixtureAPI()
@@ -733,12 +733,39 @@ class ScheduledProofTests(unittest.TestCase):
         self.verifier = CHECK.Verifier(self.api, NOW)
 
     def test_complete_attempt_binds_source_and_rechecks_run(self):
-        result = self.verifier.scheduled(600, SOURCE)
+        result = self.verifier.current_stable(600, SOURCE, "schedule")
         self.assertEqual(result, {"workflow": ".github/workflows/real-tools.yml", "run_id": 600,
                                   "run_attempt": 2, "source_commit": SOURCE, "source_tree": TREE})
         self.assertEqual(self.api.calls.count("actions/runs/600"), 2)
         self.assertIn("actions/runs/600/attempts/2/jobs?per_page=100&page=1", self.api.calls)
         self.assertEqual(CHECK.required_steps("Scheduled current stable yt-dlp"), SCHEDULED_STEPS)
+
+    def test_dispatch_requires_both_tool_jobs_on_main(self):
+        self.run_record["event"] = "workflow_dispatch"
+        pinned = self.jobs[2]
+        with self.assertRaises(CHECK.Refusal):
+            self.verifier.current_stable(600, SOURCE, "workflow_dispatch")
+        pinned.update(conclusion="success", steps=[
+            {"name": name, "status": "completed", "conclusion": "success"}
+            for name in sorted(CHECK.required_steps(pinned["name"]))
+        ])
+        result = self.verifier.current_stable(600, SOURCE, "workflow_dispatch")
+        self.assertEqual((result["source_tree"], result["run_attempt"]), (TREE, 2))
+        with patch.object(CHECK.signal, "signal"), patch.object(CHECK, "GitHub", return_value=self.api), \
+                patch.object(CHECK, "Verifier", return_value=self.verifier), \
+                patch.object(sys, "argv", ["ci-validation", "verify-dispatch", "--commit", SOURCE, "--run-id", "600"]), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(CHECK.main(), 0)
+            self.assertEqual(json.loads(output.getvalue()), result)
+        for job in self.jobs:
+            step = job["steps"][0]
+            with self.subTest(job=job["name"]), patch.dict(step, conclusion="skipped"), self.assertRaises(CHECK.Refusal):
+                self.verifier.current_stable(600, SOURCE, "workflow_dispatch")
+        for field, value in (("head_branch", "feature"), ("event", "pull_request"), ("event", "schedule")):
+            with self.subTest(field=field, value=value), patch.dict(self.run_record, {field: value}), self.assertRaises(CHECK.Refusal):
+                self.verifier.current_stable(600, SOURCE, "workflow_dispatch")
+        with self.assertRaises(CHECK.Refusal):
+            self.verifier.current_stable(600, SOURCE, "push")
 
     def test_case_can_run_again_with_a_fresh_result(self):
         case = ScheduledProofTests("test_complete_attempt_binds_source_and_rechecks_run")
@@ -768,7 +795,7 @@ class ScheduledProofTests(unittest.TestCase):
                         item["conclusion"] = variant
                     self.jobs[1]["steps"] = steps
                     with self.assertRaisesRegex(CHECK.Refusal, "steps are missing or duplicated|step failed"):
-                        self.verifier.scheduled(600, SOURCE)
+                        self.verifier.current_stable(600, SOURCE, "schedule")
         self.jobs[1]["steps"] = original
 
     def test_identity_and_required_job_inventory_cannot_be_replaced_by_green_status(self):
@@ -796,7 +823,7 @@ class ScheduledProofTests(unittest.TestCase):
                 else:
                     self.jobs[0]["steps"][0]["conclusion"] = "failure"
                 with self.assertRaises(CHECK.Refusal):
-                    self.verifier.scheduled(600, SOURCE)
+                    self.verifier.current_stable(600, SOURCE, "schedule")
 
     def test_run_provenance_and_attempt_are_checked(self):
         for field, value in (("id", 601), ("head_sha", OTHER), ("workflow_id", 9),
@@ -810,14 +837,14 @@ class ScheduledProofTests(unittest.TestCase):
                 original = self.run_record[field]
                 self.run_record[field] = value
                 with self.assertRaises(CHECK.Refusal):
-                    self.verifier.scheduled(600, SOURCE)
+                    self.verifier.current_stable(600, SOURCE, "schedule")
                 self.run_record[field] = original
 
     def test_incomplete_pagination_and_changed_latest_attempt_are_refused(self):
         original = self.api.responses["actions/runs/600/attempts/2/jobs?per_page=100&page=1"]
         self.api.responses["actions/runs/600/attempts/2/jobs?per_page=100&page=1"] = {"jobs": self.jobs * 34}
         with self.assertRaisesRegex(CHECK.Refusal, "pagination"):
-            self.verifier.scheduled(600, SOURCE)
+            self.verifier.current_stable(600, SOURCE, "schedule")
         self.api.responses["actions/runs/600/attempts/2/jobs?per_page=100&page=1"] = original
         for field, value in (("run_attempt", 3), ("conclusion", "failure"), ("head_sha", OTHER),
                              ("event", "workflow_dispatch"), ("updated_at", "2026-09-12T11:30:00Z")):
@@ -832,7 +859,7 @@ class ScheduledProofTests(unittest.TestCase):
 
                 self.api.transforms["actions/runs/600"] = change_run
                 with self.assertRaises(CHECK.Refusal):
-                    self.verifier.scheduled(600, SOURCE)
+                    self.verifier.current_stable(600, SOURCE, "schedule")
                 self.assertEqual(len(reads), 2)
 
     def test_release_asset_inventory_preserves_history_and_requires_exact_fedora_rpm(self):
@@ -863,12 +890,12 @@ class ScheduledProofTests(unittest.TestCase):
                                             capture_output=True, timeout=5)
                     self.assertEqual(result.returncode, expected, result.stderr)
 
-    def test_release_collector_propagates_refusal_and_binds_selected_schedule(self):
+    def test_release_collector_propagates_refusal_and_binds_selected_event(self):
         """Check both freshness gates and the verifier receipt before accepting a result."""
         text = (PROJECT / "scripts/release-evidence-qualification.sh").read_text(encoding="utf-8")
         functions = []
-        for name in ("fail_qualification", "select_latest_successful_schedule",
-                     "verify_scheduled_real_tools", "collect_scheduled_runs"):
+        for name in ("fail_qualification", "select_latest_tool_run",
+                     "verify_real_tools_run", "fetch_tool_run", "collect_tool_runs", "write_tool_run_line"):
             start = text.index(name + "() {\n")
             end = text.index("\n}\n", start) + 3
             functions.append(text[start:end])
@@ -878,18 +905,19 @@ GH_TOKEN=fixture-token
 real_tools_run=unpublished
 shfmt_run=unpublished
 retry_qualification_capture() {
-    [[ $# == 14 && $2 == gh && $3 == run && $4 == list && $5 == -R &&
+    [[ $# == 16 && $2 == gh && $3 == run && $4 == list && $5 == -R &&
        $6 == OscarFrog/yt-dlp-aria2-downloader-gui && $7 == --workflow &&
-       ${9} == --event && ${10} == schedule && ${11} == --limit && ${12} == 20 &&
-       ${13} == --json && ${14} == databaseId,workflowName,event,status,conclusion,headSha,createdAt,url ]] || return 99
+       ${9} == --branch && ${10} == main && ${11} == --status && ${12} == success &&
+       ${13} == --limit && ${14} == 20 && ${15} == --json &&
+       ${16} == databaseId,workflowName,event,status,conclusion,headBranch,headSha,createdAt,url ]] || return 99
     case "$8" in
         real-tools.yml) local id=600 sha=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ;;
         shfmt-update.yml) local id=601 sha=cccccccccccccccccccccccccccccccccccccccc ;;
         *) return 64 ;;
     esac
-    printf '[{"databaseId":%s,"headSha":"%s","event":"schedule","status":"completed","conclusion":"success"}]' "$id" "$sha"
+    printf '[{"databaseId":%s,"headSha":"%s","event":"%s","headBranch":"main","status":"completed","conclusion":"success"}]' "$id" "$sha" "$TRIGGER"
 }
-assert_schedule_fresh() {
+assert_tool_run_fresh() {
     [[ $# == 3 && $3 == 14 ]] || return 99
     case "$2" in
         real-tools.yml) local expected=600 ;;
@@ -908,39 +936,44 @@ python3() {
     printf '%s\0' "${CHECK_STATUS}" >>"${CHECK_ARGV}" || return 99
     return "${CHECK_STATUS}"
 }
-if collect_scheduled_runs OscarFrog/yt-dlp-aria2-downloader-gui 14 real_tools_run shfmt_run; then
+if collect_tool_runs OscarFrog/yt-dlp-aria2-downloader-gui 14 real_tools_run shfmt_run; then
     [[ ${CHECK_STATUS} == 0 && -z ${REFUSE_WORKFLOW} ]] || exit 1
-    jq -se 'length == 1 and .[0] == {
+    jq -se --arg event "$TRIGGER" 'length == 1 and .[0] == {
         databaseId:600, headSha:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        event:"schedule", status:"completed", conclusion:"success",
+        event:$event, headBranch:"main", status:"completed", conclusion:"success",
         qualification:{run_attempt:2, source_commit:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                        source_tree:"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}
     }' <<<"${real_tools_run}" >/dev/null || exit 1
-    jq -se 'length == 1 and .[0] == {
+    jq -se --arg event "$TRIGGER" 'length == 1 and .[0] == {
         databaseId:601, headSha:"cccccccccccccccccccccccccccccccccccccccc",
-        event:"schedule", status:"completed", conclusion:"success"
-    }' <<<"${shfmt_run}" >/dev/null
+        event:$event, headBranch:"main", status:"completed", conclusion:"success"
+    }' <<<"${shfmt_run}" >/dev/null || exit 1
+    line=$(write_tool_run_line "shfmt updater" "${shfmt_run}") || exit 1
+    [[ $line == *"(main, $TRIGGER)"* ]]
 else
     status=$?
     [[ ${CHECK_STATUS} != 0 || -n ${REFUSE_WORKFLOW} ]] || exit 1
     [[ ${status} == 65 && ${real_tools_run} == unpublished && ${shfmt_run} == unpublished ]]
 fi
 '''
-        for status, refusal in ((0, ""), (17, ""), (0, "real-tools.yml"), (0, "shfmt-update.yml")):
-            with (self.subTest(status=status, refusal=refusal),
+        cases = [(0, "", "schedule"), (0, "", "workflow_dispatch"), (17, "", "workflow_dispatch"),
+                 (0, "real-tools.yml", "workflow_dispatch"), (0, "shfmt-update.yml", "workflow_dispatch")]
+        for status, refusal, trigger in cases:
+            with (self.subTest(status=status, refusal=refusal, trigger=trigger),
                   tempfile.TemporaryDirectory() as temporary):
                 journal = Path(temporary) / "python-argv"
                 environment = dict(os.environ, CHECK_STATUS=str(status), CHECK_ARGV=str(journal),
-                                   REFUSE_WORKFLOW=refusal)
+                                   REFUSE_WORKFLOW=refusal, TRIGGER=trigger)
                 result = subprocess.run(["bash", "-c", script], env=environment,
                                         capture_output=True, timeout=10, check=False)
                 if refusal == "real-tools.yml":
                     self.assertFalse(os.path.lexists(journal))
                 else:
-                    self.assertTrue(journal.is_file(), "Scheduled verifier was never invoked")
+                    self.assertTrue(journal.is_file(), "Tool verifier was never invoked")
+                    command = b"verify-dispatch" if trigger == "workflow_dispatch" else b"verify-schedule"
                     self.assertEqual(
                         journal.read_bytes().split(b"\0"),
-                        [b"7", b"-I", b"/fixture/scripts/ci-validation.py", b"verify-schedule",
+                        [b"7", b"-I", b"/fixture/scripts/ci-validation.py", command,
                          b"--commit", SOURCE.encode("ascii"), b"--run-id", b"600",
                          str(status).encode("ascii"), b""],
                         "Incomplete verifier receipt",
@@ -949,7 +982,7 @@ fi
                 self.assertEqual(result.stdout, b"")
                 if status:
                     self.assertEqual(result.stderr,
-                                     b"FAIL: scheduled current-stable qualification was refused.\n")
+                                     b"FAIL: current-stable qualification was refused.\n")
                 else:
                     expected_error = f"refused {refusal}\n".encode("ascii") if refusal else b""
                     self.assertEqual(result.stderr, expected_error)
@@ -964,7 +997,7 @@ class ScheduleDateTests(unittest.TestCase):
     def setUpClass(cls):
         source = (PROJECT / "scripts/release-evidence-qualification.sh").read_text(encoding="utf-8")
         functions = []
-        for name in ("fail_qualification", "select_latest_successful_schedule", "assert_schedule_fresh"):
+        for name in ("fail_qualification", "select_latest_tool_run", "assert_tool_run_fresh"):
             start = source.index(name + "() {\n")
             end = source.index("\n}\n", start) + 3
             functions.append(source[start:end])
@@ -972,7 +1005,7 @@ class ScheduleDateTests(unittest.TestCase):
 
     @staticmethod
     def run_record(**changes):
-        record = dict(databaseId=123, event="schedule", status="completed", conclusion="success",
+        record = dict(databaseId=123, headBranch="main", event="schedule", status="completed", conclusion="success",
                       createdAt="2026-09-30T12:00:00Z")
         record.update(changes)
         return record
@@ -995,9 +1028,9 @@ date() {
         command date "$@"
     fi
 }
-selected=$(select_latest_successful_schedule "$1")
+selected=$(select_latest_tool_run "$1")
 # The conditional also proves refusals do not depend on caller errexit.
-if assert_schedule_fresh "${selected}" shfmt-update.yml "$4"; then
+if assert_tool_run_fresh "${selected}" shfmt-update.yml "$4"; then
     printf '%s\n' "${selected}"
 else
     exit "$?"
@@ -1147,18 +1180,28 @@ fi
         self.assertEqual(result.stdout, "")
         self.assertIn("older than 14 days", result.stderr)
 
-    def test_schedule_selection_policy_is_preserved(self):
-        excluded = [self.run_record(event="workflow_dispatch"),
+    def test_tool_selection_requires_main_and_uses_api_order_across_triggers(self):
+        manual = self.run_record(databaseId=124, event="workflow_dispatch")
+        scheduled = self.run_record()
+        excluded = [self.run_record(event="pull_request"), self.run_record(event="push"),
+                    dict(manual, headBranch="feature"), dict(manual, headBranch=None),
+                    dict(manual, conclusion="failure"), dict(manual, status="in_progress"),
                     self.run_record(conclusion="failure"), self.run_record(status="in_progress")]
         result = self.check_records(excluded)
         self.assertEqual(result.returncode, 65, result.stderr)
         self.assertEqual(result.stdout, "")
-        self.assertIn("no successful scheduled run", result.stderr)
+        self.assertIn("no successful manual or scheduled run", result.stderr)
+        for records in ([manual], [manual, scheduled], [scheduled, manual]):
+            result = self.check_records(excluded + records)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), records[0])
+        stale = dict(manual, createdAt="2026-09-01T12:00:00Z")
+        self.assertEqual(self.check_records([stale, scheduled]).returncode, 65)
         earlier = self.run_record(databaseId=122, createdAt="2026-09-20T12:00:00Z")
         result = self.check_records(excluded + [earlier, self.run_record()])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), earlier)
-        # Selection still uses the first successful schedule in API order; an
+        # Selection uses the first eligible success in API order; an
         # invalid selected timestamp must not fall back to an older success.
         self.assert_invalid_timestamp(self.check_records([self.run_record(createdAt="yesterday")]))
         result = self.check_records([self.run_record(createdAt="yesterday"), earlier])
@@ -2371,7 +2414,7 @@ class WaitBudgetTests(unittest.TestCase):
             self.assertEqual(CHECK.wait_minutes(value), int(value))
 
     def test_wait_budget_cannot_change_promotion_or_schedule_verification(self):
-        for command in ("verify", "verify-schedule"):
+        for command in ("verify", "verify-schedule", "verify-dispatch"):
             with self.subTest(command=command), patch.object(CHECK.signal, "signal"), \
                     patch.object(CHECK, "GitHub") as api, \
                     patch.object(sys, "argv", ["ci-validation", command, "--commit", SOURCE,

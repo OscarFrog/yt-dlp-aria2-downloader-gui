@@ -5758,6 +5758,19 @@ class TerminalVerdictTests(unittest.TestCase):
                         if 'errno' in row:
                             self.assertIs(type(row['errno']), int)
 
+    def test_multi_worker_has_a_private_home_without_a_passwd_entry(self):
+        fixtures = load_module('terminal_proof_fixtures', PROJECT / 'tests/terminal-proof-fixtures.py')
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.dict(os.environ):
+            root = Path(temporary) / 'fixture'
+            probe = Path(temporary) / 'home.py'
+            probe.write_text("from pathlib import Path\n"
+                             "raise SystemExit(str(Path.home()))\n", encoding='utf-8')
+            os.environ.pop('HOME', None)
+            with mock.patch('pwd.getpwuid', side_effect=KeyError), self.assertRaises(SystemExit) as done:
+                fixtures.run_multi(probe, 'clean', root)
+            self.assertEqual(done.exception.code, str(root.resolve()))
+            self.assertNotIn('HOME', os.environ)
+
     def test_multi_worker_restores_its_callers_arguments_and_environment(self):
         fixtures = load_module('terminal_proof_fixtures', PROJECT / 'tests/terminal-proof-fixtures.py')
         source = PROJECT / 'tests/multi-instance-real.py'

@@ -3,7 +3,7 @@
 # ==============================================================================
 # Project     : yt-dlp-aria2-downloader-gui
 # File        : scripts/release-evidence-qualification.sh
-# Purpose     : Verify published release identity and recent scheduled-run evidence.
+# Purpose     : Verify published release identity and recent tool runs on main.
 # ==============================================================================
 
 set -Eeuo pipefail
@@ -33,7 +33,8 @@ Example:
 The script verifies the public release assets, SHA256SUMS, GitHub artifact
 attestations, source digest, signer workflow, the exact-SHA release run,
 content-bound proof of all five PR qualification workflows, and recent
-successful scheduled runs for real-tools.yml and shfmt-update.yml.
+successful runs of real-tools.yml and shfmt-update.yml on main.
+Run both workflows manually. Historical scheduled runs remain eligible.
 
 Environment controls:
   MAX_SCHEDULE_AGE_DAYS=14
@@ -91,7 +92,7 @@ retry_qualification_command() {
     fail_qualification "${description} after three attempts."
 }
 
-select_latest_successful_schedule() {
+select_latest_tool_run() {
     set -e
     local runs_json=$1
 
@@ -99,7 +100,8 @@ select_latest_successful_schedule() {
         [
             .[]
             | select(
-                .event == "schedule" and
+                (.event == "workflow_dispatch" or .event == "schedule") and
+                .headBranch == "main" and
                 .status == "completed" and
                 .conclusion == "success"
             )
@@ -159,7 +161,7 @@ successful_workflow_run_for_sha() {
     return 65
 }
 
-assert_schedule_fresh() {
+assert_tool_run_fresh() {
     local run_json=$1
     local workflow=$2
     local max_age_days=$3
@@ -171,7 +173,7 @@ assert_schedule_fresh() {
     local timestamp_pattern='\A[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]{1,9})?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])\z'
 
     if [[ -z ${run_json} ]]; then
-        fail_qualification "no successful scheduled run found for ${workflow}."
+        fail_qualification "no successful manual or scheduled run found for ${workflow} on main."
         return 65
     fi
 
@@ -204,7 +206,7 @@ assert_schedule_fresh() {
     # that unbounded value, but still reject future timestamps.
     if ((age_seconds < 0 || (${#max_age_days} <= 14 && age_seconds > max_age_days * 86400))); then
         fail_qualification \
-            "latest successful scheduled run for ${workflow} is older than ${max_age_days} days."
+            "latest successful run for ${workflow} on main is older than ${max_age_days} days."
         return 65
     fi
 }
@@ -438,22 +440,28 @@ collect_content_qualification() {
     printf -v "${output_variable}" '%s' "${qualification_result}"
 }
 
-verify_scheduled_real_tools() {
+verify_real_tools_run() {
     local repo=$1
     local run_json=$2
     local output_variable=$3
     local selected_sha=''
     local selected_run_id=''
+    local verification_command=''
     local qualification_result=''
     local github_token=${GH_TOKEN:-${GITHUB_TOKEN:-}}
 
     [[ ${repo} == OscarFrog/yt-dlp-aria2-downloader-gui ]] || {
-        fail_qualification 'scheduled qualification requires the canonical repository.'
+        fail_qualification 'tool qualification requires the canonical repository.'
         return 65
     }
     if ! selected_sha=$(jq -er '.headSha | strings' <<<"${run_json}") \
-        || ! selected_run_id=$(jq -er '.databaseId | numbers' <<<"${run_json}"); then
-        fail_qualification 'scheduled qualification source or run identity is missing.'
+        || ! selected_run_id=$(jq -er '.databaseId | numbers' <<<"${run_json}") \
+        || ! verification_command=$(jq -er '
+            if .event == "workflow_dispatch" then "verify-dispatch"
+            elif .event == "schedule" then "verify-schedule"
+            else empty end
+        ' <<<"${run_json}"); then
+        fail_qualification 'tool qualification source, event or run identity is missing.'
         return 65
     fi
     if [[ -z ${github_token} ]]; then
@@ -462,68 +470,63 @@ verify_scheduled_real_tools() {
             return 65
         fi
     fi
-    # A successful workflow may omit a newly required step. Bind all weekly
+    # A successful workflow may omit a newly required step. Bind all
     # prerequisites, verdicts and retained evidence to this exact source/run.
     if ! qualification_result=$(
         GH_TOKEN="${github_token}" python3 -I "${PROJECT_DIR}/scripts/ci-validation.py" \
-            verify-schedule --commit "${selected_sha}" --run-id "${selected_run_id}"
+            "${verification_command}" --commit "${selected_sha}" --run-id "${selected_run_id}"
     ); then
-        fail_qualification 'scheduled current-stable qualification was refused.'
+        fail_qualification 'current-stable qualification was refused.'
         return 65
     fi
     printf -v "${output_variable}" '%s' "${qualification_result}"
 }
 
-collect_scheduled_runs() {
+fetch_tool_run() {
     local repo=$1
-    local max_schedule_age_days=$2
+    local workflow=$2
+    local max_age_days=$3
+    local stage_status=0
+    local runs_json='' selected=''
+
+    # Keep API order across both triggers. Check the original creation time
+    # before publishing the chosen record, even for a conditional caller.
+    runs_json=$(retry_qualification_capture \
+        "unable to list ${workflow} runs on main" \
+        gh run list -R "${repo}" \
+        --workflow "${workflow}" --branch main --status success --limit 20 \
+        --json databaseId,workflowName,event,status,conclusion,headBranch,headSha,createdAt,url)
+    stage_status=$?
+    ((stage_status == 0)) || return "${stage_status}"
+    selected=$(select_latest_tool_run "${runs_json}")
+    stage_status=$?
+    ((stage_status == 0)) || return "${stage_status}"
+    assert_tool_run_fresh "${selected}" "${workflow}" "${max_age_days}"
+    stage_status=$?
+    ((stage_status == 0)) || return "${stage_status}"
+    printf '%s' "${selected}"
+}
+
+collect_tool_runs() {
+    local repo=$1
+    local max_tool_age_days=$2
     local real_tools_output_variable=$3
     local shfmt_output_variable=$4
-    local real_tools_runs_json=''
-    local real_tools_result=''
-    local real_tools_proof=''
     local stage_status=0
-    local shfmt_runs_json=''
-    local shfmt_result=''
+    local real_tools_result='' real_tools_proof='' shfmt_result=''
 
-    # Capture each status explicitly. A conditional caller disables errexit
-    # throughout the function, even inside command substitutions.
-    real_tools_runs_json=$(retry_qualification_capture \
-        'unable to list scheduled real-tools runs' \
-        gh run list -R "${repo}" \
-        --workflow real-tools.yml \
-        --event schedule \
-        --limit 20 \
-        --json databaseId,workflowName,event,status,conclusion,headSha,createdAt,url)
+    # Do not publish either result until both runs and the proof are valid.
+    real_tools_result=$(fetch_tool_run "${repo}" real-tools.yml "${max_tool_age_days}")
     stage_status=$?
     ((stage_status == 0)) || return "${stage_status}"
-    real_tools_result=$(select_latest_successful_schedule "${real_tools_runs_json}")
-    stage_status=$?
-    ((stage_status == 0)) || return "${stage_status}"
-    assert_schedule_fresh "${real_tools_result}" real-tools.yml "${max_schedule_age_days}"
-    stage_status=$?
-    ((stage_status == 0)) || return "${stage_status}"
-    verify_scheduled_real_tools "${repo}" "${real_tools_result}" real_tools_proof
+    verify_real_tools_run "${repo}" "${real_tools_result}" real_tools_proof
     stage_status=$?
     ((stage_status == 0)) || return "${stage_status}"
     real_tools_result=$(jq -c --argjson proof "${real_tools_proof}" \
         '. + {qualification: $proof}' <<<"${real_tools_result}")
     stage_status=$?
     ((stage_status == 0)) || return "${stage_status}"
-
-    shfmt_runs_json=$(retry_qualification_capture \
-        'unable to list scheduled shfmt runs' \
-        gh run list -R "${repo}" \
-        --workflow shfmt-update.yml \
-        --event schedule \
-        --limit 20 \
-        --json databaseId,workflowName,event,status,conclusion,headSha,createdAt,url)
-    stage_status=$?
-    ((stage_status == 0)) || return "${stage_status}"
-    shfmt_result=$(select_latest_successful_schedule "${shfmt_runs_json}")
-    stage_status=$?
-    ((stage_status == 0)) || return "${stage_status}"
-    assert_schedule_fresh "${shfmt_result}" shfmt-update.yml "${max_schedule_age_days}"
+    shfmt_result=$(fetch_tool_run "${repo}" shfmt-update.yml "${max_tool_age_days}")
     stage_status=$?
     ((stage_status == 0)) || return "${stage_status}"
 
@@ -558,16 +561,17 @@ write_exact_sha_run_line() {
     printf -- "- %s: \`%s\` — %s\n" "${label}" "${run_id}" "${run_url}"
 }
 
-write_scheduled_run_line() {
+write_tool_run_line() {
     local label=$1
     local run=$2
-    local run_id run_created run_url
+    local run_id run_created run_url run_event
 
     run_id=$(jq -r '.databaseId' <<<"${run}")
+    run_event=$(jq -er '.event' <<<"${run}")
     run_created=$(jq -r '.createdAt' <<<"${run}")
     run_url=$(jq -r '.url' <<<"${run}")
-    printf -- "- %s: \`%s\` — \`%s\` — %s\n" \
-        "${label}" "${run_id}" "${run_created}" "${run_url}"
+    printf -- "- %s (main, %s): \`%s\` — \`%s\` — %s\n" \
+        "${label}" "${run_event}" "${run_id}" "${run_created}" "${run_url}"
     if jq -e 'has("qualification")' <<<"${run}" >/dev/null; then
         jq -r '"  - Verified attempt \(.qualification.run_attempt), source `\(.qualification.source_commit)`, tree `\(.qualification.source_tree)`."' \
             <<<"${run}"
@@ -615,9 +619,9 @@ write_qualification_report() {
             printf -- '- %s: https://github.com/%s/actions/runs/%s/attempts/%s (tested merge %s)\n' \
                 "${workflow}" "${repo}" "${run_id}" "${run_attempt}" "${source_commit}"
         done <<<"${qualified_runs}"
-        printf '\n## Scheduled runs\n\n'
-        write_scheduled_run_line 'Current-stable real-tools' "${real_tools_run}"
-        write_scheduled_run_line 'shfmt updater' "${shfmt_run}"
+        printf '\n## Recent tool runs\n\n'
+        write_tool_run_line 'Current-stable real-tools' "${real_tools_run}"
+        write_tool_run_line 'shfmt updater' "${shfmt_run}"
         printf '\n'
         printf "## Asset inventory\n\n\`\`\`text\n"
         cat -- "${inventory_file}"
@@ -635,14 +639,14 @@ write_qualification_report() {
 
 main() {
     local tag='' expected_sha='' report_file=''
-    local max_schedule_age_days=''
+    local max_tool_age_days=''
     local public_dir='' inventory_file='' actual_inventory_file=''
     local repo='' release_url='' release_immutable='' release_published_at=''
     local release_run='' content_qualification=''
     local real_tools_run='' shfmt_run=''
 
     parse_qualification_arguments \
-        tag expected_sha report_file max_schedule_age_days "$@"
+        tag expected_sha report_file max_tool_age_days "$@"
     require_qualification_commands
     initialize_qualification_workspace \
         public_dir inventory_file actual_inventory_file
@@ -653,8 +657,8 @@ main() {
         "${tag}" "${expected_sha}" "${repo}" \
         "${public_dir}" "${inventory_file}" "${actual_inventory_file}" \
         release_url release_immutable release_published_at
-    collect_scheduled_runs \
-        "${repo}" "${max_schedule_age_days}" real_tools_run shfmt_run
+    collect_tool_runs \
+        "${repo}" "${max_tool_age_days}" real_tools_run shfmt_run
     resolve_qualification_report "${report_file}" "${tag}" report_file
     write_qualification_report \
         "${tag}" "${expected_sha}" "${repo}" \
