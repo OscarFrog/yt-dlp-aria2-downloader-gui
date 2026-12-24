@@ -156,7 +156,8 @@ case \${operation} in
         --abort-on-unavailable-fragments --audio-multistreams --write-subs \\
         --no-write-subs --no-write-auto-subs --keep-fragments \\
         --sub-format --sub-langs --convert-subs --postprocessor-args \\
-        --no-embed-metadata --no-embed-subs --keep-video; do
+        --no-embed-metadata --no-embed-subs --keep-video \\
+        --ffmpeg-location --no-warnings; do
         if [[ \${MOCK_YTDLP_OMIT_OPTION:-} == "\${option}" ]]; then
             printf '%s\\n' "mentions \${option}" "\${option}-extension" "\${option^^}"
             printf '%s\\n' "                                    \${option} example"
@@ -398,6 +399,7 @@ case \${operation} in
     '--no-write-subs' '--no-write-auto-subs' '--keep-fragments' \\
     '--sub-format' '--sub-langs' '--convert-subs' '--postprocessor-args' \\
     '--no-embed-metadata' '--no-embed-subs' '--keep-video' \\
+    '--ffmpeg-location PATH' '--no-warnings' \\
     '--audio-format FORMAT' \\
     '--audio-quality QUALITY' \\
     '--batch-file FILE' \\
@@ -921,7 +923,8 @@ PY_CAPABILITY_READ
         --abort-on-unavailable-fragments --audio-multistreams --write-subs \
         --no-write-subs --no-write-auto-subs --keep-fragments \
         --sub-format --sub-langs --convert-subs --postprocessor-args \
-        --no-embed-metadata --no-embed-subs --keep-video; do
+        --no-embed-metadata --no-embed-subs --keep-video \
+        --ffmpeg-location --no-warnings; do
         status=0
         MOCK_YTDLP_OMIT_OPTION="${omitted_option}" MOCK_NETWORK_FORBIDDEN=1 \
             "${runtime_env[@]}" "${RUNTIME_MANAGER}" prepare require \
@@ -1822,6 +1825,7 @@ test_runtime_updates() {
     local downgrade_error=''
     local split_field=''
     local split_log="${TEST_ROOT}/version-split.log"
+    local status=0
     local split_error="${TEST_ROOT}/version-split.err"
 
     # Scenario group: exact-tag stable update, Deno update, nightly opt-in, then stable.
@@ -1904,6 +1908,35 @@ SH_VERSION_READ
     "${runtime_env[@]}" "${RUNTIME_MANAGER}" rollback deno >/dev/null
     assert_link_target "${deno_root}/current" 2.8.0 \
         'Deno rollback did not select the prior runtime'
+    # An explicit rollback stays in place for as long as the release that
+    # the user left remains the latest one.
+    "${runtime_env[@]}" "${RUNTIME_MANAGER}" update >/dev/null 2>"${split_error}"
+    assert_link_target "${deno_root}/current" 2.8.0 'Deno update undid an explicit rollback'
+    assert_file_contains "${split_error}" \
+        'keeping deno 2.8.0 because 2.9.5 was rolled back. Run rollback deno again to return to it.' \
+        'retained Deno rollback diagnostic'
+    # An unreadable record is not permission to install that release.
+    rm -f -- "${deno_root}/rejected"
+    mkdir -- "${deno_root}/rejected"
+    "${runtime_env[@]}" "${RUNTIME_MANAGER}" update >/dev/null 2>"${split_error}"
+    assert_link_target "${deno_root}/current" 2.8.0 'Deno update ignored a damaged rollback record'
+    assert_file_contains "${split_error}" 'Deno update check failed' 'damaged rollback record'
+    status=0
+    "${runtime_env[@]}" "${RUNTIME_MANAGER}" rollback deno >/dev/null 2>"${split_error}" || status=$?
+    assert_equals 1 "${status}" 'unrecorded rollback status'
+    assert_link_target "${deno_root}/current" 2.9.5 'unrecorded rollback was not activated'
+    assert_file_contains "${split_error}" 'the rolled back version could not be recorded' \
+        'unrecorded rollback diagnostic'
+    rmdir -- "${deno_root}/rejected"
+    # Another rollback returns to the newer release and records the older one.
+    "${runtime_env[@]}" "${RUNTIME_MANAGER}" rollback deno >/dev/null
+    "${runtime_env[@]}" "${RUNTIME_MANAGER}" rollback deno >/dev/null
+    assert_link_target "${deno_root}/rejected" 2.8.0 'second rollback kept the first record'
+    "${runtime_env[@]}" "${RUNTIME_MANAGER}" update >/dev/null
+    assert_link_target "${deno_root}/current" 2.9.5 'second rollback did not restore updates'
+    # A record for another release never blocks the current one.
+    "${runtime_env[@]}" "${RUNTIME_MANAGER}" rollback deno >/dev/null
+    ln -sfn -- 2.9.4 "${deno_root}/rejected"
     "${runtime_env[@]}" "${RUNTIME_MANAGER}" update >/dev/null
     assert_link_target "${deno_root}/current" 2.9.5 \
         'Deno update did not reactivate the current release'
@@ -2330,6 +2363,8 @@ for argument in "$@"; do
             if [[ ${!#} != --version || ! -e ${MOCK_FIRST_VERSION_PROBE} ]]; then
                 /usr/bin/python3 "$@" || exit $?
                 printf '%s\n' "${!#}" >>"${MOCK_FIRST_VERSION_PROBE}"
+                # A new identity must cost the file its earlier validation.
+                touch -- "${argument}"
                 exit 0
             fi
         fi
@@ -2448,8 +2483,8 @@ EOF_RUNTIME_IDENTITY_CMP
             fi
         done
 
-        # A good first probe does not authorize an update after a local
-        # rollback. Fail only the next version probe of this exact binary.
+        # A good first probe does not authorize an update of a file that
+        # changed since. Change it, then fail only its next version probe.
         case_data="${case_root}/second-probe"
         make_recovery_fixture "${case_data}"
         recovery_root="${case_data}/yt-dlp-aria2-downloader/runtime"

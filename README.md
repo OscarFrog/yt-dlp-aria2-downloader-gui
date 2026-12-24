@@ -407,6 +407,10 @@ during downloads, without network access for their installation or update.
 Media downloads remain available. The default yt-dlp channel is stable;
 `YTDLP_ARIA2_YTDLP_CHANNEL=nightly` explicitly opts into nightly builds.
 
+A slow runtime download can take up to 30 minutes per file, but stops after
+30 seconds without real progress. Set `YTDLP_ARIA2_RUNTIME_MAX_TIME_SECONDS`
+between 10 and 1800 to allow less time.
+
 From a ZIP/Git directory, explicitly download and prepare missing runtimes with:
 
 ```bash
@@ -425,6 +429,9 @@ If a verified previous version is available, roll back the affected component:
 ./runtime-manager.sh rollback yt-dlp
 ./runtime-manager.sh rollback deno
 ```
+
+Updates keep the version you chose until a release newer than the one you left
+is available. Run the same command again to return to the version you left.
 
 </details>
 

@@ -1993,14 +1993,30 @@ platform probes, lock acquisition or transfer.
 Mutating `ensure` and `update` operations repair an
 invalid active runtime through a verified bootstrap when no valid rollback is
 available, while `require` remains strictly offline. Automatic updates refuse
-a same-channel version downgrade. If a later pre-update probe requires
-recovery, it revokes that component's earlier update decision before
-rollback or bootstrap. The other component keeps its independent decision.
-An indeterminate comparison fails that
-component's update check and preserves the verified active runtime. Explicit
-rollback and yt-dlp channel changes remain available. The versions command
+a same-channel version downgrade. If the pre-update validation requires
+recovery, it revokes that component's update decision before rollback or
+bootstrap. The other component keeps its independent decision.
+An indeterminate comparison fails that component's update check and
+preserves the verified active runtime. Explicit rollback and yt-dlp channel changes remain available. The versions command
 reports the channel of the validated active version. A different configured
 update channel takes effect when the corresponding build is activated.
+
+One invocation validates an unchanged runtime once. The manager records the
+device, inode, mode, owner, link count, size and timestamps before the first
+probe. Later admissions in the same process reuse the result only for the same
+path and identity. A changed file loses its update permission and undergoes
+every probe again, with local recovery if they fail.
+
+An explicit `rollback` publishes a `rejected` link that names the version the
+user left. While that exact version is the latest release, `update` keeps the
+active one. A newer release or another rollback ends the exclusion. Automatic
+recovery never writes this link, so a damaged version stays eligible for
+repair. An unreadable link fails that component's update check. If the link
+cannot be published, rollback returns 1 with the previous version active.
+
+Runtime downloads stop after 30 seconds below 1 KiB/s. A slow transfer that
+keeps progressing has up to `YTDLP_ARIA2_RUNTIME_MAX_TIME_SECONDS` per attempt
+(10 to 1800, default 1800). curl restarts a retried transfer from the first byte.
 
 The manager records an ownership sentinel for custom XDG data roots.
 The home field omits one trailing slash to match the package cleanup

@@ -435,6 +435,10 @@ ou leur mise à jour. Les téléchargements de médias restent disponibles. Le c
 par défaut est stable ; `YTDLP_ARIA2_YTDLP_CHANNEL=nightly` active volontairement
 les versions nightly.
 
+Le téléchargement lent d’un runtime peut durer jusqu’à 30 minutes par fichier,
+mais s’arrête après 30 secondes sans réelle progression. Définissez
+`YTDLP_ARIA2_RUNTIME_MAX_TIME_SECONDS` entre 10 et 1800 pour accorder moins de temps.
+
 Depuis un dossier ZIP/Git, téléchargez et préparez explicitement les runtimes manquants avec :
 
 ```bash
@@ -454,6 +458,10 @@ Si une version précédente vérifiée est disponible, réactivez celle du compo
 ./runtime-manager.sh rollback yt-dlp
 ./runtime-manager.sh rollback deno
 ```
+
+Les mises à jour conservent la version choisie jusqu’à la parution d’une version
+plus récente que celle que vous avez quittée. Relancez la même commande pour
+revenir à la version quittée.
 
 </details>
 
