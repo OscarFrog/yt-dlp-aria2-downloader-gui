@@ -1910,6 +1910,100 @@ SH_INSTALLED_ACTIVATION
     done
 }
 
+check_activation_recovery_downloads() {
+    local component scenario data root asset old new pin files status inode
+    local bin="${TEST_ROOT}/activation-recovery-bin"
+    mkdir -- "${bin}"
+    # After the first failed journal publication, refuse one version probe
+    # per path. The files themselves stay unchanged and remain executable.
+    cat >"${bin}/python3" <<'PYTHON_ACTIVATION_PROBE'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -f ${MOCK_CASE}/blocked && ${!#} == --version ]]; then
+    for argument in "$@"; do
+        if [[ ${argument} == "${MOCK_ACTIVE}" ]]; then
+            marker="${MOCK_CASE}/old"
+        elif [[ ${argument} == "${MOCK_CANDIDATE}" && ${MOCK_SCENARIO} != retry ]]; then
+            marker="${MOCK_CASE}/new"
+        else
+            continue
+        fi
+        if [[ ! -e ${marker} ]]; then
+            : >"${marker}"
+            exit 124
+        fi
+    done
+fi
+exec /usr/bin/python3 "$@"
+PYTHON_ACTIVATION_PROBE
+    chmod 0755 -- "${bin}/python3"
+
+    for component in yt-dlp deno; do
+        if [[ ${component} == yt-dlp ]]; then
+            asset=${YTDLP_ASSET} old=2026.06.09 new=2026.07.04
+            pin=MOCK_DENO_LATEST_VERSION=2.8.0
+        else
+            asset=deno old=2.8.0 new=2.9.5
+            pin=MOCK_YTDLP_STABLE_VERSION=2026.06.09
+        fi
+        for scenario in installed fresh retry; do
+            data="${TEST_ROOT}/activation-recovery-${component}-${scenario}"
+            make_recovery_fixture "${data}"
+            root="${data}/yt-dlp-aria2-downloader/runtime/${component}"
+            rm -- "${root}/previous"
+            if [[ ${scenario} != fresh ]]; then
+                if [[ ${component} == yt-dlp ]]; then
+                    make_ytdlp "${root}/${new}/${asset}" "${new}"
+                else
+                    make_deno "${root}/${new}/${asset}" "${new}"
+                fi
+            fi
+            status=0
+            "${runtime_env[@]}" XDG_DATA_HOME="${data}" PATH="${bin}:${MOCK_BIN}:${PATH}" "${pin}" \
+                MOCK_CASE="${data}" MOCK_ROOT="${root}" MOCK_SCENARIO="${scenario}" \
+                MOCK_ACTIVE="${root}/${old}/${asset}" MOCK_CANDIDATE="${root}/${new}/${asset}" \
+                MOCK_URL_LOG="${data}/urls" bash -s -- "${RUNTIME_MANAGER}" \
+                >"${data}/receipt" 2>"${data}/log" <<'SH_ACTIVATION_RETRY' || status=$?
+mv() {
+    if [[ ${!#} == "${MOCK_ROOT}/.activation-journal" && ! -e ${MOCK_CASE}/blocked ]]; then
+        stat -c '%d:%i' -- "${MOCK_CANDIDATE}" >"${MOCK_CASE}/inode" || exit 70
+        sha256sum -- "${MOCK_CANDIDATE}" >"${MOCK_CASE}/hash" || exit 70
+        : >"${MOCK_CASE}/blocked"
+        return 73
+    fi
+    command mv "$@"
+}
+source "$1" prepare update
+SH_ACTIVATION_RETRY
+            [[ -f ${data}/blocked && -f ${data}/old ]] || fail "${component} missed activation or active probe failure"
+            files=$(grep -c '/releases/download/' "${data}/urls") \
+                || (($? == 1)) || test_error 'Cannot count activation downloads.'
+            if [[ ${scenario} == fresh ]]; then
+                if [[ ${component} == yt-dlp ]]; then
+                    assert_equals 3 "${files}" 'one yt-dlp download set'
+                else
+                    assert_equals 2 "${files}" 'one Deno download set'
+                fi
+            else
+                assert_equals 0 "${files}" "${component} repeated download after failed activation"
+            fi
+            inode=$(stat -c '%d:%i' -- "${root}/${new}/${asset}")
+            assert_equals "$(<"${data}/inode")" "${inode}" 'candidate inode'
+            sha256sum --check --status "${data}/hash" || fail 'activation retry changed candidate bytes'
+            assert_activation_journal_cleared "${root}" 'journal after retry'
+            if [[ ${scenario} == retry ]]; then
+                assert_equals 0 "${status}" 'local activation retry'
+                assert_link_target "${root}/current" "${new}" 'retry target'
+                assert_file_contains "${data}/receipt" "${component}-version=${new}" 'retry receipt'
+            else
+                [[ -f ${data}/new && ! -s ${data}/receipt ]] || fail "${component} missing refusal or unexpected receipt"
+                assert_equals 1 "${status}" 'activation retry with failed admission'
+                assert_link_target "${root}/current" "${old}" 'failed retry target'
+            fi
+        done
+    done
+}
+
 test_runtime_updates() {
     local deno_inode_after=''
     local deno_inode_before=''
@@ -1922,6 +2016,7 @@ test_runtime_updates() {
     local split_error="${TEST_ROOT}/version-split.err"
 
     check_installed_activation_failure
+    check_activation_recovery_downloads
     # Scenario group: exact-tag stable update, Deno update, nightly opt-in, then stable.
     : >"${URL_LOG}"
     rm -f -- "${FD_LEAK_MARKER}"

@@ -38,6 +38,11 @@ VALIDATED_DENO_PATH=''
 VALIDATED_YTDLP_IDENTITY=''
 VALIDATED_DENO_IDENTITY=''
 
+# Final recovery can revisit a failed activation after probing another
+# version. Allow local retries, but never fetch that version again in this run.
+YTDLP_FAILED_ACTIVATION_VERSION=''
+DENO_FAILED_ACTIVATION_VERSION=''
+
 # Track only this invocation's temporary inodes; no startup scan can prove that
 # another runtime probe or updater has stopped using an old-looking pathname.
 RUNTIME_CLEANUP_OWNER_BASHPID=${BASHPID}
@@ -1433,7 +1438,10 @@ install_ytdlp_candidate() {
         error 'installed yt-dlp runtime does not match its immutable version directory.'
         return 1
     fi
-    activate_version "${YTDLP_ROOT}" "${version}"
+    activate_version "${YTDLP_ROOT}" "${version}" || {
+        YTDLP_FAILED_ACTIVATION_VERSION=${version}
+        return 1
+    }
 }
 
 install_deno_candidate() {
@@ -1488,7 +1496,10 @@ install_deno_candidate() {
         error 'installed Deno runtime does not match its immutable version directory.'
         return 1
     fi
-    activate_version "${DENO_ROOT}" "${version}"
+    activate_version "${DENO_ROOT}" "${version}" || {
+        DENO_FAILED_ACTIVATION_VERSION=${version}
+        return 1
+    }
 }
 
 # Both reuse helpers return 1 only when no installed candidate passes
@@ -1600,7 +1611,8 @@ bootstrap_ytdlp_version() {
     # stable/nightly runtime must not replace bytes used by an existing engine.
     if reuse_installed_ytdlp_version "${version}"; then
         return 0
-    elif (($? != 1)); then
+    elif (($? != 1)) || [[ ${YTDLP_FAILED_ACTIVATION_VERSION} == "${version}" ]]; then
+        YTDLP_FAILED_ACTIVATION_VERSION=${version}
         error "could not complete activation of installed yt-dlp ${version}."
         return 1
     fi
@@ -1703,7 +1715,8 @@ bootstrap_deno_version() {
     is_valid_deno_version "${version}" || return 1
     if reuse_installed_deno_version "${version}"; then
         return 0
-    elif (($? != 1)); then
+    elif (($? != 1)) || [[ ${DENO_FAILED_ACTIVATION_VERSION} == "${version}" ]]; then
+        DENO_FAILED_ACTIVATION_VERSION=${version}
         error "could not complete activation of installed Deno ${version}."
         return 1
     fi

@@ -2019,18 +2019,24 @@ update channel takes effect when the corresponding build is activated.
 
 Both installed-version reuse helpers return 0 after successful activation,
 1 when no local candidate passes admission and 2 when activation fails
-after admission. Only 1 permits a download. This protects a verified file
-from replacement even when a link changed before an error was reported.
+after admission. Only 1 can permit a download. For each component the
+manager remembers the exact version whose activation failed during
+bootstrap, including activation after a fresh install. A later recovery
+in that invocation can still select a valid previous version, check the
+latest release and retry local activation. If that same version now fails
+admission, bootstrap stops before requesting files. An offer of a different
+version or a new invocation can still repair a missing or invalid runtime.
 Automatic rollback propagates the distinction so a failed activation stops
 recovery before a release lookup. An explicit rollback reports either failure
 as status 1. An optional update can still succeed after revalidating the
 active pair. A subsequent locked invocation replays any remaining journal.
 
-One invocation validates an unchanged runtime once. The manager records the
-device, inode, mode, owner, link count, size and timestamps before the first
-probe. Later admissions in the same process reuse the result only for the same
-path and identity. A changed file loses its update permission and undergoes
-every probe again, with local recovery if they fail.
+The manager caches one validation per component. It records the device,
+inode, mode, owner, link count, size and timestamps before the first probe.
+It reuses the result only for the same path and identity. Probing another
+candidate clears that entry, so returning to the original path can require
+a new probe even if the file is unchanged. A changed file loses its update
+permission and undergoes every probe again, with local recovery if they fail.
 
 After activating a different previous version, an explicit `rollback` records
 the version it left in `rejected` if its directory is still available.

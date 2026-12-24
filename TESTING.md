@@ -3460,6 +3460,12 @@ The automated suite checks, among other things:
   components. An optional update must perform only the release lookups.
   An interrupted automatic rollback must fail without a network request.
   Check the active targets and retained journals, then retry offline.
+  Also refuse the first journal publication before the link switch. Fail
+  the next active probe and test recovery with and without a further probe
+  failure on the offered version. A successful local retry must attest the
+  new target. If both probes fail, require status 1, an empty receipt and
+  the old target. Verify the candidate inode and bytes, no repeated file
+  requests and only one download set for a fresh installation.
   Check case-sensitive cleanup under inherited glob options, explicit/automatic rollback, and
   x86_64 asset names and refusal before provisioning on unsupported platforms.
   Count every runtime probe of one update. An unchanged pair needs one complete
