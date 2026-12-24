@@ -3381,7 +3381,11 @@ The automated suite checks, among other things:
   strict zero-network `require` mode, exact-tag stable/nightly/stable switching,
   isolation from personal curl/yt-dlp configuration and yt-dlp plugins, exact
   executable-version binding to the resolved yt-dlp and Deno release tags,
-  bounded runtime-probe output and invalid-version diagnostics, including
+  bounded runtime-probe output and invalid-version diagnostics. Hold the
+  pipe open in a separate session after the probe exits successfully, with
+  SIGALRM initially ignored and blocked. Require the reader deadline,
+  failure status 124, capture removal and a free lock while the writer
+  is still alive. Also check
   a successful Deno probe with a NUL inside the installed version, refusal of
   each missing fragment or private media switch with status 69, the exact
   diagnostic and no attestation despite misleading help text, including

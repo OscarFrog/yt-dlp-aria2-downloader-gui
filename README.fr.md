@@ -467,8 +467,11 @@ Si une version précédente vérifiée est disponible, réactivez celle du compo
 
 Après un retour réussi, les mises à jour du canal quitté ignorent les versions
 antérieures ou égales à celle que vous avez quittée. Vous pouvez toujours changer
-de canal yt-dlp. Si la version active devient inutilisable, la récupération
-automatique peut rétablir la version quittée.
+de canal yt-dlp. Si la validation de la version active échoue, même en cas
+de dépassement du délai d’une sonde, la récupération automatique peut
+rétablir la version quittée. Si un autre processus maintient la sortie de
+la sonde ouverte, le lecteur cesse d’attendre six secondes après le délai
+prévu pour la sonde et la vérification échoue.
 Relancer la commande sélectionne la version précédente vérifiée,
 qui peut avoir changé depuis une mise à jour. En cas d’erreur, vérifiez la
 version active avec `./runtime-manager.sh versions` avant de réessayer.

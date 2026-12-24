@@ -437,7 +437,10 @@ If a verified previous version is available, roll back the affected component:
 
 After a successful rollback, updates on the channel you left skip releases
 up to and including the version you left. You can still switch yt-dlp channels.
-If the active runtime breaks, automatic recovery can restore the version you left.
+If the active runtime fails validation, even because a probe times out,
+automatic recovery can restore the version you left. If another process
+keeps the probe output open, the reader stops waiting six seconds after
+the configured probe interval and the check fails.
 Running the command again selects the previous verified version, which may
 have changed after an update. If rollback reports an error, check
 `./runtime-manager.sh versions` before retrying. The active version may

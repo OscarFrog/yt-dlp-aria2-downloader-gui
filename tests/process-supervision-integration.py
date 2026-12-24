@@ -8898,6 +8898,53 @@ while True:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 p.communicate(timeout=2)
 
+    def test_runtime_probe_bounds_output_held_outside_its_session(self):
+        import fcntl
+
+        source = self.root / 'runtime-functions.sh'
+        original = (PROJECT / 'runtime-manager.sh').read_text(encoding='utf-8')
+        self.assertTrue(original.endswith('main "$@"\n'))
+        source.write_text(original.removesuffix('main "$@"\n'), encoding='utf-8')
+        probe = self.root / 'probe.py'
+        probe.write_text('''import os, time
+from pathlib import Path
+root = Path(__file__).parent
+if os.fork():
+    print("plausible", flush=True)
+    raise SystemExit(0)
+os.setsid()
+pending = root / '.ready.tmp'
+pending.write_text(str(os.getpid()), encoding='ascii')
+pending.replace(root / 'ready')
+deadline = time.monotonic() + 20
+while not (root / 'release').exists() and time.monotonic() < deadline:
+    time.sleep(.02)
+''', encoding='utf-8')
+        script = r'''
+source "$1"
+SCRIPT_DIR=$2
+RUNTIME_ROOT=$3
+trap cleanup_runtime_manager EXIT
+exec {LOCK_FD}>"$3/update.lock" || exit 81
+flock -x "$LOCK_FD" || exit 82
+capture_bounded_timed_output captured fixture 1 python3 -I -B "$3/probe.py"
+exit "$?"
+'''
+        self.consumer_reports_pid = True
+        p = self.launch(['env', '--ignore-signal=ALRM', '--block-signal=ALRM',
+                         'bash', '-c', script, 'test', str(source), str(PROJECT), str(self.root)])
+        try:
+            writer = int(self.wait_file('ready', p, remember_ready=True))
+            self.assertEqual(os.getsid(writer), writer)
+            self.assertEqual(p.wait(timeout=12), 124)
+            self.assertIn(b'timed out draining output from fixture.', p.communicate(timeout=2)[1])
+            self.assertNotIn(self.observer.stat(writer)['state'], ('Z', 'X'))
+            with (self.root / 'update.lock').open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(list(self.root.glob('.runtime-probe.*')), [])
+        finally:
+            (self.root / 'release').touch()
+
     def test_runtime_probe_keeps_its_temporary_and_update_lock(self):
         child = self.child(slow=True, new_group=True)
         child.write_text(child.read_text().replace("root / 'resource'", "root / 'work' / 'resource'"))

@@ -646,9 +646,20 @@ capture_bounded_timed_output_impl() {
             || error "unable to remove the private capture for ${probe_name}."
         return "${RUNTIME_REQUESTED_EXIT_STATUS}"
     fi
+    # A writer outside the supervised session can keep the pipe open.
+    # Bound the reader itself without another waiting process. Linux keeps
+    # the timer across exec. Allow the producer its five-second stop grace.
     exec_timed "${seconds}" "$@" 2>&1 \
-        | exec_runtime_child head -c "$((RUNTIME_PROBE_MAX_BYTES + 1))" \
-            >"${capture_file}"
+        | exec_runtime_child python3 -I -S -B -c '
+import os
+import signal
+import sys
+
+signal.signal(signal.SIGALRM, signal.SIG_DFL)
+signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
+signal.setitimer(signal.ITIMER_REAL, float(sys.argv[1]) + 6)
+os.execlp("head", "head", "-c", sys.argv[2])
+' "${seconds}" "$((RUNTIME_PROBE_MAX_BYTES + 1))" >"${capture_file}"
     pipeline_status=("${PIPESTATUS[@]}")
     producer_status=${pipeline_status[0]}
     limiter_status=${pipeline_status[1]}
@@ -679,6 +690,12 @@ capture_bounded_timed_output_impl() {
         if ((read_status != 1 || ${#captured_output} != 10#${capture_size})); then
             error "unable to read the bounded output from ${probe_name}."
             return 70
+        fi
+        # The reader received SIGALRM (128 + 14) before EOF.
+        if ((limiter_status == 142)); then
+            error "timed out draining output from ${probe_name}."
+            ((producer_status == 0)) || return "${producer_status}"
+            return 124
         fi
     fi
     # Preserve the bounded text interface, including removal of trailing LF.

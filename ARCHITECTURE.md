@@ -2077,7 +2077,14 @@ bounded probe has finished removing its capture. The manager invokes the
 probe directly and receives text by variable name. Each pipeline stage
 closes its inherited lock descriptor and replaces itself with the timed
 supervisor or the byte limiter. The manager disables Bash `lastpipe` so
-both stages have separate processes. The same replacement runs inside
+both stages have separate processes. A writer that leaves the supervised
+session can still hold the pipe open after the producer exits. The reader
+resets and unblocks SIGALRM, arms its own real-time timer and replaces
+itself with `head`. Linux preserves this timer across exec. The reader gets
+the probe timeout plus six seconds for the producer's five-second shutdown
+grace and final output. On expiry the manager rejects the incomplete capture
+and preserves a nonzero producer status, otherwise reporting 124. It sends
+no signal to the detached writer. The same supervisor replacement runs inside
 GnuPG command substitutions. Ordinary timed commands use `run_timed` or
 `run_timed_in_dir` to create the process that executes the helper.
 The original manager retains the lock. If cancellation was recorded during
