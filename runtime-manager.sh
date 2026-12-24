@@ -1529,26 +1529,30 @@ reuse_installed_deno_version() {
 latest_ytdlp_version() {
     local output_variable=$1
     local effective_url=''
-    local expected_prefix="https://github.com/${YTDLP_RELEASE_REPOSITORY}/releases/tag/"
+    local repository_url="https://github.com/${YTDLP_RELEASE_REPOSITORY}"
+    local expected_prefix="${repository_url}/releases/tag/"
     local resolved_version=''
 
     if ! effective_url=$(run_curl --silent --show-error \
         --output /dev/null --write-out '%{url_effective}' \
-        "https://github.com/${YTDLP_RELEASE_REPOSITORY}/releases/latest"); then
+        "${repository_url}/releases/latest"); then
         return 1
     fi
-    if [[ ${effective_url} != "${expected_prefix}"* ]]; then
+    if [[ ${effective_url} != "${repository_url}" && ${effective_url} != "${repository_url}"[/?#]* ]]; then
         error 'yt-dlp latest-release lookup escaped the expected GitHub repository.'
         return 1
     fi
     resolved_version=${effective_url#"${expected_prefix}"}
-    if [[ -z ${resolved_version} || ${resolved_version} == */* ||
+    if [[ ${effective_url} != "${expected_prefix}"* || -z ${resolved_version} || ${resolved_version} == */* ||
         ${resolved_version} == *\?* || ${resolved_version} == *\#* ]]; then
         error 'yt-dlp latest-release lookup returned an invalid tag URL.'
         return 1
     fi
     local LC_ALL=C
-    [[ ${resolved_version} =~ ${YTDLP_CHANNEL_VERSION_PATTERN} ]] || return 1
+    [[ ${resolved_version} =~ ${YTDLP_CHANNEL_VERSION_PATTERN} ]] || {
+        error "yt-dlp latest-release lookup returned an invalid ${YTDLP_CHANNEL} version tag."
+        return 1
+    }
     printf -v "${output_variable}" '%s' "${resolved_version}" || return 1
     return 0
 }
@@ -1556,20 +1560,21 @@ latest_ytdlp_version() {
 latest_deno_version() {
     local output_variable=$1
     local effective_url=''
-    local expected_prefix="https://github.com/${DENO_RELEASE_REPOSITORY}/releases/tag/v"
+    local repository_url="https://github.com/${DENO_RELEASE_REPOSITORY}"
+    local expected_prefix="${repository_url}/releases/tag/v"
     local resolved_version=''
 
     if ! effective_url=$(run_curl --silent --show-error \
         --output /dev/null --write-out '%{url_effective}' \
-        "https://github.com/${DENO_RELEASE_REPOSITORY}/releases/latest"); then
+        "${repository_url}/releases/latest"); then
         return 1
     fi
-    if [[ ${effective_url} != "${expected_prefix}"* ]]; then
+    if [[ ${effective_url} != "${repository_url}" && ${effective_url} != "${repository_url}"[/?#]* ]]; then
         error 'Deno latest-release lookup escaped the expected GitHub repository.'
         return 1
     fi
     resolved_version=${effective_url#"${expected_prefix}"}
-    if ! is_valid_deno_version "${resolved_version}"; then
+    if [[ ${effective_url} != "${expected_prefix}"* ]] || ! is_valid_deno_version "${resolved_version}"; then
         error 'Deno latest-release lookup returned an invalid stable tag URL.'
         return 1
     fi

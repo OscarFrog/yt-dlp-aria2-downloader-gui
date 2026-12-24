@@ -1048,6 +1048,30 @@ test_mismatched_deno_candidate() {
         || fail 'mismatched Deno candidate was activated'
 }
 
+assert_rejected_release_url() {
+    local component=$1 repository=$2 location=$3 diagnostic=$4
+    local data_home='' root='' status=0
+    local override=MOCK_YTDLP_EFFECTIVE_URL_OVERRIDE
+
+    data_home=$(mktemp -d -- "${TEST_ROOT}/release-url.XXXXXXXX")
+    root="${data_home}/yt-dlp-aria2-downloader/runtime"
+    if [[ ${component} == deno ]]; then
+        override=MOCK_DENO_EFFECTIVE_URL_OVERRIDE
+        make_ytdlp "${root}/yt-dlp/2026.06.09/${YTDLP_ASSET}" 2026.06.09
+        ln -s 2026.06.09 "${root}/yt-dlp/current"
+    fi
+    : >"${URL_LOG}"
+    "${runtime_env[@]}" XDG_DATA_HOME="${data_home}" "${override}=${location}" \
+        "${RUNTIME_MANAGER}" ensure >"${data_home}/out" 2>"${data_home}/err" || status=$?
+    assert_equals 1 "${status}" "${component} rejected release URL"
+    assert_equals "https://github.com/${repository}/releases/latest" "$(<"${URL_LOG}")" \
+        "${component} rejection stops before any download"
+    [[ ! -s ${data_home}/out && ! -L ${root}/${component}/current ]] \
+        || fail "${component} rejection produced output or activated a runtime"
+    assert_file_contains "${data_home}/err" "${diagnostic}" "${component} release diagnostic"
+    assert_file_not_contains "${data_home}/err" "${location}" "${component} release URL disclosure"
+}
+
 test_release_location_and_archive_hardening() {
     local deno_redirect_data="${TEST_ROOT}/deno-redirect-data"
     local deno_redirect_root="${deno_redirect_data}/yt-dlp-aria2-downloader/runtime/deno"
@@ -1084,6 +1108,19 @@ test_release_location_and_archive_hardening() {
         <<<"${error_output}" || fail 'cross-host Deno redirect diagnostic is missing'
     [[ ! -L ${deno_redirect_root}/current ]] \
         || fail 'cross-host Deno redirect activated a runtime'
+
+    assert_rejected_release_url yt-dlp yt-dlp/yt-dlp \
+        'https://github.com/yt-dlp/yt-dlp/releases' \
+        'yt-dlp latest-release lookup returned an invalid tag URL.'
+    assert_rejected_release_url yt-dlp yt-dlp/yt-dlp \
+        'https://github.com/yt-dlp/yt-dlp/releases/tag/2026.08.20.123456' \
+        'yt-dlp latest-release lookup returned an invalid stable version tag.'
+    assert_rejected_release_url deno denoland/deno \
+        'https://github.com/denoland/deno/releases/tag/2.9.5' \
+        'Deno latest-release lookup returned an invalid stable tag URL.'
+    assert_rejected_release_url deno denoland/deno \
+        'https://github.com/denoland/deno-other/releases/tag/v2.9.5' \
+        'Deno latest-release lookup escaped the expected GitHub repository.'
 
     status=0
     error_output=$(
