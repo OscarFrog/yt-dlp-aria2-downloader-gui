@@ -1137,10 +1137,13 @@ def run_multi(source, case, root):
                 outcome['launch_observations'] = launch_trace
             (root / 'main-return.json').write_text(json.dumps(outcome))
 
+    # The isolated shfmt verifier runs with a numeric UID that may have no
+    # passwd entry. Keep Path.home() inside this private fixture in every job.
+    fixture_env = {'HOME': str(root), 'YTDLP_REAL_BINARY': str(binary), 'YTDLP_QUALIFY_ZENITY_EVENTS': '0'}
     # All substituted identities/events are inert data. Any unexpected process I/O
     # raises, rather than falling through to the host.
     with mock.patch.object(sys, 'argv', [str(source)]), \
-         mock.patch.dict(os.environ, {'YTDLP_REAL_BINARY': str(binary), 'YTDLP_QUALIFY_ZENITY_EVENTS': '0'}, clear=False), \
+         mock.patch.dict(os.environ, fixture_env), \
          mock.patch('http.server.ThreadingHTTPServer', Server), \
          mock.patch('threading.Thread', Thread), mock.patch('threading.Event', Event), \
          mock.patch('subprocess.Popen', Process), mock.patch('subprocess.run', run), \

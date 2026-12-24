@@ -2431,7 +2431,7 @@ The bootstrap test makes `sha256sum` print the pinned digest and exit 74.
 Both cache probes must refuse execution and preserve the entry without a
 download. Post-install verification must remove the new entry before use.
 
-The scheduled `.github/workflows/shfmt-update.yml` workflow detects a newer
+The manually started `.github/workflows/shfmt-update.yml` workflow detects a newer
 stable upstream release, preserves the source version while
 executing the candidate formatter, updates the pin/checksums, reformats all
 canonical shell files, runs the complete validation suite, and prepares a
@@ -2442,7 +2442,9 @@ explicitly: copying it into a private host build context under `umask 077`
 must not prevent the non-root container user from executing it. Static mutation
 tests protect that mode and each container's non-root execution.
 Validation mounts the source read-only and cannot access
-the host handoff. The verifier destroys its container before rechecking the
+the host handoff. The synthetic multi-instance worker uses its private fixture as
+`HOME` even if the container UID has no account entry.
+The verifier destroys its container before rechecking the
 canonical tree and producing the data-only handoff. Canonical comparison uses
 the clean immutable source as its baseline; only the pin and canonical shell
 files may change, and their source-version declarations must remain unchanged. Only the final publisher receives repository
@@ -3932,9 +3934,10 @@ The tradeoff improves successful PR latency rather than minimizing work on
 every failing PR.
 
 The stress aggregator requires all four shards, ten runtime-manager cycles and the other qualified workflows. For a protection migration, require the new Fedora non-root and Git-free archive checks after both have actually passed on the candidate.
-revisions. Scheduled current-stable tools remain independent diagnostics.
+Manual current-stable checks remain independent diagnostics.
 
-`promotion.yml` is the only source workflow triggered by `push main`. It checks
+`codeql.yml` checks GitHub Actions, Python and Rust on main pushes, PRs targeting main and manual dispatch.
+`promotion.yml` runs on main pushes and checks
 qualification identity without running the suites again. `release.yml`
 independently requires the same proof before building, even if the main
 promotion run was skipped, cancelled or failed. No successful main status,
@@ -3967,7 +3970,7 @@ A historical qualification of immutable content does not expire merely because
 time passes. Obsolescence is concrete: changed tree/base/head/parameters,
 workflow identity, newer failing or unfinished run, or withdrawn/unavailable
 GitHub evidence. Timestamps must remain well formed, non-future and consistent
-with the run. Scheduled current-stable diagnostics still detect upstream
+with the run. Manual current-stable diagnostics detect upstream
 movement; release installation, signer checks and previous-release verification
 inspect current external inputs independently. Latest run/attempt identities
 are re-read before accepting the proof; an older success never masks a newer
@@ -4148,13 +4151,13 @@ polling sleep while waiting for the silent response to become active
 or for the server to become idle is an observation error (70).
 The silent-response control must still stop and wait for its client.
 The fixture suite injects both failures and checks the requested signal
-and actual wait against the launched child. A separate weekly
-scheduled job resolves and logs the current stable yt-dlp
+and actual wait against the launched child. A separate manual
+job resolves and logs the current stable yt-dlp
 version and runs the same qualification, including shared-destination GUI/CLI
-cycles, without changing PR pins. A manual `workflow_dispatch` also runs this
+cycles, without changing PR pins. A manual `workflow_dispatch` runs this
 job alongside the pinned shared-destination job, allowing a candidate commit to
-be checked before merge. Such a diagnostic dispatch does not substitute for
-PR proof or scheduled-main evidence. It first selects the published stable version
+be checked before merge. Only dispatches on main qualify as post-release
+evidence. PR proof remains independent. The job selects the published stable version
 from `https://pypi.org/pypi/yt-dlp/json`, with an eight-MiB response bound and a
 30-second request timeout. Redirects, prereleases, malformed versions and
 withdrawn releases fail explicitly. Its isolated pip installation then requires
@@ -4163,17 +4166,17 @@ PyPI index instead of copying the earlier wheel's four dependency pins. Only
 wheels are accepted. Unavailable dependencies or an incompatible interpreter
 must fail; resolver backtracking cannot silently select an older yt-dlp.
 The version installed in the same venv must match the selected package version.
-The weekly/manual and pinned jobs use the reviewed Deno 2.9.8 archive and
-official SHA-256. The weekly job checks the dynamically resolved wheel's Deno
+The manual current-stable and pinned jobs use the reviewed Deno 2.9.8 archive and
+official SHA-256. The manual job checks the dynamically resolved wheel's Deno
 compatibility metadata and refuses a newer minimum or missing constraint.
 Pip's bundled PEP 508 parser evaluates markers and version constraints in this
-disposable venv; it is not a new dependency of the local test suite. The weekly
+disposable venv; it is not a new dependency of the local test suite. The manual
 run records the PyPI source, observation time and selected package version in
 `stable-resolution.json`, records every resolved tool/package version, checks
 the selected yt-dlp version again before the shared fixture, and retains these
 records and allowlisted
 pre-rescue diagnostics under a source/run/attempt-specific artifact name.
-Fedora media jobs use the shared authenticated RPM Fusion bootstrap and DNF with a six-minute command budget. Each media test retains its own existing deadline. In the pinned job, native Python installs the exact reviewed CPython 3.15 cffi wheel. The scheduled stable job checks its own exact resolved upstream dependencies.
+Fedora media jobs use the shared authenticated RPM Fusion bootstrap and DNF with a six-minute command budget. Each media test retains its own existing deadline. In the pinned job, native Python installs the exact reviewed CPython 3.15 cffi wheel. The manual stable job checks its own exact resolved upstream dependencies.
 
 `.github/workflows/release.yml` is triggered by tags matching `v*`. It runs
 the exact-source qualification proof and release-specific identity checks, verifies
@@ -4947,9 +4950,9 @@ python3 -B tests/multi-instance-real.py
 ```
 
 This local qualification also runs in the required latest pinned yt-dlp CI
-entry and the weekly current-stable job. Both provision verified Deno first;
+entry and the manual current-stable job. Both provision verified Deno first;
 the pinned entry keeps its hash-pinned impersonation prerequisites, while the
-weekly entry resolves the selected stable wheel's own extra and checks Deno
+manual entry resolves the selected stable wheel's own extra and checks Deno
 compatibility as described above.
 Its managed-runtime admission requires a usable `curl_cffi` target: successful
 `--version`, `--help` or `--list-impersonate-targets` exit statuses alone do not
@@ -5302,7 +5305,19 @@ particular release actually passed those checks.
 After publication, `scripts/release-evidence-qualification.sh` independently
 binds the immutable public release, its assets, checksums and attestations to an
 expected tag commit. It also requires the exact-SHA successful release run, the complete PR tree
-qualification proof described above, and fresh scheduled `real-tools.yml` and `shfmt-update.yml` evidence:
+qualification proof described above, and recent successful runs of
+`real-tools.yml` and `shfmt-update.yml` on `main`.
+
+When fresh evidence is needed, start both workflows from Actions on `main` or
+use the following commands. The shfmt workflow can prepare a review branch
+when it finds a newer formatter. Wait for both workflows to succeed.
+
+```bash
+gh workflow run real-tools.yml --ref main
+gh workflow run shfmt-update.yml --ref main
+```
+
+Then run the read-only verification in the repository checkout.
 
 ```bash
 release_sha=$(git rev-parse 'vX.Y.Z^{}')
@@ -5314,19 +5329,26 @@ former optional extended-qualification flag no longer changes this contract.
 By default, the generated Markdown report is written below `qualification-evidence/`, an ignored local output.
 Supply a third path to place it in a separately managed evidence archive.
 
-The selected current-stable schedule additionally passes
-`scripts/ci-validation.py verify-schedule`: its canonical repository, main
-branch, workflow path, source-identity job and current run/attempt must agree.
-Every weekly prerequisite, version record, media qualification, shared GUI/CLI
-run and evidence upload must appear exactly once and succeed. An omitted,
-failed or skipped required step refuses a nominally green schedule, including
-an older run predating this contract. The verifier rereads run metadata before
-acceptance and the report records the verified attempt and source tree. This
-binds the schedule's selected `headSha`; scheduled diagnostics remain separate
-from exact-release-SHA and PR-tree qualification.
+For each workflow the collector takes the first eligible run in GitHub's
+newest-first list of the last 20 successes on `main`. It accepts
+`workflow_dispatch` and historical `schedule` events. Both timers remain
+disabled. The report lists each event and run URL. A failed freshness or
+proof check stops collection without falling back to an older run.
 
-Scheduled evidence uses the original `createdAt` timestamp exported by GitHub
-CLI, never a rerun's update time. The collector requires a complete absolute
+For real-tools, `scripts/ci-validation.py verify-dispatch` requires the source
+identity job, pinned shared-destination job and current-stable job to succeed.
+The current-stable job retains its historical name, `Scheduled current stable
+yt-dlp`, even for manual dispatches. For historical timer runs,
+`verify-schedule` requires the pinned job to have been skipped.
+The verifier checks the selected event, canonical repository, main branch,
+workflow path, source identity and exact attempt twice around job inspection.
+All required steps of each executed job must occur exactly once and succeed,
+including prerequisites, media checks, shared GUI/CLI tests and evidence
+uploads. The report records the verified attempt and source tree.
+These checks remain separate from release and PR qualification.
+
+Both triggers use the same `MAX_SCHEDULE_AGE_DAYS` setting. The collector uses
+the original `createdAt` timestamp exported by GitHub CLI, never a rerun's update time. The collector requires a complete absolute
 RFC3339 string with a timezone (`Z` or a numeric offset), allows optional
 fractional seconds through nanosecond precision, and checks calendar validity.
 It validates the JSON value before shell extraction can discard trailing LF or
@@ -5337,14 +5359,12 @@ Both date conversions must succeed and produce canonical signed decimal
 seconds with at most 18 digits. A failed clock probe is a refusal even if
 it printed a plausible time. The comparison handles large positive day
 limits without multiplying a value that could overflow. A collection
-failure must stop before either schedule is handed to the report writer,
+failure must stop before either run is handed to the report writer,
 including when the caller tests the function in a conditional.
 `ScheduleDateTests` in `tests/ci-validation-integration.py` exercises these
 boundaries with an independent fixed clock, timezone variants and a mutation
 that removes the JSON date guard. The test clock does not change the host clock
-or provide a production override. Schedule selection, attempts and job evidence
-retain their existing contracts; strict date parsing adds no new provenance
-claim.
+or provide a production override.
 
 ## Real-world checks on Fedora 45
 

@@ -4094,7 +4094,7 @@ test_static_release_contracts() {
 
     assert_file_contains "${SCRIPT_DIR}/.github/workflows/shfmt-update.yml" \
         "if: github.ref == 'refs/heads/main'" \
-        'scheduled/manual shfmt updater is bound to main'
+        'manual shfmt updater is bound to main'
     # shellcheck disable=SC2016 # Literal GitHub Actions expression assertion.
     assert_file_contains "${SCRIPT_DIR}/.github/workflows/shfmt-update.yml" \
         'EXPECTED_BASE_SHA: ${{ github.sha }}' \
@@ -4199,10 +4199,11 @@ test_static_release_contracts() {
         resolve_release_identity \
         download_and_verify_release_assets \
         collect_exact_sha_runs \
-        collect_scheduled_runs \
+        fetch_tool_run \
+        collect_tool_runs \
         resolve_qualification_report \
         write_exact_sha_run_line \
-        write_scheduled_run_line \
+        write_tool_run_line \
         write_qualification_report; do
         assert_file_contains "${SCRIPT_DIR}/scripts/release-evidence-qualification.sh" \
             "${evidence_phase}() {" \
@@ -4361,8 +4362,32 @@ test_static_cleanup_and_qualification_contracts() {
             "real aria2 behavior phase ${aria2_behavior_phase}"
     done
     assert_file_contains "${SCRIPT_DIR}/.github/workflows/real-tools.yml" \
+        'pull_request:' \
+        'real-tools preserves PR qualification'
+    assert_file_contains "${SCRIPT_DIR}/.github/workflows/real-tools.yml" \
+        'workflow_dispatch:' \
+        'real-tools is available manually'
+    assert_file_not_contains "${SCRIPT_DIR}/.github/workflows/real-tools.yml" \
         'schedule:' \
-        'current stable yt-dlp is checked on a scheduled workflow'
+        'real-tools has no timer'
+    assert_file_contains "${SCRIPT_DIR}/.github/workflows/shfmt-update.yml" \
+        'workflow_dispatch:' \
+        'shfmt-update is available manually'
+    assert_file_not_contains "${SCRIPT_DIR}/.github/workflows/shfmt-update.yml" \
+        'schedule:' \
+        'shfmt-update has no timer'
+    assert_file_contains "${SCRIPT_DIR}/.github/workflows/codeql.yml" \
+        'workflow_dispatch:' \
+        'codeql is available manually'
+    assert_file_not_contains "${SCRIPT_DIR}/.github/workflows/codeql.yml" \
+        'schedule:' \
+        'codeql has no timer'
+    assert_file_contains "${SCRIPT_DIR}/.github/workflows/codeql.yml" \
+        'push:' \
+        'CodeQL preserves push analysis'
+    assert_file_contains "${SCRIPT_DIR}/.github/workflows/codeql.yml" \
+        'pull_request:' \
+        'CodeQL preserves PR analysis'
     assert_file_contains "${SCRIPT_DIR}/tests/lib/project-files.sh" \
         'tests/aria2-real-behavior-integration.sh' \
         'real aria2 behavior test is part of canonical shell validation'

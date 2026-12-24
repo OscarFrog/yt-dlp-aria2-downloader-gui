@@ -297,7 +297,7 @@ class Verifier:
         require(run["conclusion"] == "success", "The latest required workflow run did not succeed.")
         # Successful qualification is a historical fact about this exact source
         # and workflow contract; elapsed time alone does not invalidate it.
-        # This does not certify future external dependencies: scheduled probes
+        # This does not certify future external dependencies: current-stable probes
         # and checks on the final release artifacts qualify those separately.
         created = self.observed_timestamp(run["created_at"])
         updated = self.observed_timestamp(run["updated_at"])
@@ -401,27 +401,28 @@ class Verifier:
                                for workflow, run, source in proofs],
         }
 
-    def scheduled(self, run_id, sha):
-        """Check the selected scheduled run without substituting PR evidence."""
+    def current_stable(self, run_id, sha, event):
+        """Check the selected main run independently of PR qualification."""
+        require(event in ("workflow_dispatch", "schedule"), "Unsupported tool qualification event.")
         run_id, sha = integer(run_id), oid(sha)
         workflow = self.workflow("real-tools.yml")
         run = self.api.get(f"actions/runs/{run_id}")
 
         def validate_metadata(current):
             require(current["id"] == run_id and current["head_sha"] == sha,
-                    "Scheduled run identity differs from the selected evidence.")
+                    "Current-stable run identity differs from the selected evidence.")
             integer(current["run_attempt"])
             require(current["workflow_id"] == workflow["id"] and current["path"] == workflow["path"],
-                    "Scheduled workflow identity or definition path differs.")
+                    "Current-stable workflow identity or definition path differs.")
             require(current["repository"]["full_name"] == REPOSITORY
                     and current["head_repository"]["full_name"] == REPOSITORY,
-                    "Scheduled evidence belongs to another repository.")
-            require(current["event"] == "schedule" and current["head_branch"] == "main",
-                    "Current-stable qualification must be scheduled on canonical main.")
+                    "Current-stable evidence belongs to another repository.")
+            require(current["event"] == event and current["head_branch"] == "main",
+                    "Current-stable qualification requires the selected event on canonical main.")
             require(current["status"] == "completed" and current["conclusion"] == "success",
-                    "The selected scheduled run did not complete successfully.")
+                    "The selected tool run did not complete successfully.")
             require(self.observed_timestamp(current["created_at"]) <= self.observed_timestamp(current["updated_at"]),
-                    "Scheduled run timestamps are inconsistent.")
+                    "Current-stable run timestamps are inconsistent.")
 
         validate_metadata(run)
         jobs = self.pages(f"actions/runs/{run_id}/attempts/{run['run_attempt']}/jobs", "jobs")
@@ -429,28 +430,30 @@ class Verifier:
         pinned = "Fedora 45 shared destination (pinned yt-dlp)"
         names = [job["name"] for job in jobs]
         require(len(names) == 3 and set(names) == {identity, SCHEDULED_JOB, pinned},
-                "Scheduled qualification job inventory is incomplete or changed.")
+                "Current-stable qualification job inventory is incomplete or changed.")
         for job in jobs:
             require(job["run_id"] == run_id and job["status"] == "completed",
-                    "Scheduled qualification job is incomplete or belongs to another run.")
-            if job["name"] == pinned:
+                    "Current-stable qualification job is incomplete or belongs to another run.")
+            # Manual runs execute both tool versions. Only the historical timer
+            # skipped the pinned job. Require all its steps on every dispatch.
+            if job["name"] == pinned and event == "schedule":
                 require(job["conclusion"] == "skipped", "Pinned qualification must remain separate from scheduled tools.")
                 continue
-            require(job["conclusion"] == "success", "A scheduled qualification job did not succeed.")
+            require(job["conclusion"] == "success", "A tool qualification job did not succeed.")
             steps = job["steps"]
-            require(isinstance(steps, list) and steps, "Scheduled qualification step metadata is empty.")
+            require(isinstance(steps, list) and steps, "Current-stable qualification step metadata is empty.")
             step_names = [step["name"] for step in steps]
             require(all(step_names.count(name) == 1 for name in required_steps(job["name"])),
-                    "Required scheduled qualification steps are missing or duplicated.")
+                    "Required tool qualification steps are missing or duplicated.")
             require(all(step["status"] == "completed" and step["conclusion"] == "success" for step in steps),
-                    "A scheduled qualification step failed, is incomplete or was skipped.")
+                    "A tool qualification step failed, is incomplete or was skipped.")
             require(timestamp(run["created_at"]) <= self.observed_timestamp(job["completed_at"])
-                    <= timestamp(run["updated_at"]), "Scheduled job timestamp is outside its run.")
+                    <= timestamp(run["updated_at"]), "Current-stable job timestamp is outside its run.")
         source = self.commit(sha)
         current = self.api.get(f"actions/runs/{run_id}")
         validate_metadata(current)
         require(self.snapshot(current) == self.snapshot(run) and current["created_at"] == run["created_at"],
-                "Scheduled run or attempt changed during verification.")
+                "Current-stable run or attempt changed during verification.")
         return {"workflow": workflow["path"], "run_id": run_id, "run_attempt": run["run_attempt"],
                 "source_commit": sha, "source_tree": source["tree"]["sha"]}
 
@@ -512,7 +515,8 @@ def main():
     for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, interrupt)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("verify", "wait-required", "verify-schedule"))
+    tool_events = {"verify-schedule": "schedule", "verify-dispatch": "workflow_dispatch"}
+    parser.add_argument("command", choices=("verify", "wait-required", *tool_events))
     parser.add_argument("--commit", required=True)
     parser.add_argument("--run-id", type=int)
     parser.add_argument("--timeout-minutes", type=wait_minutes)
@@ -524,10 +528,11 @@ def main():
         require(os.environ.get("GITHUB_REPOSITORY", REPOSITORY) == REPOSITORY,
                 "Qualification promotion is restricted to the canonical repository.")
         api = GitHub()
-        if args.command == "verify-schedule":
-            print(json.dumps(Verifier(api).scheduled(args.run_id, args.commit), sort_keys=True, indent=2))
+        if args.command in tool_events:
+            proof = Verifier(api).current_stable(args.run_id, args.commit, tool_events[args.command])
+            print(json.dumps(proof, sort_keys=True, indent=2))
             return 0
-        require(args.run_id is None, "A run ID is only valid for scheduled qualification.")
+        require(args.run_id is None, "A run ID is only valid for tool qualification.")
         if args.command == "verify":
             print(json.dumps(Verifier(api).verify(args.commit), sort_keys=True, indent=2))
             return 0
