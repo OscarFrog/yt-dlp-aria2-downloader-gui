@@ -376,7 +376,7 @@ reject('url-selected-component', lambda p: components(p).update(
     _type='url', is_live=False, url=secret_url), 'PLAN_INVALID')
 
 accepted = []
-def accept(label, update, transport='native'):
+def accept(label, update, transport='isolated'):
     plan = base()
     update(plan)
     accepted.append((label, plan, True, transport, None))
@@ -401,7 +401,25 @@ accept('unselected-live-format', lambda p: (delta(p).update(is_live=False),
     p.update(formats=[{'protocol': 'm3u8_native', 'is_live': True, 'url': secret_url}])))
 accept('direct-https-live', lambda p: delta(p).update(protocol='https', is_live=True,
     url='https://example.invalid/media.mp4', http_headers={}), 'direct')
-accept('dash-live-native', lambda p: delta(p).update(protocol='http_dash_segments', is_live=True))
+accept('dash-live-native', lambda p: delta(p).update(protocol='http_dash_segments', is_live=True), 'native')
+# Only transfers that yt-dlp completes by itself may keep FFmpeg reachable.
+for protocol in ('ftp', 'ftps', 'http_dash_segments', 'http_dash_segments_generator', 'f4m', 'ism', 'mhtml'):
+    accept(f'self-contained-{protocol}', lambda p, protocol=protocol: delta(p).update(protocol=protocol), 'native')
+for index, protocol in enumerate(('m3u8_native+https', 'rtsp', 'mms', 'websocket_frag', 'niconico_live',
+                                  'http_dash_segments+m3u8_native', 'future', '', None, ['https'])):
+    accept(f'external-tool-protocol-{index}', lambda p, protocol=protocol: delta(p).update(
+        protocol=protocol, is_live=False))
+accept('unused-section-start', lambda p: delta(p).update(is_live=False, section_start=0, section_end=None))
+for index, protocol in enumerate(('m3u8_native', 'https', 'http_dash_segments')):
+    for key in ('section_start', 'section_end'):
+        for name, target in (('root', lambda p: p), ('selected', delta), ('component', components)):
+            reject(f'{name}-{key}-{index}', lambda p, protocol=protocol, key=key, target=target: (
+                delta(p).update(protocol=protocol, is_live=False),
+                target(p).update({key: 12.5, 'is_live': False})), 'TRANSPORT_UNSAFE')
+for index, protocol in enumerate(('rtmp', 'rtmpe', 'rtmps', 'https+rtmp')):
+    reject(f'rtmp-{index}', lambda p, protocol=protocol: delta(p).update(protocol=protocol), 'TRANSPORT_UNSAFE')
+reject('rtmp-without-protocol', lambda p: delta(p).update(
+    protocol=None, url='RTMP://example.invalid/app?private=' + url_marker), 'TRANSPORT_UNSAFE')
 
 for label, template, safe, transport, diagnostic_id in refused + accepted:
     case = root / label
@@ -623,8 +641,8 @@ PY_UNREPRESENTABLE
 
     assert_status 0 'native transport classification' run_classify
     assert_text_contains \
-        "${ASSERT_OUTPUT}" 'transport=native' \
-        'fragmented transport remains native'
+        "${ASSERT_OUTPUT}" 'transport=isolated' \
+        'HLS transport runs without FFmpeg'
     assert_text_contains \
         "${ASSERT_OUTPUT}" 'transfer_count=1' \
         'native classified transfer count'
@@ -3921,8 +3939,8 @@ path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
 os.chmod(path, 0o600)
 PY_PROTOCOL_METADATA
         assert_status 0 "${scenario} classification selects a safe transport" run_classify
-        assert_text_contains "${ASSERT_OUTPUT}" 'transport=native' \
-            "${scenario} stays on native transport"
+        assert_text_contains "${ASSERT_OUTPUT}" 'transport=isolated' \
+            "${scenario} runs without FFmpeg"
         assert_text_not_contains "${ASSERT_OUTPUT}" 'protocol-secret-token' \
             'classification never prints raw protocol metadata'
 

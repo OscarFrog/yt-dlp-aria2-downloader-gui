@@ -23,11 +23,12 @@ FLAGS = set(b"""
 --no-post-overwrites --embed-metadata --abort-on-unavailable-fragments --continue
 --extract-audio --newline --progress --keep-video --skip-download --no-clean-info-json
 --dump-single-json --all-formats --no-cookies-from-browser --no-js-runtimes
+--no-warnings
 """.split())
 ONE_VALUE = SCALAR | REPEATED | KEYED | set(b"""
 --break-match-filters --cookies --socket-timeout --retries --fragment-retries
 --extractor-retries --retry-sleep --progress-delta --concurrent-fragments --color
---progress-template --load-info-json --batch-file
+--progress-template --load-info-json --batch-file --ffmpeg-location
 """.split())
 ARITIES = dict.fromkeys(FLAGS, 0) | dict.fromkeys(ONE_VALUE, 1)
 ARITIES.update({b"--print-to-file": 2, b"--replace-in-metadata": 3})

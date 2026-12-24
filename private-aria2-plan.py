@@ -59,6 +59,13 @@ STAGING_NAME_RE = re.compile(r"^item-[0-9]{3}\.download$")
 RESOURCE_BUSY_MESSAGE = 'media resources remain reserved after an unconfirmed shutdown; inspect the preserved session'
 LOCAL_DISK_FILESYSTEMS = frozenset({0xEF53, 0x58465342, 0x9123683E, 0x2FC12FC1})
 LOCAL_MEMORY_FILESYSTEMS = frozenset({0x01021994})
+# yt-dlp implements these transfers itself with --downloader dash:native.
+# Every other protocol may hand the media URL to FFmpeg, sometimes only after
+# reading a manifest, so its transfer must run while FFmpeg is unavailable.
+SELF_CONTAINED_PROTOCOLS = frozenset({
+    "http", "https", "ftp", "ftps", "http_dash_segments", "http_dash_segments_generator",
+    "f4m", "ism", "mhtml",
+})
 NO_REPLACE_UNSUPPORTED = frozenset(
     {errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.ENOTSUP}
 )
@@ -102,6 +109,7 @@ class ResourceBusyError(PlanError):
 DIAGNOSTIC_ACTIONS = {
     "PLAN_INVALID": "Check the reported validation reason and the selected download settings.",
     "HLS_LIVE_UNSAFE": "Use a non-live HLS recording with unambiguous metadata; do not bypass the private transport check.",
+    "TRANSPORT_UNSAFE": "Choose the complete media or another source or format; do not bypass the private transport check.",
     "IO_ERROR": "Check the affected storage and its permissions before starting another download.",
     "PRIVATE_STORAGE": "Check that a writable private local storage location is available.",
     "SPACE": "Check free space and quotas on the private local media disk.",
@@ -1110,6 +1118,30 @@ def require_private_hls_transport(plan: dict, selected: dict) -> None:
         raise PlanError('requested_formats must be a non-empty JSON array')
 
 
+def require_private_transfer_tools(plan: dict, selected: dict) -> None:
+    """Refuse transfers that need an external tool to receive the media URL."""
+    formats = selected.get('requested_formats') or [selected]
+    for item in formats:
+        protocols = item.get('protocol')
+        names = protocols.split('+') if isinstance(protocols, str) else []
+        url = item.get('url')
+        # yt-dlp derives a missing protocol from the URL scheme.
+        if any(name.startswith('rtmp') for name in names) or (
+                not names and isinstance(url, str) and url.lower().startswith('rtmp')):
+            raise PlanError(
+                'RTMP cannot be transferred privately; rtmpdump may expose URLs in '
+                'process arguments. No media transfer was started.',
+                diagnostic_id='TRANSPORT_UNSAFE')
+        # A clip or a start offset makes yt-dlp cut the remote media with
+        # FFmpeg, even when its protocol is otherwise transferred directly.
+        if any(metadata.get(key) for metadata in (plan, selected, item)
+               for key in ('section_start', 'section_end')):
+            raise PlanError(
+                'A clip or partial media cannot be transferred privately; '
+                'FFmpeg may expose URLs or authentication in process arguments. '
+                'No media transfer was started.', diagnostic_id='TRANSPORT_UNSAFE')
+
+
 def selected_download(plan: object) -> dict:
     """Restore inherited fields omitted from yt-dlp's selected download delta."""
     if (not isinstance(plan, dict) or not isinstance(downloads := plan.get('requested_downloads'), list)
@@ -1122,6 +1154,7 @@ def selected_download(plan: object) -> dict:
               if key not in ('formats', 'requested_downloads')}
     result.update(downloads[0])
     require_private_hls_transport(plan, result)
+    require_private_transfer_tools(plan, result)
     return result
 
 
@@ -1665,6 +1698,14 @@ def native_final_template(args: argparse.Namespace) -> str:
     return template + ("." + extension if args.mode == "audio" else ".%(ext)s")
 
 
+def native_transport(transfers: list[dict[str, object]]) -> str:
+    """Isolate yt-dlp from FFmpeg unless every protocol is self-contained."""
+    if all(isinstance(transfer.get("protocol"), str)
+           and transfer["protocol"] in SELF_CONTAINED_PROTOCOLS for transfer in transfers):
+        return "native"
+    return "isolated"
+
+
 def write_classification(transport: str, count: int) -> int:
     write_machine_output(f"transport={transport}\ntransfer_count={count}\n".encode("ascii"))
     return 0
@@ -1724,7 +1765,7 @@ def classify_plan(args: argparse.Namespace) -> int:
                 not format_id_is_representable(raw_format.get("format_id"))
                 or not extension_is_representable(raw_format.get("ext"))
             ):
-                return write_classification("native", len(requested_formats))
+                return write_classification(native_transport(requested_formats), len(requested_formats))
 
             transfers.append(raw_format)
 
@@ -1732,16 +1773,16 @@ def classify_plan(args: argparse.Namespace) -> int:
         protocol = transfer.get("protocol")
 
         if not isinstance(protocol, str) or protocol not in {"http", "https"}:
-            return write_classification("native", len(transfers))
+            return write_classification(native_transport(transfers), len(transfers))
 
         _url, url_scheme, has_userinfo = validate_url(transfer.get("url"))
         if has_userinfo:
-            return write_classification("native", len(transfers))
+            return write_classification(native_transport(transfers), len(transfers))
         if url_scheme == "https" and not args.allow_https_direct:
-            return write_classification("native", len(transfers))
+            return write_classification(native_transport(transfers), len(transfers))
         headers = validate_headers(transfer.get("http_headers"))
         if not direct_headers_are_replay_safe(headers):
-            return write_classification("native", len(transfers))
+            return write_classification(native_transport(transfers), len(transfers))
 
     return write_classification("direct", len(transfers))
 

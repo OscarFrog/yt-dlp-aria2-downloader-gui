@@ -2276,6 +2276,13 @@ an observation error. For valid A/V tail skew, require the exact result
 path and one LF in a regular record, plus nonempty regular media at that
 path. Neither name may be a symlink.
 
+The yt-dlp double records an `isolated` pass when it receives
+`--ffmpeg-location`. For HLS, require that pass before the media pass, without
+any option that needs FFmpeg. The media pass must find the transferred file and
+owns the result record. With `MOCK_ISOLATED_EXIT_STATUS=1` the double reports
+that FFmpeg is missing. Require status 1, `YTDLP_FFMPEG_REFUSED`, no media
+pass, no FFmpeg launch and no result.
+
 When a mock Zenity question, information dialog or text viewer must not
 open, remove its captures before the action and check that each name stays
 absent under the retained test root. Include the viewer content copy.
@@ -3251,6 +3258,11 @@ The automated suite checks, among other things:
   refuse with status 65 and `HLS_LIVE_UNSAFE` before that child, media requests
   or a successful result. Public live
   URLs receive the same refusal; no secret-detection heuristic grants admission;
+- a SAMPLE-AES recording first proves that yt-dlp alone gives its synthetic URL
+  to FFmpeg. The engine must then fail with `YTDLP_FFMPEG_REFUSED` without an
+  FFmpeg media invocation, an output or a private value. Private-plan cases
+  refuse clips and RTMP with `TRANSPORT_UNSAFE` and select `transport=isolated`
+  for every protocol outside the self-contained list;
 - malformed or secret-bearing protocol metadata produces no traceback or raw
   protocol diagnostic, and case-insensitive duplicate header names select
   native transport without rewriting the header values;

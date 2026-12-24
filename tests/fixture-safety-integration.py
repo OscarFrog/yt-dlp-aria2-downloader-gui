@@ -1119,6 +1119,8 @@ printf 'checked\\n'
         entries = [metadata / item for item in
                    ('cookies.txt', 'plan.json', 'cookies.txt', 'transfer-plan.json')]
         complete = b''.join(os.fsencode(item) + b'\n' for item in entries)
+        # HLS reads the replay plan once without FFmpeg and once for processing.
+        isolated = complete + b''.join(complete.splitlines(True)[2:])
         workspace_path = self.base / '.media-work.12345678'
         workspace = os.fsencode(workspace_path) + b'\n'
         paths = self.base / 'phases.paths'
@@ -1133,10 +1135,12 @@ printf 'checked\\n'
             ('native', None, workspace * 2, 2, b'evidence unavailable'),
             ('native', b'', workspace * 2, 1, b'path records differ'),
             ('native', complete[:-1], workspace * 2, 1, b'path records differ'),
-            ('native-hls', complete, workspace, 1, b'path records differ'),
-            ('native-hls', complete, workspace * 2, 0, b''),
+            ('native-hls', isolated, workspace * 2, 1, b'path records differ'),
+            ('native-hls', complete, workspace * 3, 1, b'path records differ'),
+            ('native-hls', isolated, workspace * 3, 0, b''),
+            ('native-dash', complete, workspace * 2, 0, b''),
             ('native', complete, workspace * 2, 1, b'retained private metadata'),
-            ('native-hls', complete, workspace * 2, 1, b'retained private metadata'),
+            ('native-hls', isolated, workspace * 3, 1, b'retained private metadata'),
         ):
             with self.subTest(scenario=scenario, status=status, paths=data, workspaces=spaces):
                 workspace_path.unlink(missing_ok=True)

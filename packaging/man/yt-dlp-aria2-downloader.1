@@ -84,6 +84,10 @@ Insufficient or contradictory HLS live-state metadata are also refused with
 status 65 and diagnostic HLS_LIVE_UNSAFE. Metadata discovery may already have
 contacted the site. No successful result is published; use an on-demand
 recording whose metadata can be validated.
+On-demand HLS is transferred while FFmpeg is unavailable to yt-dlp. A stream
+that only FFmpeg can open is refused with diagnostic YTDLP_FFMPEG_REFUSED.
+Clips, partial media and RTMP are refused with status 65 and diagnostic
+TRANSPORT_UNSAFE.
 .SH TRACK SELECTION
 Audio and subtitle choices are independent. The output contains one video and
 exactly the selected tracks. Subtitles remain selectable in the player.

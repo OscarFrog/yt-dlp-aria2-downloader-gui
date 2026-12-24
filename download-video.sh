@@ -656,7 +656,9 @@ check_ytdlp_capabilities() {
         --load-info-json \
         --no-clean-info-json \
         --skip-download \
+        --ffmpeg-location \
         --fixup \
+        --no-warnings \
         --batch-file \
         --socket-timeout \
         --retries \
@@ -2350,6 +2352,10 @@ try:
         folded = line.lower()
         if b"unsupported url" in folded:
             return b"[YTDLP_UNSUPPORTED_URL] yt-dlp reported an unsupported URL.\n"
+        if b"ffmpeg could not be found" in folded:
+            # Only the isolated transfer hides FFmpeg from yt-dlp.
+            return (b"[YTDLP_FFMPEG_REFUSED] This stream needs FFmpeg to open its private URL. "
+                    b"The transfer was refused; choose another format or source.\n")
         if b"requested format is not available" in folded:
             return b"[YTDLP_FORMAT_UNAVAILABLE] yt-dlp reported that the requested format is unavailable.\n"
         if b"http error" in folded:
@@ -4149,7 +4155,6 @@ configure_download_options() {
         --no-overwrites
         --no-post-overwrites
         --cookies "${PRIVATE_ARIA2_COOKIE_JAR}"
-        --embed-metadata
         --parse-metadata ':(?P<meta_purl>)'
         --parse-metadata ':(?P<meta_comment>)'
         --socket-timeout 30
@@ -4165,6 +4170,16 @@ configure_download_options() {
         --downloader 'dash,m3u8:native'
         --concurrent-fragments 1
     )
+    # These options need FFmpeg. Keep them out of a transfer isolated from it.
+    YT_DLP_MEDIA_OPTIONS=(--embed-metadata)
+    # The private metadata directory holds no program, so yt-dlp finds no
+    # FFmpeg there. The media pass merges and repairs, so only its warnings
+    # are relevant.
+    YT_DLP_ISOLATED_OPTIONS=(
+        --ffmpeg-location "${PRIVATE_ARIA2_METADATA}"
+        --fixup never
+        --no-warnings
+    )
 
     if [[ ${JS_RUNTIME_AVAILABLE} == true ]]; then
         YT_DLP_OPTIONS+=(--js-runtimes "deno:${DENO_BIN}")
@@ -4174,8 +4189,8 @@ configure_download_options() {
         YT_DLP_OPTIONS+=(
             --cookies-from-browser firefox
             --extractor-args 'youtube:player_client=web_safari'
-            --fixup force
         )
+        YT_DLP_MEDIA_OPTIONS+=(--fixup force)
     fi
 
     if [[ ${MODE} == video ]]; then
@@ -4186,14 +4201,12 @@ configure_download_options() {
         fi
         YT_DLP_OPTIONS+=(--format "${video_format}")
         if [[ ${YOUTUBE_HLS_FIREFOX} != true ]]; then
-            YT_DLP_OPTIONS+=(
-                --merge-output-format mkv
-                --remux-video mkv
-            )
+            YT_DLP_OPTIONS+=(--merge-output-format mkv)
+            YT_DLP_MEDIA_OPTIONS+=(--remux-video mkv)
         fi
     else
-        YT_DLP_OPTIONS+=(
-            --format 'ba/b'
+        YT_DLP_OPTIONS+=(--format 'ba/b')
+        YT_DLP_MEDIA_OPTIONS+=(
             --extract-audio
             --audio-format best
             --audio-quality 0
@@ -4281,8 +4294,8 @@ prepare_arte_selection() {
     # Preserve the shared source timeline during the native merger. Metadata
     # and optional timestamp fixups are unnecessary here; the final validated
     # remux writes only the selected public track labels and dispositions.
-    YT_DLP_OPTIONS+=("${arte_options[@]}" --fixup never --no-embed-metadata
-        --abort-on-unavailable-fragments
+    YT_DLP_OPTIONS+=("${arte_options[@]}" --abort-on-unavailable-fragments)
+    YT_DLP_MEDIA_OPTIONS+=(--fixup never --no-embed-metadata
         --postprocessor-args 'Merger+ffmpeg_i1:-copyts'
         --postprocessor-args 'Merger+ffmpeg_o:-avoid_negative_ts disabled')
 }
@@ -4377,6 +4390,7 @@ prepare_arte_subtitles() {
     # audio. The same frozen, policy-checked plan and native HLS downloader
     # supply every original subtitle; conversion/embedding are disabled.
     run_supervised_ytdlp "${YTDLP_BIN}" "${YT_DLP_OPTIONS[@]}" \
+        --ffmpeg-location "${PRIVATE_ARIA2_METADATA}" \
         --skip-download --write-subs --no-write-auto-subs --no-embed-subs \
         --convert-subs none --no-embed-metadata --keep-fragments \
         --abort-on-unavailable-fragments --sub-format vtt \
@@ -4406,10 +4420,12 @@ plan_selected_transport() {
     local read_status=0 consumed=0
     local -a classifier_security_options=()
     local -a plan_options=(
-        "${YT_DLP_OPTIONS[@]}"
+        "${YT_DLP_OPTIONS[@]}" "${YT_DLP_MEDIA_OPTIONS[@]}"
         --skip-download
         --no-clean-info-json
         --dump-single-json
+        # An extractor can request a test transfer of an uncertain format.
+        --ffmpeg-location "${PRIVATE_ARIA2_METADATA}"
     )
 
     if ! { exec {plan_fd}>"${PRIVATE_ARIA2_PLAN}"; } 2>/dev/null; then
@@ -4478,7 +4494,7 @@ plan_selected_transport() {
                 fi
                 PRIVATE_TRANSPORT=${classification_line#transport=}
                 case ${PRIVATE_TRANSPORT} in
-                    direct | native) ;;
+                    direct | native | isolated) ;;
                     *)
                         classification_error='the private transfer classifier returned an invalid transport.'
                         break
@@ -4520,9 +4536,15 @@ plan_selected_transport() {
         exit 65
     fi
 
-    if [[ ${ARTE_ENABLED} == true || ${ARTE_AUDIO_ONLY} == true ]]; then
+    if [[ (${ARTE_ENABLED} == true || ${ARTE_AUDIO_ONLY} == true) &&
+        ${PRIVATE_TRANSPORT} == direct ]]; then
         # HLS video, audio and WebVTT are all handled by the native downloader.
         PRIVATE_TRANSPORT=native
+    fi
+    if [[ ${PRIVATE_TRANSPORT} == isolated && ${ARTE_ENABLED} != true ]]; then
+        # yt-dlp repairs HLS timestamps only for media transferred by the same
+        # process. The media pass receives the completed isolated transfer.
+        YT_DLP_MEDIA_OPTIONS+=(--fixup force)
     fi
     readonly PRIVATE_TRANSPORT PRIVATE_TRANSFER_COUNT
 }
@@ -4530,6 +4552,7 @@ plan_selected_transport() {
 # Add progress and final-path reporting only after the PLAN option set is fixed.
 configure_download_reporting() {
     local path_record_template
+    local plan_record='before_dl:YTDLP_PLAN|%(id|unknown)s|%(format_id|unknown)s|%(requested_formats.0.format_id|)s|%(requested_formats.1.format_id|)s'
 
     if [[ ${MACHINE_PROGRESS} == true ]]; then
         YT_DLP_OPTIONS+=(
@@ -4546,8 +4569,13 @@ configure_download_reporting() {
             # templates to closed-filtered stderr. Report the real phase on
             # stdout with a constant, without changing the multitrack route's
             # quiet mode or injecting a media field or synthetic percentage.
-            YT_DLP_OPTIONS+=(
-                --print 'before_dl:YTDLP_PLAN|%(id|unknown)s|%(format_id|unknown)s|%(requested_formats.0.format_id|)s|%(requested_formats.1.format_id|)s'
+            if [[ ${PRIVATE_TRANSPORT} == isolated ]]; then
+                # A second plan record would restart the displayed components.
+                YT_DLP_ISOLATED_OPTIONS+=(--print "${plan_record}")
+            else
+                YT_DLP_OPTIONS+=(--print "${plan_record}")
+            fi
+            YT_DLP_MEDIA_OPTIONS+=(
                 --print 'post_process:YTDLP_POSTPROCESS|started|MediaPostprocessing'
             )
         fi
@@ -4556,7 +4584,7 @@ configure_download_reporting() {
     if [[ -n ${PATH_RECORD_FD_PATH} ]]; then
         # The FILE argument is itself an output template.
         path_record_template=${PATH_RECORD_FD_PATH//%/%%}
-        YT_DLP_OPTIONS+=(
+        YT_DLP_MEDIA_OPTIONS+=(
             --print-to-file 'after_move:%(filepath)s' "${path_record_template}"
         )
     fi
@@ -4566,6 +4594,15 @@ configure_download_reporting() {
 # Discard any planning or aria2 status before a startup signal can see it.
 # Native output options, if present, precede the fixed replay plan.
 run_final_ytdlp_transfer() {
+    if [[ ${PRIVATE_TRANSPORT} == isolated ]]; then
+        # yt-dlp can delegate a manifest to FFmpeg after reading it. Transfer
+        # every component while FFmpeg is unavailable, so its arguments never
+        # receive a private URL, then process the completed local files below.
+        run_supervised_ytdlp "${YTDLP_BIN}" "${YT_DLP_OPTIONS[@]}" \
+            "${YT_DLP_ISOLATED_OPTIONS[@]}" "$@" \
+            --load-info-json "${PRIVATE_ARIA2_METADATA}/transfer-plan.json"
+        ((DOWNLOAD_STATUS == 0)) || return 0
+    fi
     if [[ -n ${MEDIA_WORKSPACE} ]]; then
         DOWNLOAD_WAITED_STATUS=''
         if [[ ${ARTE_ENABLED} == true ]]; then
@@ -4574,7 +4611,8 @@ run_final_ytdlp_transfer() {
             SINGLE_MEDIA_TRANSFER_ACTIVE=true
         fi
     fi
-    run_supervised_ytdlp "${YTDLP_BIN}" "${YT_DLP_OPTIONS[@]}" "$@" \
+    run_supervised_ytdlp "${YTDLP_BIN}" "${YT_DLP_OPTIONS[@]}" \
+        "${YT_DLP_MEDIA_OPTIONS[@]}" "$@" \
         --load-info-json "${PRIVATE_ARIA2_METADATA}/transfer-plan.json"
 }
 

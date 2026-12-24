@@ -207,6 +207,10 @@ process arguments. Insufficient or contradictory HLS live-state metadata are
 also refused. Metadata discovery may already have contacted the site; the
 refusal occurs before media transfer and does not publish a successful result.
 Use an on-demand recording whose metadata can be validated.
+On-demand HLS is transferred while FFmpeg is unavailable to yt-dlp, then merged
+or converted from the local files. A stream that only FFmpeg can open is refused
+with `YTDLP_FFMPEG_REFUSED`. Clips, partial media and RTMP are refused with
+`TRANSPORT_UNSAFE`, because an external program would receive the private URL.
 If a required HLS or DASH fragment remains unavailable after retries, the
 download fails instead of publishing an incomplete result.
 
@@ -384,6 +388,7 @@ Include the application version and diagnostic identifier when reporting a probl
 | Missing dependency | System requirements and the reported tool version; on Fedora use the bootstrap with full RPM Fusion FFmpeg. |
 | YouTube HLS unavailable | Firefox login, the selected profile and current availability for that session. |
 | `HLS_LIVE_UNSAFE` | Live or uncertain HLS is refused before media transfer. Use a validated on-demand recording; changing cookies does not bypass this protection. |
+| `TRANSPORT_UNSAFE` / `YTDLP_FFMPEG_REFUSED` | An external program would need the private URL. Choose the complete video, another format or another source. |
 | `ENOSPC` / `EDQUOT` | Free space and quota on both the local workspace and destination. |
 | Access or mount error | Permissions, mount availability and credentials; keep private workspace permissions private. |
 | Existing file or reserved media | Preserve the file; wait for the other download to stop. Never delete locks to bypass a refusal. |

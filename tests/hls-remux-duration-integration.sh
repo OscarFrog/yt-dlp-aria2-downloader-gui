@@ -229,6 +229,7 @@ if (($# == 4)) \
             '--no-playlist' \
             '--no-overwrites' \
             '--no-post-overwrites' \
+            '--no-warnings' '--ffmpeg-location PATH' \
             '--break-match-filters FILTER' \
             '--embed-metadata' \
             '--output TEMPLATE' \
@@ -257,11 +258,15 @@ if (($# == 4)) \
 fi
 
 dump_single_json=false
+isolated_transfer=false
 result_file=''
 previous=''
 for argument in "$@"; do
     if [[ ${argument} == '--dump-single-json' ]]; then
         dump_single_json=true
+    fi
+    if [[ ${argument} == '--ffmpeg-location' ]]; then
+        isolated_transfer=true
     fi
     if [[ ${previous} == '--print-to-file' ]]; then
         previous='print-template'
@@ -284,13 +289,23 @@ if [[ ${dump_single_json} == true ]]; then
     exit 0
 fi
 
+# The transfer pass only creates the media. The media pass finds this file,
+# repairs it and owns the result record.
+output_path="${MOCK_OUTPUT_DIR:?}/Mock HLS [abc123].mp4"
+if [[ ${isolated_transfer} == true ]]; then
+    cp -- "${MOCK_MEDIA_SOURCE:?}" "${output_path}"
+    exit 0
+fi
+
 [[ -n ${result_file} ]] || {
     printf 'Mock yt-dlp did not receive --print-to-file.\n' >&2
     exit 64
 }
 
-output_path="${MOCK_OUTPUT_DIR:?}/Mock HLS [abc123].mp4"
-cp -- "${MOCK_MEDIA_SOURCE:?}" "${output_path}"
+[[ -f ${output_path} ]] || {
+    printf 'Mock yt-dlp did not find the transferred media.\n' >&2
+    exit 65
+}
 printf '%s\n' "${output_path}" >"${result_file}"
 printf 'YTDLP_POSTPROCESS|finished|FixupM3u8\n'
 EOF_YTDLP

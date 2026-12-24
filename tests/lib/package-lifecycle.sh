@@ -280,9 +280,9 @@ while True: signal.pause()
     runtime.parent.chmod(0o700)
     options = '''audio-format audio-quality batch-file break-match-filters color concurrent-fragments
 continue cookies cookies-from-browser downloader dump-single-json embed-metadata extract-audio
-extractor-args extractor-retries fixup format fragment-retries ignore-config js-runtimes
+extractor-args extractor-retries ffmpeg-location fixup format fragment-retries ignore-config js-runtimes
 list-impersonate-targets load-info-json merge-output-format no-clean-info-json no-overwrites
-no-playlist no-plugin-dirs no-post-overwrites no-update newline output parse-metadata print
+no-playlist no-plugin-dirs no-post-overwrites no-update no-warnings newline output parse-metadata print
 print-to-file progress progress-delta progress-template remux-video retries retry-sleep
 skip-download socket-timeout abort-on-unavailable-fragments audio-multistreams write-subs
 no-write-subs no-write-auto-subs keep-fragments sub-format sub-langs convert-subs

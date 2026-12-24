@@ -1135,8 +1135,28 @@ URL is public. Discovery may already have used the network, but the rejection
 precedes media transfer, the FFmpeg downloader and successful-result publication.
 yt-dlp can select `FFmpegFD` for live HLS before honoring the configured
 `--downloader 'dash,m3u8:native'`; the native option alone is not an argv privacy
-boundary. Direct HTTP(S), DASH and admitted non-live HLS retain their existing
-transport, supervision and publication contracts.
+boundary.
+
+An admitted recording can still reach FFmpeg. yt-dlp reads the media playlist
+first, then delegates an encryption method that it does not implement. It also
+delegates every protocol without a native downloader. The classifier therefore
+returns `transport=isolated` unless every selected protocol is in
+`SELF_CONTAINED_PROTOCOLS`. The engine then runs two passes on the same frozen
+plan. The transfer pass sets `--ffmpeg-location` to the private metadata
+directory, which contains no program, and receives no postprocessing option.
+yt-dlp finds no FFmpeg there, so it transfers the media itself or refuses it
+with `YTDLP_FFMPEG_REFUSED`. The media pass starts only after status 0. It finds
+the completed components, merges, repairs, remuxes and tags them, and owns the
+result record. `--fixup force` restores the HLS repair that yt-dlp otherwise
+reserves for media transferred by the same process. The planning and subtitle
+passes use the same FFmpeg location because an extractor can request a test
+transfer.
+
+Two requests need an external tool whatever the protocol. A clip or a start
+offset (`section_start`, `section_end`) makes yt-dlp cut the remote media with
+FFmpeg, and RTMP uses rtmpdump. The helper refuses both before media transfer
+with status 65 and `TRANSPORT_UNSAFE`. Direct HTTP(S), DASH and other native
+transfers retain their existing transport, supervision and publication contracts.
 
 The classifier sends other unsupported transport features to native yt-dlp. Malformed
 URL/header fields encountered during direct classification remain validation
@@ -1161,8 +1181,8 @@ diagnostics apply the same case-insensitive masking without changing URL data.
 The stderr boundary of `run_supervised_ytdlp` instead emits only closed,
 constant diagnostics. Neither an apparently safe prefix nor removal of known
 secrets permits external text to pass through. Unsupported URLs, selected HTTP
-errors and unavailable formats receive useful categories; other messages receive
-a generic privacy notice. Categories describe a yt-dlp report, not an
+errors, unavailable formats and streams that need FFmpeg receive useful
+categories; other messages receive a generic privacy notice. Categories describe a yt-dlp report, not an
 authenticated fact about the remote server. HTTP reasons, Generic identifiers,
 URLs and arbitrary suffixes never enter the emitted messages.
 The filter is embedded Python in the engine, using the existing Python runtime;
@@ -1312,11 +1332,10 @@ concurrent replacement is an error with the local source retained; no claim
 is made against a malicious server or writers modifying deliberately shared
 media after publication. Advisory locks coordinate this user's local launches,
 not separate hosts. Normal HLS/DASH fixtures are qualified, and HLS with live
-or inadmissible live-state metadata is refused before downloading. This guard
-does not establish argv privacy for every upstream fallback after a non-live manifest is read;
-unsupported-manifest delegation to an external downloader still requires
-separate qualification. It is not a general confidentiality certification of
-yt-dlp or FFmpeg.
+or inadmissible live-state metadata is refused before downloading. A delegation
+after a non-live manifest is read fails in the isolated transfer, where yt-dlp
+cannot find FFmpeg. This covers the downloader selection of the qualified yt-dlp
+versions. It is not a general confidentiality certification of yt-dlp or FFmpeg.
 
 ### Private helper exchange formats
 
@@ -1344,7 +1363,7 @@ the fallback must never offer the raw live log.
 | Exchange | Producer / consumer | Schema and rejection policy |
 | --- | --- | --- |
 | yt-dlp plan | Planning pass / `classify`, `build`, `check-native-final` | UTF-8 JSON from `--dump-single-json --no-clean-info-json`; upstream schema, not a project version. Exactly one `requested_downloads` object is required. Unknown yt-dlp metadata is not globally rejected; selected fields, component count and paths are validated before use |
-| Classification | `classify` / engine | Two LF-terminated `key=value` lines containing `transport=direct` or `transport=native`, then `transfer_count=N` where N is 1–16 without leading zero. The reader accepts either order and requires each key exactly once with a valid value. Unknown keys are rejected |
+| Classification | `classify` / engine | Two LF-terminated `key=value` lines containing `transport=direct`, `transport=native` or `transport=isolated`, then `transfer_count=N` where N is 1–16 without leading zero. The reader accepts either order and requires each key exactly once with a valid value. Unknown keys are rejected |
 | Direct-transfer manifest | `build` / `commit` | JSON version `2`, six top-level fields described below; no v1 compatibility. Unknown keys are ignored, not a strict closed-key schema |
 | aria2 input | `build` / aria2c | aria2's line format: one URL followed by indented `out=...` and allowed `header=...` options per item. Contains sensitive replay data; it is not the manifest and never belongs on a shared destination |
 | Build receipt | `build --with-identities` / engine | ASCII `owned DEV:INO DEV:INO`, LF and a final dot. The engine checks both identities, owners and private file modes before transfer. Without the flag the helper emits `transfer_count=N` plus LF |

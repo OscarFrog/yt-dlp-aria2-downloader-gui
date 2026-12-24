@@ -9779,8 +9779,9 @@ class YtdlpRealDiagnosticTests(YtdlpDiagnosticFixture):
 MACHINE_PROGRESS=true
 ARTE_ENABLED=false
 PATH_RECORD_FD_PATH=''
-YT_DLP_OPTIONS=()
-''' + reporting + '\nconfigure_download_reporting\nprintf "%s\\0" "${YT_DLP_OPTIONS[@]}"\n'])
+PRIVATE_TRANSPORT=native
+YT_DLP_OPTIONS=() YT_DLP_MEDIA_OPTIONS=()
+''' + reporting + '\nconfigure_download_reporting\nprintf "%s\\0" "${YT_DLP_OPTIONS[@]}" "${YT_DLP_MEDIA_OPTIONS[@]}"\n'])
         component = self.root / 'fixture [probe].mp4'
         subprocess.run([ffmpeg, '-v', 'error', '-nostdin', '-f', 'lavfi', '-i',
                         'color=c=blue:s=32x32:r=5', '-t', '1', '-c:v', 'mpeg4', str(component)],

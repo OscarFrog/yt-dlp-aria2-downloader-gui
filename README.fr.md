@@ -212,6 +212,11 @@ sur le caractère en direct du flux sont également refusées. La découverte de
 avoir déjà contacté le site ; le refus intervient avant le
 transfert du média et ne publie aucun résultat réussi. Utilisez un enregistrement
 à la demande dont les métadonnées peuvent être validées.
+Le HLS à la demande est transféré sans que yt-dlp ait accès à FFmpeg, puis
+fusionné ou converti à partir des fichiers locaux. Un flux que seul FFmpeg peut
+ouvrir est refusé avec `YTDLP_FFMPEG_REFUSED`. Les extraits, les médias partiels
+et le RTMP sont refusés avec `TRANSPORT_UNSAFE`, car un programme externe
+recevrait l'URL privée.
 Si un fragment HLS ou DASH nécessaire reste indisponible après les tentatives,
 le téléchargement échoue au lieu de publier un résultat incomplet.
 
@@ -409,6 +414,7 @@ lorsque vous signalez un problème.
 | Dépendance manquante | Prérequis système et version de l'outil signalé ; sous Fedora, utilisez le bootstrap avec le FFmpeg complet de RPM Fusion. |
 | YouTube HLS indisponible | Connexion Firefox, profil sélectionné et disponibilité actuelle pour cette session. |
 | `HLS_LIVE_UNSAFE` | Le HLS en direct ou incertain est refusé avant le transfert du média. Utilisez un enregistrement à la demande validé ; changer les cookies ne contourne pas cette protection. |
+| `TRANSPORT_UNSAFE` / `YTDLP_FFMPEG_REFUSED` | Un programme externe aurait besoin de l'URL privée. Choisissez la vidéo complète, un autre format ou une autre source. |
 | `ENOSPC` / `EDQUOT` | Espace libre et quota sur l'espace local de travail et la destination. |
 | Erreur d'accès ou de montage | Permissions, disponibilité du montage et identifiants ; préservez les permissions privées de l'espace de travail. |
 | Fichier existant ou média réservé | Conservez le fichier ; attendez l'arrêt de l'autre téléchargement. Ne supprimez jamais les verrous pour contourner un refus. |

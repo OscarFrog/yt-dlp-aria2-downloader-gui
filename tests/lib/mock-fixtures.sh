@@ -453,6 +453,7 @@ if [[ ${probe_operation} == '--help' ]]; then
         '--downloader-args' \
         '--no-overwrites' \
         '--no-post-overwrites' \
+        '--no-warnings' '--ffmpeg-location PATH' \
         '--batch-file FILE' \
         '--socket-timeout SECONDS' \
         '--retries RETRIES' \
@@ -519,11 +520,13 @@ if [[ -n ${MOCK_OUTPUT_DIR:-} ]]; then
 fi
 
 dump_single_json=false
+isolated_transfer=false
 for argument in "$@"; do
-    if [[ ${argument} == '--dump-single-json' ]]; then
-        dump_single_json=true
-        break
-    fi
+    case ${argument} in
+    --dump-single-json) dump_single_json=true ;;
+    --ffmpeg-location) isolated_transfer=true ;;
+    *) ;;
+    esac
 done
 
 if [[ ${dump_single_json} == true ]]; then
@@ -533,7 +536,12 @@ if [[ ${dump_single_json} == true ]]; then
     fi
     printf '%s\0' "$@" >"${MOCK_PLAN_ARG_LOG}"
 else
-    printf 'call\n' >>"${MOCK_POST_CALL_LOG}"
+    if [[ ${isolated_transfer} == true ]]; then
+        printf 'isolated\n' >>"${MOCK_POST_CALL_LOG}"
+        printf '%s\0' "$@" >"${MOCK_ARG_LOG}.isolated"
+    else
+        printf 'call\n' >>"${MOCK_POST_CALL_LOG}"
+    fi
     if (($#)); then
         printf '%s\0' "$@"
     fi >"${MOCK_ARG_LOG}"
@@ -673,7 +681,9 @@ wait_for_marker() {
 }
 
 if [[ ${MOCK_NETWORK_PERMISSIONS:-0} == 1 ]]; then
-    python3 -I -B "${MOCK_NETWORK_CHECK:?}" native "$@"
+    network_phase=native
+    [[ ${isolated_transfer} != true ]] || network_phase=isolated
+    python3 -I -B "${MOCK_NETWORK_CHECK:?}" "${network_phase}" "$@"
 fi
 
 progress_ready_marker=''
@@ -689,6 +699,7 @@ youtube_hls_mode=false
 no_overwrites=false
 no_post_overwrites=false
 skip_download=false
+transfer_plan=''
 previous=''
 for argument in "$@"; do
     case ${argument} in
@@ -697,6 +708,11 @@ for argument in "$@"; do
     --skip-download) skip_download=true ;;
     *) ;;
     esac
+    if [[ ${previous} == '--load-info-json' ]]; then
+        transfer_plan=${argument}
+        previous=''
+        continue
+    fi
     if [[ ${argument} == '--cookies-from-browser' ]]; then
         youtube_hls_mode=true
     fi
@@ -709,15 +725,38 @@ for argument in "$@"; do
         previous=''
         continue
     fi
-    if [[ ${argument} == '--print-to-file' ]]; then
-        previous='--print-to-file'
-    fi
+    case ${argument} in
+    --print-to-file | --load-info-json) previous=${argument} ;;
+    *) ;;
+    esac
 done
 
 # Direct aria2 replay already has its native input. A frozen native plan also
 # uses --load-info-json, but still performs its transfer and emits progress.
 if [[ -f ${MOCK_OUTPUT_DIR}/${MOCK_MEDIA_BASENAME:-Mock media [abc123]}.webm ]]; then
     skip_download=true
+fi
+# HLS must arrive through an earlier pass that could not find FFmpeg. The
+# media pass then processes that local file and never transfers it again.
+isolated_media=''
+if [[ -n ${transfer_plan} ]] && grep -Eq '"protocol": ?"m3u8' -- "${transfer_plan}"; then
+    isolated_media="${MOCK_OUTPUT_DIR}/${MOCK_MEDIA_BASENAME:-Mock media [abc123]}"
+    if [[ ${youtube_hls_mode} == true ]]; then
+        isolated_media+=".${youtube_hls_source_ext}"
+    else
+        isolated_media+='.webm'
+    fi
+    if [[ ${isolated_transfer} == true ]]; then
+        skip_download=false
+    elif [[ -f ${isolated_media} ]]; then
+        skip_download=true
+    else
+        (printf 'The media pass started without its isolated transfer.\n' >&2) || :
+        exit 67
+    fi
+elif [[ ${isolated_transfer} == true ]]; then
+    (printf 'FFmpeg was hidden from a transfer that never needs it.\n' >&2) || :
+    exit 67
 fi
 if [[ ${skip_download} != true ]]; then
     if [[ ${MOCK_ARIA_NO_PERCENT:-0} == 1 ]]; then
@@ -832,6 +871,23 @@ if [[ ${skip_download} != true ]]; then
     fi
 fi
 
+if [[ ${isolated_transfer} == true ]]; then
+    if [[ ${MOCK_ISOLATED_EXIT_STATUS:-0} != 0 ]]; then
+        (printf 'ERROR: m3u8 download detected but ffmpeg could not be found. Please install\n' >&2) || :
+        exit "${MOCK_ISOLATED_EXIT_STATUS}"
+    fi
+    if [[ -e ${isolated_media} ]]; then
+        (printf 'Simulated refusal to overwrite an existing final media file.\n' >&2) || :
+        exit 1
+    fi
+    # A transfer failure belongs here. A failure after a result record can
+    # only come from the media pass, which owns that record.
+    if [[ ${MOCK_YTDLP_EXIT_STATUS:-0} == 0 || ${MOCK_WRITE_RESULT_BEFORE_FAILURE:-0} == 1 ]]; then
+        printf '%s\n' 'mock media payload' >"${isolated_media}"
+        exit 0
+    fi
+fi
+
 printf 'YTDLP_POSTPROCESS|processing|FFmpegExtractAudio\n'
 if [[ -n ${postprocess_ready_marker} ]]; then
     wait_for_marker "${postprocess_ready_marker}" 'post-processing progress'
@@ -890,7 +946,7 @@ if [[ ${MOCK_YTDLP_EXIT_STATUS:-0} != 0 ]]; then
     exit "${MOCK_YTDLP_EXIT_STATUS}"
 fi
 
-if [[ ${MOCK_ENFORCE_NO_OVERWRITE:-0} == 1 && -e ${output_path} ]]; then
+if [[ ${MOCK_ENFORCE_NO_OVERWRITE:-0} == 1 && -z ${isolated_media} && -e ${output_path} ]]; then
     if [[ ${no_overwrites} != true || ${no_post_overwrites} != true ]]; then
         (printf 'The wrapper omitted an explicit no-overwrite policy.\n' >&2) || :
         : >"${output_path}"
@@ -2381,7 +2437,7 @@ else:
             private_paths.append(Path(value))
     if phase == "aria2":
         workspace = Path(option_value("--dir")).parent
-    elif phase == "native":
+    elif phase in {"isolated", "native"}:
         # Compare the template with the directory decoded by the yt-dlp
         # fixture. A literal percent or dollar must survive in the receipt.
         workspace = Path(os.environ["MOCK_OUTPUT_DIR"])
@@ -2414,7 +2470,7 @@ for proc in Path("/proc").glob("[0-9]*/cmdline"):
 # In the cancellation cases identify the planned protocol and the one
 # actually handed to native yt-dlp. Never log arbitrary plan content.
 label = phase
-if os.environ.get("MOCK_NETWORK_CANCEL") == "1" and phase in {"plan", "native"}:
+if os.environ.get("MOCK_NETWORK_CANCEL") == "1" and phase in {"plan", "isolated", "native"}:
     if phase == "plan":
         observed = arguments[2]
     elif sum(arg.partition("=")[0] == "--load-info-json" for arg in arguments) != 1:
