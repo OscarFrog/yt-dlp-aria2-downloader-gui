@@ -473,11 +473,13 @@ to the current single native-audio profile.
    template escapes literal percent and dollar characters before yt-dlp receives
    it. The HLS/Firefox profile keeps its separate remux path.
 8. Validate the produced media with FFprobe. The ordinary probe returns one
-   record with two stream flags, start and duration in microseconds. Only
-   an explicit `-` marks an unavailable time. Reject an incomplete read or
-   a malformed record before the tail check. The repaired YouTube HLS profile
-   additionally checks duration/tail consistency and remuxes to a temporary MKV
-   with FFmpeg before no-overwrite publication. The temporary inode is held by
+   record with two stream flags, start and duration in microseconds. Tail
+   intervals always carry an explicit end past EOF. FFprobe 9.0 leaves part of
+   an open-ended interval uninitialized and can then return no packet for
+   complete media. Only an explicit `-` marks an unavailable time. Reject
+   an incomplete read or a malformed record before the tail check. The
+   repaired YouTube HLS profile additionally checks duration/tail consistency
+   and remuxes to a temporary MKV with FFmpeg before no-overwrite publication. The temporary inode is held by
    an authenticated open descriptor from before FFmpeg starts, preventing
    unlink-and-recreate inode reuse from satisfying the identity checks.
    Publication first links from that descriptor; filesystems without hard
@@ -487,6 +489,9 @@ to the current single native-audio profile.
    and destination descriptors into an exclusive destination temporary. Check
    source identity, size and modification timestamps, all writes and fsync,
    then use actual `renameat2(RENAME_NOREPLACE)` or atomic hard-link publication.
+   After confirmation, synchronize the destination directory before the caller
+   can remove the local source. A filesystem that does not support this operation
+   keeps the publication. Any other failure makes the outcome uncertain.
    A successful rename consumes the temporary name. If cleanup of the
    temporary link fails after a successful hard link, preserve the first
    failure, the local recovery source and the destination. Do not request
@@ -1135,8 +1140,28 @@ URL is public. Discovery may already have used the network, but the rejection
 precedes media transfer, the FFmpeg downloader and successful-result publication.
 yt-dlp can select `FFmpegFD` for live HLS before honoring the configured
 `--downloader 'dash,m3u8:native'`; the native option alone is not an argv privacy
-boundary. Direct HTTP(S), DASH and admitted non-live HLS retain their existing
-transport, supervision and publication contracts.
+boundary.
+
+An admitted recording can still reach FFmpeg. yt-dlp reads the media playlist
+first, then delegates an encryption method that it does not implement. It also
+delegates every protocol without a native downloader. The classifier therefore
+returns `transport=isolated` unless every selected protocol is in
+`SELF_CONTAINED_PROTOCOLS`. The engine then runs two passes on the same frozen
+plan. The transfer pass sets `--ffmpeg-location` to the private metadata
+directory, which contains no program, and receives no postprocessing option.
+yt-dlp finds no FFmpeg there, so it transfers the media itself or refuses it
+with `YTDLP_FFMPEG_REFUSED`. The media pass starts only after status 0. It finds
+the completed components, merges, repairs, remuxes and tags them, and owns the
+result record. `--fixup force` restores the HLS repair that yt-dlp otherwise
+reserves for media transferred by the same process. The planning and subtitle
+passes use the same FFmpeg location because an extractor can request a test
+transfer.
+
+Two requests need an external tool whatever the protocol. A clip or a start
+offset (`section_start`, `section_end`) makes yt-dlp cut the remote media with
+FFmpeg, and RTMP uses rtmpdump. The helper refuses both before media transfer
+with status 65 and `TRANSPORT_UNSAFE`. Direct HTTP(S), DASH and other native
+transfers retain their existing transport, supervision and publication contracts.
 
 The classifier sends other unsupported transport features to native yt-dlp. Malformed
 URL/header fields encountered during direct classification remain validation
@@ -1161,8 +1186,8 @@ diagnostics apply the same case-insensitive masking without changing URL data.
 The stderr boundary of `run_supervised_ytdlp` instead emits only closed,
 constant diagnostics. Neither an apparently safe prefix nor removal of known
 secrets permits external text to pass through. Unsupported URLs, selected HTTP
-errors and unavailable formats receive useful categories; other messages receive
-a generic privacy notice. Categories describe a yt-dlp report, not an
+errors, unavailable formats and streams that need FFmpeg receive useful
+categories; other messages receive a generic privacy notice. Categories describe a yt-dlp report, not an
 authenticated fact about the remote server. HTTP reasons, Generic identifiers,
 URLs and arbitrary suffixes never enter the emitted messages.
 The filter is embedded Python in the engine, using the existing Python runtime;
@@ -1312,11 +1337,10 @@ concurrent replacement is an error with the local source retained; no claim
 is made against a malicious server or writers modifying deliberately shared
 media after publication. Advisory locks coordinate this user's local launches,
 not separate hosts. Normal HLS/DASH fixtures are qualified, and HLS with live
-or inadmissible live-state metadata is refused before downloading. This guard
-does not establish argv privacy for every upstream fallback after a non-live manifest is read;
-unsupported-manifest delegation to an external downloader still requires
-separate qualification. It is not a general confidentiality certification of
-yt-dlp or FFmpeg.
+or inadmissible live-state metadata is refused before downloading. A delegation
+after a non-live manifest is read fails in the isolated transfer, where yt-dlp
+cannot find FFmpeg. This covers the downloader selection of the qualified yt-dlp
+versions. It is not a general confidentiality certification of yt-dlp or FFmpeg.
 
 ### Private helper exchange formats
 
@@ -1344,7 +1368,7 @@ the fallback must never offer the raw live log.
 | Exchange | Producer / consumer | Schema and rejection policy |
 | --- | --- | --- |
 | yt-dlp plan | Planning pass / `classify`, `build`, `check-native-final` | UTF-8 JSON from `--dump-single-json --no-clean-info-json`; upstream schema, not a project version. Exactly one `requested_downloads` object is required. Unknown yt-dlp metadata is not globally rejected; selected fields, component count and paths are validated before use |
-| Classification | `classify` / engine | Two LF-terminated `key=value` lines containing `transport=direct` or `transport=native`, then `transfer_count=N` where N is 1–16 without leading zero. The reader accepts either order and requires each key exactly once with a valid value. Unknown keys are rejected |
+| Classification | `classify` / engine | Two LF-terminated `key=value` lines containing `transport=direct`, `transport=native` or `transport=isolated`, then `transfer_count=N` where N is 1–16 without leading zero. The reader accepts either order and requires each key exactly once with a valid value. Unknown keys are rejected |
 | Direct-transfer manifest | `build` / `commit` | JSON version `2`, six top-level fields described below; no v1 compatibility. Unknown keys are ignored, not a strict closed-key schema |
 | aria2 input | `build` / aria2c | aria2's line format: one URL followed by indented `out=...` and allowed `header=...` options per item. Contains sensitive replay data; it is not the manifest and never belongs on a shared destination |
 | Build receipt | `build --with-identities` / engine | ASCII `owned DEV:INO DEV:INO`, LF and a final dot. The engine checks both identities, owners and private file modes before transfer. Without the flag the helper emits `transfer_count=N` plus LF |
@@ -1430,6 +1454,8 @@ a narrowly scoped resource-name fallback, including `_st_VA-MAL_` in a raw
 For each metadata body returned by the HTTP opener, the fetcher reads to EOF
 within the request and aggregate byte limits. It refuses incomplete bodies and
 charges bytes delivered to its reader, including partial data reported on error.
+It takes the bytes already received at each read, so a slow server cannot
+postpone the check of the analysis deadline between two reads.
 It caches a complete body only after its stream closes successfully. The opener
 handles intermediate redirect bodies separately. A refusal by the track header
 or URL policy closes its intermediate response without consuming its body.
@@ -1972,14 +1998,30 @@ platform probes, lock acquisition or transfer.
 Mutating `ensure` and `update` operations repair an
 invalid active runtime through a verified bootstrap when no valid rollback is
 available, while `require` remains strictly offline. Automatic updates refuse
-a same-channel version downgrade. If a later pre-update probe requires
-recovery, it revokes that component's earlier update decision before
-rollback or bootstrap. The other component keeps its independent decision.
-An indeterminate comparison fails that
-component's update check and preserves the verified active runtime. Explicit
-rollback and yt-dlp channel changes remain available. The versions command
+a same-channel version downgrade. If the pre-update validation requires
+recovery, it revokes that component's update decision before rollback or
+bootstrap. The other component keeps its independent decision.
+An indeterminate comparison fails that component's update check and
+preserves the verified active runtime. Explicit rollback and yt-dlp channel changes remain available. The versions command
 reports the channel of the validated active version. A different configured
 update channel takes effect when the corresponding build is activated.
+
+One invocation validates an unchanged runtime once. The manager records the
+device, inode, mode, owner, link count, size and timestamps before the first
+probe. Later admissions in the same process reuse the result only for the same
+path and identity. A changed file loses its update permission and undergoes
+every probe again, with local recovery if they fail.
+
+An explicit `rollback` publishes a `rejected` link that names the version the
+user left. While that exact version is the latest release, `update` keeps the
+active one. A newer release or another rollback ends the exclusion. Automatic
+recovery never writes this link, so a damaged version stays eligible for
+repair. An unreadable link fails that component's update check. If the link
+cannot be published, rollback returns 1 with the previous version active.
+
+Runtime downloads stop after 30 seconds below 1 KiB/s. A slow transfer that
+keeps progressing has up to `YTDLP_ARIA2_RUNTIME_MAX_TIME_SECONDS` per attempt
+(10 to 1800, default 1800). curl restarts a retried transfer from the first byte.
 
 The manager records an ownership sentinel for custom XDG data roots.
 The home field omits one trailing slash to match the package cleanup

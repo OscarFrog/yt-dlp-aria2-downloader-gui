@@ -25,12 +25,18 @@ readonly DEFAULT_YTDLP_CHANNEL='stable'
 readonly ENGINE_RUNTIME_CONTRACT_VERSION='1'
 readonly RUNTIME_PROBE_MAX_BYTES=262144
 readonly RUNTIME_DIAGNOSTIC_MAX_CHARS=16384
+readonly RUNTIME_IDENTITY_PATTERN='^([0123456789]+:){2}[0123456789abcdef]+:([0123456789]+:){3}-?[0123456789]+\.[0123456789]{9}:-?[0123456789]+\.[0123456789]{9}$'
+# Abort a stalled transfer early and let a slow but steady one finish.
+readonly CURL_STALL_BYTES_PER_SECOND=1024
+readonly CURL_STALL_SECONDS=30
 
 LOCK_FD=''
 VALIDATED_YTDLP_VERSION=''
 VALIDATED_DENO_VERSION=''
 VALIDATED_YTDLP_PATH=''
 VALIDATED_DENO_PATH=''
+VALIDATED_YTDLP_IDENTITY=''
+VALIDATED_DENO_IDENTITY=''
 
 # Track only this invocation's temporary inodes; no startup scan can prove that
 # another runtime probe or updater has stopped using an old-looking pathname.
@@ -581,6 +587,8 @@ run_curl() {
         --disable \
         --fail --location --proto '=https' --tlsv1.2 \
         --connect-timeout "${CURL_CONNECT_TIMEOUT_SECONDS}" \
+        --speed-limit "${CURL_STALL_BYTES_PER_SECOND}" \
+        --speed-time "${CURL_STALL_SECONDS}" \
         --max-time "${CURL_MAX_TIME_SECONDS}" \
         --retry 3 --retry-delay 1 \
         --retry-max-time "${CURL_RETRY_MAX_TIME_SECONDS}" \
@@ -899,7 +907,7 @@ recover_activation_transaction() {
     [[ -e ${journal} || -L ${journal} ]] || {
         runtime_entry_is_absent "${journal}" || return 1
         rm -f -- "${root}"/.current.*.new "${root}"/.previous.*.new \
-            "${root}"/.activation-journal.*.new 2>/dev/null || true
+            "${root}"/.rejected.*.new "${root}"/.activation-journal.*.new 2>/dev/null || true
         return 0
     }
     if [[ -L ${journal} || ! -f ${journal} ]]; then
@@ -961,7 +969,7 @@ recover_activation_transaction() {
     fi
 
     rm -f -- "${journal}" "${root}"/.current.*.new "${root}"/.previous.*.new \
-        "${root}"/.activation-journal.*.new 2>/dev/null || return 1
+        "${root}"/.rejected.*.new "${root}"/.activation-journal.*.new 2>/dev/null || return 1
     return 0
 }
 
@@ -1063,15 +1071,19 @@ validate_ytdlp() {
     local column=-1 help_bytes=0
     local help_status=0
     local -A available=()
-    local version_output=''
+    local version_output='' identity=''
 
     VALIDATED_YTDLP_VERSION=''
     VALIDATED_YTDLP_PATH=''
+    VALIDATED_YTDLP_IDENTITY=''
 
     if [[ ! -x ${candidate} ]]; then
         error "yt-dlp runtime validation failed: candidate is not executable: ${candidate}"
         return 1
     fi
+
+    # Read the identity first so a change during the probes prevents reuse.
+    identity=$(runtime_file_identity "${candidate}" 2>/dev/null) || identity=''
 
     if ! run_ytdlp_probe version_output "${candidate}" --version; then
         error 'yt-dlp runtime validation failed: --version could not run.'
@@ -1134,6 +1146,7 @@ validate_ytdlp() {
         --extractor-retries \
         --audio-format \
         --audio-quality \
+        --ffmpeg-location \
         --fixup \
         --format \
         --fragment-retries \
@@ -1148,6 +1161,7 @@ validate_ytdlp() {
         --no-plugin-dirs \
         --no-post-overwrites \
         --no-update \
+        --no-warnings \
         --newline \
         --output \
         --parse-metadata \
@@ -1198,6 +1212,7 @@ validate_ytdlp() {
 
     VALIDATED_YTDLP_VERSION=${version_output}
     VALIDATED_YTDLP_PATH=${candidate}
+    VALIDATED_YTDLP_IDENTITY=${identity}
     return 0
 }
 
@@ -1242,10 +1257,13 @@ validate_deno() {
     local major=''
     local minor=''
     local supported=false
+    local identity=''
 
     VALIDATED_DENO_VERSION=''
     VALIDATED_DENO_PATH=''
+    VALIDATED_DENO_IDENTITY=''
 
+    identity=$(runtime_file_identity "${candidate}" 2>/dev/null) || identity=''
     if ! parse_deno_version "${candidate}" version; then
         return 1
     fi
@@ -1288,6 +1306,7 @@ validate_deno() {
     [[ ${supported} == true ]] || return 1
     VALIDATED_DENO_VERSION=${version}
     VALIDATED_DENO_PATH=${candidate}
+    VALIDATED_DENO_IDENTITY=${identity}
     return 0
 }
 
@@ -1736,18 +1755,36 @@ bootstrap_deno() {
     bootstrap_deno_version "${latest_version}"
 }
 
+# Status 0 means that the user rolled back from this exact release. Only an
+# explicit rollback records it. A newer release or another rollback replaces it.
+release_was_rejected() {
+    local component=$1 root=$2 current_version=$3 latest_version=$4
+    local rejected_version=''
+
+    read_runtime_link "${root}" rejected rejected_version || return 2
+    [[ ${rejected_version} == "${latest_version}" ]] || return 1
+    warning "keeping ${component} ${current_version} because ${latest_version} was rolled back. Run rollback ${component} again to return to it."
+    return 0
+}
+
+# Only an unchanged file that this process validated can authorize an update.
+# The final check validates a changed file again and can recover locally.
 update_ytdlp() {
     local current=''
     local current_version=''
     local latest_version=''
 
     current=$(component_path yt-dlp) || return 1
-    run_ytdlp_probe current_version "${current}" --version 2>/dev/null \
-        || return 1
-    current_version=${current_version%%$'\n'*}
-    is_valid_ytdlp_version "${current_version}" || return 1
+    runtime_validation_is_current "${current}" "${VALIDATED_YTDLP_PATH}" \
+        "${VALIDATED_YTDLP_IDENTITY}" || return 1
+    current_version=${VALIDATED_YTDLP_VERSION}
     latest_ytdlp_version latest_version || return 1
     [[ ${current_version} != "${latest_version}" ]] || return 0
+    if release_was_rejected yt-dlp "${YTDLP_ROOT}" "${current_version}" "${latest_version}"; then
+        return 0
+    elif (($? != 1)); then
+        return 1
+    fi
     if [[ ${current_version} =~ ${YTDLP_CHANNEL_VERSION_PATTERN} ]]; then
         if version_is_older "${latest_version}" "${current_version}"; then
             warning "refusing to downgrade the active ${YTDLP_CHANNEL} yt-dlp runtime from ${current_version} to ${latest_version}."
@@ -1765,9 +1802,16 @@ update_deno() {
     local latest_version=''
 
     current=$(component_path deno) || return 1
-    parse_deno_version "${current}" current_version || return 1
+    runtime_validation_is_current "${current}" "${VALIDATED_DENO_PATH}" \
+        "${VALIDATED_DENO_IDENTITY}" || return 1
+    current_version=${VALIDATED_DENO_VERSION}
     latest_deno_version latest_version || return 1
     [[ ${current_version} != "${latest_version}" ]] || return 0
+    if release_was_rejected deno "${DENO_ROOT}" "${current_version}" "${latest_version}"; then
+        return 0
+    elif (($? != 1)); then
+        return 1
+    fi
     if version_is_older "${latest_version}" "${current_version}"; then
         warning "refusing to downgrade the active Deno runtime from ${current_version} to ${latest_version}."
         return 0
@@ -1775,6 +1819,27 @@ update_deno() {
         return 1
     fi
     bootstrap_deno_version "${latest_version}"
+}
+
+# Content, permissions, links and replacement all change at least one field.
+# Two equal but incomplete records would not prove that the file is unchanged.
+runtime_file_identity() {
+    local identity=''
+
+    identity=$(LC_ALL=C stat -c '%d:%i:%f:%u:%h:%s:%.9Y:%.9Z' -- "$1") || return 1
+    [[ ${identity} =~ ${RUNTIME_IDENTITY_PATTERN} ]] || return 1
+    printf '%s\n' "${identity}"
+}
+
+# A complete validation in this process still covers the same unchanged file.
+# Any doubt selects a new validation, never an earlier result.
+runtime_validation_is_current() {
+    local candidate=$1 validated_path=$2 validated_identity=$3
+    local identity=''
+
+    [[ -n ${validated_identity} && ${candidate} == "${validated_path}" ]] || return 1
+    identity=$(runtime_file_identity "${candidate}" 2>/dev/null) || return 1
+    [[ ${identity} == "${validated_identity}" ]]
 }
 
 # Admission of a persisted runtime is stricter than validation of a freshly
@@ -1789,13 +1854,15 @@ validate_installed_runtime() {
         yt-dlp)
             [[ ${candidate} == "${YTDLP_ROOT}/${expected_version}/${YTDLP_ASSET}" ]] || return 1
             is_valid_ytdlp_version "${expected_version}" || return 1
-            validate_ytdlp "${candidate}" || return 1
+            runtime_validation_is_current "${candidate}" "${VALIDATED_YTDLP_PATH}" \
+                "${VALIDATED_YTDLP_IDENTITY}" || validate_ytdlp "${candidate}" || return 1
             [[ ${VALIDATED_YTDLP_VERSION} == "${expected_version}" ]] || return 1
             ;;
         deno)
             [[ ${candidate} == "${DENO_ROOT}/${expected_version}/deno" ]] || return 1
             is_valid_deno_version "${expected_version}" || return 1
-            validate_deno "${candidate}" || return 1
+            runtime_validation_is_current "${candidate}" "${VALIDATED_DENO_PATH}" \
+                "${VALIDATED_DENO_IDENTITY}" || validate_deno "${candidate}" || return 1
             [[ ${VALIDATED_DENO_VERSION} == "${expected_version}" ]] || return 1
             ;;
         *) return 2 ;;
@@ -1824,10 +1891,13 @@ require_runtime() {
     return 0
 }
 
+# Pass remember only for a rollback requested by the user. Automatic recovery
+# leaves the damaged version eligible for a later repair.
 rollback_component() {
     local component=$1
+    local rejection=${2:-}
     local root=''
-    local previous_target=''
+    local previous_target='' replaced_target=''
 
     case ${component} in
         yt-dlp)
@@ -1850,6 +1920,9 @@ rollback_component() {
         error "invalid previous ${component} runtime target."
         return 1
     }
+    if [[ ${rejection} == remember ]]; then
+        read_runtime_link "${root}" current replaced_target || return 1
+    fi
     # Reuse the same structure, exact-version and activation contract as a
     # previously downloaded release; a functional probe alone is insufficient.
     case ${component} in
@@ -1860,6 +1933,12 @@ rollback_component() {
         error "unable to activate a verified previous ${component} runtime."
         return 1
     }
+    if [[ -n ${replaced_target} && ${replaced_target} != "${previous_target}" &&
+        -d ${root}/${replaced_target} && ! -L ${root}/${replaced_target} ]] \
+        && ! publish_runtime_link "${root}" rejected "${replaced_target}"; then
+        error "${component} ${previous_target} is active, but the rolled back version could not be recorded. The next update can install it again."
+        return 1
+    fi
     # Recovery can leave current and previous pointing to the same version.
     runtime_stderr "${component} rollback target is active: ${previous_target}."
     return 0
@@ -2163,7 +2242,7 @@ PY_RUNTIME_RETENTION
 
 update_runtime() {
     local lock_acquired=false
-    local active='' update_ytdlp_allowed=false update_deno_allowed=false
+    local update_ytdlp_allowed=true update_deno_allowed=true
     local collect_allowed=true recorded_pair=''
 
     acquire_runtime_lock_or_use_active lock_acquired \
@@ -2176,12 +2255,6 @@ update_runtime() {
     }
     # Recovery is local when a healthy previous exists. Do not immediately
     # replace that recovered component with an unrelated network update.
-    if active=$(component_path yt-dlp) && validate_installed_runtime yt-dlp "${active}"; then
-        update_ytdlp_allowed=true
-    fi
-    if active=$(component_path deno) && validate_installed_runtime deno "${active}"; then
-        update_deno_allowed=true
-    fi
     recover_invalid_active_runtimes update_ytdlp_allowed update_deno_allowed || return 1
     if [[ ${collect_allowed} == true && ${update_ytdlp_allowed} == true && ${update_deno_allowed} == true ]]; then
         maintain_runtime_versions collect
@@ -2231,7 +2304,7 @@ rollback_runtime_locked() {
         return "${lock_status}"
     fi
     recover_all_activation_transactions || return 1
-    rollback_component "${component}"
+    rollback_component "${component}" remember
 }
 
 initialize_runtime_layout() {
@@ -2279,7 +2352,7 @@ initialize_runtime_policy() {
 
     RUNTIME_LOCK_WAIT_SECONDS=${YTDLP_ARIA2_RUNTIME_LOCK_WAIT_SECONDS:-15}
     CURL_CONNECT_TIMEOUT_SECONDS=${YTDLP_ARIA2_RUNTIME_CONNECT_TIMEOUT_SECONDS:-15}
-    CURL_MAX_TIME_SECONDS=${YTDLP_ARIA2_RUNTIME_MAX_TIME_SECONDS:-180}
+    CURL_MAX_TIME_SECONDS=${YTDLP_ARIA2_RUNTIME_MAX_TIME_SECONDS:-1800}
     CURL_RETRY_MAX_TIME_SECONDS=${YTDLP_ARIA2_RUNTIME_RETRY_MAX_TIME_SECONDS:-300}
     RUNTIME_VALIDATE_TIMEOUT_SECONDS=${YTDLP_ARIA2_RUNTIME_VALIDATE_TIMEOUT_SECONDS:-30}
     # Keep untrusted values separate from the fixed validation bounds.

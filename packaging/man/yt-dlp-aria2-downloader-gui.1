@@ -62,6 +62,8 @@ The HLS_LIVE_UNSAFE refusal prevents yt-dlp from selecting a live FFmpeg
 downloader that exposes private URLs or headers in process arguments.
 Metadata discovery may already have contacted the site. No successful result
 is published; use an on-demand recording whose metadata can be validated.
+Clips, partial media, RTMP and streams that only FFmpeg can open are also
+refused with TRANSPORT_UNSAFE or YTDLP_FFMPEG_REFUSED.
 .PP
 Progress includes percentage, speed, estimated time remaining and processing
 phases, including the final destination copy. Local workspace details remain

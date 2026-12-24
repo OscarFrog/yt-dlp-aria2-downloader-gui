@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- Transfer HLS and every protocol that yt-dlp can hand to another program
+  while FFmpeg is unavailable to yt-dlp, then merge and repair the local files
+  in a second pass. Previously an on-demand HLS stream with an unsupported
+  encryption method exposed its URL and headers in FFmpeg's arguments.
+- Refuse clips, partial media and RTMP with `TRANSPORT_UNSAFE` before transfer.
+  They always need FFmpeg or rtmpdump to receive the private URL.
+
+### Application fixes
+
+- Give FFprobe an explicit interval end. FFprobe 9.0 can otherwise return no
+  packet, which rejected complete media with `tail-inconsistent`.
+- Allow slow runtime downloads up to 30 minutes per file and stop a stalled
+  transfer after 30 seconds. The previous 180-second limit restarted from zero.
+- Keep an explicit runtime rollback until a release newer than the rejected
+  one is available.
+- Check the track analysis deadline between network reads, so that a very slow
+  server cannot postpone it.
+- Synchronize the destination directory after a copied publication, before the
+  local source is removed.
+
+### Optimizations
+
+- Validate an unchanged runtime once per update check: three yt-dlp launches
+  instead of ten and one Deno launch instead of four.
+
+### Qualification and maintenance
+
+- Document the local filesystems accepted for private files.
+
 ## 2.4.8 - 2026-11-27
 
 ### Application fixes

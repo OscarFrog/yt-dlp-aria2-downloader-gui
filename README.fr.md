@@ -147,6 +147,12 @@ session utilise un autre encodage, l’interface adapte uniquement celui de
 Zenity et conserve la langue des messages de la session. Sans locale UTF-8
 disponible, elle signale une erreur avant d’ouvrir une fenêtre.
 
+Les fichiers privés restent sur un stockage local. `/tmp` et `/var/tmp` doivent
+tous deux utiliser ext4, XFS, Btrfs, ZFS ou tmpfs. L’espace de travail des médias
+employé pour les autres destinations, comme les partages réseau, nécessite ext4,
+XFS, Btrfs ou ZFS. Les autres systèmes de fichiers locaux, dont F2FS, sont
+refusés pour ces fichiers privés.
+
 Firefox avec une session YouTube authentifiée n'est nécessaire que pour le
 profil YouTube HLS/Firefox explicitement sélectionné. Les installateurs de
 paquets gèrent les dépendances système ; pour ZIP/Git, installez-les avec
@@ -212,6 +218,11 @@ sur le caractère en direct du flux sont également refusées. La découverte de
 avoir déjà contacté le site ; le refus intervient avant le
 transfert du média et ne publie aucun résultat réussi. Utilisez un enregistrement
 à la demande dont les métadonnées peuvent être validées.
+Le HLS à la demande est transféré sans que yt-dlp ait accès à FFmpeg, puis
+fusionné ou converti à partir des fichiers locaux. Un flux que seul FFmpeg peut
+ouvrir est refusé avec `YTDLP_FFMPEG_REFUSED`. Les extraits, les médias partiels
+et le RTMP sont refusés avec `TRANSPORT_UNSAFE`, car un programme externe
+recevrait l'URL privée.
 Si un fragment HLS ou DASH nécessaire reste indisponible après les tentatives,
 le téléchargement échoue au lieu de publier un résultat incomplet.
 
@@ -409,6 +420,7 @@ lorsque vous signalez un problème.
 | Dépendance manquante | Prérequis système et version de l'outil signalé ; sous Fedora, utilisez le bootstrap avec le FFmpeg complet de RPM Fusion. |
 | YouTube HLS indisponible | Connexion Firefox, profil sélectionné et disponibilité actuelle pour cette session. |
 | `HLS_LIVE_UNSAFE` | Le HLS en direct ou incertain est refusé avant le transfert du média. Utilisez un enregistrement à la demande validé ; changer les cookies ne contourne pas cette protection. |
+| `TRANSPORT_UNSAFE` / `YTDLP_FFMPEG_REFUSED` | Un programme externe aurait besoin de l'URL privée. Choisissez la vidéo complète, un autre format ou une autre source. |
 | `ENOSPC` / `EDQUOT` | Espace libre et quota sur l'espace local de travail et la destination. |
 | Erreur d'accès ou de montage | Permissions, disponibilité du montage et identifiants ; préservez les permissions privées de l'espace de travail. |
 | Fichier existant ou média réservé | Conservez le fichier ; attendez l'arrêt de l'autre téléchargement. Ne supprimez jamais les verrous pour contourner un refus. |
@@ -429,6 +441,10 @@ ou leur mise à jour. Les téléchargements de médias restent disponibles. Le c
 par défaut est stable ; `YTDLP_ARIA2_YTDLP_CHANNEL=nightly` active volontairement
 les versions nightly.
 
+Le téléchargement lent d’un runtime peut durer jusqu’à 30 minutes par fichier,
+mais s’arrête après 30 secondes sans réelle progression. Définissez
+`YTDLP_ARIA2_RUNTIME_MAX_TIME_SECONDS` entre 10 et 1800 pour accorder moins de temps.
+
 Depuis un dossier ZIP/Git, téléchargez et préparez explicitement les runtimes manquants avec :
 
 ```bash
@@ -448,6 +464,10 @@ Si une version précédente vérifiée est disponible, réactivez celle du compo
 ./runtime-manager.sh rollback yt-dlp
 ./runtime-manager.sh rollback deno
 ```
+
+Les mises à jour conservent la version choisie jusqu’à la parution d’une version
+plus récente que celle que vous avez quittée. Relancez la même commande pour
+revenir à la version quittée.
 
 </details>
 

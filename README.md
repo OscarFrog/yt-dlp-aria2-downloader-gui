@@ -146,6 +146,11 @@ adjusts only Zenity’s character encoding and keeps the session’s message
 language. If no UTF-8 locale is available, it reports an error before opening
 a dialog.
 
+Private files stay on local storage. `/tmp` and `/var/tmp` must both be on ext4,
+XFS, Btrfs, ZFS or tmpfs. The media workspace used for other destinations, such
+as network shares, needs ext4, XFS, Btrfs or ZFS. Other local filesystems,
+including F2FS, are refused for these private files.
+
 Firefox with a logged-in YouTube session is needed only for the explicit
 YouTube HLS/Firefox profile. The package installers handle system dependencies;
 ZIP/Git users install them through their distribution.
@@ -207,6 +212,10 @@ process arguments. Insufficient or contradictory HLS live-state metadata are
 also refused. Metadata discovery may already have contacted the site; the
 refusal occurs before media transfer and does not publish a successful result.
 Use an on-demand recording whose metadata can be validated.
+On-demand HLS is transferred while FFmpeg is unavailable to yt-dlp, then merged
+or converted from the local files. A stream that only FFmpeg can open is refused
+with `YTDLP_FFMPEG_REFUSED`. Clips, partial media and RTMP are refused with
+`TRANSPORT_UNSAFE`, because an external program would receive the private URL.
 If a required HLS or DASH fragment remains unavailable after retries, the
 download fails instead of publishing an incomplete result.
 
@@ -384,6 +393,7 @@ Include the application version and diagnostic identifier when reporting a probl
 | Missing dependency | System requirements and the reported tool version; on Fedora use the bootstrap with full RPM Fusion FFmpeg. |
 | YouTube HLS unavailable | Firefox login, the selected profile and current availability for that session. |
 | `HLS_LIVE_UNSAFE` | Live or uncertain HLS is refused before media transfer. Use a validated on-demand recording; changing cookies does not bypass this protection. |
+| `TRANSPORT_UNSAFE` / `YTDLP_FFMPEG_REFUSED` | An external program would need the private URL. Choose the complete video, another format or another source. |
 | `ENOSPC` / `EDQUOT` | Free space and quota on both the local workspace and destination. |
 | Access or mount error | Permissions, mount availability and credentials; keep private workspace permissions private. |
 | Existing file or reserved media | Preserve the file; wait for the other download to stop. Never delete locks to bypass a refusal. |
@@ -401,6 +411,10 @@ Set `YTDLP_ARIA2_MANAGED_RUNTIME_UPDATE=0` to require already verified runtimes
 during downloads, without network access for their installation or update.
 Media downloads remain available. The default yt-dlp channel is stable;
 `YTDLP_ARIA2_YTDLP_CHANNEL=nightly` explicitly opts into nightly builds.
+
+A slow runtime download can take up to 30 minutes per file, but stops after
+30 seconds without real progress. Set `YTDLP_ARIA2_RUNTIME_MAX_TIME_SECONDS`
+between 10 and 1800 to allow less time.
 
 From a ZIP/Git directory, explicitly download and prepare missing runtimes with:
 
@@ -420,6 +434,9 @@ If a verified previous version is available, roll back the affected component:
 ./runtime-manager.sh rollback yt-dlp
 ./runtime-manager.sh rollback deno
 ```
+
+Updates keep the version you chose until a release newer than the one you left
+is available. Run the same command again to return to the version you left.
 
 </details>
 

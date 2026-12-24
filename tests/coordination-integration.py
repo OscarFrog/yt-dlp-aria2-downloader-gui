@@ -317,6 +317,8 @@ main "$@"
         for command, payload, status, diagnostic in (
             ('classify', 'transport=direct\ntransfer_count=1\n', 0, ''),
             ('classify', 'transfer_count=16\ntransport=native\n', 0, ''),
+            ('classify', 'transport=isolated\ntransfer_count=2\n', 0, ''),
+            ('classify', 'transport=Isolated\ntransfer_count=2\n', 65, 'an invalid transport'),
             ('private-root', '/tmp\n', 0, ''),
             ('private-root', '/t<NUL>mp\n', 73, 'no safe local private directory'),
             ('private-root', '/tmp\n\n', 73, 'no safe local private directory'),
@@ -360,7 +362,8 @@ main "$@"
                     code = 74 if failed_read else 1
                     self.assertEqual(result.stderr, marker + f'classification read {code}\nError: {diagnostic}\n')
                 self.assertEqual(result.returncode, status, result.stderr)
-                expected = 'native 16\n' if payload.startswith('transfer_count=16') else 'direct 1\n'
+                expected = {'transfer_count=16': 'native 16\n', 'transport=isolated': 'isolated 2\n'}.get(
+                    payload.partition('\n')[0], 'direct 1\n')
                 self.assertEqual(result.stdout, expected if command == 'classify' and status == 0 else '')
                 if diagnostic:
                     self.assertIn(diagnostic, result.stderr)
@@ -2514,7 +2517,7 @@ exit 86
         plan = """YTDLP_BIN=fixture YTDLP_BATCH_FILE_TMP=batch PRIVATE_ARIA2_PLAN=plan
 YT_DLP_OPTIONS=()
 run_supervised_ytdlp() {
-    [[ $1 == fixture && $2 == --skip-download && $5 == --batch-file && $6 == batch ]] || exit 81
+    [[ $1 == fixture && $2 == --skip-download && $5 == --ffmpeg-location && $7 == --batch-file && $8 == batch ]] || exit 81
     DOWNLOAD_STATUS=39
 }
 plan_selected_transport"""

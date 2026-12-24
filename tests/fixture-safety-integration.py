@@ -790,7 +790,7 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
         summary = 'format=start_time,duration:stream=codec_type:stream_disposition=attached_pic'
         packet = 'packet=pts_time,dts_time,duration_time'
         plain_duration = 'default=noprint_wrappers=1:nokey=1'
-        intervals = ['-read_intervals', '11.000000%']
+        intervals = ['-read_intervals', '11.000000%9223372036854']
         packets = ['-show_packets', '-show_entries', packet, '-of', 'json']
         summary_args = ['-show_entries', summary, '-of', 'json']
         timing = {'start_time': '0.000000', 'duration': '120.000000'}
@@ -805,18 +805,19 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
             (['-select_streams', 'v:0', '-show_entries', 'stream=index', '-of', 'csv=p=0'], b'0\n', True),
             (['-show_entries', 'format=start_time,duration', '-of', 'json'], {'format': timing}, False),
             ([*intervals, '-select_streams', 'V:0', *packets], video_data, False),
-            (['-read_intervals', '11%', '-select_streams', 'a:0', *packets], audio_data, False),
+            (['-read_intervals', '11%9223372036854', '-select_streams', 'a:0', *packets], audio_data, False),
         )
         invalid = (
             (['-v', *summary_args], 1, 'Invalid FFprobe log level in mock probe.'),
             (['-select_streams', *summary_args], 64, 'Expected one supported FFprobe stream selector.'),
             (['-show_entries', summary, '-of', 'csv'], 64, 'Expected JSON output for the mock FFprobe section request.'),
             (['-show_entries', summary, '-show_entries', 'format=duration'], 64, 'Expected one nonempty FFprobe section request.'),
-            (['-read_intervals', '-show_entries', *summary_args], 64, 'Expected one decimal FFprobe interval extending to EOF.'),
+            (['-read_intervals', '-show_entries', *summary_args], 64, 'Expected one decimal FFprobe interval with an explicit end past EOF.'),
             ([*intervals, *summary_args], 64, 'Unexpected packet or stream restriction in mock FFprobe request.'),
             (['-show_entries', 'format=duration', '-of', 'json'], 64, 'Expected plain duration output for the mock FFprobe request.'),
-            (['-read_intervals', 'pas-un-temps', '-select_streams', 'V:0', *packets], 64, 'Expected one decimal FFprobe interval extending to EOF.'),
-            (['-read_intervals', '11%+1', '-select_streams', 'V:0', *packets], 64, 'Expected one decimal FFprobe interval extending to EOF.'),
+            (['-read_intervals', 'pas-un-temps', '-select_streams', 'V:0', *packets], 64, 'Expected one decimal FFprobe interval with an explicit end past EOF.'),
+            (['-read_intervals', '11%+1', '-select_streams', 'V:0', *packets], 64, 'Expected one decimal FFprobe interval with an explicit end past EOF.'),
+            (['-read_intervals', '11%', '-select_streams', 'V:0', *packets], 64, 'Expected one decimal FFprobe interval with an explicit end past EOF.'),
             ([*intervals, '-select_streams', '-show_entries', *packets], 64, 'Expected one supported FFprobe stream selector.'),
             ([*intervals, '-select_streams', 'v:0', *packets], 64, 'Expected packets from one selected media stream to EOF.'),
             (['-select_streams', 'a:0', *packets], 64, 'Expected packets from one selected media stream to EOF.'),
@@ -1119,6 +1120,8 @@ printf 'checked\\n'
         entries = [metadata / item for item in
                    ('cookies.txt', 'plan.json', 'cookies.txt', 'transfer-plan.json')]
         complete = b''.join(os.fsencode(item) + b'\n' for item in entries)
+        # HLS reads the replay plan once without FFmpeg and once for processing.
+        isolated = complete + b''.join(complete.splitlines(True)[2:])
         workspace_path = self.base / '.media-work.12345678'
         workspace = os.fsencode(workspace_path) + b'\n'
         paths = self.base / 'phases.paths'
@@ -1133,10 +1136,12 @@ printf 'checked\\n'
             ('native', None, workspace * 2, 2, b'evidence unavailable'),
             ('native', b'', workspace * 2, 1, b'path records differ'),
             ('native', complete[:-1], workspace * 2, 1, b'path records differ'),
-            ('native-hls', complete, workspace, 1, b'path records differ'),
-            ('native-hls', complete, workspace * 2, 0, b''),
+            ('native-hls', isolated, workspace * 2, 1, b'path records differ'),
+            ('native-hls', complete, workspace * 3, 1, b'path records differ'),
+            ('native-hls', isolated, workspace * 3, 0, b''),
+            ('native-dash', complete, workspace * 2, 0, b''),
             ('native', complete, workspace * 2, 1, b'retained private metadata'),
-            ('native-hls', complete, workspace * 2, 1, b'retained private metadata'),
+            ('native-hls', isolated, workspace * 3, 1, b'retained private metadata'),
         ):
             with self.subTest(scenario=scenario, status=status, paths=data, workspaces=spaces):
                 workspace_path.unlink(missing_ok=True)

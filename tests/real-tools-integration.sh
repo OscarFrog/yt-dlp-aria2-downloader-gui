@@ -1131,6 +1131,45 @@ assert not any(secret in arg for args in ffmpeg_arguments() for arg in args
 assert not any(arg.startswith(("http://", "https://")) for args in ffmpeg_arguments()
                for arg in args), "VOD HLS used FFmpeg as a network downloader"
 
+# yt-dlp delegates this encryption method after it reads the media playlist, so
+# the metadata alone cannot reveal it. The transfer must fail without FFmpeg.
+hls_root = root / "web" / "hls"
+delegated_playlist = hls_root / "sample-aes.m3u8"
+delegated_playlist.write_text((hls_root / "stream.m3u8").read_text(encoding="utf-8").replace(
+    "#EXTINF:", '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="sample.key"\n#EXTINF:', 1), encoding="utf-8")
+delegated_url = base + "/hls/sample-aes.m3u8?sentinel=" + url_token
+seed.write_text(json.dumps(hls_metadata("delegated-control", delegated_url,
+                                        private_headers, live=False)), encoding="utf-8")
+spy_log.write_text("")
+oracle = capture_engine(
+    [environment["ASSEMBLED_REAL_YTDLP"], "--ignore-config", "--no-plugin-dirs",
+     "--no-update", "--no-playlist", "--downloader", "dash,m3u8:native",
+     "--ffmpeg-location", str(spy_dir), "--load-info-json", str(seed),
+     "--output", str(privacy_root / "delegated-control.%(ext)s")],
+    privacy_environment,
+)
+assert oracle.returncode != 0 and any(delegated_url in args for args in ffmpeg_arguments()), \
+    "the encrypted playlist did not reach the FFmpeg witness"
+output = media_root / "hls-delegated-refused"
+output.mkdir(mode=0o700)
+if sys.argv[5] == "true":
+    output.chmod(0o777)
+seed.write_text(json.dumps(hls_metadata("delegated-vod", delegated_url,
+                                        private_headers, live=False)), encoding="utf-8")
+spy_log.write_text("")
+result = privacy_root / "delegated.result"
+completed = capture_engine(
+    ["bash", str(project / "download-video.sh"), "--mode", "video",
+     "--output-dir", str(output), "--result-file", str(result), base + "/controlled-page"],
+    privacy_environment,
+)
+assert completed.returncode != 0 and b"YTDLP_FFMPEG_REFUSED" in completed.stderr, \
+    "the delegated HLS stream was not refused"
+assert not any("-i" in args for args in ffmpeg_arguments()), "delegated HLS reached an FFmpeg media invocation"
+assert not result.exists() and not list(output.iterdir()), "refused delegated HLS left media or a success record"
+assert not any(secret.encode() in completed.stdout + completed.stderr
+               for secret in (url_token, auth_token, cookie_token)), "delegated refusal disclosed a private value"
+
 for label, url, headers, status_only in (
         ("url", private_url, {}, False),
         ("authorization", base + "/hls/stream.m3u8", {"Authorization": "Bearer " + auth_token}, False),

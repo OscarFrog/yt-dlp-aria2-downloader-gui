@@ -2276,6 +2276,13 @@ an observation error. For valid A/V tail skew, require the exact result
 path and one LF in a regular record, plus nonempty regular media at that
 path. Neither name may be a symlink.
 
+The yt-dlp double records an `isolated` pass when it receives
+`--ffmpeg-location`. For HLS, require that pass before the media pass, without
+any option that needs FFmpeg. The media pass must find the transferred file and
+owns the result record. With `MOCK_ISOLATED_EXIT_STATUS=1` the double reports
+that FFmpeg is missing. Require status 1, `YTDLP_FFMPEG_REFUSED`, no media
+pass, no FFmpeg launch and no result.
+
 When a mock Zenity question, information dialog or text viewer must not
 open, remove its captures before the action and check that each name stays
 absent under the retained test root. Include the viewer content copy.
@@ -3251,6 +3258,11 @@ The automated suite checks, among other things:
   refuse with status 65 and `HLS_LIVE_UNSAFE` before that child, media requests
   or a successful result. Public live
   URLs receive the same refusal; no secret-detection heuristic grants admission;
+- a SAMPLE-AES recording first proves that yt-dlp alone gives its synthetic URL
+  to FFmpeg. The engine must then fail with `YTDLP_FFMPEG_REFUSED` without an
+  FFmpeg media invocation, an output or a private value. Private-plan cases
+  refuse clips and RTMP with `TRANSPORT_UNSAFE` and select `transport=isolated`
+  for every protocol outside the self-contained list;
 - malformed or secret-bearing protocol metadata produces no traceback or raw
   protocol diagnostic, and case-insensitive duplicate header names select
   native transport without rewriting the header values;
@@ -3443,6 +3455,15 @@ The automated suite checks, among other things:
   old link was absent. Check case-sensitive cleanup under inherited glob
   options, explicit/automatic rollback, and
   x86_64 asset names and refusal before provisioning on unsupported platforms.
+  Count every runtime probe of one update. An unchanged pair needs one complete
+  validation. A file changed during the release lookup must run all its probes
+  again, while the other component keeps its result. Two equal but incomplete
+  file identities must neither replace a validation nor authorize a request.
+  After an explicit rollback, require that `update` keeps the active version
+  while the version left behind is the latest one. A second rollback or a
+  record for another version restores updates. An unreadable record must fail
+  the update check, and automatic recovery must create none. Check the curl
+  stall options in the call log.
 - runtime bootstrap cleanup on HUP/INT/TERM, including creation/registration
   windows, preservation of the first signal status and replaced inodes, partial
   install recovery, and lock retention until foreground writes and GnuPG cleanup
@@ -3555,6 +3576,10 @@ retains the cue files for the enclosing supervisor. Both must preserve the
 original exception and close the selector and output pipe.
 An interrupted launch retains a pending owner even without a returned
 child handle. A confirmed pre-exec limit failure clears that reservation.
+
+Deliver a manifest one byte at a time with a fixed length and with chunked
+encoding. The analysis deadline must stop the read between two arrivals, close
+the response and leave the cache empty.
 
 The language fixtures keep script and region through selection, independently
 and together. For script-only tags, check full and forced choices alongside
@@ -3861,7 +3886,9 @@ boundary. Video mode requires content video and audio structurally and accepts
 the tail when either required stream reaches it, so a legitimate longer audio
 tail does not turn a valid video into a false truncation. The tail probe reads
 packets from a near-tail interval to EOF and is bounded by the same 15-second
-deadline; it does not decode the complete media. If finite timeline metadata is
+deadline; it does not decode the complete media. FFprobe 9.0 can return no
+packet for an open-ended interval, so the mocks refuse an interval without the
+explicit end past EOF. If finite timeline metadata is
 unavailable, the structural validation remains the fallback.
 
 Simulate a successful probe whose captured input is missing at read time. A lost
@@ -5795,6 +5822,10 @@ no success record, local recovery and unchanged destination contents.
 After a real hard link, deny removal of the temporary name. Require status 70,
 an empty receipt, both names on the private inode and unchanged local media.
 Keep the original EACCES at `temporary-cleanup` even when reporting fails with ENOSPC.
+Inject EINVAL, ENOTSUP, EIO and EDQUOT when the destination directory is
+synchronized, separately from the fault matrix. The first two keep the
+publication. The others must fail at `directory-sync` with the published name
+and the local source intact.
 The Bash network group separately checks ENOSPC, a server-applied rename with
 lost acknowledgement, and TERM after rename through the complete engine,
 including retained source, absent result record and stopped consumers.

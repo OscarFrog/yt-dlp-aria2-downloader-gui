@@ -862,6 +862,28 @@ test_mock_engine_youtube_hls() {
     assert_mock_logs_stayed_empty "${activity_logs}" \
         'Refused live HLS launched FFmpeg or published a result.' "${youtube_hls_ffmpeg_args}"
 
+    # yt-dlp finds out that a recording needs FFmpeg only after reading its
+    # playlist. The refusal must stop before the media pass and the HLS remux.
+    prepare_argument_log 'youtube-hls-ffmpeg-refusal'
+    youtube_hls_result="${TEST_ROOT}/youtube-hls-refused-result.txt"
+    youtube_hls_ffmpeg_args=$(mktemp --tmpdir="${TEST_ROOT}" 'youtube-hls-refused-ffmpeg.XXXXXXXX' 2>/dev/null) \
+        || test_error 'Cannot prepare the refused HLS FFmpeg activity log.'
+    activity_logs=$(capture_empty_mock_logs "${youtube_hls_ffmpeg_args}") || exit "$?"
+    assert_status 1 'YouTube HLS refuses a stream that only FFmpeg can open' \
+        env MOCK_ISOLATED_EXIT_STATUS=1 MOCK_FFMPEG_ARG_LOG="${youtube_hls_ffmpeg_args}" \
+        "${PROJECT_DIR}/download-video.sh" \
+        --output-dir "${OUTPUT_DIR}" --mode video \
+        --youtube-hls-firefox --machine-progress \
+        --result-file "${youtube_hls_result}" \
+        -- 'https://www.youtube.com/watch?v=synthetic-delegated' {hls_output_fd}<&-
+    assert_text_contains "${ASSERT_OUTPUT}" '[YTDLP_FFMPEG_REFUSED]' \
+        'YouTube HLS FFmpeg refusal diagnostic'
+    assert_mock_receipt "${MOCK_POST_CALL_LOG}" 'isolated' 'Refused HLS transfer passes'
+    assert_mock_result_absent "${youtube_hls_result}" \
+        'Refused HLS transfer published a result.'
+    assert_mock_logs_stayed_empty "${activity_logs}" \
+        'Refused HLS transfer launched FFmpeg.' "${youtube_hls_ffmpeg_args}"
+
     # Scenario: authenticated YouTube HLS profile.
     prepare_argument_log 'youtube-hls-engine'
     youtube_hls_result="${TEST_ROOT}/youtube-hls-result.txt"
@@ -888,6 +910,7 @@ test_mock_engine_youtube_hls() {
         'YouTube HLS MPEG-TS fixup policy'
     assert_ytdlp_option_value youtube_hls_arguments '--downloader' 'dash,m3u8:native' \
         'YouTube HLS native downloader'
+    assert_isolated_mock_transfer youtube_hls_arguments 'YouTube HLS'
     assert_array_not_contains youtube_hls_arguments '--remux-video' \
         'yt-dlp remux is deferred until after HLS fixup'
     assert_array_not_contains youtube_hls_arguments '--merge-output-format' \
@@ -1237,8 +1260,10 @@ test_mock_engine_youtube_hls() {
         'The HLS CLI did not publish the expected mock MKV.' 'mock remuxed media payload' "${hls_output_fd}"
     # The POST double observed the live private transaction before engine cleanup.
     read_arguments "${cli_logs}/transactions.nul" cli_transactions
-    ((${#cli_transactions[@]} == 1)) || test_error 'Invalid HLS CLI transaction count.'
+    # The isolated transfer and the media pass share one transaction.
+    ((${#cli_transactions[@]} == 2)) || test_error 'Invalid HLS CLI transaction count.'
     cli_metadata=${cli_transactions[0]}
+    assert_equals "${cli_metadata}" "${cli_transactions[1]}" 'HLS CLI passes share one private transaction'
     if ! builtin test "${cli_metadata%/*}" = "${cli_root}" \
         || ! (shopt -u nocasematch && [[ ${cli_metadata##*/} == .yt-dlp-aria2.???????? ]]); then
         test_error 'Cannot identify the HLS CLI private transaction.'
@@ -1486,6 +1511,7 @@ test_mock_engine_failure_paths() {
     assert_result_input_observed
     [[ ! -e ${atomic_result_file} && ! -L ${atomic_result_file} ]] \
         || fail 'A failed engine run published a stale or partial result file.'
+    rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 
     result_hardlink_fallback_file="${TEST_ROOT}/result-hardlink-fallback.txt"
     hardlink_failure_receipt="${TEST_ROOT}/result-hardlink-refusal"
@@ -2421,6 +2447,10 @@ test_mock_engine_network_destination() {
             assert_file_has_line "${phase_log}" 'aria2:private' \
                 'direct aria2 metadata remains private while in use'
         fi
+        if [[ ${protocol} == m3u8_native ]]; then
+            assert_file_has_line "${phase_log}" 'isolated:private' \
+                "private metadata while FFmpeg is hidden for ${scenario}"
+        fi
         assert_file_has_line "${phase_log}" 'native:private' \
             "yt-dlp transfer/postprocess metadata for ${scenario}"
     done
@@ -2445,7 +2475,8 @@ read_retained_mock_workspace() {
     printf -v "${output_name}" '%s' "${matches[0]}"
 }
 
-# HTTP goes through aria2 and a native replay. HLS has no aria2 step.
+# HTTP goes through aria2 and a native replay. HLS has no aria2 step, but a
+# separate transfer runs while FFmpeg is hidden.
 assert_retained_mock_transfer() {
     (($# == 4)) || test_error 'Expected phase log, workspace, protocol and diagnostics.'
     local log=$1 workspace=$2 protocol=$3 diagnostics=$4
@@ -2457,7 +2488,10 @@ assert_retained_mock_transfer() {
             expected+=$'\naria2:private'
             paths+=$'\n'"${workspace}"
             ;;
-        m3u8_native) ;;
+        m3u8_native)
+            expected+=$'\nisolated:private'
+            paths+=$'\n'"${workspace}"
+            ;;
         *) test_error 'Unexpected retained transfer protocol.' ;;
     esac
     assert_mock_receipt "${log}" "${expected}"$'\nnative:private' \
@@ -2475,6 +2509,31 @@ assert_retained_mock_transfer() {
         esac
     done <<<"${diagnostics}"
     assert_equals 1 "${reports}" 'engine reports its retained workspace once'
+}
+
+# The first pass transfers every component while yt-dlp finds no FFmpeg. Only
+# the media pass can use it, and that pass owns the result record.
+assert_isolated_mock_transfer() {
+    local media_arguments=$1
+    local scenario=$2 option index=0 location=''
+    local -a isolated_arguments=()
+
+    assert_mock_receipt "${MOCK_POST_CALL_LOG}" $'isolated\ncall' "${scenario} transfer passes"
+    read_arguments "${MOCK_ARG_LOG}.isolated" isolated_arguments
+    assert_no_http_url_in_argv "${isolated_arguments[@]}"
+    assert_ytdlp_option_value isolated_arguments '--fixup' 'never' "${scenario} isolated repair policy"
+    for ((index = 0; index < ${#isolated_arguments[@]}; index++)); do
+        [[ ${isolated_arguments[index]} != --ffmpeg-location ]] || location=${isolated_arguments[index + 1]}
+    done
+    [[ ${location##*/} == .yt-dlp-aria2.???????? ]] \
+        || fail "${scenario} did not hide FFmpeg behind its private directory."
+    for option in --embed-metadata --remux-video --extract-audio --print-to-file; do
+        assert_array_not_contains isolated_arguments "${option}" "${scenario} isolated transfer processing"
+    done
+    assert_array_not_contains "${media_arguments}" '--ffmpeg-location' "${scenario} media pass tools"
+    assert_ytdlp_option_value "${media_arguments}" '--fixup' 'force' "${scenario} media pass repair policy"
+    assert_array_contains "${media_arguments}" '--embed-metadata' "${scenario} media pass metadata"
+    assert_array_contains "${media_arguments}" '--print-to-file' "${scenario} media pass result record"
 }
 
 test_mock_engine_network_failures() {
@@ -3073,7 +3132,8 @@ def verify(scenario: str, phases: str, termination: str) -> None:
     gui = scenario.startswith("gui-")
     direct = protocol == b"http"
     plan = b"filesystem:0xfe534d42\nplan:" + protocol + b":private\n"
-    transfer = b"aria2:private\n" if direct else b"native:" + protocol + b":private\n"
+    phase = b"isolated:" if protocol == b"m3u8_native" else b"native:"
+    transfer = b"aria2:private\n" if direct else phase + protocol + b":private\n"
     if receipt(phases) != plan + transfer + (b"" if gui else plan):
         raise SystemExit(3)
     if receipt(termination) != signum:
@@ -3095,6 +3155,9 @@ def verify_transfer(scenario: str, phases: str) -> None:
     names = [b"cookies.txt", b"plan.json"]
     if direct:
         names.extend((b"cookies.txt", b"aria2.input"))
+    isolated = scenario in ("native-hls", "youtube-hls", "remux", "remux-swap")
+    if isolated:
+        names.extend((b"cookies.txt", b"transfer-plan.json"))
     if scenario != "aria2":
         # The aria2 failure is injected before its observer and native replay.
         names.extend((b"cookies.txt", b"transfer-plan.json"))
@@ -3109,7 +3172,7 @@ def verify_transfer(scenario: str, phases: str) -> None:
     require_removed(parent)
     # Later failures have separate assertions for retained recovery media.
     if completed or scenario in ("aria2", "native"):
-        count = 1 if scenario == "aria2" else 3 if direct else 2
+        count = 1 if scenario == "aria2" else 3 if direct or isolated else 2
         work = paths(phases + ".workspaces", count)
         if len(set(work)) != 1 or not re.fullmatch(
             rb"\.media-work\.[A-Za-z0-9]{8}", os.path.basename(work[0])

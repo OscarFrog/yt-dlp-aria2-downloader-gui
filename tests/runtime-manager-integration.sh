@@ -86,6 +86,7 @@ case \$4 in
         '--no-playlist' \\
         '--no-plugin-dirs' \\
         '--no-post-overwrites' \\
+        '--no-warnings' '--ffmpeg-location PATH' \\
         '--no-update' \\
         '--newline' \\
         '--output TEMPLATE' \\
@@ -1048,10 +1049,15 @@ test_runtime_paths_and_locking() {
 
 test_runtime_offline_and_rollback() {
     local curl_first_argument=''
-    local required_curl_option
+    local required_curl_option observed_probes expected_probes
+    local changing_bin="${TEST_ROOT}/changing-bin"
+    local incomplete_bin="${TEST_ROOT}/incomplete-bin"
+    local -a complete_probe=(deno:--version yt-dlp:--help
+        yt-dlp:--list-impersonate-targets yt-dlp:--version)
 
     # Network failure after bootstrap must preserve the verified active runtimes.
     : >"${CURL_LOG}"
+    : >"${PROBE_LOG}"
     rm -f -- "${LOCK_LEAK_MARKER}"
     "${runtime_env[@]}" "${RUNTIME_MANAGER}" update >/dev/null 2>"${TEST_ROOT}/offline.err" \
         || fail 'offline update did not preserve verified active runtimes'
@@ -1061,7 +1067,12 @@ test_runtime_offline_and_rollback() {
         'offline update changed the active Deno runtime'
     [[ ! -e ${LOCK_LEAK_MARKER} ]] \
         || fail 'runtime update lock leaked into the curl child process'
-    for required_curl_option in --connect-timeout --max-time --retry-max-time; do
+    observed_probes=$(LC_ALL=C sort -- "${PROBE_LOG}") || fail 'runtime probe log is unreadable'
+    expected_probes=$(printf '%s\n' "${complete_probe[@]}")
+    [[ ${observed_probes} == "${expected_probes}" ]] \
+        || fail 'an unchanged runtime pair was validated more than once by one update'
+    for required_curl_option in --connect-timeout --max-time --retry-max-time \
+        --speed-limit --speed-time; do
         grep -Fqx -- "${required_curl_option}" "${CURL_LOG}" \
             || fail "curl runtime bound is missing: ${required_curl_option}"
     done
@@ -1070,6 +1081,57 @@ test_runtime_offline_and_rollback() {
     [[ ${curl_first_argument} == --disable ]] \
         || fail 'curl did not disable personal configuration before every other option'
 
+    # A file that changes while the update waits for the network loses its
+    # earlier result. The last check must run every probe again.
+    mkdir -p -- "${changing_bin}"
+    cat >"${changing_bin}/curl" <<'EOF_CHANGING_CURL'
+#!/usr/bin/env bash
+printf '# changed\n' >>"${MOCK_CHANGED_RUNTIME:?}" || exit 73
+exit 22
+EOF_CHANGING_CURL
+    chmod 0755 -- "${changing_bin}/curl"
+    : >"${PROBE_LOG}"
+    "${runtime_env[@]}" PATH="${changing_bin}:${MOCK_BIN}:${PATH}" \
+        MOCK_CHANGED_RUNTIME="${ytdlp_root}/2026.07.04/${HOST_YTDLP_ASSET}" \
+        "${RUNTIME_MANAGER}" update >/dev/null 2>"${TEST_ROOT}/changed.err" \
+        || fail 'a changed but valid active runtime was refused'
+    observed_probes=$(LC_ALL=C sort -- "${PROBE_LOG}") || fail 'runtime probe log is unreadable'
+    # Only yt-dlp changed, so only its three probes run twice.
+    printf -v expected_probes '%s\n' "${complete_probe[0]}" \
+        "${complete_probe[1]}" "${complete_probe[1]}" \
+        "${complete_probe[2]}" "${complete_probe[2]}" \
+        "${complete_probe[3]}" "${complete_probe[3]}"
+    [[ ${observed_probes} == "${expected_probes%$'\n'}" ]] \
+        || fail 'a runtime changed during an update kept its earlier validation'
+
+    # Two equal but incomplete identities prove nothing. They must not authorize
+    # an update request or replace the last check.
+    mkdir -p -- "${incomplete_bin}"
+    cat >"${incomplete_bin}/stat" <<'EOF_INCOMPLETE_STAT'
+#!/usr/bin/env bash
+for argument in "$@"; do
+    [[ ${argument} == *'%.9Z'* ]] || continue
+    printf '%s\n' "${LC_ALL:-unset}" >>"${MOCK_IDENTITY_LOG:?}" || exit 73
+    printf '65024:598167\n'
+    exit 0
+done
+exec /usr/bin/stat "$@"
+EOF_INCOMPLETE_STAT
+    chmod 0755 -- "${incomplete_bin}/stat"
+    : >"${PROBE_LOG}"
+    : >"${CURL_LOG}"
+    "${runtime_env[@]}" PATH="${incomplete_bin}:${MOCK_BIN}:${PATH}" \
+        MOCK_IDENTITY_LOG="${TEST_ROOT}/identity.log" \
+        "${RUNTIME_MANAGER}" update >/dev/null 2>"${TEST_ROOT}/identity.err" \
+        || fail 'an unavailable runtime identity prevented local validation'
+    observed_probes=$(LC_ALL=C sort -- "${PROBE_LOG}") || fail 'runtime probe log is unreadable'
+    expected_probes=$(printf '%s\n' "${complete_probe[@]}" "${complete_probe[@]}" | LC_ALL=C sort)
+    [[ ${observed_probes} == "${expected_probes}" ]] \
+        || fail 'an incomplete runtime identity replaced a validation'
+    [[ ! -s ${CURL_LOG} ]] || fail 'an incomplete runtime identity authorized an update request'
+    [[ $(<"${TEST_ROOT}/identity.log") == $'C\nC\nC\nC' ]] \
+        || fail 'runtime identity probes inherited the caller locale'
+
     # previous is a real rollback target. Rollback swaps current/previous only after
     # validating the target runtime.
     "${runtime_env[@]}" "${RUNTIME_MANAGER}" rollback yt-dlp >/dev/null
@@ -1077,6 +1139,8 @@ test_runtime_offline_and_rollback() {
         'yt-dlp rollback did not activate the previous runtime'
     assert_link_target "${ytdlp_root}/previous" '2026.07.04' \
         'yt-dlp rollback did not preserve the replaced runtime'
+    assert_link_target "${ytdlp_root}/rejected" '2026.07.04' \
+        'yt-dlp rollback did not record the replaced runtime'
     "${runtime_env[@]}" "${RUNTIME_MANAGER}" rollback deno >/dev/null
     assert_link_target "${deno_root}/current" '2.8.0' \
         'Deno rollback did not activate the previous runtime'
@@ -1084,7 +1148,7 @@ test_runtime_offline_and_rollback() {
     # A corrupted current runtime is recovered from a verified previous runtime.
     rm -f -- "${ytdlp_root}/current"
     ln -s -- '2026.07.04' "${ytdlp_root}/current"
-    rm -f -- "${ytdlp_root}/previous"
+    rm -f -- "${ytdlp_root}/previous" "${ytdlp_root}/rejected"
     ln -s -- '2026.06.09' "${ytdlp_root}/previous"
     printf '#!/usr/bin/env bash\nexit 1\n' >"${ytdlp_root}/2026.07.04/${HOST_YTDLP_ASSET}"
     chmod 0755 -- "${ytdlp_root}/2026.07.04/${HOST_YTDLP_ASSET}"
@@ -1092,6 +1156,8 @@ test_runtime_offline_and_rollback() {
         || fail 'invalid active yt-dlp runtime was not recovered from previous'
     assert_link_target "${ytdlp_root}/current" '2026.06.09' \
         'automatic yt-dlp rollback selected the wrong runtime'
+    [[ ! -e ${ytdlp_root}/rejected && ! -L ${ytdlp_root}/rejected ]] \
+        || fail 'automatic recovery excluded a damaged version from later repair'
 }
 
 test_runtime_bootstrap_and_architecture() {

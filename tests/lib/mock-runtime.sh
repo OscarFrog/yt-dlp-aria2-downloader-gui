@@ -545,6 +545,7 @@ fixture_call=$5
 SHUTDOWN_REQUESTED=$4
 MACHINE_PROGRESS=true
 URL='https://example.invalid/PRIVATE_ENGINE_DIAGNOSTIC'
+PRIVATE_ARIA2_METADATA=$1
 PRIVATE_ARIA2_PLAN=$1/plan.json
 YT_DLP_OPTIONS=()
 YTDLP_BIN=unused
@@ -575,7 +576,7 @@ for phase, identifier, legacy in (
             assert call.is_file(), 'planning never invoked the fixture worker'
             assert call.read_bytes().split(b'\0') == [
                 b'unused', b'--skip-download', b'--no-clean-info-json', b'--dump-single-json',
-                b'--batch-file', bytes(root / 'url'), b'',
+                b'--ffmpeg-location', bytes(root), b'--batch-file', bytes(root / 'url'), b'',
             ], 'unexpected planning worker arguments or call count'
         else:
             assert not call.exists(), 'finalizing a prior transfer reran the worker'

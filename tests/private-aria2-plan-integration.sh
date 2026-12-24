@@ -376,7 +376,7 @@ reject('url-selected-component', lambda p: components(p).update(
     _type='url', is_live=False, url=secret_url), 'PLAN_INVALID')
 
 accepted = []
-def accept(label, update, transport='native'):
+def accept(label, update, transport='isolated'):
     plan = base()
     update(plan)
     accepted.append((label, plan, True, transport, None))
@@ -401,7 +401,25 @@ accept('unselected-live-format', lambda p: (delta(p).update(is_live=False),
     p.update(formats=[{'protocol': 'm3u8_native', 'is_live': True, 'url': secret_url}])))
 accept('direct-https-live', lambda p: delta(p).update(protocol='https', is_live=True,
     url='https://example.invalid/media.mp4', http_headers={}), 'direct')
-accept('dash-live-native', lambda p: delta(p).update(protocol='http_dash_segments', is_live=True))
+accept('dash-live-native', lambda p: delta(p).update(protocol='http_dash_segments', is_live=True), 'native')
+# Only transfers that yt-dlp completes by itself may keep FFmpeg reachable.
+for protocol in ('ftp', 'ftps', 'http_dash_segments', 'http_dash_segments_generator', 'f4m', 'ism', 'mhtml'):
+    accept(f'self-contained-{protocol}', lambda p, protocol=protocol: delta(p).update(protocol=protocol), 'native')
+for index, protocol in enumerate(('m3u8_native+https', 'rtsp', 'mms', 'websocket_frag', 'niconico_live',
+                                  'http_dash_segments+m3u8_native', 'future', '', None, ['https'])):
+    accept(f'external-tool-protocol-{index}', lambda p, protocol=protocol: delta(p).update(
+        protocol=protocol, is_live=False))
+accept('unused-section-start', lambda p: delta(p).update(is_live=False, section_start=0, section_end=None))
+for index, protocol in enumerate(('m3u8_native', 'https', 'http_dash_segments')):
+    for key in ('section_start', 'section_end'):
+        for name, target in (('root', lambda p: p), ('selected', delta), ('component', components)):
+            reject(f'{name}-{key}-{index}', lambda p, protocol=protocol, key=key, target=target: (
+                delta(p).update(protocol=protocol, is_live=False),
+                target(p).update({key: 12.5, 'is_live': False})), 'TRANSPORT_UNSAFE')
+for index, protocol in enumerate(('rtmp', 'rtmpe', 'rtmps', 'https+rtmp')):
+    reject(f'rtmp-{index}', lambda p, protocol=protocol: delta(p).update(protocol=protocol), 'TRANSPORT_UNSAFE')
+reject('rtmp-without-protocol', lambda p: delta(p).update(
+    protocol=None, url='RTMP://example.invalid/app?private=' + url_marker), 'TRANSPORT_UNSAFE')
 
 for label, template, safe, transport, diagnostic_id in refused + accepted:
     case = root / label
@@ -623,8 +641,8 @@ PY_UNREPRESENTABLE
 
     assert_status 0 'native transport classification' run_classify
     assert_text_contains \
-        "${ASSERT_OUTPUT}" 'transport=native' \
-        'fragmented transport remains native'
+        "${ASSERT_OUTPUT}" 'transport=isolated' \
+        'HLS transport runs without FFmpeg'
     assert_text_contains \
         "${ASSERT_OUTPUT}" 'transfer_count=1' \
         'native classified transfer count'
@@ -2169,6 +2187,29 @@ for operation, number in (("read", errno.EIO), ("write", errno.ENOSPC), ("fsync"
     assert error.errno == number and error.__cause__ is injected_error, "copy fault identity or errno changed"
     assert stat.S_IMODE(source.stat().st_mode) == 0o600
     assert source.exists() and not list(output.iterdir())
+
+# The published name reaches storage before the caller removes the local copy.
+for number in (None, errno.EINVAL, errno.ENOTSUP, errno.EIO, errno.EDQUOT):
+    source, output, args = prepare(f"directory-sync-{number}")
+    synced = []
+
+    def sync_publication(descriptor):
+        info = os.fstat(descriptor)
+        synced.append(stat.S_ISDIR(info.st_mode))
+        if synced[-1]:
+            assert os.path.samestat(info, output.stat()) and (output / source.name).is_file()
+            if number is not None:
+                raise OSError(number, "injected directory sync failure")
+
+    with patch.object(module.os, "fsync", side_effect=sync_publication):
+        if number in {None, errno.EINVAL, errno.ENOTSUP}:
+            assert module.publish_media(args) == 0
+        else:
+            error = failure(args, OSError)
+            assert error.errno == number
+            assert error.publication_diagnostic == ("directory-sync", "copy-checked", True, True)
+    assert synced == [False, True], synced
+    assert source.exists() and (output / source.name).read_bytes() == source.read_bytes()
 
 source, output, args = prepare("copy-create-permission-denied")
 unrelated = output / "preexisting user media.mp4"
@@ -3921,8 +3962,8 @@ path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
 os.chmod(path, 0o600)
 PY_PROTOCOL_METADATA
         assert_status 0 "${scenario} classification selects a safe transport" run_classify
-        assert_text_contains "${ASSERT_OUTPUT}" 'transport=native' \
-            "${scenario} stays on native transport"
+        assert_text_contains "${ASSERT_OUTPUT}" 'transport=isolated' \
+            "${scenario} runs without FFmpeg"
         assert_text_not_contains "${ASSERT_OUTPUT}" 'protocol-secret-token' \
             'classification never prints raw protocol metadata'
 
