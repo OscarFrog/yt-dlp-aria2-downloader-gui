@@ -466,8 +466,11 @@ Si une version précédente vérifiée est disponible, réactivez celle du compo
 ```
 
 Après un retour réussi, les mises à jour du canal quitté ignorent les versions
-antérieures ou égales à celle que vous avez quittée. Vous pouvez toujours changer
-de canal yt-dlp. Si la validation de la version active échoue, même en cas
+antérieures ou égales à celle que vous avez quittée. Vous pouvez changer de
+canal yt-dlp. Si vous revenez au canal initial tant que cette limite s’applique,
+la version de l’autre canal peut rester active jusqu’à la publication d’une
+version plus récente sur le canal sélectionné.
+Si la validation de la version active échoue, même en cas
 de dépassement du délai d’une sonde, la récupération automatique peut
 rétablir la version quittée. Si un autre processus maintient la sortie de
 la sonde ouverte, le lecteur cesse d’attendre six secondes après le délai

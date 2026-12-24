@@ -8937,7 +8937,7 @@ exit "$?"
             writer = int(self.wait_file('ready', p, remember_ready=True))
             self.assertEqual(os.getsid(writer), writer)
             self.assertEqual(p.wait(timeout=12), 124)
-            self.assertIn(b'timed out draining output from fixture.', p.communicate(timeout=2)[1])
+            self.assertEqual(p.communicate(timeout=2), (b'', b'Error: timed out draining output from fixture.\n'))
             self.assertNotIn(self.observer.stat(writer)['state'], ('Z', 'X'))
             with (self.root / 'update.lock').open('a') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

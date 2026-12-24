@@ -649,8 +649,11 @@ capture_bounded_timed_output_impl() {
     # A writer outside the supervised session can keep the pipe open.
     # Bound the reader itself without another waiting process. Linux keeps
     # the timer across exec. Allow the producer its five-second stop grace.
-    exec_timed "${seconds}" "$@" 2>&1 \
-        | exec_runtime_child python3 -I -S -B -c '
+    # Bash can print the entire pipeline when the reader gets a signal.
+    # Keep that diagnostic private. Producer stderr still goes to the pipe.
+    {
+        exec_timed "${seconds}" "$@" 2>&1 \
+            | exec_runtime_child python3 -I -S -B -c '
 import os
 import signal
 import sys
@@ -660,7 +663,8 @@ signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
 signal.setitimer(signal.ITIMER_REAL, float(sys.argv[1]) + 6)
 os.execlp("head", "head", "-c", sys.argv[2])
 ' "${seconds}" "$((RUNTIME_PROBE_MAX_BYTES + 1))" >"${capture_file}"
-    pipeline_status=("${PIPESTATUS[@]}")
+        pipeline_status=("${PIPESTATUS[@]}")
+    } 2>/dev/null || pipeline_status=(70 70)
     producer_status=${pipeline_status[0]}
     limiter_status=${pipeline_status[1]}
 
@@ -706,7 +710,10 @@ os.execlp("head", "head", "-c", sys.argv[2])
         error "${probe_name} exceeded the ${RUNTIME_PROBE_MAX_BYTES}-byte output limit."
         return 65
     fi
-    ((limiter_status == 0)) || return 70
+    if ((limiter_status != 0)); then
+        error "unable to capture bounded output from ${probe_name}."
+        return 70
+    fi
     return "${producer_status}"
 }
 
