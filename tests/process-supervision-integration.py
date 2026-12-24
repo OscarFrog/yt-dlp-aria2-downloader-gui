@@ -5223,6 +5223,52 @@ wait_for_worker_pgid missing "$WORKER_PID" || status=$?
 printf '%s|%s|%s\n' "$status" "$WORKER_PGID" "$WORKER_PGID_START_TIME"
 ''', 'delay failed\n4||\n3||\n'),
             ('download-video.sh', direct + ('recover_download_pgid', 'download_worker_is_current',
+                                            'wait_for_download_pgid', 'wait_for_download_ready',
+                                            'run_supervised_command', 'process_directory_is_absent'), launch + r'''
+# Registration polls the launch it recorded. A replacement at the same PID
+# must end either wait before its first delay, unlike a live launch.
+: >"$list"
+wrapper=$(<900005/stat)
+DOWNLOAD_WORKER_PID=900005 DOWNLOAD_WORKER_START_TIME=12345 DOWNLOAD_PGID_FILE='' DOWNLOAD_READY_FILE=''
+REGISTRATION_ESCALATION_REQUESTED=false
+sleep() {
+    [[ $# == 1 && $1 == 0.01 && $generation == launched ]] || exit 89
+    printf 'delay\n'
+    printf '%s\n' "${wrapper/ S / Z }" >900005/stat
+}
+for waiter in wait_for_download_pgid wait_for_download_ready; do
+    for generation in launched replaced; do
+        printf '%s\n' "$wrapper" >900005/stat
+        [[ $generation == launched ]] || printf '%s\n' "${wrapper%12345}12346" >900005/stat
+        "$waiter" && exit 88
+        printf '%s %s\n' "$waiter" "$generation"
+    done
+done
+# The same evidence selects the collected status of an early exit instead
+# of a registration error.
+SHUTDOWN_REQUESTED=false REUSE_CURRENT_SESSION=true OUTPUT_LOCK_ROOT=$PWD
+DOWNLOAD_WORKER_PID='' DOWNLOAD_WORKER_PGID=''
+begin_signal_registration() { :; }
+finish_signal_registration() { :; }
+cleanup_download_registration_files() { DOWNLOAD_READY_FILE=''; }
+process_is_session_group_leader() { printf -v "$3" '%s' 777; }
+process_is_direct_child_of() { printf -v "$3" '%s' 12345; }
+wait_for_download_ready() {
+    mkdir "$DOWNLOAD_WORKER_PID" || exit 90
+    printf '%s\n' "${wrapper/900005/"$DOWNLOAD_WORKER_PID"}6" >"$DOWNLOAD_WORKER_PID/stat"
+    return 1
+}
+wait_for_download_exit() {
+    DOWNLOAD_WAITED_STATUS=0
+    wait "$DOWNLOAD_WORKER_PID" || DOWNLOAD_WAITED_STATUS=$?
+}
+error() { printf 'error %s\n' "$*"; }
+stop_download_worker() { exit 91; }
+run_supervised_command bash -c 'exit 23'
+printf 'status %s\n' "$DOWNLOAD_STATUS"
+''', 'delay\nwait_for_download_pgid launched\nwait_for_download_pgid replaced\n'
+                 'delay\nwait_for_download_ready launched\nwait_for_download_ready replaced\nstatus 23\n'),
+            ('download-video.sh', direct + ('recover_download_pgid', 'download_worker_is_current',
                                             'signal_download_worker'), children + r'''
     DOWNLOAD_WORKER_START_TIME=12345
     DOWNLOAD_WORKER_PID=900005 DOWNLOAD_PGID_FILE='' DOWNLOAD_WORKER_PGID=- DOWNLOAD_WORKER_PGID_START_TIME=-

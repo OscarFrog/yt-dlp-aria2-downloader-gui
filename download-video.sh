@@ -1792,9 +1792,9 @@ wait_for_download_pgid() {
         if recover_download_pgid; then
             return 0
         fi
-        # shellcheck disable=SC2310 # Predicate failure means the worker exited.
+        # shellcheck disable=SC2310 # Failure means the recorded launch is gone.
         if [[ -n ${DOWNLOAD_WORKER_PID} ]] \
-            && ! process_is_running "${DOWNLOAD_WORKER_PID}"; then
+            && ! process_is_running "${DOWNLOAD_WORKER_PID}" "${DOWNLOAD_WORKER_START_TIME}"; then
             return 1
         fi
         # A predicate cannot rely on errexit. Do not spend all registration
@@ -1819,9 +1819,9 @@ wait_for_download_ready() {
             && [[ ${candidate} == "${DOWNLOAD_WORKER_PID}" ]]; then
             return 0
         fi
-        # shellcheck disable=SC2310 # Predicate failure means the wrapper exited.
+        # shellcheck disable=SC2310 # Failure means the recorded launch is gone.
         if [[ -n ${DOWNLOAD_WORKER_PID} ]] \
-            && ! process_is_running "${DOWNLOAD_WORKER_PID}"; then
+            && ! process_is_running "${DOWNLOAD_WORKER_PID}" "${DOWNLOAD_WORKER_START_TIME}"; then
             return 1
         fi
         sleep 0.01 || python3 -I -S -B -c "import time; time.sleep(0.01)" || return 1
@@ -2228,7 +2228,7 @@ except OSError:
     if [[ ${registration_ready} != true ]]; then
         worker_status=0
         # shellcheck disable=SC2310
-        if ! process_is_running "${DOWNLOAD_WORKER_PID}" \
+        if ! process_is_running "${DOWNLOAD_WORKER_PID}" "${DOWNLOAD_WORKER_START_TIME}" \
             && wait_for_download_exit 1; then
             worker_status=${DOWNLOAD_WAITED_STATUS:-125}
             if [[ ${SHUTDOWN_REQUESTED} == true ]]; then
