@@ -147,6 +147,7 @@ PUBLICATION_OPERATIONS = {
     "result-record": "reporting the published path",
     "close-temporary": "closing the destination copy",
     "close-source": "closing the local source",
+    "directory-sync": "saving the published name in the destination directory",
     "handler-restoration": "restoring publication signal handlers",
 }
 
@@ -1938,6 +1939,17 @@ def restore_publication_handlers(
         raise failure
 
 
+def sync_directory(descriptor: int) -> None:
+    """Save a published name before the caller can remove the local copy."""
+    try:
+        os.fsync(descriptor)
+    except OSError as error:
+        # Some network filesystems cannot flush a directory. The media itself
+        # is already synchronized, so keep the confirmed publication.
+        if error.errno not in NO_REPLACE_UNSUPPORTED:
+            raise
+
+
 def publish_media(args: argparse.Namespace) -> int:
     """Copy local validated media to one exclusively staged destination inode."""
     source = Path(args.source)
@@ -2153,6 +2165,8 @@ def publish_media(args: argparse.Namespace) -> int:
                         or directory_identity(output) != expected_output):
                     raise PlanError("media publication outcome is uncertain")
                 grant_media_read_access(output_fd, output / source.name, temporary_identity, local=False)
+                stage = "directory-sync"
+                sync_directory(output_fd)
     except OSError as exc:
         # Exception text and filenames may contain private upstream data.
         # Preserve the errno/status contract while emitting only our stage.

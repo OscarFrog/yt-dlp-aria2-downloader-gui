@@ -3577,6 +3577,10 @@ original exception and close the selector and output pipe.
 An interrupted launch retains a pending owner even without a returned
 child handle. A confirmed pre-exec limit failure clears that reservation.
 
+Deliver a manifest one byte at a time with a fixed length and with chunked
+encoding. The analysis deadline must stop the read between two arrivals, close
+the response and leave the cache empty.
+
 The language fixtures keep script and region through selection, independently
 and together. For script-only tags, check full and forced choices alongside
 adapted siblings identified only by filename or title. Verify the ordinary
@@ -5818,6 +5822,10 @@ no success record, local recovery and unchanged destination contents.
 After a real hard link, deny removal of the temporary name. Require status 70,
 an empty receipt, both names on the private inode and unchanged local media.
 Keep the original EACCES at `temporary-cleanup` even when reporting fails with ENOSPC.
+Inject EINVAL, ENOTSUP, EIO and EDQUOT when the destination directory is
+synchronized, separately from the fault matrix. The first two keep the
+publication. The others must fail at `directory-sync` with the published name
+and the local source intact.
 The Bash network group separately checks ENOSPC, a server-applied rename with
 lost acknowledgement, and TERM after rename through the complete engine,
 including retained source, absent result record and stopped consumers.

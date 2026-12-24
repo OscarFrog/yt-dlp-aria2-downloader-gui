@@ -1124,10 +1124,10 @@ class CatalogueTests(unittest.TestCase):
                 self.fetcher = fetcher
                 self.cached_on_close = None
 
-            def read(self, limit):
+            def read1(self, limit):
                 if limit <= 0:
                     raise AssertionError("The response read must be bounded")
-                chunk = super().read(min(2, limit))
+                chunk = super().read1(min(2, limit))
                 self.reads.append((limit, len(chunk)))
                 return chunk
 
@@ -1186,7 +1186,7 @@ class CatalogueTests(unittest.TestCase):
                     if name in ("close", "read-close", "first-read-close"):
                         raise close_error
                 with (mock.patch.object(fetch.opener, "open", return_value=response),
-                      mock.patch.object(response, "read", side_effect=reads) as read,
+                      mock.patch.object(response, "read1", side_effect=reads) as read,
                       mock.patch.object(response, "close", side_effect=close) as closed):
                     with self.assertRaisesRegex(ARTE.ArteError, "^Rendition is unavailable during analysis; retry or select again$") as raised:
                         fetch(MASTER, {}, 6)
@@ -1292,7 +1292,7 @@ class CatalogueTests(unittest.TestCase):
                     return chunk
                 with (mock.patch.object(ARTE.time, "monotonic", side_effect=lambda: now),
                       mock.patch.object(fetch.opener, "open", return_value=response) as opened,
-                      mock.patch.object(response, "read", side_effect=read) as reader):
+                      mock.patch.object(response, "read1", side_effect=read) as reader):
                     with self.assertRaisesRegex(ARTE.ArteError, "^Manifest analysis exceeded its deadline; retry the analysis$"):
                         fetch(MASTER, {}, 6)
                 opened.assert_called_once()
@@ -1300,6 +1300,50 @@ class CatalogueTests(unittest.TestCase):
                 self.assertTrue(response.closed)
                 self.assertFalse(fetch.cache)
                 self.assertEqual(fetch.total, len(chunk))
+
+    def test_fetch_checks_the_deadline_between_the_bytes_of_a_slow_response(self):
+        for encoding in ("Content-Length: 1000", "Transfer-Encoding: chunked"):
+            with self.subTest(encoding=encoding):
+                now = 0
+                arrivals = 0
+
+                class Drip(io.RawIOBase):
+                    """Deliver the headers at once, then one byte every five seconds."""
+
+                    def __init__(self):
+                        self.pending = f"HTTP/1.1 200 OK\r\n{encoding}\r\n\r\n".encode("ascii")
+                        if "chunked" in encoding:
+                            self.pending += b"3e8\r\n"
+
+                    def readable(self):
+                        return True
+
+                    def readinto(self, buffer):
+                        nonlocal now, arrivals
+                        if self.pending:
+                            count = min(len(buffer), len(self.pending))
+                            buffer[:count], self.pending = self.pending[:count], self.pending[count:]
+                            return count
+                        arrivals += 1
+                        now += 5
+                        if arrivals > 3:
+                            raise AssertionError("the deadline did not stop a slow response")
+                        buffer[:1] = b"x"
+                        return 1
+
+                sock = mock.Mock()
+                sock.makefile.return_value = io.BufferedReader(Drip())
+                response = http.client.HTTPResponse(sock)
+                response.begin()
+                fetch = ARTE.Fetcher()
+                fetch.deadline = 12
+                with (mock.patch.object(ARTE.time, "monotonic", side_effect=lambda: now),
+                      mock.patch.object(fetch.opener, "open", return_value=response)):
+                    with self.assertRaisesRegex(ARTE.ArteError, "^Manifest analysis exceeded its deadline; retry the analysis$"):
+                        fetch(MASTER, {}, 4096)
+                self.assertEqual((arrivals, fetch.total), (3, 3))
+                self.assertFalse(fetch.cache)
+                self.assertTrue(response.isclosed())
 
     def test_fetch_refuses_http_eof_before_the_declared_length(self):
         for size in (4, 6):

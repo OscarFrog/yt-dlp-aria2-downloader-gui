@@ -416,7 +416,9 @@ class Fetcher:
             if time.monotonic() >= self.deadline:
                 raise ArteError("Manifest analysis exceeded its deadline; retry the analysis")
             try:
-                chunk = response.read(min(65536, capacity + 1))
+                # read() waits for the whole block. A server that sends one byte
+                # at a time would then postpone the deadline check indefinitely.
+                chunk = response.read1(min(65536, capacity + 1))
             except http.client.IncompleteRead as error:
                 self.total += len(error.partial)
                 raise
@@ -426,7 +428,7 @@ class Fetcher:
             if len(chunk) > capacity:
                 raise ArteError("Manifest or subtitle identity proof exceeds the size limit")
             if not chunk:
-                # HTTPResponse.read(n) can return EOF with an unmet Content-Length.
+                # HTTPResponse.read1(n) can return EOF with an unmet Content-Length.
                 if isinstance(response, http.client.HTTPResponse) and response.length not in (None, 0):
                     raise ArteError("Rendition is unavailable during analysis; retry or select again")
                 if time.monotonic() >= self.deadline:

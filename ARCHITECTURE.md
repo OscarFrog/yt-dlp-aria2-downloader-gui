@@ -489,6 +489,9 @@ to the current single native-audio profile.
    and destination descriptors into an exclusive destination temporary. Check
    source identity, size and modification timestamps, all writes and fsync,
    then use actual `renameat2(RENAME_NOREPLACE)` or atomic hard-link publication.
+   After confirmation, synchronize the destination directory before the caller
+   can remove the local source. A filesystem that does not support this operation
+   keeps the publication. Any other failure makes the outcome uncertain.
    A successful rename consumes the temporary name. If cleanup of the
    temporary link fails after a successful hard link, preserve the first
    failure, the local recovery source and the destination. Do not request
@@ -1451,6 +1454,8 @@ a narrowly scoped resource-name fallback, including `_st_VA-MAL_` in a raw
 For each metadata body returned by the HTTP opener, the fetcher reads to EOF
 within the request and aggregate byte limits. It refuses incomplete bodies and
 charges bytes delivered to its reader, including partial data reported on error.
+It takes the bytes already received at each read, so a slow server cannot
+postpone the check of the analysis deadline between two reads.
 It caches a complete body only after its stream closes successfully. The opener
 handles intermediate redirect bodies separately. A refusal by the track header
 or URL policy closes its intermediate response without consuming its body.

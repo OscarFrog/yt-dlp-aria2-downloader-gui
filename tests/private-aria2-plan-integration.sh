@@ -2188,6 +2188,29 @@ for operation, number in (("read", errno.EIO), ("write", errno.ENOSPC), ("fsync"
     assert stat.S_IMODE(source.stat().st_mode) == 0o600
     assert source.exists() and not list(output.iterdir())
 
+# The published name reaches storage before the caller removes the local copy.
+for number in (None, errno.EINVAL, errno.ENOTSUP, errno.EIO, errno.EDQUOT):
+    source, output, args = prepare(f"directory-sync-{number}")
+    synced = []
+
+    def sync_publication(descriptor):
+        info = os.fstat(descriptor)
+        synced.append(stat.S_ISDIR(info.st_mode))
+        if synced[-1]:
+            assert os.path.samestat(info, output.stat()) and (output / source.name).is_file()
+            if number is not None:
+                raise OSError(number, "injected directory sync failure")
+
+    with patch.object(module.os, "fsync", side_effect=sync_publication):
+        if number in {None, errno.EINVAL, errno.ENOTSUP}:
+            assert module.publish_media(args) == 0
+        else:
+            error = failure(args, OSError)
+            assert error.errno == number
+            assert error.publication_diagnostic == ("directory-sync", "copy-checked", True, True)
+    assert synced == [False, True], synced
+    assert source.exists() and (output / source.name).read_bytes() == source.read_bytes()
+
 source, output, args = prepare("copy-create-permission-denied")
 unrelated = output / "preexisting user media.mp4"
 unrelated.write_bytes(b"preexisting user data")
