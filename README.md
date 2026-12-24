@@ -435,8 +435,13 @@ If a verified previous version is available, roll back the affected component:
 ./runtime-manager.sh rollback deno
 ```
 
-Updates keep the version you chose until a release newer than the one you left
-is available. Run the same command again to return to the version you left.
+After a successful rollback, updates on the channel you left skip releases
+up to and including the version you left. You can still switch yt-dlp channels.
+If the active runtime breaks, automatic recovery can restore the version you left.
+Running the command again selects the previous verified version, which may
+have changed after an update. If rollback reports an error, check
+`./runtime-manager.sh versions` before retrying. The active version may
+already have changed.
 
 </details>
 

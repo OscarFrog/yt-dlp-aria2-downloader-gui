@@ -3459,11 +3459,15 @@ The automated suite checks, among other things:
   validation. A file changed during the release lookup must run all its probes
   again, while the other component keeps its result. Two equal but incomplete
   file identities must neither replace a validation nor authorize a request.
-  After an explicit rollback, require that `update` keeps the active version
-  while the version left behind is the latest one. A second rollback or a
-  record for another version restores updates. An unreadable record must fail
-  the update check, and automatic recovery must create none. Check the curl
-  stall options in the call log.
+  After an explicit rollback, require that `update` skips equal and intermediate
+  offers on the rejected channel without requesting assets. Include Deno
+  versions with leading zeros. Allow a newer offer and changes of yt-dlp
+  channel. After an intervening activation, verify that rollback uses
+  `previous` even when it differs from `rejected`. An unreadable record must
+  fail the update check, and automatic recovery must create none. Check the
+  curl stall options in the call log. Simulate an error after the real rename
+  of `current` and `rejected`. Verify status 1, the actual links, journal replay
+  and diagnostics that account for possible changes despite the error.
 - runtime bootstrap cleanup on HUP/INT/TERM, including creation/registration
   windows, preservation of the first signal status and replaced inodes, partial
   install recovery, and lock retention until foreground writes and GnuPG cleanup

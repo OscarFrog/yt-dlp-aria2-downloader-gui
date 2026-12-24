@@ -1755,15 +1755,25 @@ bootstrap_deno() {
     bootstrap_deno_version "${latest_version}"
 }
 
-# Status 0 means that the user rolled back from this exact release. Only an
-# explicit rollback records it. A newer release or another rollback replaces it.
+# Only a newer offer on the rejected channel can pass its rollback threshold.
+# A rollback can also leave a non-version name or a build from another channel.
 release_was_rejected() {
     local component=$1 root=$2 current_version=$3 latest_version=$4
     local rejected_version=''
 
     read_runtime_link "${root}" rejected rejected_version || return 2
-    [[ ${rejected_version} == "${latest_version}" ]] || return 1
-    warning "keeping ${component} ${current_version} because ${latest_version} was rolled back. Run rollback ${component} again to return to it."
+    [[ -n ${rejected_version} ]] || return 1
+    case ${component} in
+        yt-dlp) [[ ${rejected_version} =~ ${YTDLP_CHANNEL_VERSION_PATTERN} ]] || return 1 ;;
+        deno) is_valid_deno_version "${rejected_version}" || return 1 ;;
+        *) return 2 ;;
+    esac
+    if version_is_older "${rejected_version}" "${latest_version}"; then
+        return 1
+    elif (($? != 1)); then
+        return 2
+    fi
+    warning "keeping ${component} ${current_version}. Release ${latest_version} is not newer than the rollback threshold ${rejected_version}."
     return 0
 }
 
@@ -1930,13 +1940,13 @@ rollback_component() {
         deno) reuse_installed_deno_version "${previous_target}" ;;
         *) return 2 ;;
     esac || {
-        error "unable to activate a verified previous ${component} runtime."
+        error "could not complete ${component} rollback. Run 'runtime-manager.sh versions' before retrying."
         return 1
     }
     if [[ -n ${replaced_target} && ${replaced_target} != "${previous_target}" &&
         -d ${root}/${replaced_target} && ! -L ${root}/${replaced_target} ]] \
         && ! publish_runtime_link "${root}" rejected "${replaced_target}"; then
-        error "${component} ${previous_target} is active, but the rolled back version could not be recorded. The next update can install it again."
+        error "${component} ${previous_target} is active, but could not confirm the rollback record for ${replaced_target}. An update may install it again."
         return 1
     fi
     # Recovery can leave current and previous pointing to the same version.

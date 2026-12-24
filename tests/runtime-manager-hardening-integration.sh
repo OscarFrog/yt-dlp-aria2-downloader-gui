@@ -1894,6 +1894,34 @@ SH_VERSION_READ
         assert_link_target "${deno_root}/current" 2.9.5 'unverified Deno comparison'
     done
 
+    # A stable rollback blocks intermediate stable offers, not a channel change.
+    "${runtime_env[@]}" "${RUNTIME_MANAGER}" rollback yt-dlp >/dev/null
+    : >"${URL_LOG}"
+    "${runtime_env[@]}" MOCK_YTDLP_STABLE_VERSION=2026.07.01 \
+        "${RUNTIME_MANAGER}" update >/dev/null 2>"${split_error}"
+    assert_link_target "${ytdlp_root}/current" 2026.06.09 'intermediate stable release undid rollback'
+    assert_link_target "${ytdlp_root}/rejected" 2026.07.04 'stable rollback record changed'
+    assert_file_contains "${split_error}" 'keeping yt-dlp 2026.06.09' 'stable rollback threshold'
+    assert_file_not_contains "${URL_LOG}" '/download/' 'intermediate stable asset requested'
+
+    YTDLP_ARIA2_YTDLP_CHANNEL=nightly "${runtime_env[@]}" "${RUNTIME_MANAGER}" update >/dev/null
+    assert_link_target "${ytdlp_root}/current" 2026.08.20.123456 'stable -> nightly failed'
+    # Replace the stable record by leaving the nightly build. Stable is eligible.
+    "${runtime_env[@]}" "${RUNTIME_MANAGER}" rollback yt-dlp >/dev/null
+    assert_link_target "${ytdlp_root}/current" 2026.06.09 'nightly rollback target'
+    assert_link_target "${ytdlp_root}/rejected" 2026.08.20.123456 'nightly rollback record'
+    "${runtime_env[@]}" "${RUNTIME_MANAGER}" update >/dev/null
+    assert_link_target "${ytdlp_root}/current" 2026.07.04 'nightly -> stable failed'
+    assert_link_target "${ytdlp_root}/previous" 2026.06.09 'intermediate activation lost previous'
+    YTDLP_ARIA2_YTDLP_CHANNEL=nightly "${runtime_env[@]}" "${RUNTIME_MANAGER}" update \
+        >/dev/null 2>"${split_error}"
+    assert_link_target "${ytdlp_root}/current" 2026.07.04 'nightly update undid rollback'
+    assert_file_contains "${split_error}" 'keeping yt-dlp 2026.07.04' 'nightly rollback record ignored'
+    assert_file_not_contains "${split_error}" 'Run rollback' 'incorrect automatic return advice'
+    "${runtime_env[@]}" "${RUNTIME_MANAGER}" rollback yt-dlp >/dev/null
+    assert_link_target "${ytdlp_root}/current" 2026.06.09 'rollback did not follow previous'
+    "${runtime_env[@]}" "${RUNTIME_MANAGER}" rollback yt-dlp >/dev/null
+
     YTDLP_ARIA2_YTDLP_CHANNEL=nightly "${runtime_env[@]}" "${RUNTIME_MANAGER}" update >/dev/null
     assert_link_target "${ytdlp_root}/current" 2026.08.20.123456 'stable -> nightly failed'
     "${runtime_env[@]}" "${RUNTIME_MANAGER}" update >/dev/null
@@ -1908,13 +1936,22 @@ SH_VERSION_READ
     "${runtime_env[@]}" "${RUNTIME_MANAGER}" rollback deno >/dev/null
     assert_link_target "${deno_root}/current" 2.8.0 \
         'Deno rollback did not select the prior runtime'
-    # An explicit rollback stays in place for as long as the release that
-    # the user left remains the latest one.
+    # An explicit rollback protects the selected version until a newer offer.
     "${runtime_env[@]}" "${RUNTIME_MANAGER}" update >/dev/null 2>"${split_error}"
     assert_link_target "${deno_root}/current" 2.8.0 'Deno update undid an explicit rollback'
     assert_file_contains "${split_error}" \
-        'keeping deno 2.8.0 because 2.9.5 was rolled back. Run rollback deno again to return to it.' \
+        'keeping deno 2.8.0. Release 2.9.5 is not newer than the rollback threshold 2.9.5.' \
         'retained Deno rollback diagnostic'
+    : >"${URL_LOG}"
+    "${runtime_env[@]}" MOCK_DENO_LATEST_VERSION=2.9.0 \
+        "${RUNTIME_MANAGER}" update >/dev/null 2>"${split_error}"
+    assert_link_target "${deno_root}/current" 2.8.0 'intermediate Deno version undid rollback'
+    assert_file_contains "${split_error}" 'keeping deno 2.8.0. Release 2.9.0 is not newer than the rollback threshold 2.9.5.' \
+        'intermediate Deno version diagnostic'
+    "${runtime_env[@]}" MOCK_DENO_LATEST_VERSION=02.009.005 \
+        "${RUNTIME_MANAGER}" update >/dev/null 2>"${split_error}"
+    assert_file_contains "${split_error}" 'keeping deno 2.8.0' 'numeric equality ignored rollback'
+    assert_file_not_contains "${URL_LOG}" '/download/' 'blocked Deno asset requested'
     # An unreadable record is not permission to install that release.
     rm -f -- "${deno_root}/rejected"
     mkdir -- "${deno_root}/rejected"
@@ -1925,7 +1962,7 @@ SH_VERSION_READ
     "${runtime_env[@]}" "${RUNTIME_MANAGER}" rollback deno >/dev/null 2>"${split_error}" || status=$?
     assert_equals 1 "${status}" 'unrecorded rollback status'
     assert_link_target "${deno_root}/current" 2.9.5 'unrecorded rollback was not activated'
-    assert_file_contains "${split_error}" 'the rolled back version could not be recorded' \
+    assert_file_contains "${split_error}" 'could not confirm the rollback record' \
         'unrecorded rollback diagnostic'
     rmdir -- "${deno_root}/rejected"
     # Another rollback returns to the newer release and records the older one.
@@ -1934,7 +1971,14 @@ SH_VERSION_READ
     assert_link_target "${deno_root}/rejected" 2.8.0 'second rollback kept the first record'
     "${runtime_env[@]}" "${RUNTIME_MANAGER}" update >/dev/null
     assert_link_target "${deno_root}/current" 2.9.5 'second rollback did not restore updates'
-    # A record for another release never blocks the current one.
+    # Recovery can leave the recorded version active again.
+    ln -sfn -- 2.9.5 "${deno_root}/rejected"
+    "${runtime_env[@]}" MOCK_DENO_LATEST_VERSION=2.9.0 \
+        "${RUNTIME_MANAGER}" update >/dev/null 2>"${split_error}"
+    assert_file_contains "${split_error}" \
+        'keeping deno 2.9.5. Release 2.9.0 is not newer than the rollback threshold 2.9.5.' \
+        'recovered Deno version diagnostic'
+    # An offer newer than the rejected version is eligible.
     "${runtime_env[@]}" "${RUNTIME_MANAGER}" rollback deno >/dev/null
     ln -sfn -- 2.9.4 "${deno_root}/rejected"
     "${runtime_env[@]}" "${RUNTIME_MANAGER}" update >/dev/null
@@ -1944,6 +1988,45 @@ SH_VERSION_READ
         || fail 'unable to inspect reactivated Deno identity'
     assert_equals "${deno_inode_before}" "${deno_inode_after}" \
         'reactivating Deno replaced immutable runtime bytes'
+    check_rollback_publication_status
+}
+
+check_rollback_publication_status() {
+    local leaf=''
+    local status=0
+    local log="${TEST_ROOT}/rollback-publication.err"
+
+    # Return failure after the real rename. The next rollback replays the
+    # interrupted activation before it tries to record its own exclusion.
+    for leaf in current rejected; do
+        status=0
+        "${runtime_env[@]}" bash -s -- "${RUNTIME_MANAGER}" "${deno_root}/${leaf}" \
+            >/dev/null 2>"${log}" <<'SH_ROLLBACK_RENAME' || status=$?
+fault_path=$2
+mv() {
+    command mv "$@" || return $?
+    if [[ ${!#} == "${fault_path}" ]]; then
+        return 73
+    fi
+    return 0
+}
+source "$1" rollback deno
+SH_ROLLBACK_RENAME
+        assert_equals 1 "${status}" "late ${leaf} publication failure"
+        if [[ ${leaf} == current ]]; then
+            assert_link_target "${deno_root}/current" 2.8.0 'late current failure lost activation'
+            assert_link_target "${deno_root}/rejected" 2.9.4 'failed activation changed the record'
+            [[ -f ${deno_root}/.activation-journal ]] || fail 'activation journal missing'
+            assert_file_contains "${log}" "Run 'runtime-manager.sh versions' before retrying." \
+                'late activation failure diagnostic'
+        else
+            assert_link_target "${deno_root}/current" 2.9.5 'late record failure lost activation'
+            assert_link_target "${deno_root}/rejected" 2.8.0 'late record failure lost exclusion'
+            assert_activation_journal_cleared "${deno_root}" 'rollback retained the activation journal'
+            assert_file_contains "${log}" 'could not confirm the rollback record for 2.8.0' \
+                'late record failure diagnostic'
+        fi
+    done
 }
 
 check_bootstrap_cleanup_status() {

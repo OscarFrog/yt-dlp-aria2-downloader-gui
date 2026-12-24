@@ -2019,12 +2019,19 @@ probe. Later admissions in the same process reuse the result only for the same
 path and identity. A changed file loses its update permission and undergoes
 every probe again, with local recovery if they fail.
 
-An explicit `rollback` publishes a `rejected` link that names the version the
-user left. While that exact version is the latest release, `update` keeps the
-active one. A newer release or another rollback ends the exclusion. Automatic
-recovery never writes this link, so a damaged version stays eligible for
-repair. An unreadable link fails that component's update check. If the link
-cannot be published, rollback returns 1 with the previous version active.
+After activating a different previous version, an explicit `rollback` records
+the version it left in `rejected` if its directory is still available.
+On that channel, `update` skips offers numerically equal to or older than
+the recorded version. A newer offer can proceed without clearing the link.
+A different yt-dlp channel or a readable non-version name supplies no threshold.
+An unreadable link or indeterminate comparison fails that component's update
+check. Automatic recovery never writes the record.
+
+The activation journal covers `previous` and `current`. A failure can occur
+after either link has changed. Publication of `rejected` follows activation,
+outside the journal. If publication reports failure, rollback returns 1 with
+the previous version active. The status alone cannot establish the contents
+of `rejected`. A later rollback follows `previous`, which can change on update.
 
 Runtime downloads stop after 30 seconds below 1 KiB/s. A slow transfer that
 keeps progressing has up to `YTDLP_ARIA2_RUNTIME_MAX_TIME_SECONDS` per attempt

@@ -465,9 +465,14 @@ Si une version précédente vérifiée est disponible, réactivez celle du compo
 ./runtime-manager.sh rollback deno
 ```
 
-Les mises à jour conservent la version choisie jusqu’à la parution d’une version
-plus récente que celle que vous avez quittée. Relancez la même commande pour
-revenir à la version quittée.
+Après un retour réussi, les mises à jour du canal quitté ignorent les versions
+antérieures ou égales à celle que vous avez quittée. Vous pouvez toujours changer
+de canal yt-dlp. Si la version active devient inutilisable, la récupération
+automatique peut rétablir la version quittée.
+Relancer la commande sélectionne la version précédente vérifiée,
+qui peut avoir changé depuis une mise à jour. En cas d’erreur, vérifiez la
+version active avec `./runtime-manager.sh versions` avant de réessayer.
+La bascule a peut-être déjà eu lieu.
 
 </details>
 
