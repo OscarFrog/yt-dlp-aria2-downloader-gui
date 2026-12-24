@@ -443,6 +443,11 @@ have changed after an update. If rollback reports an error, check
 `./runtime-manager.sh versions` before retrying. The active version may
 already have changed.
 
+If activating a verified local version fails, the manager stops that
+activation without downloading a replacement. Run `./runtime-manager.sh ensure`
+again to recover any unfinished activation. Missing or invalid runtimes
+can still require a download.
+
 </details>
 
 ## Uninstall

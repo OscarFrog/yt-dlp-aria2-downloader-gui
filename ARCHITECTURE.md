@@ -2017,6 +2017,15 @@ preserves the verified active runtime. Explicit rollback and yt-dlp channel chan
 reports the channel of the validated active version. A different configured
 update channel takes effect when the corresponding build is activated.
 
+Both installed-version reuse helpers return 0 after successful activation,
+1 when no local candidate passes admission and 2 when activation fails
+after admission. Only 1 permits a download. This protects a verified file
+from replacement even when a link changed before an error was reported.
+Automatic rollback propagates the distinction so a failed activation stops
+recovery before a release lookup. An explicit rollback reports either failure
+as status 1. An optional update can still succeed after revalidating the
+active pair. A subsequent locked invocation replays any remaining journal.
+
 One invocation validates an unchanged runtime once. The manager records the
 device, inode, mode, owner, link count, size and timestamps before the first
 probe. Later admissions in the same process reuse the result only for the same

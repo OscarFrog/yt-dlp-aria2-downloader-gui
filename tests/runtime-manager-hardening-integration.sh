@@ -1839,6 +1839,76 @@ SH_ACTIVATION_SIGNAL
     done
 }
 
+check_installed_activation_failure() {
+    local scenario data_home root action target status
+    local log="${TEST_ROOT}/installed-activation.err"
+    local requests="${TEST_ROOT}/installed-activation.urls"
+
+    # Refuse journal removal after the real link swap. An installed version
+    # that passed validation must never be downloaded again to repair a link.
+    for scenario in update yt-dlp deno; do
+        data_home="${TEST_ROOT}/installed-activation-${scenario}"
+        make_recovery_fixture "${data_home}"
+        root="${data_home}/yt-dlp-aria2-downloader/runtime"
+        action=ensure
+        case ${scenario} in
+            update)
+                action=update
+                make_ytdlp "${root}/yt-dlp/2026.07.04/${YTDLP_ASSET}" 2026.07.04
+                make_deno "${root}/deno/2.9.5/deno" 2.9.5
+                ;;
+            yt-dlp)
+                chmod 0600 -- "${root}/yt-dlp/2026.06.09/${YTDLP_ASSET}"
+                target=2026.03.17
+                ;;
+            deno)
+                chmod 0600 -- "${root}/deno/2.8.0/deno"
+                target=2.7.0
+                ;;
+        esac
+        : >"${requests}"
+        status=0
+        "${runtime_env[@]}" XDG_DATA_HOME="${data_home}" MOCK_URL_LOG="${requests}" \
+            bash -s -- "${RUNTIME_MANAGER}" "${action}" >/dev/null 2>"${log}" <<'SH_INSTALLED_ACTIVATION' || status=$?
+rm() {
+    [[ ${3:-} != */.activation-journal ]] || return 73
+    command rm "$@"
+}
+source "$1" "$2"
+SH_INSTALLED_ACTIVATION
+        if [[ ${scenario} == update ]]; then
+            assert_equals 0 "${status}" 'optional update after a failed activation'
+            assert_link_target "${root}/yt-dlp/current" 2026.07.04 'installed yt-dlp activation'
+            assert_link_target "${root}/deno/current" 2.9.5 'installed Deno activation'
+            [[ -f ${root}/yt-dlp/.activation-journal && -f ${root}/deno/.activation-journal ]] \
+                || fail 'interrupted update lost an activation journal'
+            cmp -s -- "${requests}" <(
+                printf '%s\n' \
+                    'https://github.com/yt-dlp/yt-dlp/releases/latest' \
+                    'https://github.com/denoland/deno/releases/latest'
+            ) || fail 'activation failure fetched assets for a verified local version'
+            assert_file_contains "${log}" 'could not complete activation of installed yt-dlp 2026.07.04.' \
+                'missing yt-dlp activation diagnostic'
+            assert_file_contains "${log}" 'could not complete activation of installed Deno 2.9.5.' \
+                'missing Deno activation diagnostic'
+            assert_file_contains "${log}" 'yt-dlp update check failed. Rechecking the active runtime.' \
+                'yt-dlp activation warning'
+            assert_file_contains "${log}" 'Deno update check failed. Rechecking the active runtime.' \
+                'Deno activation warning'
+        else
+            assert_equals 1 "${status}" "${scenario} interrupted automatic rollback"
+            assert_link_target "${root}/${scenario}/current" "${target}" "${scenario} rollback target"
+            [[ -f ${root}/${scenario}/.activation-journal ]] || fail 'rollback lost its journal'
+            [[ ! -s ${requests} ]] || fail "${scenario} activation failure triggered bootstrap"
+            assert_file_contains "${log}" "could not complete ${scenario} rollback" 'rollback diagnostic'
+        fi
+        MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" XDG_DATA_HOME="${data_home}" \
+            "${RUNTIME_MANAGER}" ensure >/dev/null
+        assert_activation_journal_cleared "${root}/yt-dlp" 'yt-dlp retry retained its journal'
+        assert_activation_journal_cleared "${root}/deno" 'Deno retry retained its journal'
+    done
+}
+
 test_runtime_updates() {
     local deno_inode_after=''
     local deno_inode_before=''
@@ -1850,6 +1920,7 @@ test_runtime_updates() {
     local status=0
     local split_error="${TEST_ROOT}/version-split.err"
 
+    check_installed_activation_failure
     # Scenario group: exact-tag stable update, Deno update, nightly opt-in, then stable.
     : >"${URL_LOG}"
     rm -f -- "${FD_LEAK_MARKER}"

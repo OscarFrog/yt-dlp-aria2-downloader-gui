@@ -1491,6 +1491,8 @@ install_deno_candidate() {
     activate_version "${DENO_ROOT}" "${version}"
 }
 
+# Both reuse helpers return 1 only when no installed candidate passes
+# admission. After validation, an activation failure (2) must stop bootstrap.
 reuse_installed_ytdlp_version() {
     local version=$1
     local candidate="${YTDLP_ROOT}/${version}/${YTDLP_ASSET}"
@@ -1499,7 +1501,7 @@ reuse_installed_ytdlp_version() {
         || return 1
     [[ -f ${candidate} && ! -L ${candidate} && -x ${candidate} ]] || return 1
     validate_installed_runtime yt-dlp "${candidate}" >/dev/null 2>&1 || return 1
-    activate_version "${YTDLP_ROOT}" "${version}"
+    activate_version "${YTDLP_ROOT}" "${version}" || return 2
 }
 
 reuse_installed_deno_version() {
@@ -1510,7 +1512,7 @@ reuse_installed_deno_version() {
         || return 1
     [[ -f ${candidate} && ! -L ${candidate} && -x ${candidate} ]] || return 1
     validate_installed_runtime deno "${candidate}" >/dev/null 2>&1 || return 1
-    activate_version "${DENO_ROOT}" "${version}"
+    activate_version "${DENO_ROOT}" "${version}" || return 2
 }
 
 latest_ytdlp_version() {
@@ -1598,6 +1600,9 @@ bootstrap_ytdlp_version() {
     # stable/nightly runtime must not replace bytes used by an existing engine.
     if reuse_installed_ytdlp_version "${version}"; then
         return 0
+    elif (($? != 1)); then
+        error "could not complete activation of installed yt-dlp ${version}."
+        return 1
     fi
     base_url="https://github.com/${YTDLP_RELEASE_REPOSITORY}/releases/download/${version}"
     RUNTIME_TEMP_REGISTRATION_ACTIVE=true
@@ -1698,6 +1703,9 @@ bootstrap_deno_version() {
     is_valid_deno_version "${version}" || return 1
     if reuse_installed_deno_version "${version}"; then
         return 0
+    elif (($? != 1)); then
+        error "could not complete activation of installed Deno ${version}."
+        return 1
     fi
     base_url="https://github.com/${DENO_RELEASE_REPOSITORY}/releases/download/v${version}"
     RUNTIME_TEMP_REGISTRATION_ACTIVE=true
@@ -1914,6 +1922,7 @@ rollback_component() {
     local rejection=${2:-}
     local root=''
     local previous_target='' replaced_target=''
+    local reuse_status=0
 
     case ${component} in
         yt-dlp)
@@ -1946,8 +1955,9 @@ rollback_component() {
         deno) reuse_installed_deno_version "${previous_target}" ;;
         *) return 2 ;;
     esac || {
+        reuse_status=$?
         error "could not complete ${component} rollback. Run 'runtime-manager.sh versions' before retrying."
-        return 1
+        return "${reuse_status}"
     }
     if [[ -n ${replaced_target} && ${replaced_target} != "${previous_target}" &&
         -d ${root}/${replaced_target} && ! -L ${root}/${replaced_target} ]] \
@@ -1981,6 +1991,10 @@ recover_invalid_active_runtime() {
     warning "the active ${component} runtime is invalid; attempting rollback."
     if rollback_component "${component}"; then
         return 0
+    elif (($? != 1)); then
+        # A verified previous version may already be active. Leave any
+        # unfinished transaction for recovery under the next lock.
+        return 1
     fi
 
     warning "no verified previous ${component} runtime is usable; installing a fresh verified runtime."
@@ -2278,10 +2292,10 @@ update_runtime() {
     fi
 
     if [[ ${update_ytdlp_allowed} == true ]] && ! update_ytdlp; then
-        warning 'yt-dlp update check failed; keeping the last verified runtime.'
+        warning 'yt-dlp update check failed. Rechecking the active runtime.'
     fi
     if [[ ${update_deno_allowed} == true ]] && ! update_deno; then
-        warning 'Deno update check failed; keeping the last verified runtime.'
+        warning 'Deno update check failed. Rechecking the active runtime.'
     fi
 
     recover_invalid_active_runtimes || return 1
@@ -2320,7 +2334,7 @@ rollback_runtime_locked() {
         return "${lock_status}"
     fi
     recover_all_activation_transactions || return 1
-    rollback_component "${component}" remember
+    rollback_component "${component}" remember || return 1
 }
 
 initialize_runtime_layout() {

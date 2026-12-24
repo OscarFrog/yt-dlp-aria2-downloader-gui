@@ -474,6 +474,11 @@ qui peut avoir changé depuis une mise à jour. En cas d’erreur, vérifiez la
 version active avec `./runtime-manager.sh versions` avant de réessayer.
 La bascule a peut-être déjà eu lieu.
 
+Si l’activation d’une version locale vérifiée échoue, le gestionnaire
+interrompt cette activation sans télécharger de remplacement. Relancez
+`./runtime-manager.sh ensure` pour reprendre une activation inachevée.
+Un runtime absent ou invalide peut toujours nécessiter un téléchargement.
+
 </details>
 
 ## Désinstallation

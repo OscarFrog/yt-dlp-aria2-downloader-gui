@@ -3456,6 +3456,10 @@ The automated suite checks, among other things:
   journal intact. Retry with a nonempty directory matching a temporary name.
   Require successful replay, removal of a stale file and preservation of the
   directory on both the replay and the next call without a journal.
+  Refuse journal removal after activating verified local versions of both
+  components. An optional update must perform only the release lookups.
+  An interrupted automatic rollback must fail without a network request.
+  Check the active targets and retained journals, then retry offline.
   Check case-sensitive cleanup under inherited glob options, explicit/automatic rollback, and
   x86_64 asset names and refusal before provisioning on unsupported platforms.
   Count every runtime probe of one update. An unchanged pair needs one complete
