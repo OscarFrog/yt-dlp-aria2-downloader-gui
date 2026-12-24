@@ -22,6 +22,9 @@ readonly MIN_DENO_VERSION="2.3.0"
 readonly SCRIPT_NAME="${0##*/}"
 readonly YTDLP_NO_PLUGINS=1
 export YTDLP_NO_PLUGINS
+# FFprobe 9.0 leaves part of an open-ended interval uninitialized and can then
+# return no packet. This last representable second always reads to the end.
+readonly PROBE_INTERVAL_END='9223372036854'
 readonly PRIVATE_ARIA2_STAGING_MARKER='.yt-dlp-aria2-owner-v1'
 readonly PRIVATE_ARIA2_STAGING_MARKER_VALUE='yt-dlp-aria2-private-staging-v1'
 readonly PRIVATE_OUTPUT_IDENTITIES='^owned ([0123456789]+:[0123456789]+) ([0123456789]+:[0123456789]+)$'
@@ -2943,7 +2946,7 @@ validate_stream_tail_reaches_target() {
     #   2 = FFprobe/parser failure; fail closed
     # shellcheck disable=SC2310 # Probe failures become explicit validation results.
     capture_media_probe -v error \
-        -read_intervals "${seek_seconds}%" \
+        -read_intervals "${seek_seconds}%${PROBE_INTERVAL_END}" \
         -select_streams "${selector}" \
         -show_packets \
         -show_entries packet=pts_time,dts_time,duration_time \

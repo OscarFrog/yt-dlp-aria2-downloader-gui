@@ -1426,8 +1426,8 @@ for argument in "$@"; do
                 probe_format=${argument}
                 ;;
             -read_intervals)
-                if [[ -n ${interval} || ! ${argument} =~ ^[0123456789]+(\.[0123456789]+)?%$ ]]; then
-                    (printf '%s\n' 'Expected one decimal FFprobe interval extending to EOF.' >&2) || :
+                if [[ -n ${interval} || ! ${argument} =~ ^[0123456789]+(\.[0123456789]+)?%9223372036854$ ]]; then
+                    (printf '%s\n' 'Expected one decimal FFprobe interval with an explicit end past EOF.' >&2) || :
                     exit 64
                 fi
                 interval=${argument}

@@ -473,11 +473,13 @@ to the current single native-audio profile.
    template escapes literal percent and dollar characters before yt-dlp receives
    it. The HLS/Firefox profile keeps its separate remux path.
 8. Validate the produced media with FFprobe. The ordinary probe returns one
-   record with two stream flags, start and duration in microseconds. Only
-   an explicit `-` marks an unavailable time. Reject an incomplete read or
-   a malformed record before the tail check. The repaired YouTube HLS profile
-   additionally checks duration/tail consistency and remuxes to a temporary MKV
-   with FFmpeg before no-overwrite publication. The temporary inode is held by
+   record with two stream flags, start and duration in microseconds. Tail
+   intervals always carry an explicit end past EOF. FFprobe 9.0 leaves part of
+   an open-ended interval uninitialized and can then return no packet for
+   complete media. Only an explicit `-` marks an unavailable time. Reject
+   an incomplete read or a malformed record before the tail check. The
+   repaired YouTube HLS profile additionally checks duration/tail consistency
+   and remuxes to a temporary MKV with FFmpeg before no-overwrite publication. The temporary inode is held by
    an authenticated open descriptor from before FFmpeg starts, preventing
    unlink-and-recreate inode reuse from satisfying the identity checks.
    Publication first links from that descriptor; filesystems without hard

@@ -784,7 +784,7 @@ class MediaValidationTests(unittest.TestCase):
                 track = self.expected["audio"][0]
                 track["duration"] = selected
                 tail = [{"pts_time": "8.48", "dts_time": "8.48", "duration_time": "0.02", "size": "40"}]
-                with fixture_probe(Path("fixture"), (1, r"0(?:\.0+)?%", {"packets": tail}),
+                with fixture_probe(Path("fixture"), (1, r"0(?:\.0+)?%9223372036854", {"packets": tail}),
                                    (1, r"%\+5", {"packets": head})):
                     packet = MEDIA.stream_evidence(Path("fixture"), stream, track, Decimal(9))
                 self.probe["packet_evidence"]["1"] = packet
@@ -1064,12 +1064,12 @@ class MediaValidationTests(unittest.TestCase):
         # decoding Matroska endpoints, positioning FFprobe and checking its proof.
         path = Path("fixture")
         for fields, start, end, seek, target in (
-                ({}, "0", "20", r"10(?:\.0+)?%", "19"),
-                ({"start_time": "N/A"}, "0", "20", r"10(?:\.0+)?%", "19"),
-                ({"start_time": 0}, "0", "20", r"10(?:\.0+)?%", "19"),
-                ({"start_time": "-0.000"}, "0", "20", r"10(?:\.0+)?%", "19"),
-                ({"start_time": "-0.125"}, "-0.125", "19.875", r"9\.875%", "18.875"),
-                ({"start_time": "5"}, "5", "25", r"15(?:\.0+)?%", "24")):
+                ({}, "0", "20", r"10(?:\.0+)?%9223372036854", "19"),
+                ({"start_time": "N/A"}, "0", "20", r"10(?:\.0+)?%9223372036854", "19"),
+                ({"start_time": 0}, "0", "20", r"10(?:\.0+)?%9223372036854", "19"),
+                ({"start_time": "-0.000"}, "0", "20", r"10(?:\.0+)?%9223372036854", "19"),
+                ({"start_time": "-0.125"}, "-0.125", "19.875", r"9\.875%9223372036854", "18.875"),
+                ({"start_time": "5"}, "5", "25", r"15(?:\.0+)?%9223372036854", "24")):
             with self.subTest(fields=fields):
                 tagged = {**fields, "tags": {"DURATION": "00:00:" + end}}
                 self.assertEqual(MEDIA.duration_from_stream(tagged), Decimal(20))
@@ -1246,7 +1246,7 @@ class MediaValidationTests(unittest.TestCase):
 
         def observe(stream, packets, duration):
             with fixture_probe(Path("fixture"),
-                    (stream["index"], r"(?:0+(?:\.0+)?)?%", {"packets": packets}),
+                    (stream["index"], r"(?:0+(?:\.0+)?)?%9223372036854", {"packets": packets}),
                     (stream["index"], r"%\+0*5(?:\.0+)?", {"packets": head})):
                 return MEDIA.stream_evidence(Path("fixture"), dict(stream, duration=duration), {}, Decimal(duration))
 
@@ -1341,7 +1341,7 @@ class MediaValidationTests(unittest.TestCase):
         stream = {"index": 7, "duration": "1"}
 
         def samples(tail, head):
-            replies = [(stream["index"], r"(?:0+(?:\.0+)?)?%", {"packets": tail})]
+            replies = [(stream["index"], r"(?:0+(?:\.0+)?)?%9223372036854", {"packets": tail})]
             if head is not None:
                 replies.append((stream["index"], r"%\+0*5(?:\.0+)?", {"packets": head}))
             return fixture_probe(Path("fixture"), *replies)

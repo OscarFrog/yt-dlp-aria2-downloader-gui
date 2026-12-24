@@ -38,6 +38,9 @@ MAX_JSON_BYTES = 16 * 1024 * 1024
 MAX_PROBE_BYTES = 2 * 1024 * 1024
 MAX_SUBTITLE_BYTES = 8 * 1024 * 1024
 MAX_STREAMS = 48
+# FFprobe 9.0 leaves part of an open-ended interval uninitialized and can then
+# return no packet. This last representable second always reads to the end.
+PROBE_INTERVAL_END = 9223372036854
 LANGUAGES = {
     "ja": "jpn", "jpn": "jpn", "fr": "fra", "fra": "fra", "fre": "fra",
     "de": "deu", "deu": "deu", "ger": "deu", "en": "eng", "eng": "eng",
@@ -577,7 +580,7 @@ def stream_evidence(path: Path, stream: dict, selected: dict, video_duration: De
     # Read from the seek result through EOF; process/output limits still bound
     # the probe, and an interrupted or oversized observation produces no proof.
     packets = run_probe([
-        "-select_streams", str(stream["index"]), "-read_intervals", f"{seek}%",
+        "-select_streams", str(stream["index"]), "-read_intervals", f"{seek}%{PROBE_INTERVAL_END}",
         "-show_packets", "-show_data_hash", "sha256", "-show_entries",
         "packet=pts_time,dts_time,duration_time,size,data_hash", str(path),
     ]).get("packets", [])

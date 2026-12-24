@@ -3873,7 +3873,9 @@ boundary. Video mode requires content video and audio structurally and accepts
 the tail when either required stream reaches it, so a legitimate longer audio
 tail does not turn a valid video into a false truncation. The tail probe reads
 packets from a near-tail interval to EOF and is bounded by the same 15-second
-deadline; it does not decode the complete media. If finite timeline metadata is
+deadline; it does not decode the complete media. FFprobe 9.0 can return no
+packet for an open-ended interval, so the mocks refuse an interval without the
+explicit end past EOF. If finite timeline metadata is
 unavailable, the structural validation remains the fallback.
 
 Simulate a successful probe whose captured input is missing at read time. A lost
