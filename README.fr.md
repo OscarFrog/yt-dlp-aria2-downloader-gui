@@ -147,6 +147,12 @@ session utilise un autre encodage, l’interface adapte uniquement celui de
 Zenity et conserve la langue des messages de la session. Sans locale UTF-8
 disponible, elle signale une erreur avant d’ouvrir une fenêtre.
 
+Les fichiers privés restent sur un stockage local. `/tmp` et `/var/tmp` doivent
+tous deux utiliser ext4, XFS, Btrfs, ZFS ou tmpfs. L’espace de travail des médias
+employé pour les autres destinations, comme les partages réseau, nécessite ext4,
+XFS, Btrfs ou ZFS. Les autres systèmes de fichiers locaux, dont F2FS, sont
+refusés pour ces fichiers privés.
+
 Firefox avec une session YouTube authentifiée n'est nécessaire que pour le
 profil YouTube HLS/Firefox explicitement sélectionné. Les installateurs de
 paquets gèrent les dépendances système ; pour ZIP/Git, installez-les avec

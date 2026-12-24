@@ -146,6 +146,11 @@ adjusts only Zenity’s character encoding and keeps the session’s message
 language. If no UTF-8 locale is available, it reports an error before opening
 a dialog.
 
+Private files stay on local storage. `/tmp` and `/var/tmp` must both be on ext4,
+XFS, Btrfs, ZFS or tmpfs. The media workspace used for other destinations, such
+as network shares, needs ext4, XFS, Btrfs or ZFS. Other local filesystems,
+including F2FS, are refused for these private files.
+
 Firefox with a logged-in YouTube session is needed only for the explicit
 YouTube HLS/Firefox profile. The package installers handle system dependencies;
 ZIP/Git users install them through their distribution.
