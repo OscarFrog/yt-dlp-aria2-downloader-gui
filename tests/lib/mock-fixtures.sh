@@ -85,9 +85,9 @@ probes = (
     ("    local wait_status=0\n\n    for ((attempt = 0; attempt < attempts; attempt++)); do\n",
      "    local wait_status=0\n\n    mock_trace_pre_env wait-entry\n"
      "    for ((attempt = 0; attempt < attempts; attempt++)); do\n", 1),
-    ('            wait "${DOWNLOAD_WORKER_PID}" 2>/dev/null || wait_status=$?\n',
+    ('            wait -p completed_pid "${DOWNLOAD_WORKER_PID}" 2>/dev/null || wait_status=$?\n',
      '            mock_trace_pre_env before-child-wait\n'
-     '            wait "${DOWNLOAD_WORKER_PID}" 2>/dev/null || wait_status=$?\n', 1),
+     '            wait -p completed_pid "${DOWNLOAD_WORKER_PID}" 2>/dev/null || wait_status=$?\n', 1),
 )
 for before, after, expected in probes:
     if source.count(before) != expected:
@@ -2204,8 +2204,12 @@ digest = hashlib.sha256()
 ${before}${anchor}${witness}${after}"
     fi
     if [[ ${MOCK_YTDLP_DIAGNOSTIC_DROP:-0} == 1 ]]; then
-        [[ ${program} == *'sys.stdout.buffer.write(message)'* ]] || exit 98
-        program=${program//sys.stdout.buffer.write(message)/pass}
+        # Simulate a successful write so the silent GUI control still drains to EOF.
+        anchor='sys.stdout.buffer.write(message)'
+        before=${program%%"${anchor}"*}
+        after=${program#*"${anchor}"}
+        [[ ${before} != "${program}" && ${after} != *"${anchor}"* ]] || exit 98
+        program="${before}len(message)${after}"
     fi
     if [[ ${program} != "$5" ]]; then
         exec /usr/bin/python3 -I -S -u -c "${program}"

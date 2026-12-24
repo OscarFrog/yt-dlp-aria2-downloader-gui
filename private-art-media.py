@@ -190,6 +190,8 @@ def checked_expected(expected: dict) -> None:
             allowed_roles = {"main"} if kind == "audio" else {"full", "forced"}
             if track.get("role") not in allowed_roles or excluded_track(track, kind):
                 raise MediaError("Selection contains an excluded or unknown track role; select the tracks again")
+            if kind == "audio" and track.get("forced", False) is not False:
+                raise MediaError("Forced audio disposition is invalid")
             if kind == "subtitle" and (type(track.get("forced")) is not bool
                                        or track["forced"] != (track["role"] == "forced")):
                 raise MediaError("Forced subtitle disposition is invalid")
@@ -238,11 +240,18 @@ def validate_provenance(plan: dict, expected: dict) -> None:
 def subtitle_parser():
     source = Path(__file__).with_name("private-art-subtitle.py")
     spec = importlib.util.spec_from_file_location("art_subtitle_validation", source)
-    if spec is None or spec.loader is None:
+    if source.is_symlink() or spec is None or spec.loader is None:
         raise MediaError("Subtitle reference parser is unavailable")
     sys.dont_write_bytecode = True
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    try:
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except (ImportError, OSError, SyntaxError, ValueError) as exc:
+        raise MediaError("Subtitle reference parser is unavailable") from exc
+    error = getattr(module, "SubtitleError", None)
+    if (not callable(getattr(module, "parse_srt", None))
+            or not isinstance(error, type) or not issubclass(error, Exception)):
+        raise MediaError("Subtitle reference parser is unavailable")
     return module
 
 
@@ -251,6 +260,13 @@ def parse_subtitle_cues(parser, payload: bytes) -> list[dict]:
         return parser.parse_srt(payload)
     except parser.SubtitleError as exc:
         raise MediaError(str(exc)) from exc
+
+
+def has_integer_cue_times(cues: object) -> bool:
+    """Enforce the SRT parser's millisecond types before comparing saved JSON values."""
+    return (isinstance(cues, list) and bool(cues)
+            and all(isinstance(cue, dict) and type(cue.get("start_ms")) is int
+                    and type(cue.get("end_ms")) is int for cue in cues))
 
 
 def read_subtitle_reference(path: Path | None, expected: dict) -> dict:
@@ -281,7 +297,8 @@ def read_subtitle_reference(path: Path | None, expected: dict) -> dict:
                 raise MediaError("Prepared subtitle is not a bounded private file")
             payload = handle.read(MAX_JSON_BYTES + 1)
         if (len(payload) > MAX_JSON_BYTES or hashlib.sha256(payload).hexdigest() != entry.get("sha256")
-                or not entry.get("cues") or parse_subtitle_cues(parser, payload) != entry["cues"]):
+                or not has_integer_cue_times(entry.get("cues"))
+                or parse_subtitle_cues(parser, payload) != entry["cues"]):
             raise MediaError("Prepared subtitle differs from its independent source reference")
     return reference
 
@@ -351,7 +368,8 @@ def finish_media_probe(process, selector, primary: BaseException | None) -> None
 
 def run_media_tool(executable: str, arguments: list[str], *, limit: int = MAX_PROBE_BYTES,
                    timeout: int = 15, output_file_limit: int | None = None,
-                   watched_outputs: list[Path] | None = None) -> bytes:
+                   watched_outputs: list[Path] | None = None,
+                   output_owners: list[subprocess.Popen[bytes] | None] | None = None) -> bytes:
     """Bound both output memory and child lifetime without creating a new group."""
     # Restrict only the child's regular-file writes. This helper has no threads.
     child_limit = (partial(resource.setrlimit, resource.RLIMIT_FSIZE, (output_file_limit, output_file_limit))
@@ -369,10 +387,22 @@ def run_media_tool(executable: str, arguments: list[str], *, limit: int = MAX_PR
 
     selector = None
     primary = None
-    process = subprocess.Popen([executable, "-v", "error", *arguments],
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                               preexec_fn=child_limit)
+    if output_owners is not None:
+        # A signal may interrupt construction after fork but before Popen
+        # returns a handle. Treat that interval as possible ownership.
+        output_owners.append(None)
     try:
+        process = subprocess.Popen([executable, "-v", "error", *arguments],
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   preexec_fn=child_limit)
+    except subprocess.SubprocessError as exc:
+        # A refused child resource limit fails before Popen transfers ownership.
+        if output_owners is not None:
+            output_owners.pop()
+        raise MediaError("Media probe could not be opened") from exc
+    try:
+        if output_owners is not None:
+            output_owners[-1] = process
         data = bytearray()
         deadline = time.monotonic() + timeout
         if process.stdout is None:
@@ -415,6 +445,17 @@ def run_probe(arguments: list[str]) -> dict:
     return value
 
 
+def stream_start(stream: dict) -> Decimal:
+    """Keep signed seconds. Only an omitted or unavailable FFprobe start defaults to zero."""
+    value = stream.get("start_time", "N/A")
+    if value == "N/A":
+        return Decimal(0)
+    start = decimal_value(value)
+    if start is None:
+        raise MediaError("Stream start time is invalid")
+    return start
+
+
 def duration_from_stream(stream: dict) -> Decimal | None:
     direct = decimal_value(stream.get("duration"), positive=True)
     if direct is not None:
@@ -427,7 +468,7 @@ def duration_from_stream(stream: dict) -> Decimal | None:
             seconds = decimal_value(fields[2])
             if seconds is not None and 0 <= seconds < 60 and int(fields[1]) < 60:
                 end = Decimal(fields[0]) * 3600 + Decimal(fields[1]) * 60 + seconds
-                start = decimal_value(stream.get("start_time")) or Decimal(0)
+                start = stream_start(stream)
                 return decimal_value(end - start, positive=True)
     return None
 
@@ -470,7 +511,7 @@ def content_streams(probe: dict) -> tuple[list[dict], list[dict], list[dict]]:
             raise MediaError("Output contains duplicate or invalid stream indices")
         indices.add(index)
         kind = stream.get("codec_type")
-        disposition = stream.get("disposition") or {}
+        disposition = stream.get("disposition", {})
         if not isinstance(disposition, dict):
             raise MediaError("Output contains an invalid disposition")
         if kind not in categories or disposition.get("attached_pic", 0):
@@ -512,12 +553,23 @@ def check_counts(probe: dict, expected: dict, *, source: bool = False) -> tuple[
     return video, audio, subtitles
 
 
+def packet_dts(packet: dict) -> Decimal | None:
+    """Only an omitted or explicitly unavailable decode clock is optional."""
+    raw = packet.get("dts_time", "N/A")
+    if raw == "N/A":
+        return None
+    result = decimal_value(raw)
+    if result is None or isinstance(raw, str) and not re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", raw):
+        raise MediaError("Invalid packet decode timestamp")
+    return result
+
+
 def stream_evidence(path: Path, stream: dict, selected: dict, video_duration: Decimal) -> dict:
     duration = duration_from_stream(stream) or video_duration
     requested = decimal_value(selected.get("duration"), positive=True)
     # Match validate_media when the selected audio has no declared length.
     target_duration = max(duration, requested or video_duration)
-    start = decimal_value(stream.get("start_time")) or Decimal(0)
+    start = stream_start(stream)
     threshold = start + target_duration - tolerance(target_duration)
     seek = max(Decimal(0), start + target_duration - 10)
     # FFprobe's seek can land on an earlier keyframe. A relative read duration
@@ -542,7 +594,7 @@ def stream_evidence(path: Path, stream: dict, selected: dict, video_duration: De
         if size == 0:
             continue
         pts = decimal_value(packet.get("pts_time"))
-        dts = decimal_value(packet.get("dts_time"))
+        dts = packet_dts(packet)
         packet_duration = decimal_value(packet.get("duration_time"), positive=True) or Decimal(0)
         if pts is None or last_pts is None or pts > last_pts:
             observed = {"pts": str(pts) if pts is not None else None, "dts": str(dts) if dts is not None else None,
@@ -575,18 +627,24 @@ def stream_evidence(path: Path, stream: dict, selected: dict, video_duration: De
         "-select_streams", str(stream["index"]), "-read_intervals", "%+5",
         "-show_packets", "-show_entries", "packet=pts_time,dts_time,size", str(path),
     ]).get("packets", [])
-    head = [packet for packet in head if packet_bytes(packet) > 0]
-    for field in ("pts_time", "dts_time"):
-        values = [decimal_value(packet.get(field)) for packet in head]
-        values = [value for value in values if value is not None]
-        if not values and field == "pts_time":
-            raise MediaError("Stream has no initial packet timestamp")
-        evidence["first_" + field] = str(min(values)) if values else None
-    evidence["head_timestamps"] = [
-        {"pts": str(decimal_value(packet.get("pts_time"))),
-         "dts": str(decimal_value(packet.get("dts_time"))) if decimal_value(packet.get("dts_time")) is not None else None}
-        for packet in head if decimal_value(packet.get("pts_time")) is not None
-    ]
+    first_pts = first_dts = None
+    clocks = []
+    for packet in head:
+        if not packet_bytes(packet):
+            continue
+        pts = decimal_value(packet.get("pts_time"))
+        dts = packet_dts(packet)
+        if dts is not None and (first_dts is None or dts < first_dts):
+            first_dts = dts
+        if pts is not None:
+            if first_pts is None or pts < first_pts:
+                first_pts = pts
+            clocks.append({"pts": str(pts), "dts": str(dts) if dts is not None else None})
+    if first_pts is None:
+        raise MediaError("Stream has no initial packet timestamp")
+    evidence["first_pts_time"] = str(first_pts)
+    evidence["first_dts_time"] = str(first_dts) if first_dts is not None else None
+    evidence["head_timestamps"] = clocks
     return evidence
 
 
@@ -594,10 +652,13 @@ def component_paths(plan: dict, expected: dict) -> list[Path]:
     validate_provenance(plan, expected)
     module_path = Path(__file__).with_name("private-aria2-plan.py")
     spec = importlib.util.spec_from_file_location("arte_component_paths", module_path)
-    if spec is None or spec.loader is None:
+    if module_path.is_symlink() or spec is None or spec.loader is None:
         raise MediaError("Component path validator is unavailable")
-    helper = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(helper)
+    try:
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+    except (ImportError, OSError, SyntaxError, ValueError) as exc:
+        raise MediaError("Component path validator is unavailable") from exc
     try:
         selected = helper.selected_download(plan)
         destination = Path(selected.get("filename") or selected.get("_filename"))
@@ -629,7 +690,11 @@ def probe_components(plan: dict, expected: dict) -> dict:
                            "stream=index,codec_type,codec_name,start_time,duration,time_base,sample_rate:stream_tags:stream_disposition", str(path)])
         streams = probe.get("streams")
         kind = "video" if index == 0 else "audio"
-        if not isinstance(streams, list) or len(streams) != 1 or streams[0].get("codec_type") != kind:
+        # The unfiltered component probe must report a single stream at
+        # index zero before that index can be used as an FFprobe selector.
+        if (not isinstance(streams, list) or len(streams) != 1 or not isinstance(streams[0], dict)
+                or streams[0].get("codec_type") != kind
+                or type(streams[0].get("index")) is not int or streams[0]["index"] != 0):
             raise MediaError("Source component contains unexpected streams")
         stream = streams[0]
         if kind == "audio":
@@ -662,6 +727,11 @@ def validate_component_records(records: dict, expected: dict, plan: dict) -> lis
     return paths
 
 
+def matches_component_identity(saved: object, observed: list[int]) -> bool:
+    """Numeric equality alone would let JSON booleans and floats authorize removal."""
+    return isinstance(saved, list) and saved == observed and all(type(value) is int for value in saved)
+
+
 def cleanup_components(records: dict, expected: dict, plan: dict) -> None:
     paths = validate_component_records(records, expected, plan)
     parent = paths[0].parent
@@ -671,13 +741,13 @@ def cleanup_components(records: dict, expected: dict, plan: dict) -> None:
         parent_identity = [metadata.st_dev, metadata.st_ino]
         for path, entry in zip(paths, records["files"]):
             current = os.stat(path.name, dir_fd=descriptor, follow_symlinks=False)
-            if (path.parent != parent or parent_identity != entry.get("parent_identity")
+            if (path.parent != parent or not matches_component_identity(entry.get("parent_identity"), parent_identity)
                     or not stat.S_ISREG(current.st_mode) or current.st_uid != os.geteuid()
-                    or file_identity(current) != entry.get("identity")):
+                    or not matches_component_identity(entry.get("identity"), file_identity(current))):
                 raise MediaError("Source component identity changed; retained for inspection")
         for path, entry in zip(paths, records["files"]):
             current = os.stat(path.name, dir_fd=descriptor, follow_symlinks=False)
-            if not stat.S_ISREG(current.st_mode) or file_identity(current) != entry["identity"]:
+            if not stat.S_ISREG(current.st_mode) or not matches_component_identity(entry["identity"], file_identity(current)):
                 raise MediaError("Source component changed during cleanup; retained for inspection")
             os.unlink(path.name, dir_fd=descriptor)
     except BaseException as primary:
@@ -729,8 +799,19 @@ def probe_media(path: Path, expected: dict, *, source: bool = False, reference: 
             # size budgets a conservative local scan without a short-clip-only
             # deadline; output files remain bounded by the kernel and parser.
             extraction_timeout = min(1800, max(60, 60 + metadata.st_size // (4 * 1024 * 1024)))
-            workspace = tempfile.TemporaryDirectory(prefix=".arte-cues-", dir=reference.parent)
-            with release_media_resource(workspace.cleanup, "subtitle workspace cleanup"):
+            # Only explicit cleanup may retire these paths. A finalizer must
+            # not unlink a live extractor's outputs after both waits failed.
+            owners: list[subprocess.Popen[bytes] | None] = []
+            workspace = tempfile.TemporaryDirectory(prefix=".arte-cues-", dir=reference.parent, delete=False)
+
+            def cleanup_extraction() -> None:
+                if any(child is None or child.returncode is None for child in owners):
+                    # The engine retains the enclosing private directory until
+                    # the session supervisor confirms there are no consumers.
+                    raise OSError(errno.EBUSY, "Subtitle extractor exit is unconfirmed")
+                workspace.cleanup()
+
+            with release_media_resource(cleanup_extraction, "subtitle workspace cleanup"):
                 outputs = [Path(workspace.name) / f"{index}.srt" for index in range(len(subtitles))]
                 arguments = ["-nostdin", "-y", "-copyts", "-i", str(path)]
                 for index, output in enumerate(outputs):
@@ -738,7 +819,7 @@ def probe_media(path: Path, expected: dict, *, source: bool = False, reference: 
                     os.close(descriptor)
                     arguments.extend(["-map", f"0:s:{index}", "-c:s", "copy", "-f", "srt", str(output)])
                 run_media_tool("ffmpeg", arguments, timeout=extraction_timeout, output_file_limit=MAX_SUBTITLE_BYTES,
-                               watched_outputs=outputs)
+                               watched_outputs=outputs, output_owners=owners)
                 total = 0
                 for output, track in zip(outputs, prepared["tracks"]):
                     with private_media_stream(output, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, "rb") as handle:
@@ -785,7 +866,7 @@ def validate_media(probe: dict, expected: dict, plan: dict, *, source: bool = Fa
             raise MediaError("Audio and video durations are inconsistent")
         end = decimal_value(packet.get("end"))
         target = decimal_value(packet.get("target"))
-        start = decimal_value(stream.get("start_time")) or Decimal(0)
+        start = stream_start(stream)
         target_duration = max(actual, requested)
         required_target = start + target_duration - tolerance(target_duration)
         if target != required_target:
@@ -796,36 +877,44 @@ def validate_media(probe: dict, expected: dict, plan: dict, *, source: bool = Fa
         for kind, streams, selected in (("audio", audio, expected["audio"]),
                                         ("subtitle", subtitles, expected["subtitles"])):
             for stream, track in zip(streams, selected):
-                disposition = stream.get("disposition") or {}
+                disposition = stream.get("disposition", {})
                 tags = checked_track_tags(stream, track["language"], source=False)
-                if kind == "subtitle" and evidence.get(str(stream["index"]), {}).get("count", 0) <= 0:
-                    raise MediaError("Selected subtitle contains no packets")
+                if kind == "subtitle":
+                    # The single-packet probe stores int(present), not an arbitrary count.
+                    count = evidence.get(str(stream["index"]), {}).get("count", 0)
+                    if type(count) is not int or count not in (0, 1):
+                        raise MediaError("Selected subtitle packet evidence is invalid")
+                    if count == 0:
+                        raise MediaError("Selected subtitle contains no packets")
                 if tags.get("title") != track["title"]:
                     raise MediaError("Output track title differs from the selection")
-                if disposition.get("default", 0) != int(track["default"]):
+                default = disposition.get("default", 0)
+                if type(default) is not int or default != int(track["default"]):
                     raise MediaError("Output default track disposition differs from the selection")
-                forced = track.get("forced", False)
-                if disposition.get("forced", 0) != int(forced):
-                    raise MediaError("Output forced subtitle disposition differs from the selection")
+                forced = disposition.get("forced", 0)
+                if type(forced) is not int or forced != int(track["role"] == "forced"):
+                    raise MediaError(f"Output forced {kind} disposition differs from the selection")
         prepared = read_subtitle_reference(reference, expected)
-        cues = probe.get("subtitle_cues") or {}
-        if set(cues) != {track["id"] for track in prepared["tracks"]}:
+        cues = probe.get("subtitle_cues", {})
+        if not isinstance(cues, dict) or set(cues) != {track["id"] for track in prepared["tracks"]}:
             raise MediaError("Final subtitle reference inventory changed")
         for track in prepared["tracks"]:
-            if not cues.get(track["id"]) or cues[track["id"]] != track["cues"]:
+            if not has_integer_cue_times(cues.get(track["id"])) or cues[track["id"]] != track["cues"]:
                 raise MediaError("Final subtitle cues differ in count, text or exact millisecond timing")
         if baseline is not None:
             source_video, source_audio, _ = check_counts(baseline, expected, source=True)
             source_evidence = baseline.get("packet_evidence") or {}
             compare_clocks([*video, *audio], evidence, [*source_video, *source_audio], source_evidence)
-        if (video[0].get("disposition") or {}).get("default", 0) != 1:
+        video_default = video[0].get("disposition", {}).get("default", 0)
+        if type(video_default) is not int or video_default != 1:
             raise MediaError("Output video default disposition is invalid")
-        format_tags = (probe.get("format") or {}).get("tags") or {}
+        container = probe.get("format", {})
+        format_tags = container.get("tags", {}) if isinstance(container, dict) else None
         if not isinstance(format_tags, dict) or set(key.lower() for key in format_tags) - {"encoder"}:
             raise MediaError("Output retains unexpected extraction metadata")
         for stream in [*video, *audio, *subtitles]:
-            tags = stream.get("tags") or {}
-            if set(key.lower() for key in tags) - {"language", "title", "duration", "encoder"}:
+            tags = stream.get("tags", {})
+            if not isinstance(tags, dict) or set(key.lower() for key in tags) - {"language", "title", "duration", "encoder"}:
                 raise MediaError("Output retains unexpected stream metadata")
 
 
@@ -971,7 +1060,11 @@ def pair_initial_packet_clocks(old, new, allowance):
 
 def compare_clocks(streams: list[dict], evidence: dict, originals: list[dict], source_evidence: dict) -> None:
     for stream, previous in zip(streams, originals):
-        if stream.get("codec_name") != previous.get("codec_name"):
+        codec = previous.get("codec_name")
+        if (not isinstance(codec, str) or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", codec)
+                or codec.lower() in {"unknown", "none"}):
+            raise MediaError("Source codec identity is unavailable for copy-only assembly")
+        if stream.get("codec_name") != codec:
             raise MediaError("Codec changed during the copy-only assembly")
         before = source_evidence.get(str(previous["index"]), {})
         after = evidence.get(str(stream["index"]), {})

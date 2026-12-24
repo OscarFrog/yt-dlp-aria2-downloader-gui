@@ -39,7 +39,7 @@ unsafe-tmpdir-fallback unsafe-xdg-home-fallback
 PAYLOAD_NAMES = frozenset(("private-process-supervisor.py", "private-aria2-plan.py",
                            "download-video.sh", "runtime-manager.sh"))
 # FULL, termination grace, then a bounded final drain. Sample zero is immediate.
-MAX_SECONDS = 8 * 60 + 10 + 20
+MAX_SECONDS = 10 * 60 + 10 + 20
 MAX_SAMPLES = MAX_SECONDS + 1
 MAX_READ = 8192
 MAX_LOG_BYTES = 1024 * 1024

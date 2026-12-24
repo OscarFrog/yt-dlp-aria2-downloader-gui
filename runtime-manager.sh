@@ -11,6 +11,11 @@
 # which makes behavior depend on the caller. Every fallible operation below is
 # checked explicitly instead; nounset and pipefail remain enabled.
 set -uo pipefail
+# Match journal fields, link names and staging globs exactly even when
+# the caller exports interactive shell options.
+set +f
+unset GLOBIGNORE
+shopt -u nocasematch nocaseglob failglob dotglob lastpipe
 umask 077
 
 readonly APP_ID='yt-dlp-aria2-downloader'
@@ -90,6 +95,30 @@ register_runtime_temporary() {
     return 0
 }
 
+# Negative Bash file tests also cover failed lookups. Only ENOENT from
+# a successful probe permits treating a reserved name as absent.
+runtime_entry_is_absent() {
+    local path=$1
+    local inspection=''
+
+    inspection=$(
+        run_child python3 -I -S -B - "${path}" 2>/dev/null <<'PY_RUNTIME_ABSENCE'
+import os
+import sys
+
+try:
+    os.lstat(sys.argv[1])
+except FileNotFoundError:
+    print("absent")
+except OSError:
+    raise SystemExit(1) from None
+else:
+    raise SystemExit(1)
+PY_RUNTIME_ABSENCE
+    ) || return 1
+    [[ ${inspection} == absent ]]
+}
+
 remove_runtime_temporary() {
     local slot=$1
     local path=${RUNTIME_TEMP_PATHS[${slot}]:-}
@@ -98,6 +127,9 @@ remove_runtime_temporary() {
     local removal_status=0
 
     [[ -n ${path} ]] || return 0
+    # Keep EXIT from retrying a failed shutdown or removal while the slot
+    # still names the temporary. Retire the descriptor and registration first.
+    RUNTIME_TEMP_REGISTRATION_ACTIVE=true
     if [[ -e ${path} || -L ${path} ]]; then
         current_identity=$(LC_ALL=C stat -c '%d:%i' -- "${path}" 2>/dev/null) || current_identity=''
         if [[ -L ${path} ||
@@ -123,6 +155,9 @@ remove_runtime_temporary() {
                 rm -f -- "${path}" || removal_status=1
             fi
         fi
+    elif ! runtime_entry_is_absent "${path}"; then
+        warning 'unable to confirm removal of a runtime temporary path.'
+        removal_status=1
     fi
     if [[ -n ${temporary_fd} ]]; then
         exec {temporary_fd}>&- || removal_status=1
@@ -131,6 +166,7 @@ remove_runtime_temporary() {
         'RUNTIME_TEMP_IDENTITIES['"${slot}"']' \
         'RUNTIME_TEMP_FDS['"${slot}"']' \
         'RUNTIME_TEMP_KINDS['"${slot}"']'
+    finish_runtime_temp_registration
     return "${removal_status}"
 }
 
@@ -140,8 +176,12 @@ cleanup_runtime_manager() {
     # Command substitutions inherit shell state, but cannot release the parent
     # manager's lock or remove its bootstrap files when their own probe exits.
     [[ ${BASHPID} == "${RUNTIME_CLEANUP_OWNER_BASHPID}" ]] || return 0
-    trap - EXIT
+    # A late request must not interrupt temporary retirement or lock release.
     trap '' HUP INT TERM
+    trap - EXIT
+    # The saved status already includes any requested shutdown. Do not replay
+    # it between slots and skip the remaining cleanup or lock release.
+    local RUNTIME_REQUESTED_EXIT_STATUS=''
     remove_runtime_temporary staged || true
     remove_runtime_temporary gpg || true
     remove_runtime_temporary work || true
@@ -253,7 +293,7 @@ validate_runtime_path_chain() {
         [[ -n ${component} ]] || continue
         current_path+="/${component}"
         [[ -e ${current_path} || -L ${current_path} ]] || continue
-        if [[ -L ${current_path} || ! -d ${current_path} ]]; then
+        if [[ -L ${current_path} || ! -d ${current_path} || ! -x ${current_path} ]]; then
             error "managed-runtime path component is not a safe directory: ${current_path}"
             return 73
         fi
@@ -365,7 +405,7 @@ uid=%s
 home=%s
 data=%s
 ' \
-        "${APP_ID}" "${EUID}" "${HOME}" "${data_home}" \
+        "${APP_ID}" "${EUID}" "${HOME%/}" "${data_home}" \
         >"${sentinel_temporary}"; then
         rm -f -- "${sentinel_temporary}" || true
         warning 'unable to write runtime ownership sentinel.'
@@ -470,7 +510,9 @@ acquire_runtime_lock() {
         error 'the runtime update lock exists but is not a safe regular file.'
         return 73
     fi
-    if ! exec {LOCK_FD}>>"${LOCK_FILE}"; then
+    # Keep open diagnostics off the caller's possibly broken stderr. Only
+    # the lock descriptor, not the diagnostic redirection, must persist.
+    if ! { exec {LOCK_FD}>>"${LOCK_FILE}"; } 2>/dev/null; then
         error 'unable to open the runtime update lock.'
         LOCK_FD=''
         return 73
@@ -507,11 +549,18 @@ acquire_runtime_lock() {
     return 0
 }
 
-run_child() (
+# Replace the pipeline stage itself. A further waiting shell can exit on
+# a group signal before the manager collects the supervised command.
+exec_runtime_child() {
+    [[ ${BASHPID} != "${RUNTIME_CLEANUP_OWNER_BASHPID}" ]] || return 70
     if [[ -n ${LOCK_FD:-} ]]; then
         exec {LOCK_FD}>&- || return 1
     fi
     exec "$@"
+}
+
+run_child() (
+    exec_runtime_child "$@"
 )
 
 run_timed_in_dir() (
@@ -539,17 +588,27 @@ run_curl() {
         "$@"
 }
 
-run_timed() (
+exec_timed() {
     local seconds=$1
     shift
-    if [[ -n ${LOCK_FD:-} ]]; then
-        exec {LOCK_FD}>&- || return 1
-    fi
-    exec python3 -I -B "${SCRIPT_DIR}/private-process-supervisor.py" \
+    exec_runtime_child python3 -I -B "${SCRIPT_DIR}/private-process-supervisor.py" \
         --timeout "${seconds}" --grace 5 -- "$@"
+}
+
+run_timed() (
+    exec_timed "$@"
 )
 
 capture_bounded_timed_output() {
+    local capture_status=0
+    # Replay a pending shutdown only after both children and the capture are settled.
+    RUNTIME_TEMP_REGISTRATION_ACTIVE=true
+    capture_bounded_timed_output_impl "$@" || capture_status=$?
+    finish_runtime_temp_registration
+    return "${capture_status}"
+}
+
+capture_bounded_timed_output_impl() {
     local output_variable=$1
     local probe_name=$2
     local seconds=$3
@@ -558,6 +617,7 @@ capture_bounded_timed_output() {
     local capture_file=''
     local captured_output=''
     local capture_size=''
+    local LC_ALL=C read_status=0
     local producer_status=0
     local limiter_status=0
     local -a pipeline_status=()
@@ -567,8 +627,14 @@ capture_bounded_timed_output() {
         error "unable to create a private capture for ${probe_name}."
         return 73
     }
-    run_timed "${seconds}" "$@" 2>&1 \
-        | run_child head -c "$((RUNTIME_PROBE_MAX_BYTES + 1))" \
+    if [[ -n ${RUNTIME_REQUESTED_EXIT_STATUS} ]]; then
+        # A fresh supervisor would have missed the cancellation during allocation.
+        run_child rm -f -- "${capture_file}" \
+            || error "unable to remove the private capture for ${probe_name}."
+        return "${RUNTIME_REQUESTED_EXIT_STATUS}"
+    fi
+    exec_timed "${seconds}" "$@" 2>&1 \
+        | exec_runtime_child head -c "$((RUNTIME_PROBE_MAX_BYTES + 1))" \
             >"${capture_file}"
     pipeline_status=("${PIPESTATUS[@]}")
     producer_status=${pipeline_status[0]}
@@ -584,19 +650,29 @@ capture_bounded_timed_output() {
         error "invalid bounded-output size from ${probe_name}."
         return 70
     fi
-    captured_output=$(run_child head -c "${RUNTIME_PROBE_MAX_BYTES}" \
-        -- "${capture_file}") || {
-        run_child rm -f -- "${capture_file}" || true
-        error "unable to read the bounded output from ${probe_name}."
-        return 70
-    }
+    # Read in bytes before any command substitution can join the two
+    # sides of a NUL into a different version or option name.
+    IFS= read -r -d '' -n "$((RUNTIME_PROBE_MAX_BYTES + 1))" captured_output \
+        <"${capture_file}" || read_status=$?
     run_child rm -f -- "${capture_file}" || {
         error "unable to remove the private capture for ${probe_name}."
         return 70
     }
+    if ((10#${capture_size} <= RUNTIME_PROBE_MAX_BYTES)); then
+        if ((read_status == 0)); then
+            error "invalid NUL in ${probe_name} output."
+            return 65
+        fi
+        if ((read_status != 1 || ${#captured_output} != 10#${capture_size})); then
+            error "unable to read the bounded output from ${probe_name}."
+            return 70
+        fi
+    fi
+    # Preserve the bounded text interface, including removal of trailing LF.
+    captured_output=$(printf '%s' "${captured_output:0:RUNTIME_PROBE_MAX_BYTES}") || return 70
     printf -v "${output_variable}" '%s' "${captured_output}" || return 70
 
-    if ((capture_size > RUNTIME_PROBE_MAX_BYTES)); then
+    if ((10#${capture_size} > RUNTIME_PROBE_MAX_BYTES)); then
         error "${probe_name} exceeded the ${RUNTIME_PROBE_MAX_BYTES}-byte output limit."
         return 65
     fi
@@ -616,11 +692,11 @@ print_probe_diagnostic() {
 }
 
 run_ytdlp_probe() {
-    local candidate=$1
+    local probe_dest=$1 candidate=$2
     local probe_output=''
     local probe_status=0
     local write_status=0
-    shift
+    shift 2
 
     if LC_ALL=C YTDLP_NO_PLUGINS=1 \
         capture_bounded_timed_output probe_output 'yt-dlp runtime probe' \
@@ -634,7 +710,7 @@ run_ytdlp_probe() {
     else
         probe_status=$?
     fi
-    printf '%s' "${probe_output}" || write_status=$?
+    printf -v "${probe_dest}" '%s' "${probe_output}" || write_status=$?
     ((probe_status == 0)) || return "${probe_status}"
     return "${write_status}"
 }
@@ -673,6 +749,8 @@ runtime_target_is_safe() {
         ${target} != *$'\n'* && ${target} != *$'\r'* ]]
 }
 
+# A failed search of the component root can hide an existing link or journal.
+# Only the entries below that root may legitimately be missing.
 read_runtime_link() {
     local root=$1
     local name=$2
@@ -680,6 +758,7 @@ read_runtime_link() {
     local target=''
     local path="${root}/${name}"
 
+    [[ -d ${root} && ! -L ${root} && -x ${root} ]] || return 1
     if [[ -L ${path} ]]; then
         # The sentinel preserves trailing newlines through command substitution.
         target=$(readlink -n -- "${path}" && printf '.') || {
@@ -693,6 +772,8 @@ read_runtime_link() {
         }
     elif [[ -e ${path} ]]; then
         error "runtime link path is not a symbolic link: ${path}"
+        return 1
+    elif ! runtime_entry_is_absent "${path}"; then
         return 1
     fi
     printf -v "${output_variable}" '%s' "${target}" || return 1
@@ -728,19 +809,45 @@ publish_activation_previous() {
     local old_target=$2
     local previous_before=$3
     local target=''
+    local inspection=''
 
+    [[ -d ${root} && ! -L ${root} && -x ${root} ]] || return 1
     for target in "${old_target}" "${previous_before}"; do
         [[ -n ${target} ]] || continue
         runtime_target_is_safe "${target}" || return 1
-        if [[ -d ${root}/${target} && ! -L ${root}/${target} ]]; then
+        if [[ ! -L ${root}/${target} && -d ${root}/${target} ]]; then
             publish_runtime_link "${root}" previous "${target}"
             return $?
+        fi
+        # A failed directory test can also mean the path could not be
+        # inspected. Keep the existing rollback link and journal on doubt.
+        inspection=$(
+            run_child python3 -I -S -B - "${root}/${target}" 2>/dev/null <<'PY_ROLLBACK_ENTRY'
+import os
+import stat
+import sys
+
+try:
+    mode = os.lstat(sys.argv[1]).st_mode
+except FileNotFoundError:
+    pass
+except OSError:
+    raise SystemExit(1) from None
+else:
+    if stat.S_ISDIR(mode):
+        raise SystemExit(1)
+print("skip")
+PY_ROLLBACK_ENTRY
+        ) || inspection=''
+        if [[ ${inspection} != skip ]]; then
+            error 'unable to confirm that the previous runtime target is unusable.'
+            return 1
         fi
     done
     # Recovery can run long after the previous link was inspected. Never
     # remove a regular file that now occupies the reserved link name.
     if [[ ! -L ${root}/previous ]]; then
-        [[ ! -e ${root}/previous ]] || return 1
+        runtime_entry_is_absent "${root}/previous" || return 1
         return 0
     fi
     rm -f -- "${root}/previous"
@@ -786,8 +893,11 @@ recover_activation_transaction() {
     local seen_old=false
     local seen_previous=false
     local seen_new=false
+    local LC_ALL=C payload='' size='' status=0
 
+    [[ -d ${root} && ! -L ${root} && -x ${root} ]] || return 1
     [[ -e ${journal} || -L ${journal} ]] || {
+        runtime_entry_is_absent "${journal}" || return 1
         rm -f -- "${root}"/.current.*.new "${root}"/.previous.*.new \
             "${root}"/.activation-journal.*.new 2>/dev/null || true
         return 0
@@ -797,9 +907,19 @@ recover_activation_transaction() {
         return 1
     fi
 
-    # Split once. IFS field splitting can drop a trailing '=' from a name.
-    while IFS= read -r record || [[ -n ${record} ]]; do
+    # Three single-component targets fit below 16 KiB even at Linux's
+    # pathname limit. A NUL, a short read or a missing final LF is damage,
+    # never permission to replace or remove a rollback link.
+    size=$(stat -c '%s' -- "${journal}") || return 1
+    IFS= read -r -d '' -n 16384 payload 2>/dev/null <"${journal}" || status=$?
+    [[ ${status} == 1 && ${#payload} == "${size}" && ${payload} == *$'\n' ]] || return 1
+    # Split the checked bytes in memory. A second read could shorten the
+    # final target. Keep every '=' after the first one in each record.
+    while [[ -n ${payload} ]]; do
+        record=${payload%%$'\n'*}
+        payload=${payload#*$'\n'}
         case ${record} in
+            old= | previous=) return 1 ;;
             old=* | old-literal=-)
                 [[ ${seen_old} == false ]] || return 1
                 old_target=${record#*=}
@@ -819,7 +939,7 @@ recover_activation_transaction() {
                 ;;
             *) return 1 ;;
         esac
-    done <"${journal}"
+    done
 
     [[ ${seen_old} == true && ${seen_previous} == true && ${seen_new} == true ]] || {
         error "incomplete runtime activation journal: ${journal}"
@@ -937,8 +1057,11 @@ validate_ytdlp() {
     local candidate=$1
     local help=''
     local impersonation=''
+    local client='[[:alpha:]][[:alnum:]_.-]*-[0-9][[:alnum:]_.-]*'
+    local platform='(-|[[:alnum:]][[:alnum:]_.-]*)'
     local option line
-    local column=-1
+    local column=-1 help_bytes=0
+    local help_status=0
     local -A available=()
     local version_output=''
 
@@ -950,7 +1073,7 @@ validate_ytdlp() {
         return 1
     fi
 
-    if ! version_output=$(run_ytdlp_probe "${candidate}" --version 2>&1); then
+    if ! run_ytdlp_probe version_output "${candidate}" --version; then
         error 'yt-dlp runtime validation failed: --version could not run.'
         print_probe_diagnostic "${version_output}"
         return 1
@@ -962,7 +1085,7 @@ validate_ytdlp() {
         return 1
     fi
 
-    if ! help=$(run_ytdlp_probe "${candidate}" --help 2>&1); then
+    if ! run_ytdlp_probe help "${candidate}" --help; then
         error 'yt-dlp runtime validation failed: --help could not run.'
         print_probe_diagnostic "${help}"
         return 1
@@ -970,7 +1093,12 @@ validate_ytdlp() {
 
     # Only the leftmost option column declares switches. Wrapped examples
     # can begin with an exact option name much farther to the right.
-    while IFS= read -r line; do
+    while :; do
+        IFS= read -r line || {
+            help_status=$?
+            break
+        }
+        help_bytes=$((help_bytes + ${#line} + 1))
         if [[ ${line} == *--* && ${line} =~ ^([[:blank:]]*)(-[^,[:space:]]+,[[:blank:]]+)?(--[a-z0-9-]+)([=[:space:]]|$) ]]; then
             if ((column < 0 || ${#BASH_REMATCH[1]} < column)); then
                 column=${#BASH_REMATCH[1]}
@@ -981,6 +1109,12 @@ validate_ytdlp() {
             fi
         fi
     done <<<"${help}" || return 1
+    # The here-string appends one LF. A short scan can hide a later option
+    # column and make indented examples look like supported switches.
+    if ((help_status != 1 || help_bytes != ${#help} + 1)); then
+        error 'yt-dlp runtime validation failed: incomplete capability listing.'
+        return 1
+    fi
 
     # A managed pair is shared by every profile. Include the fragment
     # refusal and private subtitle stages without a second executable probe.
@@ -1046,16 +1180,17 @@ validate_ytdlp() {
         fi
     done
 
-    if ! impersonation=$(run_ytdlp_probe "${candidate}" --list-impersonate-targets 2>&1); then
+    if ! run_ytdlp_probe impersonation "${candidate}" --list-impersonate-targets; then
         error 'yt-dlp runtime validation failed: unable to enumerate impersonation targets.'
         print_probe_diagnostic "${impersonation}"
         return 1
     fi
 
-    if ! grep -E \
-        '^[[:space:]]*[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+curl_cffi[^[:space:]]*([[:space:]]|$)' \
-        <<<"${impersonation}" \
-        | grep -Eiv '\((unavailable|not available)\)' >/dev/null; then
+    # The bounded probe includes diagnostics. Require a versioned client
+    # and the available handler itself, never a dependency suggestion.
+    if ! LC_ALL=C grep -Ex \
+        "[[:blank:]]*${client}[[:blank:]]+${platform}[[:blank:]]+curl_cffi[[:blank:]]*" \
+        <<<"${impersonation}" >/dev/null; then
         error 'yt-dlp runtime validation failed: no usable curl_cffi impersonation target.'
         print_probe_diagnostic "${impersonation}"
         return 1
@@ -1158,14 +1293,49 @@ validate_deno() {
 
 # A failed executable probe does not prove that installed bytes are damaged.
 # Compare against the authenticated, validated candidate before replacing a
-# version path that an earlier engine may still hold. Status 1 permits repair
-# of absent/different bytes; comparison or permission errors must preserve it.
+# version path that an earlier engine may still hold. Only status 1 permits
+# staging a replacement. A failed lookup must never count as absence.
 retain_identical_runtime_file() {
     local candidate=$1
     local installed=$2
+    local inspection=''
     local comparison_status=0
 
-    [[ -f ${installed} && ! -L ${installed} ]] || return 1
+    # Inspect the final name without opening a FIFO or following a link.
+    # Require an explicit verdict and a successful child before proceeding.
+    inspection=$(
+        run_child python3 -I -S -B - "${installed}" 2>/dev/null <<'PY_RUNTIME_ENTRY'
+import os
+import stat
+import sys
+
+try:
+    mode = os.lstat(sys.argv[1]).st_mode
+except FileNotFoundError:
+    print("replace")
+except OSError:
+    raise SystemExit(1) from None
+else:
+    if stat.S_ISREG(mode):
+        print("compare")
+    elif stat.S_ISLNK(mode) or stat.S_ISFIFO(mode):
+        print("replace")
+    else:
+        print("unsupported")
+PY_RUNTIME_ENTRY
+    ) || inspection=''
+    case ${inspection} in
+        compare) ;;
+        replace) return 1 ;;
+        unsupported)
+            error 'refusing to replace an unsupported installed runtime entry.'
+            return 2
+            ;;
+        *)
+            error 'unable to inspect the installed runtime entry.'
+            return 2
+            ;;
+    esac
     if cmp -s -- "${candidate}" "${installed}"; then
         if ! chmod 0755 -- "${installed}"; then
             error 'unable to restore installed runtime executable permissions.'
@@ -1229,7 +1399,7 @@ install_ytdlp_candidate() {
             remove_runtime_temporary staged || true
             return 1
         }
-        remove_runtime_temporary staged || true
+        remove_runtime_temporary staged || return 1
     elif ((retention_status != 0)); then
         return 1
     fi
@@ -1284,7 +1454,7 @@ install_deno_candidate() {
             remove_runtime_temporary staged || true
             return 1
         }
-        remove_runtime_temporary staged || true
+        remove_runtime_temporary staged || return 1
     elif ((retention_status != 0)); then
         return 1
     fi
@@ -1439,14 +1609,14 @@ bootstrap_ytdlp_version() {
         return 1
     fi
 
-    if ! gpg_output=$(run_timed "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" \
+    if ! gpg_output=$(exec_timed "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" \
         gpg --batch --homedir "${gpg_home}" --import "${YTDLP_PUBLIC_KEY}" 2>&1); then
         error 'yt-dlp bootstrap failed: unable to import the signing key.'
         runtime_stderr "${gpg_output}"
         cleanup_ytdlp_bootstrap_work
         return 1
     fi
-    if ! gpg_output=$(run_timed "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" \
+    if ! gpg_output=$(exec_timed "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" \
         gpg --batch --homedir "${gpg_home}" \
         --verify "${work}/SHA2-256SUMS.sig" "${work}/SHA2-256SUMS" 2>&1); then
         error 'yt-dlp bootstrap failed: SHA-256 manifest signature verification failed.'
@@ -1572,7 +1742,7 @@ update_ytdlp() {
     local latest_version=''
 
     current=$(component_path yt-dlp) || return 1
-    current_version=$(run_ytdlp_probe "${current}" --version 2>/dev/null) \
+    run_ytdlp_probe current_version "${current}" --version 2>/dev/null \
         || return 1
     current_version=${current_version%%$'\n'*}
     is_valid_ytdlp_version "${current_version}" || return 1
@@ -1815,8 +1985,20 @@ def digest(*fields):
 
 
 def mount_id(fd):
+    # A matching prefix cannot authorize collection without a complete record.
+    mount_id_bytes = None
     with open(f"/proc/self/fdinfo/{fd}", "rb") as info:
-        return next(line.split()[1] for line in info if line.startswith(b"mnt_id:"))
+        for line in info:
+            if not line.endswith(b"\n") or b"\r" in line:
+                raise ValueError
+            if line.startswith(b"mnt_id:"):
+                field = re.fullmatch(rb"mnt_id:[ \t]*([0-9]+)\n", line)
+                if field is None or mount_id_bytes is not None:
+                    raise ValueError
+                mount_id_bytes = field[1]
+    if mount_id_bytes is None:
+        raise ValueError
+    return mount_id_bytes
 
 
 def directory(stack, name, parent=None):
@@ -2164,8 +2346,8 @@ initialize_runtime_platform() {
     readonly DENO_ASSET='deno-x86_64-unknown-linux-gnu.zip'
 
     for command_name in \
-        bash cmp curl flock gpg gpgconf grep head install ln mkdir mktemp mv readlink realpath rm \
-        python3 sha256sum stat timeout uname unzip; do
+        bash chmod cmp curl flock gpg gpgconf grep head install ln mkdir mktemp mv readlink realpath rm \
+        python3 sha256sum stat uname unzip; do
         command -v "${command_name}" >/dev/null 2>&1 || {
             error "required runtime-manager command is absent: ${command_name}"
             return 127
@@ -2186,8 +2368,11 @@ prepare_runtime_storage() {
 }
 
 print_runtime_versions() {
+    local installed_channel=stable
     require_runtime || return $?
-    printf 'yt-dlp %s (%s)\n' "${VALIDATED_YTDLP_VERSION}" "${YTDLP_CHANNEL}" || return $?
+    # A rollback or a change of update policy can leave the other channel active.
+    [[ ${VALIDATED_YTDLP_VERSION} != *.*.*.* ]] || installed_channel=nightly
+    printf 'yt-dlp %s (%s)\n' "${VALIDATED_YTDLP_VERSION}" "${installed_channel}" || return $?
     printf 'Deno %s\n' "${VALIDATED_DENO_VERSION}"
 }
 

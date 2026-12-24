@@ -452,6 +452,7 @@ assert_no_historical_comment_labels() {
 
 assert_repository_skill_files_are_valid() {
     local skill_root="${SCRIPT_DIR}/.agents/skills"
+    local inventory_pid='' read_status=0 producer_status=0
     local skill_dir=''
     local skill_file=''
     local relative_path=''
@@ -470,12 +471,24 @@ assert_repository_skill_files_are_valid() {
         return 65
     fi
 
-    # Skill validation is order-independent, and mapfile consumes the complete
-    # process substitution before the entries are inspected.
-    # shellcheck disable=SC2312
+    # mapfile can succeed on a partial stream. Collect the producer even on
+    # read failure and require its final empty record after the last path.
+    # shellcheck disable=SC2312 # The wait below checks this producer separately.
     mapfile -d '' -t skill_dirs < <(
-        find "${skill_root}" -mindepth 1 -maxdepth 1 -print0
-    )
+        find "${skill_root}" -mindepth 1 -maxdepth 1 -print0 && printf '\0'
+    ) || read_status=$?
+    inventory_pid=$!
+    wait "${inventory_pid}" || producer_status=$?
+    if ((read_status != 0 || producer_status != 0)); then
+        printf 'FAIL: skill inventory failed (mapfile status %d, producer status %d).\n' \
+            "${read_status}" "${producer_status}" >&2
+        return 65
+    fi
+    if ((${#skill_dirs[@]} == 0)) || [[ -n ${skill_dirs[-1]} ]]; then
+        printf 'FAIL: incomplete skill inventory.\n' >&2
+        return 65
+    fi
+    unset 'skill_dirs[-1]'
     if ((${#skill_dirs[@]} == 0)); then
         printf 'FAIL: repository skill inventory is empty.\n' >&2
         return 65
@@ -717,6 +730,11 @@ assert_codex_rules_are_conservative() {
     local rules_file="${SCRIPT_DIR}/.codex/rules/default.rules"
     local allow_count=''
     local attestation_action=''
+    local -ar attestation_actions=(
+        attest-push attest-test-oracles attest-test-audit attest-production-audit
+        attest-production-contracts
+    )
+    local expected_actions='status|summary|log|diff|diff-staged|diff-check|inventory'
     local first_line=''
     local required_fragment=''
     local -a required_fragments=(
@@ -768,8 +786,11 @@ assert_codex_rules_are_conservative() {
     assert_file_contains "${rules_file}" \
         'git commit -m update' \
         'Codex direct-git prompt examples contain git commit'
+    for attestation_action in "${attestation_actions[@]}"; do
+        expected_actions+="|${attestation_action}"
+    done
     assert_file_contains "${SCRIPT_DIR}/scripts/git-inspect.sh" \
-        'status|summary|log|diff|diff-staged|diff-check|inventory|attest-push|attest-test-oracles|attest-test-audit|attest-production-audit' \
+        "${expected_actions}" \
         'Codex inspection helper exposes only fixed actions'
     # shellcheck disable=SC2016 # The helper variable is matched as literal source.
     assert_file_contains "${SCRIPT_DIR}/scripts/git-inspect.sh" \
@@ -816,10 +837,10 @@ assert_codex_rules_are_conservative() {
         "${SCRIPT_DIR}/scripts/git-inspect.sh" summary --output=/tmp/unused
     assert_status 2 'Codex history rejects caller-provided Git arguments' \
         "${SCRIPT_DIR}/scripts/git-inspect.sh" log HEAD
-    for attestation_action in attest-push attest-test-oracles attest-test-audit attest-production-audit; do
+    for attestation_action in "${attestation_actions[@]}"; do
         assert_status 2 "${attestation_action} rejects a caller-provided remote" \
             "${SCRIPT_DIR}/scripts/git-inspect.sh" "${attestation_action}" unexpected
-        assert_equals 'Usage: scripts/git-inspect.sh status|summary|log|diff|diff-staged|diff-check|inventory|attest-push|attest-test-oracles|attest-test-audit|attest-production-audit' \
+        assert_equals "Usage: scripts/git-inspect.sh ${expected_actions}" \
             "${ASSERT_OUTPUT}" "${attestation_action} rejects extra arguments at the usage check"
     done
 
@@ -1215,6 +1236,7 @@ source = (project / "test-static.sh").read_text(encoding="utf-8")
 functions = {}
 for name in (
     "assert_forbidden_source_name_absent",
+    "assert_repository_skill_files_are_valid",
     "cleanup_static_test",
     "assert_repository_file_inventory_is_canonical",
     "assert_standard_python_header",
@@ -1454,6 +1476,24 @@ with tempfile.TemporaryDirectory(prefix="static-harness-") as temporary:
         if message not in result.stderr:
             raise AssertionError(f"source scan accepted or misattributed {fault}")
     print("Source scan: clean and matched files, failed reads and incomplete inventories distinguished.")
+
+    skill = root / ".agents/skills/fixture"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: fixture\ndescription: Check enumeration\n---\nBody\n")
+    validator = "assert_repository_skill_files_are_valid"
+    validate(root, validator, 0)
+    partial = 'find() { printf "%s\\0" "$1/fixture"; return 8; }\n'
+    failed_reader = 'mapfile() { builtin mapfile "$@" || exit 81; return 7; }\n'
+    for overrides, message in (
+        ({"find": partial}, "mapfile status 0, producer status 8"),
+        ({"find": 'find() { printf "%s" "$1/fixture"; }\n'}, "incomplete skill inventory"),
+        ({"find": "find() { return 0; }\n"}, "skill inventory is empty"),
+        ({"mapfile": failed_reader}, "mapfile status 7, producer status 0"),
+        ({"mapfile": failed_reader, "find": partial}, "mapfile status 7, producer status 8"),
+    ):
+        result = validate(root, validator, 65, overrides=overrides)
+        if message not in result.stderr:
+            raise AssertionError(f"skill enumeration did not report {message!r}")
 
     validate_static_dispatch(root)
     validate_application_dispatch(root)
@@ -3536,12 +3576,14 @@ test_static_shell_interface_contracts() {
         "${SCRIPT_DIR}/download-video.sh" --version
 
     assert_status_split 0 'help stream separation' \
-        "${SCRIPT_DIR}/download-video.sh" --help
+        env -u HOME "${SCRIPT_DIR}/download-video.sh" --help
     assert_text_contains "${ASSERT_STDOUT}" 'Usage:' 'help is written to stdout'
+    assert_text_contains "${ASSERT_STDOUT}" "\"\${HOME}/Videos\"" 'video example retains the variable'
+    assert_text_contains "${ASSERT_STDOUT}" "\"\${HOME}/Music\"" 'audio example retains the variable'
     assert_equals '' "${ASSERT_STDERR}" 'help leaves stderr empty'
 
     assert_status_split 2 'error stream separation' \
-        "${SCRIPT_DIR}/download-video.sh"
+        env -u HOME "${SCRIPT_DIR}/download-video.sh"
     assert_equals '' "${ASSERT_STDOUT}" 'missing URL leaves stdout empty'
     assert_text_contains "${ASSERT_STDERR}" 'a video URL is required.' \
         'missing URL is written to stderr'
@@ -3563,6 +3605,16 @@ test_static_shell_interface_contracts() {
         'https://example.com/video'
     assert_text_contains "${ASSERT_OUTPUT}" 'unknown option: --audio-quality' \
         'audio-quality rejection reason'
+
+    local invalid_option
+    for invalid_option in '--url=https://fixture.invalid/synthetic' \
+        '-https://fixture.invalid/synthetic' $'--bad\nsynthetic'; do
+        assert_status_split 2 'malformed option is rejected' \
+            "${SCRIPT_DIR}/download-video.sh" "${invalid_option}"
+        assert_text_contains "${ASSERT_STDERR}" 'Error: unknown option' 'option refusal was reached'
+        assert_text_not_contains "${ASSERT_STDERR}" 'synthetic' 'option value is private'
+        [[ -z ${ASSERT_STDOUT} ]] || fail 'option refusal wrote to stdout'
+    done
 
     assert_status 2 'URL line breaks are rejected' \
         "${SCRIPT_DIR}/download-video.sh" $'https://example.com/a\nb'
@@ -3832,9 +3884,22 @@ test_static_release_contracts() {
     assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
         'readonly ZENITY_CAPTURE_MAX_BYTES=65536' \
         'captured Zenity output memory bound'
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
-        "\"\${ZENITY_COMMAND[@]}\" \"\$@\" >\"\${output_file}\" 2>\"\${error_file}\" &" \
-        'captured Zenity dialogs run as supervised children'
+    # shellcheck disable=SC2016 # Ordered fragments are literal shell source.
+    assert_file_fragments_ordered "${SCRIPT_DIR}/download-video-gui.sh" \
+        'captured Zenity dialogs run as supervised children' \
+        'exec_zenity() {' \
+        'exec "${ZENITY_COMMAND[@]}" "$@"' \
+        'run_zenity_capture() {' \
+        'error_snapshot="${ZENITY_CAPTURE_DIR}/stderr-snapshot"' \
+        'begin_signal_registration' \
+        'exec 2>/dev/null || exit 70' \
+        'exec >"${output_file}" 2>"${error_file}" || exit 70' \
+        'exec_zenity "$@"' \
+        $') &\n    ZENITY_PID=$!\n' \
+        'gui_child_is_running "${ZENITY_PID}" ZENITY_START_TIME' \
+        'finish_signal_registration' \
+        $'wait "${ZENITY_PID}"\n    status=$?\n' \
+        'resolve_script_dir() {'
     assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
         "mkfifo -m 600 -- \"\${PROGRESS_PIPE}\"" \
         'GUI progress uses a private owner-only pipe'
@@ -3930,11 +3995,11 @@ test_static_release_contracts() {
         'existing HLS MKV files are protected'
     # shellcheck disable=SC2016 # The static assertion searches literal source.
     assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
-        'wait "${PROGRESS_MONITOR_PID}"' \
-        'the supervised progress monitor is explicitly waited'
+        'wait "${PROGRESS_MONITOR_PID}" || monitor_failure="The progress monitor failed with status $?."' \
+        'the monitor wait preserves its exact nonzero status'
     assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
-        'monitor_status=$?' \
-        'technical progress-monitor status is preserved'
+        "monitor_failure='Could not confirm progress monitor exit after the dialog closed.'" \
+        'unconfirmed monitor exit remains distinct from a collected status'
     assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
         'final media file could not be confirmed inside the selected destination folder' \
         'GUI result path is constrained to the selected destination'
@@ -4473,6 +4538,7 @@ test_static_packaging_signing_contracts() {
         ensure_rpm_fusion_bootstrap_tools \
         validate_rpm_fusion_certificate \
         validate_rpm_fusion_release_identity \
+        read_installed_rpm \
         enable_rpm_fusion \
         install_media_dependencies \
         install_application_rpm \

@@ -2816,6 +2816,40 @@ for boundary in ("temporary-close", "source-close", "handler-restoration"):
         unchanged(snapshots)
         assert (output / source.name).read_bytes() == snapshots[0][1]
 
+# A failed restoration must not mask a collision or certify a completed copy.
+for collision in (True, False):
+    source, output, args, snapshots = guarded_case(f"restore-fault-{collision}")
+    final = output / source.name
+    if collision:
+        final.write_bytes(b"existing destination")
+        snapshots.append((final, final.read_bytes(), final.stat()))
+    initial = {sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)}
+    real_signal = signal.signal
+    attempts = []
+
+    def fail_first_restore(sig, handler):
+        if handler is initial[sig]:
+            attempts.append(sig)
+            if len(attempts) == 1:
+                raise OSError(errno.EIO, "PRIVATE_RESTORE")
+        return real_signal(sig, handler)
+
+    with ExitStack() as cleanup, patch.object(signal, "signal", fail_first_restore):
+        for sig, handler in initial.items():
+            cleanup.callback(real_signal, sig, handler)
+        status, stdout, stderr = publish_result(args)
+        restored = {sig for sig in initial if signal.getsignal(sig) is initial[sig]}
+    if stdout or "PRIVATE_RESTORE" in stderr or status != (1 if collision else 70):
+        raise AssertionError(f"wrong publication result after restoration fault: {status}, {stderr}")
+    if len(attempts) != 3 or set(attempts) != set(initial) or restored != set(attempts[1:]):
+        raise AssertionError(f"incomplete publication handler cleanup: {attempts}, {restored}")
+    unchanged(snapshots)
+    if collision:
+        assert "[DESTINATION_EXISTS]" in stderr and "stage=collision-check" in stderr
+    else:
+        assert "[PUB_UNCERTAIN]" in stderr and "code=EIO" in stderr and "stage=handler-restoration" in stderr
+        assert final.read_bytes() == snapshots[0][1]
+
 # Remove or break the diagnostic sink before the real interpreter starts.
 # Syntax, validation and requested help retain their own channels and statuses.
 verify_stderr = """
@@ -2974,6 +3008,27 @@ assert (workspace / "foreign-link").is_symlink() and media.exists()
 changed = workspace / "changed"
 changed.write_bytes(b"owned temporary")
 real_listdir = module.os.listdir
+for turn in (1, 2):
+    moved = workspace / 'relocated.mp4'
+    visits = []
+
+    def move_retained(descriptor):
+        visits.append(descriptor)
+        if len(visits) == turn:
+            media.rename(moved)
+        return real_listdir(descriptor)
+
+    with patch.object(module.os, "listdir", move_retained):
+        try:
+            module.cleanup_workspace(cleanup_args)
+        except module.PlanError as exc:
+            assert "retained media identity changed" in str(exc)
+        else:
+            raise AssertionError("a renamed retained file was treated as scratch")
+    assert len(visits) == turn and moved.read_bytes() == b"valid retained media"
+    assert changed.read_bytes() == b"owned temporary"
+    moved.rename(media)
+
 calls = 0
 
 
@@ -3032,8 +3087,17 @@ def descriptor_inode(descriptor):
     return metadata.st_dev, metadata.st_ino
 
 
+invalid_records = {
+    "short-id": "mnt_id:\t17",
+    "short-tail": "mnt_id:\t17\nino:\t1",
+    "cr-id": "mnt_id:\t17\r",
+    "crlf-id": "mnt_id:\t17\r\n",
+    "crlf-tail": "mnt_id:\t17\nino:\t1\r\n",
+    "underscore-id": "mnt_id:\t1_7\n",
+    "signed-id": "mnt_id:\t+17\n",
+}
 for scenario in ("ordinary", "zero-id", "child-bind", "root-bind", "missing-id",
-                 "malformed-id", "duplicate-id", "unreadable-id", "changed-id"):
+                 "malformed-id", "duplicate-id", "unreadable-id", "changed-id", *invalid_records):
     workspace = root / scenario
     workspace.mkdir(mode=0o700)
     nested = workspace / "nested"
@@ -3092,7 +3156,10 @@ for scenario in ("ordinary", "zero-id", "child-bind", "root-bind", "missing-id",
             elif scenario == "duplicate-id":
                 replacement = f"{mount.group(0)}\n{mount.group(0)}"
         text = text[:mount.start()] + replacement + text[mount.end():]
-        return io.BytesIO(text.encode("ascii")) if binary else io.StringIO(text)
+        if scenario in invalid_records:
+            # A permissive reader would see the same ID on all three descriptors.
+            text = invalid_records[scenario] if affected else "mnt_id:\t17\n"
+        return io.BytesIO(text.encode("ascii")) if binary else io.StringIO(text, newline=kwargs.get("newline"))
 
     arguments = argparse.Namespace(
         path=str(workspace), identity=f"{root_identity[0]}:{root_identity[1]}",
@@ -3104,7 +3171,11 @@ for scenario in ("ordinary", "zero-id", "child-bind", "root-bind", "missing-id",
          patch.object(module.os, "unlink", observed_unlink):
         try:
             result = module.cleanup_workspace(arguments)
-        except (module.PlanError, OSError):
+        except (module.PlanError, OSError) as exc:
+            if scenario in {"missing-id", "malformed-id", "duplicate-id", "unreadable-id", *invalid_records}:
+                assert nested_identity in observations, (scenario, "child fdinfo not observed")
+                assert type(exc) is module.PlanError, (scenario, type(exc))
+                assert str(exc) == "unable to authenticate mount identity; preserving workspace", scenario
             refused = True
         else:
             assert result == 0
@@ -4449,6 +4520,7 @@ import time
 project, root = map(Path, sys.argv[1:])
 engine_source = (project / 'download-video.sh').read_text().rsplit('main "$@"', 1)[0]
 gui_source = (project / 'download-video-gui.sh').read_text().rsplit('main "$@"', 1)[0]
+gui_source += (project / 'private-process-signals.sh').read_text()
 events = []
 
 
@@ -5042,6 +5114,15 @@ for name, foreign_name in (('late-native.mp4', 'late-native.mp4'),
     preflight = argparse.Namespace(plan=owner.plan, output_dir=str(output),
         final_output_dir=str(output), final_output_identity=owner.final_output_identity,
         mode='video', ownership=owner.state)
+    if foreign_name != name:
+        original_state = Path(owner.state).read_bytes()
+        altered = json.loads(original_state)
+        altered["final_name"] = "late-final.other.mkv"
+        Path(owner.state).write_text(json.dumps(altered))
+        rejected(module.PlanError, module.check_native_final, preflight, diagnostic_id="PLAN_INVALID")
+        assert json.loads(Path(owner.state).read_bytes())["binding"] is None
+        assert file_snapshot(foreign) == before
+        Path(owner.state).write_bytes(original_state)
     if foreign_name == name:
         # The native preflight must reject malformed resume authority while
         # retaining the foreign file and the transaction's revoked binding.
@@ -5520,6 +5601,7 @@ test_private_plan_late_commit_signal() {
     new_case 'late-commit-signal'
     python3 -I -B - "${HELPER}" "${CASE_ROOT}" <<'PY_LATE_COMMIT_SIGNAL'
 import contextlib
+import errno
 import importlib.util
 import io
 import json
@@ -5534,8 +5616,9 @@ helper, root = map(Path, sys.argv[1:])
 spec = importlib.util.spec_from_file_location('late_commit_signal', helper)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
-for number in (0, signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
-    output = root / str(number)
+for number, restore_fault in ((0, False), (signal.SIGHUP, False), (signal.SIGINT, False),
+                              (signal.SIGTERM, False), (signal.SIGHUP, True)):
+    output = root / f"{number}-{restore_fault}"
     output.mkdir(mode=0o700)
     staging = output / 'staging'
     staging.mkdir(mode=0o700)
@@ -5554,6 +5637,11 @@ for number in (0, signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
     if not number:
         original_manifest = manifest.read_text()
         invalid = [('version', 2.0, 'unsupported transfer manifest version')]
+        for field in ('output_identity', 'staging_identity'):
+            pair = json.loads(original_manifest)[field]
+            pair[0] = float(pair[0])
+            assert pair == json.loads(original_manifest)[field]
+            invalid.append((field, pair, 'download output or staging directory identity changed'))
         for field in ('output_dir', 'staging_dir'):
             for suffix in ('\x00', '\ud800'):
                 invalid.append((field, str(output) + '/PRIVATE_MARKER' + suffix,
@@ -5578,19 +5666,29 @@ for number in (0, signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
     original = signal.signal
     handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)}
     delivered = []
+    attempts = []
 
     def restore(sig, handler):
-        if sig == number and handler is handlers[sig] and not delivered:
-            delivered.append(sig)
-            os.kill(os.getpid(), number)
+        if handler is handlers[sig]:
+            attempts.append(sig)
+            if sig == number and not delivered:
+                if signal.getsignal(sig) is handler:
+                    raise AssertionError("commit signal handler was not installed")
+                delivered.append(sig)
+                os.kill(os.getpid(), number)
+                if restore_fault:
+                    raise OSError(errno.EIO, "PRIVATE_RESTORE")
         return original(sig, handler)
 
     stderr = io.StringIO()
-    with tempfile.TemporaryFile('w+', encoding='cp037') as stdout, \
+    with contextlib.ExitStack() as cleanup, tempfile.TemporaryFile('w+', encoding='cp037') as stdout, \
             patch.object(module.signal, 'signal', side_effect=restore), \
             patch.object(sys, 'argv', [str(helper), 'commit', '--manifest', str(manifest)]), \
             contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+        for sig, handler in handlers.items():
+            cleanup.callback(original, sig, handler)
         status = module.main()
+        unrestored = {sig for sig in handlers if signal.getsignal(sig) is not handlers[sig]}
         stdout.seek(0)
         summary = stdout.buffer.read()
     expected = 128 + number if number else 0
@@ -5602,8 +5700,10 @@ for number in (0, signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         raise AssertionError('late cancellation rolled back committed content')
     if (destination.stat().st_dev, destination.stat().st_ino) != identity:
         raise AssertionError('late cancellation replaced the committed inode')
-    if any(signal.getsignal(sig) != handler for sig, handler in handlers.items()):
-        raise AssertionError('publication handler was not restored')
+    if len(attempts) != 3 or set(attempts) != set(handlers) or unrestored != ({number} if restore_fault else set()):
+        raise AssertionError(f'incomplete commit handler cleanup: {attempts}, {unrestored}')
+    if restore_fault and ('[PUB_INTERRUPTED]' not in stderr.getvalue() or 'PRIVATE_RESTORE' in stderr.getvalue()):
+        raise AssertionError('restoration failure masked an earlier commit signal')
     if number and delivered != [number]:
         raise AssertionError('late-signal boundary was not exercised')
 print('Late commit signals preserve publication and return interrupted status.')

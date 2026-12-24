@@ -179,8 +179,7 @@ collect_iteration() {
     # Child failure is recorded and reported after every active repetition has
     # been reaped.
     # shellcheck disable=SC2310
-    test_runner_wait_any completed_slot || status=$?
-    [[ -n ${completed_slot} ]] || return "${status}"
+    test_runner_collect_slot completed_slot status ITERATION_STATUSES || return
     iteration=${SLOT_ITERATIONS[${completed_slot}]}
     # Missing completion metadata falls back to the observed reap time.
     ITERATION_CLOCK_STATUSES[iteration]=0
@@ -236,7 +235,8 @@ run_repetitions() {
         done
 
         if ((active_count > 0)); then
-            collect_iteration
+            # shellcheck disable=SC2310 # The collector handles wait and timing errors explicitly.
+            collect_iteration || return
             active_count=$((active_count - 1))
         fi
     done

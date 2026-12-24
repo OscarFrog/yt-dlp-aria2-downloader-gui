@@ -399,6 +399,10 @@ class PushAttestationTests(unittest.TestCase):
         self.assert_audit_route("attest-production-audit", "audit/fonctions-production",
                                 "attest-test-audit", "audit/tests-apres-fusion")
 
+    def test_contract_action_requires_its_own_branch_destination_and_hook(self):
+        self.assert_audit_route("attest-production-contracts", "audit/contrats-production",
+                                "attest-production-audit", "audit/fonctions-production")
+
     def assert_audit_route(self, action, branch, sibling_action, sibling_branch):
         mismatch = b"Error: Candidate checkout or branch does not match the assigned push.\n"
         for other in (self.branch, "fix/test-oracle-verdicts", "main", sibling_branch):

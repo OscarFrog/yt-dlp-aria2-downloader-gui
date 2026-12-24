@@ -82,6 +82,8 @@ not automatically undone.
 The RPM Fusion Free release package may change revision within Fedora 45.
 The installer checks its name, epoch, Fedora version and architecture. A
 downloaded package must also verify against the pinned signing certificate.
+If the local RPM database cannot establish whether RPM Fusion Free or
+`ffmpeg-free` is installed, the installer stops and reports the failed check.
 
 With the RPM, the launcher and icon are installed automatically in the desktop application menu.
 **Do not run `install-gui.sh` after installing a package.**
@@ -211,6 +213,9 @@ download fails instead of publishing an incomplete result.
 ## Audio and subtitles
 
 On compatible sites, **Complete video (MKV)** analyses available tracks.
+After an update, analyse the programme again if an older selection is
+refused. The downloader checks that all references to the same manifest
+agree on the request headers before fetching it.
 Two checklists follow: **Audio tracks**, then **Subtitles**.
 Each window has only **Cancel** and **Continue**; continuing from subtitles starts the download.
 
@@ -339,6 +344,9 @@ and plugins are disabled.
   sessions discard partial state after confirmed shutdown; the next run starts afresh.
 - Network shares may need a private **local disk workspace**, with space for streams
   and merged/remuxed media as well as destination space. Unsupported storage is refused.
+  If the final transfer succeeds but the engine cannot identify the file, check
+  the workspace reported in the log. Its contents are unvalidated and will
+  not be published automatically.
   If copying fails or its outcome is uncertain, inspect the reported retained source
   and destination before retrying. Do not remove uncertain temporary files or locks.
   If a share creates the final hard link but fails to remove the temporary link,
@@ -379,7 +387,8 @@ Include the application version and diagnostic identifier when reporting a probl
 | `ENOSPC` / `EDQUOT` | Free space and quota on both the local workspace and destination. |
 | Access or mount error | Permissions, mount availability and credentials; keep private workspace permissions private. |
 | Existing file or reserved media | Preserve the file; wait for the other download to stop. Never delete locks to bypass a refusal. |
-| Validation or uncertain copy | Read the specific diagnostic and inspect preserved media before starting again. |
+| `probe-timeout` | FFprobe may have timed out or exited early. Check the reported media location and available storage before retrying. |
+| Validation or uncertain copy | Read the specific diagnostic. A remux source path is its last known location. Check what remains there before retrying. |
 
 For storage recovery, cancellation limits and diagnostic interpretation, see
 [engine details](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/ARCHITECTURE.md#engine-pipeline)
@@ -433,6 +442,10 @@ For a launcher installed from a portable ZIP or Git checkout, run from its sourc
 ```bash
 ./install-gui.sh uninstall
 ```
+
+If a launcher change is interrupted or cannot be rolled back, look for hidden
+`.*.recovery.*.backup` files beside the desktop entry, icon or launcher link.
+Later installer runs preserve these copies for manual recovery.
 
 ## More documentation
 

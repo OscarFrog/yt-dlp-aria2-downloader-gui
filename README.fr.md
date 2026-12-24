@@ -83,6 +83,8 @@ La révision du paquet de configuration RPM Fusion Free peut évoluer sous
 Fedora 45. L’installateur vérifie le nom, l’époque RPM, la version de Fedora
 et l’architecture. La signature du paquet téléchargé doit aussi être validée
 avec le certificat attendu.
+Si la base RPM locale ne permet pas de déterminer si RPM Fusion Free ou
+`ffmpeg-free` est installé, l’installateur s’arrête et indique le contrôle en échec.
 
 Avec le RPM, le lanceur et son icône sont installés automatiquement dans le menu des applications.
 **Ne lancez pas `install-gui.sh` après l’installation d’un paquet.**
@@ -216,6 +218,9 @@ le téléchargement échoue au lieu de publier un résultat incomplet.
 ## Audio et sous-titres
 
 Sur les sites compatibles, **Complete video (MKV)** analyse les pistes disponibles.
+Après une mise à jour, relancez l’analyse du programme si une ancienne
+sélection est refusée. Avant de récupérer un manifeste, le logiciel vérifie
+que toutes les références à ce manifeste prévoient les mêmes en-têtes HTTP.
 Deux listes à cocher suivent : **Audio tracks**, puis **Subtitles**.
 Chaque fenêtre comporte uniquement **Cancel** (annuler) et **Continue** (continuer) ;
 continuer depuis les sous-titres lance le téléchargement.
@@ -357,7 +362,10 @@ La configuration personnelle et les plugins yt-dlp sont désactivés.
   isolées supprime les partiels ; la demande suivante recommence à zéro.
 - Une destination réseau peut nécessiter un **espace disque local privé**, capable
   de contenir les pistes et les médias assemblés/remuxés, en plus de l'espace de
-  destination. Un stockage non pris en charge est refusé. Si la copie échoue ou
+  destination. Un stockage non pris en charge est refusé. Si le transfert final
+  réussit mais que le moteur ne peut pas identifier le fichier, consultez
+  l'espace de travail indiqué dans le journal. Son contenu reste à valider
+  et ne sera pas publié automatiquement. Si la copie échoue ou
   reste incertaine, inspectez la source conservée signalée et la destination avant
   de réessayer. Ne supprimez pas les temporaires ou verrous incertains.
   Si le partage crée le lien physique final mais ne parvient pas à supprimer le lien
@@ -404,7 +412,8 @@ lorsque vous signalez un problème.
 | `ENOSPC` / `EDQUOT` | Espace libre et quota sur l'espace local de travail et la destination. |
 | Erreur d'accès ou de montage | Permissions, disponibilité du montage et identifiants ; préservez les permissions privées de l'espace de travail. |
 | Fichier existant ou média réservé | Conservez le fichier ; attendez l'arrêt de l'autre téléchargement. Ne supprimez jamais les verrous pour contourner un refus. |
-| Validation ou copie incertaine | Lisez le diagnostic précis et inspectez les médias conservés avant de recommencer. |
+| `probe-timeout` | FFprobe a pu dépasser le délai ou s’arrêter prématurément. Vérifiez l’emplacement indiqué pour le média et l’espace disponible avant de réessayer. |
+| Validation ou copie incertaine | Lisez le diagnostic précis. Le chemin de la source du remuxage indique son dernier emplacement connu. Vérifiez ce qui s’y trouve encore avant de réessayer. |
 
 Pour la récupération du stockage, les limites d'annulation et l'interprétation
 des diagnostics, consultez les
@@ -461,6 +470,11 @@ Pour un lanceur installé depuis une archive ZIP portable ou un checkout Git, ex
 ```bash
 ./install-gui.sh uninstall
 ```
+
+Si une modification du lanceur est interrompue ou si sa restauration échoue,
+recherchez les fichiers cachés `.*.recovery.*.backup` à côté de l’entrée de
+bureau, de l’icône ou du lien de lancement. Les exécutions suivantes de
+l’installateur conservent ces copies pour une récupération manuelle.
 
 ## Documentation complémentaire
 

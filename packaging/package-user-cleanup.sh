@@ -20,6 +20,11 @@
 # Do not use errexit here: every failure is handled explicitly so this
 # best-effort helper cannot abort its package lifecycle scriptlet.
 set -u -o pipefail
+# Explicit single-home operations must match the same exact names and
+# ownership records as the clean environment of an RPM worker.
+set +f
+unset GLOBIGNORE
+shopt -u nocasematch nocaseglob failglob dotglob
 umask 077
 
 readonly APP_ID='yt-dlp-aria2-downloader'
@@ -136,7 +141,9 @@ read_metadata_records() {
     local index
     local bytes=0
 
-    mapfile -n "$((expected + 1))" records <"${path}" || return 1
+    # A failed open must reach the caller's bounded warning even if the
+    # package manager no longer reads its diagnostics.
+    mapfile -n "$((expected + 1))" records 2>/dev/null <"${path}" || return 1
     ((${#records[@]} == expected)) || return 1
     for index in "${!records[@]}"; do
         bytes=$((bytes + ${#records[index]}))
@@ -691,6 +698,31 @@ run_as_user() {
     return 0
 }
 
+# Keep completed records when one account source fails. A failed read can
+# leave a service entry looking like a valid account with an empty shell.
+append_account_records() {
+    local -n destination=$1
+    local LC_ALL=C
+    local line='' status=0 bytes=0 size=''
+
+    while :; do
+        line=''
+        IFS= read -r line || status=$?
+        ((status <= 1)) || return 1
+        # The NSS here-string always ends with LF. For an unterminated
+        # local record require exact byte coverage of the open file.
+        if ((status == 1)) && [[ -n ${line} ]]; then
+            [[ $2 == passwd && -f /proc/self/fd/0 ]] || return 1
+            size=$(LC_ALL=C stat -Lc '%s' -- /proc/self/fd/0) || return 1
+            [[ ${size} == "$((bytes + ${#line}))" ]] || return 1
+        fi
+        [[ -z ${line} ]] || destination+=("${line}")
+        ((status == 0)) || break
+        bytes=$((bytes + ${#line} + 1))
+    done
+    return 0
+}
+
 enumerate_users() {
     local helper_mode=${1:---user-home}
     local line
@@ -706,17 +738,17 @@ enumerate_users() {
     esac
 
     if [[ -r /etc/passwd ]]; then
-        while IFS= read -r line || [[ -n ${line} ]]; do
-            [[ -z ${line} ]] || records+=("${line}")
-        done </etc/passwd
+        # shellcheck disable=SC2310 # The other source remains independent.
+        append_account_records records passwd 2>/dev/null </etc/passwd \
+            || warn 'unable to finish reading local account records'
     fi
 
     if command -v getent >/dev/null 2>&1; then
         if getent_output=$(timeout 8s getent passwd 2>/dev/null); then
             if [[ -n ${getent_output} ]]; then
-                while IFS= read -r line || [[ -n ${line} ]]; do
-                    [[ -z ${line} ]] || records+=("${line}")
-                done <<<"${getent_output}"
+                # shellcheck disable=SC2310 # Retain earlier complete records.
+                append_account_records records getent 2>/dev/null <<<"${getent_output}" \
+                    || warn 'unable to finish reading getent account records'
             fi
         fi
     fi
@@ -727,8 +759,11 @@ enumerate_users() {
     fi
 
     for line in "${records[@]}"; do
-        IFS=: read -r \
-            _name _passwd uid gid _gecos home login_shell <<<"${line}"
+        if [[ ${line} != *:*:*:*:*:*:* ]] || ! IFS=: read -r \
+            _name _passwd uid gid _gecos home login_shell <<<"${line}"; then
+            warn 'unable to parse an account record, skipping it'
+            continue
+        fi
 
         # Desktop migration has no role for service or maintenance accounts.
         # Keep UID ranges and HOME locations unrestricted for real users, and
@@ -762,7 +797,7 @@ enumerate_users() {
 }
 
 usage() {
-    cat >&2 <<EOF
+    cat >&2 <<EOF || :
 Usage:
   ${0##*/} --all-users
   ${0##*/} --all-users-migrate-launcher
@@ -822,9 +857,12 @@ dispatch_user_home() {
         fi
         exit 77
     fi
+    # Only strip a single trailing separator after validating the original HOME.
+    # Appending a child to the raw form would create a rejected empty component.
+    local home=${2%/}
     case $1 in
-        --user-home) cleanup_one_home "$2" ;;
-        --user-home-migrate-launcher) migrate_launcher_one_home "$2" ;;
+        --user-home) cleanup_one_home "${home}" ;;
+        --user-home-migrate-launcher) migrate_launcher_one_home "${home}" ;;
         *) return 2 ;;
     esac
 }

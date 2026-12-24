@@ -30,6 +30,7 @@ PUSH_ATTESTATIONS = {
     "attest-test-oracles": "fix/test-oracle-verdicts",
     "attest-test-audit": "audit/tests-apres-fusion",
     "attest-production-audit": "audit/fonctions-production",
+    "attest-production-contracts": "audit/contrats-production",
 }
 DEVELOPMENT_MARKERS = {
     "README.md": "development version is **{version}**.",

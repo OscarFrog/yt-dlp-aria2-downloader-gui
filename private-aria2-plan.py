@@ -139,6 +139,7 @@ PUBLICATION_OPERATIONS = {
     "result-record": "reporting the published path",
     "close-temporary": "closing the destination copy",
     "close-source": "closing the local source",
+    "handler-restoration": "restoring publication signal handlers",
 }
 
 
@@ -254,15 +255,20 @@ def require_local_filesystem(descriptor: int, *, disk: bool = False) -> None:
 def descriptor_mount_id(descriptor: int) -> int:
     """Read the opened mount identity; st_dev cannot distinguish bind mounts."""
     try:
-        with open(f"/proc/self/fdinfo/{descriptor}", encoding="ascii") as descriptor_info:
-            values = []
+        # Preserve CR and read through EOF before trusting the single mount ID.
+        mount_id = None
+        with open(f"/proc/self/fdinfo/{descriptor}", encoding="ascii", newline="\n") as descriptor_info:
             for line in descriptor_info:
-                key, separator, value = line.partition(":")
-                if separator and key == "mnt_id":
-                    values.append(value.strip())
-        if len(values) != 1 or not re.fullmatch(r"[0-9]+", values[0]):
-            raise ValueError("missing or ambiguous mount identity")
-        return int(values[0])
+                if not line.endswith("\n") or "\r" in line:
+                    raise ValueError("incomplete or malformed descriptor information")
+                if line.startswith("mnt_id:"):
+                    field = re.fullmatch(r"mnt_id:[ \t]*([0-9]+)\n", line)
+                    if field is None or mount_id is not None:
+                        raise ValueError("invalid or duplicate mount identity")
+                    mount_id = int(field[1])
+        if mount_id is None:
+            raise ValueError("missing mount identity")
+        return mount_id
     except (OSError, ValueError) as exc:
         raise PlanError("unable to authenticate mount identity; preserving workspace") from exc
 
@@ -1119,6 +1125,15 @@ def selected_download(plan: object) -> dict:
     return result
 
 
+def planned_final_name(destination: Path, root: dict, mode: str, hls: bool) -> str:
+    """Derive the same basename at reservation and again at native preflight."""
+    if root.get('arte_selection') is not None:
+        return destination.stem + '.tracks.mkv'
+    if hls and destination.suffix == '.mkv':
+        return destination.stem + '.remuxed.mkv'
+    return destination.with_suffix('.mkv').name if mode == 'video' else destination.name
+
+
 def resource_plan(args: argparse.Namespace) -> int:
     output = resolve_output_directory(args.output_dir)
     final = resolve_output_directory(args.final_output_dir)
@@ -1191,11 +1206,7 @@ def resource_plan(args: argparse.Namespace) -> int:
     if binding is not None and incarnation is not None:
         binding = hashlib.sha256(json.dumps({'legacy_binding': binding,
                                             'incarnation': incarnation}, sort_keys=True).encode()).hexdigest()
-    final_name = destination.with_suffix('.mkv').name if args.mode == 'video' else destination.name
-    if args.hls and destination.suffix == '.mkv':
-        final_name = destination.stem + '.remuxed.mkv'
-    if root.get('arte_selection') is not None:
-        final_name = destination.stem + '.tracks.mkv'
+    final_name = planned_final_name(destination, root, args.mode, args.hls)
     state = {'version': 2, 'family': family, 'binding': binding,
              'legacy_binding': legacy_binding, 'incarnation': incarnation,
              'transaction': secrets.token_hex(32),
@@ -1214,9 +1225,15 @@ def resource_plan(args: argparse.Namespace) -> int:
     # are delivered. The engine must not adopt a later occupant of either name.
     state_path = Path(args.state)
     replay_path = state_path.with_name('transfer-plan.json')
+    # The track reader enforces a byte limit. Keep the compact UTF-8 form
+    # used by the selection writer, including for the audio-only replay.
+    if root.get('arte_selection') is not None or root.get('arte_audio_selection') is not None:
+        replay_payload = json.dumps(replay, ensure_ascii=False, separators=(",", ":"))
+    else:
+        replay_payload = json.dumps(replay)
     # Release the signed replay last so a late state close failure unwinds it.
     with (
-        private_output(replay_path, json.dumps(replay), hold_identity=True) as owned_replay,
+        private_output(replay_path, replay_payload, hold_identity=True) as owned_replay,
         private_output(state_path, json.dumps(state), hold_identity=True) as owned_state,
     ):
         records = sorted(keys, key=lambda item: item[1])
@@ -1248,6 +1265,12 @@ def progress_plan(args: argparse.Namespace) -> int:
     return 0
 
 
+def in_resource_family(name: str, family: str) -> bool:
+    """Match a basename against the reserved, already normalized family."""
+    alias = normalized_resource_name(name)
+    return alias == family or alias.startswith(family + '.')
+
+
 def resource_snapshot(state: dict) -> dict:
     final = Path(state['final'])
     expected = tuple(state['identity'])
@@ -1259,8 +1282,7 @@ def resource_snapshot(state: dict) -> dict:
         if (opened.st_dev, opened.st_ino) != expected:
             raise PlanError('resource destination identity changed')
         for name in os.listdir(descriptor):
-            normalized = normalized_resource_name(name)
-            if normalized != state['family'] and not normalized.startswith(state['family'] + '.'):
+            if not in_resource_family(name, state['family']):
                 continue
             info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
@@ -1331,8 +1353,7 @@ def checked_resource_location(state: object) -> dict:
     if not isinstance(name, str) or not name or name in ('.', '..') or '/' in name:
         raise PlanError('invalid resource final basename')
     reject_controls(name, 'resource final basename', reject_whitespace=False)
-    final_alias = normalized_resource_name(name)
-    if final_alias != family and not final_alias.startswith(family + '.'):
+    if not in_resource_family(name, family):
         raise PlanError('final basename is outside the resource family')
     return state
 
@@ -1350,6 +1371,12 @@ def read_resource_record(path: Path, *, missing_ok: bool = True) -> dict:
             or not isinstance(record.get('family'), str) or not record['family']
             or not valid_resource_identity(record.get('identity'))):
         raise PlanError('invalid resource ownership checkpoint')
+    # Older records may omit this field. A malformed completion marker
+    # cannot be treated as permission to resume an unchanged file.
+    completed = record.get('completed', '')
+    if not isinstance(completed, str) or completed in ('.', '..') or '/' in completed:
+        raise PlanError('invalid resource ownership checkpoint')
+    reject_controls(completed, 'resource ownership checkpoint', reject_whitespace=False)
     return record
 
 
@@ -1455,11 +1482,18 @@ def checkpoint_resources(
             raise PlanError('destination incarnation could not be revalidated; preserving its checkpoint')
         snapshot = resource_snapshot(state)
         completed = getattr(args, 'completed_path', '')
+        binding = state['binding']
         if completed:
             completed = resolve_destination(completed, Path(state['final']), 'completed media').name
             if completed not in snapshot:
-                raise PlanError('completed media escaped its reserved family')
-        checkpoint = {'version': 2, 'binding': state['binding'], 'owned': snapshot, 'completed': completed,
+                if (args.action != 'save' or state['output'] != state['final']
+                        or not in_resource_family(completed, state['family'])):
+                    raise PlanError('completed media escaped its reserved family')
+                # The local file vanished after validation. Retire our active
+                # nonce with a name veto only, never positive resume evidence.
+                binding = None
+                failure = PlanError('completed media disappeared before checkpoint')
+        checkpoint = {'version': 2, 'binding': binding, 'owned': snapshot, 'completed': completed,
                       'incarnation': state.get('incarnation'),
                       'transaction': state['transaction'],
                       'identity': state['identity'], 'family': state['family'], 'active': False}
@@ -1574,6 +1608,21 @@ def native_final_template(args: argparse.Namespace) -> str:
     state = None
     if getattr(args, 'ownership', None):
         state = checked_resource_location(read_json(Path(args.ownership), 'resource admission'))
+    destination = resolve_destination(
+        root.get("filename") or root.get("_filename"),
+        output_dir,
+        "yt-dlp requested filename",
+    )
+    expected_identity = parse_identity(args.final_output_identity)
+    final_output = Path(args.final_output_dir)
+    final_name = planned_final_name(destination, root, args.mode, getattr(args, 'hls', False))
+    if state is not None and (
+        Path(state['output']) != output_dir or Path(state['final']) != final_output
+        or state['identity'] != list(expected_identity)
+        or state['family'] != normalized_resource_name(destination.stem)
+        or state['final_name'] != final_name
+    ):
+        raise PlanError('resource admission does not match the native destination')
     if state is not None and (root.get('arte_selection') is not None or root.get('arte_audio_selection') is not None):
         # check_native_final revoked the binding before entering this preflight.
         if resource_snapshot(state) != state.get('owned'):
@@ -1583,11 +1632,6 @@ def native_final_template(args: argparse.Namespace) -> str:
                            'identity': list(directory_identity(Path(state['output'])))}
             if resource_snapshot(local_state):
                 raise DestinationExistsError('Local workspace contains an unowned resource; preserved')
-    destination = resolve_destination(
-        root.get("filename") or root.get("_filename"),
-        output_dir,
-        "yt-dlp requested filename",
-    )
     extension = destination.suffix[1:]
     if args.mode == "audio" and not extension_is_representable(extension):
         raise PlanError("native audio filename has an unsupported extension")
@@ -1597,17 +1641,11 @@ def native_final_template(args: argparse.Namespace) -> str:
     for candidate in inputs:
         if entry_present(candidate) and not owned_native_input(candidate, getattr(args, 'ownership', None)):
             raise DestinationExistsError('native input already exists without authorized ownership; preserved')
-    expected_identity = parse_identity(args.final_output_identity)
-    final_output = Path(args.final_output_dir)
     with directory_descriptor(final_output) as final_fd:
         metadata = os.fstat(final_fd)
         if (metadata.st_dev, metadata.st_ino) != expected_identity:
             raise PlanError("final media destination changed before transfer")
         try:
-            final_name = (destination.with_suffix(".mkv").name
-                          if args.mode == "video" else destination.name)
-            if state is not None:
-                final_name = state['final_name']
             os.stat(final_name, dir_fd=final_fd, follow_symlinks=False)
         except FileNotFoundError:
             pass
@@ -1836,6 +1874,29 @@ def share_media(args: argparse.Namespace) -> int:
     return 0
 
 
+def restore_publication_handlers(
+    handlers: dict, checkpoint: Callable[[], None], primary: BaseException | None,
+) -> None:
+    """Attempt each restoration once, preserving the first failure or recorded signal."""
+    failure = primary
+    for number, previous in handlers.items():
+        try:
+            signal.signal(number, previous)
+        except OSError as secondary:
+            if failure is None:
+                # A deferred signal can precede the failed restoration itself.
+                try:
+                    checkpoint()
+                except PublicationInterrupted as interrupted:
+                    failure = interrupted
+                else:
+                    failure = OSError(secondary.errno, "publication handler restoration failed")
+                    continue
+            failure.add_note(f"Signal restoration also failed (errno {diagnostic_errno(secondary.errno)}).")
+    if primary is None and failure is not None:
+        raise failure
+
+
 def publish_media(args: argparse.Namespace) -> int:
     """Copy local validated media to one exclusively staged destination inode."""
     source = Path(args.source)
@@ -1884,6 +1945,7 @@ def publish_media(args: argparse.Namespace) -> int:
             primary.add_note(f"Temporary preservation warning also failed (errno {diagnostic_errno(report_error.errno)}).")
 
     previous_handlers = {}
+    publication_failure: BaseException | None = None
     try:
         for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
             previous_handlers[number] = signal.signal(number, remember_signal)
@@ -2053,15 +2115,19 @@ def publish_media(args: argparse.Namespace) -> int:
     except OSError as exc:
         # Exception text and filenames may contain private upstream data.
         # Preserve the errno/status contract while emitting only our stage.
-        raise publication_error(OSError(
-            exc.errno,
-            "media publication failed",
-        )) from exc
-    except PlanError as exc:
-        raise publication_error(exc)
+        publication_failure = OSError(exc.errno, "media publication failed")
+        raise publication_error(publication_failure) from exc
+    except BaseException as exc:
+        publication_failure = exc
+        if isinstance(exc, PlanError):
+            raise publication_error(exc)
+        raise
     finally:
-        for number, previous in previous_handlers.items():
-            signal.signal(number, previous)
+        try:
+            restore_publication_handlers(previous_handlers, checkpoint, publication_failure)
+        except OSError as exc:
+            stage = "handler-restoration"
+            raise publication_error(exc)
     checkpoint()
     # The final name already exists. Never report a different path after
     # lossy stdout conversion, or acknowledge a failed result record.
@@ -2144,9 +2210,12 @@ def cleanup_workspace(args: argparse.Namespace) -> int:
             root_mount = descriptor_mount_id(workspace_fd)
             if root_mount != descriptor_mount_id(parent_fd):
                 raise PlanError("workspace is a mount boundary; preserving contents")
-            for filename, identity in kept.items():
-                if not anchored_file_matches(workspace_fd, filename.name, identity):
-                    raise PlanError("retained media identity changed; preserving workspace")
+            def check_retained() -> None:
+                for filename, identity in kept.items():
+                    if not anchored_file_matches(workspace_fd, filename.name, identity):
+                        raise PlanError("retained media identity changed; preserving workspace")
+
+            check_retained()
             entries = 0
             snapshot: dict[tuple[str, ...], tuple[int, int, int, int, int, int]] = {}
 
@@ -2154,7 +2223,10 @@ def cleanup_workspace(args: argparse.Namespace) -> int:
                 nonlocal entries
                 if len(parts) > 64:
                     raise PlanError("workspace nesting is excessive; preserving contents")
-                for name in os.listdir(descriptor):
+                names = os.listdir(descriptor)
+                if not parts:
+                    check_retained()
+                for name in names:
                     entries += 1
                     if entries > 100000:
                         raise PlanError("workspace contains too many entries")
@@ -2207,6 +2279,7 @@ def cleanup_workspace(args: argparse.Namespace) -> int:
             walk(workspace_fd, (), remove=False)
             entries = 0
             walk(workspace_fd, (), remove=True)
+            check_retained()
             visible = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
             if (visible.st_dev, visible.st_ino) != expected:
                 raise PlanError("workspace changed during cleanup")
@@ -2355,7 +2428,9 @@ def commit_plan(args: argparse.Namespace) -> int:
     output_dir = resolve_output_directory(raw_output_dir)
     staging_dir = resolve_staging_directory(raw_staging_dir, output_dir)
     if (
-        manifest.get("output_identity") != list(directory_identity(output_dir))
+        not valid_resource_identity(manifest.get("output_identity"))
+        or not valid_resource_identity(manifest.get("staging_identity"))
+        or manifest["output_identity"] != list(directory_identity(output_dir))
         or manifest.get("staging_identity") != list(directory_identity(staging_dir))
     ):
         raise PlanError("download output or staging directory identity changed")
@@ -2445,6 +2520,7 @@ def commit_plan(args: argparse.Namespace) -> int:
     # Record requests until an entire component is registered; keep recording
     # later signals while rollback restores the transaction's original state.
     previous_handlers = {}
+    publication_failure: BaseException | None = None
     try:
         for signal_number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
             previous_handlers[signal_number] = signal.signal(
@@ -2463,9 +2539,11 @@ def commit_plan(args: argparse.Namespace) -> int:
                     f"{len(rollback_failures)} component(s)"
                 ) from exc
             raise
+    except BaseException as exc:
+        publication_failure = exc
+        raise
     finally:
-        for signal_number, previous_handler in previous_handlers.items():
-            signal.signal(signal_number, previous_handler)
+        restore_publication_handlers(previous_handlers, check_interruption, publication_failure)
 
     # A request recorded while handlers were restored must not report success.
     # The transaction is already committed here; preserve its published files.
@@ -2550,6 +2628,7 @@ def create_parser() -> argparse.ArgumentParser:
     native.add_argument("--final-output-dir", required=True)
     native.add_argument("--final-output-identity", required=True)
     native.add_argument("--mode", choices=("video", "audio"), default="video")
+    native.add_argument("--hls", action="store_true")
     native.add_argument("--ownership")
     native.set_defaults(handler=check_native_final)
 

@@ -182,6 +182,10 @@ for fd_path in /proc/\$\$/fd/*; do
     target=\$(readlink -- "\${fd_path}" 2>/dev/null || true)
     [[ \${target} != */yt-dlp-aria2-downloader/runtime/update.lock ]] || : >"\${MOCK_FD_LEAK_MARKER:?}"
 done
+if [[ \${MOCK_DENO_PROBE_NUL:-0} == 1 ]]; then
+    printf 'deno 2.8.\\x000\\n'
+    exit 0
+fi
 if [[ \${MOCK_DENO_PROBE_FAILURE:-0} == 1 ]]; then
     printf '%s\n' 'mock Deno probe failure' >&2
     printf '%*s\n' 300000 oversized-deno-diagnostic >&2
@@ -781,6 +785,84 @@ test_bounded_runtime_probes() {
     local scan_status=0
     local status=0
 
+    # Reuse the same complete fixture for both readers. A final option farther
+    # left invalidates every earlier heading. A failed read must veto the prefix.
+    "${runtime_env[@]}" YTDLP_NO_PLUGINS=1 python3 -I -B - \
+        "${PROJECT_DIR}" "${ytdlp_root}/2026.06.09/${YTDLP_ASSET}" <<'PY_CAPABILITY_READ'
+from pathlib import Path
+import subprocess
+import sys
+
+project, asset = map(Path, sys.argv[1:])
+reply = subprocess.check_output([asset, '--ignore-config', '--no-plugin-dirs', '--no-update', '--help'],
+                                timeout=5)
+prefix = b''.join(b'    ' + line for line in reply.splitlines(keepends=True))
+actor = br'''
+reader=$1 mode=$2 listing=$3
+shift 3
+YTDLP_BIN=fixture_help JS_RUNTIME_AVAILABLE=true ARTE_ENABLED=true
+fixture_help() {
+    [[ $# == 4 && $1 == --ignore-config && $2 == --no-plugin-dirs && $3 == --no-update && $4 == --help ]] || return 92
+    printf '%s' "$listing"
+}
+run_ytdlp_probe() {
+    local response=''
+    if [[ $3 == --help ]]; then
+        response=$(fixture_help --ignore-config --no-plugin-dirs --no-update "$3") || return $?
+    else
+        response=$("$2" --ignore-config --no-plugin-dirs --no-update "$3") || return $?
+    fi
+    printf -v "$1" '%s' "$response"
+}
+last_option=false
+read() {
+    local code=0
+    builtin read "$@" || code=$?
+    if [[ ${FUNCNAME[1]} == "$reader" && $# == 2 && $1 == -r && $2 == line && -z $IFS ]]; then
+        if [[ $mode == late && $code == 0 && $line == --version ]]; then
+            printf 'injected %s\n' "$line" || exit 81
+            return 1
+        fi
+        if [[ $mode == terminal && $last_option == true && $code == 1 && -z $line ]]; then
+            printf 'terminal fault\n' || exit 82
+            return 74
+        fi
+        last_option=false
+        if [[ $code == 0 && $line == '    --version' ]]; then last_option=true; fi
+    fi
+    return "$code"
+}
+"$reader" "$@"
+'''
+failures = []
+for name, reader, args, missing, incomplete in (
+        ('download-video.sh', 'check_ytdlp_capabilities', [],
+         b'Error: this yt-dlp build does not support --cookies-from-browser.\n',
+         b'Error: incomplete yt-dlp capability listing.\n'),
+        ('runtime-manager.sh', 'validate_ytdlp', [asset],
+         b'Error: yt-dlp runtime validation failed: required option is absent: --batch-file\n',
+         b'Error: yt-dlp runtime validation failed: incomplete capability listing.\n')):
+    source = (project / name).read_bytes()
+    if not source.endswith(b'main "$@"\n'):
+        raise AssertionError(name)
+    for mode, status, marker, diagnostic in (('good', 0, b'', b''), ('invalid', 1, b'', missing),
+                                             ('terminal', 1, b'terminal fault\n', incomplete),
+                                             ('late', 1, b'injected --version\n', incomplete)):
+        listing = prefix + (b'    --version\n' if mode in ('good', 'terminal') else b'--version\n')
+        result = subprocess.run(['bash', '-s', '--', reader, mode, listing, *args], timeout=5,
+                                input=source.removesuffix(b'main "$@"\n') + actor, capture_output=True)
+        if (result.returncode, result.stdout, result.stderr) != (status, marker, diagnostic):
+            failures.append((reader, mode, result.returncode, result.stdout, result.stderr))
+if failures:
+    raise AssertionError(failures)
+PY_CAPABILITY_READ
+
+    MOCK_DENO_PROBE_NUL=1 MOCK_NETWORK_FORBIDDEN=1 \
+        "${runtime_env[@]}" "${RUNTIME_MANAGER}" require >"${diagnostic_file}" 2>&1 || status=$?
+    assert_equals 69 "${status}" 'Deno version containing a NUL is rejected'
+    assert_file_contains "${diagnostic_file}" 'invalid NUL in Deno runtime probe output.' \
+        'invalid Deno version reached bounded capture'
+    status=0
     MOCK_YTDLP_OVERSIZED_HELP=1 MOCK_NETWORK_FORBIDDEN=1 \
         "${runtime_env[@]}" "${RUNTIME_MANAGER}" require >"${diagnostic_file}" 2>&1 || status=$?
     [[ ${status} == 69 ]] \
@@ -1585,9 +1667,26 @@ test_missing_old_activation_journal() {
     mkdir -p -- "${root}/2.7.0" "${root}/2.8.0"
     ln -s 2.8.0 "${root}/current"
     ln -s 2.7.0 "${root}/previous"
+    # The active name is a proper prefix of the recorded destination.
+    # Losing the last digit would authorize removal of the rollback link.
+    mkdir -- "${root}/2.8.01"
+    printf 'old=-\nprevious=-\nnew=2.8.01\n' >"${root}/.activation-journal"
+    status=0
+    bash -c 'source "$1" || exit 89; recover_activation_transaction "$2"' \
+        bash "${source_copy}" "${root}" 2>"${root}/conflict.log" || status=$?
+    assert_equals 1 "${status}" 'activation target prefix matched current'
+    assert_file_text_lf "${root}/conflict.log" \
+        "Error: runtime activation journal does not match current state below ${root}." \
+        'missing activation conflict diagnostic' 'cannot inspect activation conflict diagnostic'
+    assert_file_text_lf "${root}/.activation-journal" $'old=-\nprevious=-\nnew=2.8.01' \
+        'activation conflict changed the journal' 'cannot inspect the conflicting journal'
+    assert_link_target "${root}/current" 2.8.0 'activation conflict changed current'
+    assert_link_target "${root}/previous" 2.7.0 'activation conflict changed previous'
+
     # The committed new target matches current even if a duplicate overrides
     # old. A missed rejection would therefore complete replay, not fail later.
-    for invalid in $'old=2.7.0\nold-literal=-\nprevious=-' \
+    for invalid in $'old=\nprevious=-' $'old=-\nprevious=' \
+        $'old=2.7.0\nold-literal=-\nprevious=-' \
         $'old=2.7.0\nprevious=-\nprevious-literal=-' \
         $'old-literal=2.7.0\nprevious=-' \
         $'old=2.7.0\nprevious-literal=2.8.0'; do
@@ -1601,6 +1700,30 @@ test_missing_old_activation_journal() {
         assert_link_target "${root}/current" 2.8.0 'invalid literal changed current'
         assert_link_target "${root}/previous" 2.7.0 'invalid literal changed previous'
     done
+    for invalid in 'old=2.7.\00000\nprevious=-\nnew=2.8.0\n' \
+        'old=-\nprevious=-\nnew=2.8.0\n\000' 'old=-\nprevious=-\nnew=2.8.0' \
+        'Old=-\nprevious=-\nnew=2.8.0\n'; do
+        printf '%b' "${invalid}" >"${root}/expected"
+        printf '%b' "${invalid}" >"${root}/.activation-journal"
+        status=0
+        bash -O nocasematch -c 'source "$1" || exit 89; recover_activation_transaction "$2"' \
+            bash "${source_copy}" "${root}" || status=$?
+        assert_equals 1 "${status}" 'damaged activation record'
+        cmp -s -- "${root}/expected" "${root}/.activation-journal" \
+            || fail 'rejected activation record was not preserved byte for byte'
+        assert_link_target "${root}/current" 2.8.0 'damaged record changed current'
+        assert_link_target "${root}/previous" 2.7.0 'damaged record changed previous'
+    done
+    printf 'keep\n' >"${root}/.Current.1.new"
+    printf 'stale\n' >"${root}/.current.1.new"
+    printf 'old=-\nprevious=2.7.0\nnew=2.8.0\n' >"${root}/.activation-journal"
+    bash -O nocaseglob -O failglob -c 'source "$1" || exit 89; recover_activation_transaction "$2"' \
+        bash "${source_copy}" "${root}"
+    assert_activation_journal_cleared "${root}" 'valid recovery left the journal'
+    assert_file_text_lf "${root}/.Current.1.new" keep 'wrong-case file changed' 'missing wrong-case file'
+    [[ ! -e ${root}/.current.1.new && ! -L ${root}/.current.1.new ]] || fail 'stale activation file retained'
+    assert_link_target "${root}/current" 2.8.0 'valid recovery changed current'
+    assert_link_target "${root}/previous" 2.7.0 'valid recovery changed previous'
     root="${TEST_ROOT}/journal-occupied"
     mkdir -- "${root}"
     printf 'old=-\nprevious=-\nnew=2.9.5\n' >"${root}/.activation-journal"
@@ -1792,8 +1915,8 @@ SH_VERSION_READ
 
 check_bootstrap_cleanup_status() {
     local probe_bin="${TEST_ROOT}/cleanup-bin"
-    local scenario data_home root status signature_failure
-    mkdir -m 0700 -- "${probe_bin}"
+    local scenario data_home root status signature_failure probe_path candidate
+    mkdir -m 0700 -- "${probe_bin}" "${probe_bin}/staged"
     # Report an error after real removal. The fixture leaves no temporary
     # home behind even when checking the first cleanup failure.
     cat >"${probe_bin}/rm" <<'EOF_BOOTSTRAP_REMOVAL'
@@ -1812,18 +1935,45 @@ if [[ ${MOCK_REMOVAL_FAILURE:?} == "${slot}" ]]; then
     exit 1
 fi
 EOF_BOOTSTRAP_REMOVAL
-    chmod 0755 -- "${probe_bin}/rm"
-    for scenario in gpg work primary deno; do
+    # Forward the real absence marker, then fail before activation. A
+    # caller checking only the marker would accept this incomplete probe.
+    cat >"${probe_bin}/staged/python3" <<'EOF_RUNTIME_STAGE_PROBE'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# == 5 && $1 == -I && $2 == -S && $3 == -B && $4 == - ]]; then
+    root="${XDG_DATA_HOME}/yt-dlp-aria2-downloader/runtime"
+    case ${MOCK_REMOVAL_FAILURE}:$5 in
+        yt-staged:"${root}"/yt-dlp/2026.07.04/."${MOCK_YTDLP_ASSET}".*.new | deno-staged:"${root}"/deno/2.9.5/.deno.*.new)
+            marker=$(/usr/bin/python3 "$@")
+            [[ ${marker} == absent ]] || exit 79
+            printf '%s\n' "${marker}"
+            printf 'staged lookup failed\n' >>"${MOCK_REMOVAL_LOG:?}"
+            exit 1
+            ;;
+    esac
+fi
+exec /usr/bin/python3 "$@"
+EOF_RUNTIME_STAGE_PROBE
+    chmod 0755 -- "${probe_bin}/rm" "${probe_bin}/staged/python3"
+    for scenario in gpg work primary deno yt-staged deno-staged; do
         data_home="${TEST_ROOT}/cleanup-${scenario}"
         root="${data_home}/yt-dlp-aria2-downloader/runtime"
         signature_failure=0
         [[ ${scenario} != primary ]] || signature_failure=1
         status=0
-        "${runtime_env[@]}" PATH="${probe_bin}:${MOCK_BIN}:${PATH}" XDG_DATA_HOME="${data_home}" \
+        probe_path="${probe_bin}:${MOCK_BIN}:${PATH}"
+        [[ ${scenario} != *-staged ]] || probe_path="${probe_bin}/staged:${probe_path}"
+        "${runtime_env[@]}" PATH="${probe_path}" XDG_DATA_HOME="${data_home}" \
             MOCK_REMOVAL_LOG="${data_home}.events" MOCK_REMOVAL_FAILURE="${scenario/primary/gpg}" \
             MOCK_GPG_VERIFY_FAIL="${signature_failure}" YTDLP_ARIA2_YTDLP_CHANNEL=stable \
             "${RUNTIME_MANAGER}" prepare update >"${data_home}.receipt" 2>"${data_home}.err" || status=$?
-        if [[ ${scenario} == deno ]]; then
+        if [[ ${scenario} == yt-staged ]]; then
+            assert_file_text_lf "${data_home}.events" $'staged lookup failed\ngpg\nwork' \
+                'yt-dlp staged probe missed' 'cannot read cleanup events'
+        elif [[ ${scenario} == deno-staged ]]; then
+            assert_file_text_lf "${data_home}.events" $'gpg\nwork\nstaged lookup failed\ndeno' \
+                'Deno staged probe missed' 'cannot read cleanup events'
+        elif [[ ${scenario} == deno ]]; then
             assert_file_text_lf "${data_home}.events" $'gpg\nwork\ndeno\nreported failure' \
                 'Deno cleanup injection missed' 'cannot read cleanup events'
         elif [[ ${scenario} == work ]]; then
@@ -1835,7 +1985,20 @@ EOF_BOOTSTRAP_REMOVAL
         fi
         assert_equals 1 "${status}" "${scenario} bootstrap failure"
         [[ -f ${data_home}.receipt && ! -s ${data_home}.receipt ]] || fail 'failed bootstrap emitted a receipt'
-        if [[ ${scenario} == primary ]]; then
+        if [[ ${scenario} == *-staged ]]; then
+            assert_file_contains "${data_home}.err" 'unable to confirm removal of a runtime temporary path.' \
+                'staged cleanup failure was not reported'
+            if [[ ${scenario} == deno-staged ]]; then
+                assert_link_target "${root}/yt-dlp/current" 2026.07.04 'Deno probe disturbed yt-dlp'
+                root+=/deno
+                candidate="${root}/2.9.5/deno"
+            else
+                root+=/yt-dlp
+                candidate="${root}/2026.07.04/${YTDLP_ASSET}"
+            fi
+            [[ -f ${candidate} && ! -L ${candidate} && -x ${candidate} ]] || fail 'missing renamed candidate'
+            [[ ! -L ${root}/current && ! -e ${root}/current ]] || fail 'failed probe allowed activation'
+        elif [[ ${scenario} == primary ]]; then
             assert_file_contains "${data_home}.err" 'SHA-256 manifest signature verification failed.' \
                 'cleanup masked the initial failure'
             [[ ! -L ${root}/yt-dlp/current ]] || fail 'rejected bootstrap changed the active link'
@@ -2000,8 +2163,8 @@ if supported:
 if not supported:
     print("Runtime collection: checking preservation only (local receipt prerequisites unavailable).")
 
-# Simulate only the kernel boot ID. All validation, locking and receipts
-# come from the manager, including the marks on versions later superseded.
+# Simulate boot changes and inject descriptor read faults only in private
+# copies. Validation, locking and receipts come from the manager.
 source = manager.read_bytes()
 probe = b'boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()'
 assert source.count(probe) == 1
@@ -2020,7 +2183,11 @@ def simulated_manager(epoch):
 
 
 def ensure(script):
-    subprocess.run([script, "ensure"], check=True, timeout=30)
+    result = subprocess.run([script, "ensure"], stderr=subprocess.PIPE, timeout=30)
+    if result.stderr:
+        sys.stderr.buffer.write(result.stderr)
+    result.check_returncode()
+    assert b"runtime retention could not be completed safely" not in result.stderr, "collection aborted"
     assert not (work / "network").exists(), "version collection requested a download"
 
 
@@ -2095,7 +2262,37 @@ ensure(manager)
 assert inventory() == retained, "repair authorized premature version collection"
 for directory, prefix, asset in components:
     check_mark(directory / (prefix + "5"), boot)
-    if supported:
+
+if supported:
+    # Preserve the real ID and change only the framing of each obsolete binary's
+    # descriptor evidence. Both paths must be visited before a healthy later boot.
+    ambiguous = "00000000-0000-4000-8000-000000000003"
+    assert ambiguous not in (boot, old_boot, next_boot)
+    script = simulated_manager(ambiguous)
+    targets = {retained[d / (prefix + "2") / asset][:2]: case
+               for (d, prefix, asset), case in zip(components, ("short", "duplicate"), strict=True)}
+    assert len(targets) == 2
+    for case in targets.values():
+        assert case not in os.listdir(root.parent)
+    anchor = b'    with open(f"/proc/self/fdinfo/{fd}", "rb") as info:\n'
+    payload = script.read_bytes()
+    assert payload.count(anchor) == 1
+    injection = f"""
+        identity = os.fstat(fd)
+        case = {targets!r}.get((identity.st_dev, identity.st_ino))
+        if case:
+            record = next(row for row in info if row.startswith(b"mnt_id:"))
+            assert record.endswith(b"\\n")
+            info = (record[:-1],) if case == "short" else (record, record)
+            Path(path).parent.joinpath(case).touch()
+"""
+    script.write_bytes(payload.replace(anchor, anchor + injection.encode("ascii")))
+    ensure(script)
+    for case in targets.values():
+        assert (root.parent / case).is_file(), f"mount evidence fault not reached: {case}"
+    assert inventory() == retained, "ambiguous mount evidence permitted runtime collection"
+    for directory, prefix, asset in components:
+        check_mark(directory / (prefix + "5"), ambiguous)
         obsolete = directory / (prefix + "2")
         del retained[obsolete / asset], retained[obsolete]
 later = simulated_manager(next_boot)

@@ -83,19 +83,28 @@ class ParserTests(unittest.TestCase):
                 digest = TRACKS.subtitle_content(source, fetch)
                 self.assertTrue(calls == list(payloads), "Unexpected annotated subtitle segment order")
                 source["hls_media_playlist_data"] = newline.join(
+                    ["#EXTM3U", segments[0], "#EXT-X-DISCONTINUITY", segments[1], "#EXT-X-ENDLIST"])
+                self.assertEqual(digest, TRACKS.subtitle_content(source, fetch))
+                self.assertEqual(calls, list(payloads) * 2)
+                source["hls_media_playlist_data"] = newline.join(
+                    ["#EXTM3U", "#EXT-X-DISCONTINUITY", *segments, "#EXT-X-ENDLIST"])
+                shifted = TRACKS.subtitle_content(source, fetch)
+                self.assertEqual(calls, list(payloads) * 3)
+                calls.clear()
+                source["hls_media_playlist_data"] = newline.join(
                     ["#EXTM3U", *segments, "#EXT-X-ENDLIST"])
                 plain = TRACKS.subtitle_content(source, fetch)
-                self.assertTrue(calls == list(payloads) * 2, "Unexpected plain subtitle segment order")
+                self.assertTrue(calls == list(payloads), "Unexpected plain subtitle segment order")
                 # Exchange the bytes under the same ordered URIs to exercise content identity.
                 first, second = payloads
                 payloads[first], payloads[second] = payloads[second], payloads[first]
                 reordered = TRACKS.subtitle_content(source, fetch)
-                self.assertTrue(calls == list(payloads) * 3, "Unexpected subtitle segment order")
+                self.assertTrue(calls == list(payloads) * 2, "Unexpected subtitle segment order")
                 self.assertTrue(all(type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value)
-                                    for value in (digest, plain, reordered)),
+                                    for value in (digest, shifted, plain, reordered)),
                                 "Expected a SHA-256 subtitle content identity")
-                self.assertTrue(digest == plain and digest != reordered,
-                                "Subtitle identity must preserve segment order and ignore unrelated directives")
+                self.assertEqual(len({digest, shifted, plain, reordered}), 4,
+                                 "Subtitle identity must preserve clock changes and segment order")
 
     def test_hls_readers_retain_distinct_segment_limits(self):
         def manifest(count):
@@ -143,11 +152,11 @@ class ParserTests(unittest.TestCase):
                 with self.assertRaises(SUBS.SubtitleError) as refusal:
                     SUBS.playlist_structure(manifest)
                 self.assertNotIn(tag, str(refusal.exception))
-                if tag.startswith("#EXT-X-KEY"):
-                    fetch = mock.Mock(side_effect=AssertionError("unexpected segment request"))
-                    with self.assertRaises(TRACKS.ArteError):
-                        TRACKS.subtitle_content({"url": base, "hls_media_playlist_data": manifest}, fetch)
-                    self.assertFalse(fetch.called, "unexpected segment request")
+                fetch = mock.Mock(side_effect=AssertionError("unexpected segment request"))
+                with self.assertRaises(TRACKS.ArteError) as alias:
+                    TRACKS.subtitle_content({"url": base, "hls_media_playlist_data": manifest}, fetch)
+                self.assertEqual(str(alias.exception), str(refusal.exception))
+                fetch.assert_not_called()
 
     def test_bom_crlf_ids_unicode_entities_markup_lines_and_settings(self):
         parsed = SUBS.parse_webvtt(VTT)
@@ -233,6 +242,11 @@ class ParserTests(unittest.TestCase):
         for cue, cause in cases:
             with self.subTest(cue=cue), self.assertRaisesRegex(SUBS.SubtitleError, cause):
                 SUBS.parse_webvtt(("WEBVTT\n\n" + cue + "\n").encode())
+        srt = "1\n00:00:01,000 --> 00:00:02.000\nÉpisode ٢\n"
+        self.assertEqual(SUBS.parse_srt(srt), [{"start_ms": 1000, "end_ms": 2000, "text": "Épisode ٢"}])
+        for token, invalid in (("01,000", "0١,000"), ("02.000", "02.00０")):
+            with self.subTest(token=token), self.assertRaisesRegex(SUBS.SubtitleError, r"^Subtitle timestamp is invalid\Z"):
+                SUBS.parse_srt(srt.replace(token, invalid))
 
     def test_webvtt_requires_ascii_digits_only_in_timestamps(self):
         def parse(start):
@@ -243,6 +257,11 @@ class ParserTests(unittest.TestCase):
         for start in ("００:00:01.000", "0０:01.000", "00:0１.000", "00:01.٠٠٠"):
             with self.subTest(start=start), self.assertRaisesRegex(SUBS.SubtitleError, r"^Subtitle timestamp is invalid\Z"):
                 parse(start)
+        mapped = mapped_vtt("00:00.000", 90000, "00:01.000", "00:02.000", "Épisode ٢").decode()
+        self.assertEqual(SUBS.parse_webvtt(mapped)["timestamp_map"], {"local_ms": 0, "mpegts": 90000})
+        for ticks in ("９0000", "9000٠"):
+            with self.subTest(ticks=ticks), self.assertRaisesRegex(SUBS.SubtitleError, r"^Subtitle timestamp map is invalid\Z"):
+                SUBS.parse_webvtt(mapped.replace("90000", ticks))
 
     def test_genuinely_empty_webvtt_has_zero_cues(self):
         self.assertEqual(SUBS.parse_webvtt(b"WEBVTT\n\nNOTE no dialogue\n")["cues"], [])

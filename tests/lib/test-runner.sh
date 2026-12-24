@@ -683,10 +683,10 @@ test_runner_wait_child() {
     return "${status}"
 }
 
-# Wait for the first completed child, release its slot, and return that slot in
-# the named caller variable. Timed children publish a completion record before
-# exiting; authenticated process identity covers early supervisor failures
-# without trusting a recycled numeric PID.
+# Return the first ready slot even if its group remains unconfirmed. Schedulers
+# may consume its result only after TEST_RUNNER_CHILD_PIDS releases the slot.
+# Timed children publish a completion record before exit. Authenticated process
+# identity covers early supervisor failures without trusting a recycled PID.
 test_runner_wait_any() {
     (($# == 1)) || return 2
     local output_name=$1
@@ -718,6 +718,30 @@ test_runner_wait_any() {
             return "${status}"
         fi
     done
+}
+
+# Supply the slot and child status only after its registration is gone.
+# An interrupted collection leaves the caller's mapping and receipt intact.
+# Prefer already established failures in manifest order over a later abort.
+test_runner_collect_slot() {
+    (($# == 3)) || return 2
+    local -n recorded_statuses=$3
+    local collected_slot='' child_status=0 prior_status
+    # shellcheck disable=SC2310 # Inspect ownership separately from the child status.
+    test_runner_wait_any collected_slot || child_status=$?
+    if [[ -z ${collected_slot} ]]; then
+        ((child_status != 0)) || child_status=70
+        return "${child_status}"
+    fi
+    if [[ -n ${TEST_RUNNER_CHILD_PIDS[${collected_slot}]+x} ]]; then
+        for prior_status in "${recorded_statuses[@]}"; do
+            ((prior_status == 0)) || return "${prior_status}"
+        done
+        ((child_status != 0)) || child_status=70
+        return "${child_status}"
+    fi
+    printf -v "$1" '%s' "${collected_slot}" || return 70
+    printf -v "$2" '%s' "${child_status}" || return 70
 }
 
 # Read Linux process start time into a caller variable. The value is stable for

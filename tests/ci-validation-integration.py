@@ -1890,11 +1890,13 @@ bash() { [[ ${CHECK_FAILURE} != syntax ]] || return 23; }
                 self.assertEqual(result.returncode, expected, result.stderr)
 
     def test_fedora_suite_budget_preserves_workers_and_validation_status(self):
-        job = self.jobs(self.workflow("shell.yml"))["validate-fedora"]
-        self.assertEqual(re.findall(r"(?m)^    timeout-minutes: (\d+)$", job), ["10"])
+        jobs = self.jobs(self.workflow("shell.yml"))
+        job = jobs["validate-fedora"]
+        self.assertEqual(re.findall(r"(?m)^    timeout-minutes: (\d+)$", job), ["12"])
+        self.assertEqual(re.findall(r"(?m)^    timeout-minutes: (\d+)$", jobs["validate-nonroot"]), ["12"])
         commands = re.findall(r"(?m)^      - name: Run validation\n        run: (.+)$", job)
         self.assertEqual(commands, [
-            "timeout --signal=TERM --kill-after=10s 8m bash ./tests/run-all.sh --jobs 4",
+            "timeout --signal=TERM --kill-after=10s 10m bash ./tests/run-all.sh --jobs 4",
         ])
         self.assertEqual(job.count("./tests/run-all.sh"), 1)
         with tempfile.TemporaryDirectory() as temporary:
@@ -1914,7 +1916,7 @@ exit "${CHECK_VALIDATION_STATUS}"
                 with self.subTest(status=status, expired=expired):
                     # Compress only the aggregate deadline; execute GNU timeout
                     # with the real TERM/KILL policy and command status handling.
-                    command = commands[0].replace(" 8m ", " 0.05s ") if expired else commands[0]
+                    command = commands[0].replace(" 10m ", " 0.05s ") if expired else commands[0]
                     result = subprocess.run(["bash", "-c", command], cwd=root,
                                             env=dict(os.environ, CHECK_EXPIRED=str(int(expired)),
                                                      CHECK_VALIDATION_STATUS=str(status)),
@@ -2942,6 +2944,7 @@ verify_media
                 digest = hashlib.sha256(archive.read_bytes()).hexdigest()
                 fixture = r'''
     curl() {
+        printf '%s\0' "$@" >>"$RUNNER_TEMP/curl-argv"
         while (($#)); do
             if [[ $1 == --output ]]; then cp -- "${CHECK_ARCHIVE}" "$2"; return; fi
             shift
@@ -2965,6 +2968,11 @@ verify_media
                         result = subprocess.run(["bash", "-c", fixture + current], env=env,
                                                 capture_output=True, timeout=10, check=False)
                         self.assertEqual(result.returncode, expected, result.stderr)
+                        arguments = (run / "curl-argv").read_bytes().split(b"\0")
+                        self.assertEqual(arguments.count(b"--output"), 1)
+                        self.assertEqual(arguments.count(b"--retry"), 1)
+                        self.assertEqual(arguments[arguments.index(b"--retry") + 1], b"3")
+                        self.assertEqual(arguments.count(b"--retry-connrefused"), 1)
                         self.assertEqual((run / "extract").exists(), valid_digest)
                         self.assertEqual((run / "execute").exists(), valid_digest)
                         self.assertEqual((run / "path").exists(), expected == 0)
@@ -3812,13 +3820,13 @@ class PassiveDiagnosticsTests(unittest.TestCase):
             # The observer must outlive FULL and its KILL grace, even when
             # the last suite never produces a completion event.
             output = io.StringIO()
-            with patch.object(helper.time, "monotonic", side_effect=[0, 490, 490, 509, 509, 510]), \
+            with patch.object(helper.time, "monotonic", side_effect=[0, 610, 610, 629, 629, 630]), \
                     patch.object(helper.time, "sleep"), contextlib.redirect_stdout(output):
                 self.assertEqual(helper.observe(str(diagnostics)), 70)
             rows = [json.loads(line) for line in output.getvalue().splitlines()]
             self.assertEqual([(row["elapsed_seconds"], row["expired"]) for row in rows],
-                             [(490, False), (509, False), (510, True)])
-            self.assertEqual(helper.MAX_SAMPLES, 511)
+                             [(610, False), (629, False), (630, True)])
+            self.assertEqual(helper.MAX_SAMPLES, 631)
             with patch.object(helper.os, "open", side_effect=PermissionError(13, "secret-token")):
                 self.assertEqual(helper.counter("/proc/stat"), {"error": "PermissionError", "errno": 13})
 
@@ -3940,7 +3948,7 @@ run_integration_suites() { run_static_validation; }
 
     def test_real_workflow_step_preserves_statuses_and_observer_failure(self):
         script = VersionBoundaryTests.step("shell.yml", "Run validation", job="validate-nonroot")
-        command = "timeout --signal=TERM --kill-after=10s 8m bash ./tests/run-all.sh --jobs 4"
+        command = "timeout --signal=TERM --kill-after=10s 10m bash ./tests/run-all.sh --jobs 4"
         self.assertIn(command, script)
         self.assertEqual(script.count("./tests/run-all.sh"), 1)
         fixture = r'''
@@ -3958,7 +3966,7 @@ python3() {
     command python3 "$@"
 }
 timeout() {
-    [[ "$*" == '--signal=TERM --kill-after=10s 8m bash ./tests/run-all.sh --jobs 4' ]] || return 98
+    [[ "$*" == '--signal=TERM --kill-after=10s 10m bash ./tests/run-all.sh --jobs 4' ]] || return 98
     # Exercise the EXIT path before normal collection or log handoff.
     if [[ ${CHECK_COMMAND_STATUS} == 27 ]]; then exit 27; fi
     shift 3

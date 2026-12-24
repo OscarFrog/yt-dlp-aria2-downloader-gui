@@ -26,6 +26,7 @@ test_mock_managed_runtime_attestation() {
     local variant reference
     local root="${MANAGED_ENGINE_UNDER_TEST%/*}/runtime=été test"
     local reply="${MOCK_RUNTIME_MANAGER_LOG}.reply" sent="${MOCK_RUNTIME_MANAGER_LOG}.sent"
+    local proof neighbor held status=0
     local -a runtime_manager_arguments=()
 
     # A managed launch consumes one runtime-manager attestation and must not
@@ -110,6 +111,44 @@ test_mock_managed_runtime_attestation() {
         assert_mock_logs_stayed_empty "${reference}" "invalid attestation reached yt-dlp: ${variant}" \
             "${MOCK_PLAN_CALL_LOG}" "${MOCK_POST_CALL_LOG}"
     done
+
+    # A failed allocator can print the name of an existing, plausible capture.
+    # Keep it empty and single-linked so metadata alone cannot detect failure.
+    proof=$(mktemp -d --tmpdir="${TEST_ROOT}" 'attestation-refusal.XXXXXXXX') \
+        || test_error 'Cannot prepare the attestation allocator fixture.'
+    mkdir -m 700 -- "${proof}/yt-dlp-aria2-downloader-${EUID}"
+    neighbor=$(mktemp --tmpdir="${proof}/yt-dlp-aria2-downloader-${EUID}" '.runtime-attestation.XXXXXXXX') \
+        || test_error 'Cannot prepare the neighboring attestation.'
+    exec {held}<"${neighbor}" || test_error 'Cannot retain the neighboring attestation.'
+    cat >"${proof}/mktemp" <<'EOF_ATTESTATION_FAILURE'
+#!/usr/bin/env bash
+set -euo pipefail
+candidate=${MOCK_ATTESTATION_NEIGHBOR:?}
+[[ $# == 2 && $1 == "--tmpdir=${candidate%/*}" && $2 == .runtime-attestation.XXXXXXXX ]] || exit 91
+printf '%s\n' "${candidate}"
+printf '%s\n' "${candidate}" >>"${XDG_RUNTIME_DIR:?}/injected"
+exit 17
+EOF_ATTESTATION_FAILURE
+    chmod 700 -- "${proof}/mktemp"
+    : >"${proof}/manager"
+    : >"${proof}/stdout"
+    reference=$(capture_empty_mock_logs "${proof}/manager" "${proof}/stdout") || exit "$?"
+    env -u YTDLP_ARIA2_SKIP_RUNTIME_UPDATE YTDLP_ARIA2_MANAGED_RUNTIME_UPDATE=0 \
+        PATH="${proof}:${PATH}" XDG_RUNTIME_DIR="${proof}" \
+        MOCK_RUNTIME_MANAGER_LOG="${proof}/manager" MOCK_ATTESTATION_NEIGHBOR="${neighbor}" \
+        "${MANAGED_ENGINE_UNDER_TEST}" --output-dir "${OUTPUT_DIR}" \
+        -- 'https://example.com/watch?v=managed-allocation' {held}<&- \
+        >"${proof}/stdout" 2>"${proof}/stderr" || status=$?
+    assert_mock_receipt "${proof}/injected" "${neighbor}" 'failed attestation allocation'
+    assert_equals 70 "${status}" 'attestation allocation refusal'
+    assert_mock_receipt "${proof}/stderr" 'Error: unable to create the private runtime attestation file.' \
+        'attestation allocation diagnostic'
+    assert_mock_logs_stayed_empty "${reference}" 'Failed allocation reached the manager or emitted stdout.' \
+        "${proof}/manager" "${proof}/stdout"
+    [[ -f ${neighbor} && ! -L ${neighbor} && ${neighbor} -ef /proc/self/fd/${held} && ! -s ${neighbor} ]] \
+        || fail 'The failed allocation removed, replaced or wrote the neighboring attestation.'
+    exec {held}<&- || test_error 'Cannot close the neighboring attestation.'
+    assert_path_mode "${neighbor}" 600 'neighboring attestation permissions'
 }
 
 test_mock_runtime_version_formats() {
@@ -203,7 +242,7 @@ PY_PLAN_REDACTION
     assert_mock_result_absent "${invalid_probe_result}" \
         'A result file was published after FFprobe validation failed.'
     assert_text_contains "${ASSERT_OUTPUT}" \
-        'final media file failed FFprobe validation' \
+        'final media file failed validation' \
         'FFprobe failure diagnostic'
     assert_text_contains "${ASSERT_OUTPUT}" \
         'Media validation reason: probe-error' \
@@ -211,44 +250,50 @@ PY_PLAN_REDACTION
     assert_text_contains "${ASSERT_OUTPUT}" \
         '[MEDIA_VALIDATION] FFprobe could not validate the media contents.' \
         'FFprobe failure advice follows the verified reason'
-    assert_text_contains "${ASSERT_OUTPUT}" 'Inspect the retained media before retrying.' \
+    assert_text_contains "${ASSERT_OUTPUT}" 'Inspect the reported media location before retrying.' \
         'FFprobe failure preserves the need for inspection'
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 
     prepare_argument_log 'ffprobe-validation-timeout'
     timeout_probe_result="${TEST_ROOT}/timeout-probe-result.txt"
-    assert_status 65 'an FFprobe timeout has a distinct validation reason' \
+    assert_status 65 'FFprobe status 124 keeps the timeout reason' \
         env MOCK_FFPROBE_EXIT_STATUS=124 \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         --result-file "${timeout_probe_result}" \
         -- 'https://example.com/watch?v=timeout-probe'
     assert_mock_result_absent "${timeout_probe_result}" \
-        'A result file was published after an FFprobe timeout.'
+        'A result file was published after FFprobe status 124.'
     assert_text_contains "${ASSERT_OUTPUT}" \
         'Media validation reason: probe-timeout' \
-        'FFprobe timeout bounded reason'
+        'FFprobe status 124 bounded reason'
     assert_text_contains "${ASSERT_OUTPUT}" \
-        '[MEDIA_VALIDATION] FFprobe validation exceeded its time limit.' \
-        'FFprobe timeout advice follows the verified reason'
+        '[MEDIA_VALIDATION] FFprobe validation stopped. A timeout or an early process exit is possible.' \
+        'status 124 keeps the timeout reason without claiming that the deadline expired'
+    assert_text_not_contains "${ASSERT_OUTPUT}" \
+        'exceeded its time limit' \
+        'an immediate FFprobe exit 124 must not establish a deadline overrun'
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 
     prepare_argument_log 'ffprobe-validation-escalated-timeout'
     escalated_timeout_probe_result="${TEST_ROOT}/escalated-timeout-probe-result.txt"
-    assert_status 65 'an escalated FFprobe timeout keeps the timeout reason' \
+    assert_status 65 'FFprobe status 137 keeps the timeout reason' \
         env MOCK_FFPROBE_EXIT_STATUS=137 \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         --result-file "${escalated_timeout_probe_result}" \
         -- 'https://example.com/watch?v=escalated-timeout-probe'
     assert_mock_result_absent "${escalated_timeout_probe_result}" \
-        'A result file was published after an escalated FFprobe timeout.'
+        'A result file was published after FFprobe status 137.'
     assert_text_contains "${ASSERT_OUTPUT}" \
         'Media validation reason: probe-timeout' \
-        'FFprobe escalated-timeout bounded reason'
+        'FFprobe status 137 bounded reason'
     assert_text_contains "${ASSERT_OUTPUT}" \
-        '[MEDIA_VALIDATION] FFprobe validation exceeded its time limit.' \
-        'escalated FFprobe timeout retains the same explanation'
+        '[MEDIA_VALIDATION] FFprobe validation stopped. A timeout or an early process exit is possible.' \
+        'status 137 keeps the timeout reason without claiming that the deadline expired'
+    assert_text_not_contains "${ASSERT_OUTPUT}" \
+        'exceeded its time limit' \
+        'an immediate FFprobe exit 137 must not establish a deadline overrun'
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 
     # Exercise diagnostic boundaries without launching another media engine.
@@ -327,6 +372,45 @@ for label, prepare, previous, worker, dispatch, signal_status, operation, expect
     else:
         assert not called.exists() and not output.exists(), label
 
+# A child can be interrupted without a shutdown request on the engine.
+# Stop at the actual probe or parser boundary, before ordinary failures
+# become an empty duration, missing summary or unusable stream tail.
+interrupted_probe = r'''
+PRIVATE_ARIA2_METADATA=$1
+PROCESS_SUPERVISOR=supervisor
+stage=$2 fault=$3 rc=$4
+REQUESTED_EXIT_STATUS=$5
+exec 3>&1
+run_supervised_command() {
+    [[ $1 == python3 && $4 == supervisor && $9 == -- && ${10} == ffprobe && ${!#} == clip ]] || exit 81
+    printf 'probe\n' >&3
+    DOWNLOAD_STATUS=0
+    if [[ $fault == probe ]]; then DOWNLOAD_STATUS=$rc; fi
+}
+python3() {
+    [[ $1 == -I && $2 == -B && $3 == -c && $fault == parser ]] || exit 82
+    printf 'parser\n' >&3
+    return "$rc"
+}
+# Match final validation. Errexit could turn a plain return into a false pass.
+set +e
+case $stage in
+    summary) probe_media_summary value clip ;;
+    duration) probe_duration_microseconds value clip ;;
+    tail) validate_stream_tail_reaches_target clip a:0 0 5 ;;
+esac
+exit 83
+'''
+for stage in ('summary', 'duration', 'tail'):
+    for boundary in (('probe',) if stage == 'duration' else ('probe', 'parser')):
+        for status in (129, 130, 143):
+            result = run(interrupted_probe, stage, boundary, status, '')
+            trace = 'probe\n' if boundary == 'probe' else 'probe\nparser\n'
+            assert (result.stdout, result.returncode, result.stderr) == (trace, status, ''), (
+                stage, boundary, status, result)
+result = run(interrupted_probe, 'summary', 'probe', 143, 130)
+assert (result.stdout, result.returncode, result.stderr) == ('probe\n', 130, ''), result
+
 tail_probe = r'''
 PROBE_OUTPUT_FILE=$1/packets.json
 capture_media_probe() { return 0; }
@@ -350,7 +434,20 @@ if probe_media_summary summary unused; then status=0; else status=$?; fi
 printf '%s' "${summary}"
 exit "${status}"
 '''
+audio = {"codec_type": "audio"}
+video = {"codec_type": "video", "disposition": {"attached_pic": 0}}
+cover = {"codec_type": "video", "disposition": {"attached_pic": 1}}
 for payload, status, expected in (
+    ({"streams": [video, audio]}, 0, "true true - -"),
+    ({"streams": [cover, audio]}, 0, "false true - -"),
+    ({"streams": [video, cover, audio]}, 0, "true true - -"),
+    ({"streams": [cover, video, audio]}, 0, "true true - -"),
+    ({"streams": [video, audio, None]}, 1, "unchanged"),
+    ({"streams": [video, audio, {"codec_type": "video", "disposition": {}}]}, 1, "unchanged"),
+    ({"streams": [{"codec_type": "video"}, audio]}, 1, "unchanged"),
+    ({"streams": [{"codec_type": "video", "disposition": "invalid"}, audio]}, 1, "unchanged"),
+    *(({"streams": [{"codec_type": "video", "disposition": {"attached_pic": value}}, audio]}, 1, "unchanged")
+      for value in ("1", False, 1.0, 2, None)),
     ({"streams": [{"codec_type": "audio"}], "format": {"duration": "1.25"}},
      0, "false true - 1250000"),
     ({"format": {"start_time": "-1e1000000", "duration": "1e1000000"}}, 0, "false false - -"),
@@ -536,7 +633,22 @@ PATH_RECORD_FD_PATH=$1/path-record
 MODE=video
 MACHINE_PROGRESS=true
 HLS_SOURCE_TO_CLEAN=''
-validate_final_media_file() { FINAL_MEDIA_VALIDATION_REASON=${fixture_reason}; return 1; }
+if [[ ${fixture_reason} == probe-error ]]; then
+    PROBE_OUTPUT_FILE=$1/invalid-cover.json
+    RESULT_FILE=$1/invalid-cover.result
+    probe_media=$1/retained.media
+    capture_media_probe() {
+        [[ $# == 7 && $1 == -v && $2 == error && $3 == -show_entries &&
+            $4 == format=start_time,duration:stream=codec_type:stream_disposition=attached_pic &&
+            $5 == -of && $6 == json && $7 == "${probe_media}" ]] || exit 81
+        [[ ! -e ${PROBE_OUTPUT_FILE} && ! -L ${PROBE_OUTPUT_FILE} ]] || exit 84
+        printf '%s\n' '{"streams":[{"codec_type":"video","disposition":{"attached_pic":"1"}},{"codec_type":"audio"}]}' \
+            >"${PROBE_OUTPUT_FILE}" || exit 82
+    }
+    validate_media_tail_consistency() { exit 83; }
+else
+    validate_final_media_file() { FINAL_MEDIA_VALIDATION_REASON=${fixture_reason}; return 1; }
+fi
 validate_and_publish_result
 '''
 for reason, explanation in (
@@ -544,20 +656,28 @@ for reason, explanation in (
     ('missing-audio', 'no audio stream'),
     ('missing-content-video', 'no content video stream'),
     ('unexpected-content-video', 'audio validation found a content video stream'),
-    ('probe-timeout', 'exceeded its time limit'),
+    ('probe-timeout', 'A timeout or an early process exit is possible.'),
     ('probe-error', 'could not validate the media contents'),
     ('probe-tail-error', 'could not validate the media contents'),
     ('tail-inconsistent', 'could not confirm the declared end'),
     ('unknown', 'could not confirm a usable result'),
 ):
     result = run(validation, reason)
+    if reason == 'probe-error':
+        assert json.loads((root / 'invalid-cover.json').read_bytes()) == {
+            "streams": [{"codec_type": "video", "disposition": {"attached_pic": "1"}}, audio]}
+        try:
+            (root / 'invalid-cover.result').lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise AssertionError('malformed video metadata produced a result entry')
     assert result.returncode == 65, 'validation diagnostic changed the refusal status'
     assert result.stdout.splitlines() == ['YTDLP_POSTPROCESS|started|MediaValidation',
                                         'YTDLP_POSTPROCESS|error|MediaValidation'], 'validation protocol changed'
     assert f'Media validation reason: {reason}\n' in result.stderr
     assert '[MEDIA_VALIDATION]' in result.stderr and explanation in result.stderr
-    inspection = 'Inspect the reported media location' if reason == 'missing-or-empty-file' else 'Inspect the retained media'
-    assert inspection in result.stderr, 'missing media inspection advice'
+    assert 'Inspect the reported media location' in result.stderr, 'missing media inspection advice'
     assert media.read_bytes() == b'unchanged retained fixture', 'diagnostic changed retained media'
 
 snapshot_code = '''
@@ -582,6 +702,11 @@ missing = root / 'absent.media'
 (root / 'path-record').write_text(str(missing) + '\n')
 before_missing = snapshot(root)
 missing_validation = r'''
+probe_marker=$1/unexpected-probe
+capture_media_probe() {
+    : >"${probe_marker}"
+    exit 94
+}
 PATH_RECORD_FD_PATH=$1/path-record
 MODE=video
 MACHINE_PROGRESS=true
@@ -589,10 +714,13 @@ HLS_SOURCE_TO_CLEAN=''
 validate_and_publish_result
 '''
 result = run(missing_validation)
+assert not (root / 'unexpected-probe').exists(), 'missing file reached FFprobe admission'
 assert result.returncode == 65, 'missing-file diagnostic changed the refusal status'
 assert result.stdout.splitlines() == ['YTDLP_POSTPROCESS|started|MediaValidation',
                                     'YTDLP_POSTPROCESS|error|MediaValidation'], 'missing-file protocol changed'
 assert 'Media validation reason: missing-or-empty-file\n' in result.stderr
+assert f'Error: the final media file failed validation: {missing}\n' in result.stderr
+assert 'failed FFprobe validation' not in result.stderr, 'missing file reported as an FFprobe failure'
 assert 'Inspect the reported media location' in result.stderr
 assert 'The media file was retained' not in result.stderr, 'missing file was advertised as retained'
 assert 'Inspect the media location and any remaining files' in result.stderr
@@ -751,7 +879,7 @@ test_mock_runtime_media_validation() {
     assert_mock_result_absent "${truncated_tail_result}" \
         'Tail-truncated media published a result file.'
     assert_text_contains "${ASSERT_OUTPUT}" \
-        'final media file failed FFprobe validation' \
+        'final media file failed validation' \
         'tail-truncation validation diagnostic'
     assert_text_contains "${ASSERT_OUTPUT}" \
         'Media validation reason: tail-inconsistent' \
@@ -826,6 +954,26 @@ for version, backend, detector, status, expected in (
         if detector == 'unavailable':
             permitted.add('version-probe\ndetector-refused\n')
         assert result.stderr in permitted, (case, result.stderr)
+
+# Use the fixture's real help and force a failed search only after finding
+# the optional switch. A missing feature and an unreadable probe differ.
+capability = engine[:-len(entry)] + r"""
+grep() {
+    if [[ ${3:-} == *--no-netrc* ]]; then
+        command grep "$@" || return 98
+        printf '%s\n' netrc-probe >&2
+        return 2
+    fi
+    command grep "$@"
+}
+check_aria2_capabilities
+printf '%s\n' "continued:$ARIA2_SUPPORTS_NO_NETRC"
+"""
+result = subprocess.run(['bash', '-s'], input=capability, capture_output=True, text=True, timeout=5)
+assert result.stderr.startswith('netrc-probe\n'), result
+assert (result.returncode, result.stdout, result.stderr) == (
+    1, '', 'netrc-probe\nError: unable to inspect the aria2c --no-netrc capability.\n'
+), result
 PY_ARIA2_VERSION_TEXT
 
     prepare_argument_log 'aria2-gnutls-https-native-fallback'
