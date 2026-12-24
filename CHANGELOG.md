@@ -23,6 +23,10 @@
   server cannot postpone it.
 - Synchronize the destination directory after a copied publication, before the
   local source is removed.
+- Repeat a cancellation once if it arrives while the graphical interface is
+  starting the engine and the engine enters its own session in between.
+  Previously the request could be lost: the interface closed after a few
+  seconds and the download continued on its own.
 - Recognize an engine command that ended during startup even if its process ID
   has been reused. Previously this could wait five seconds and hide the exit
   status behind a startup error.

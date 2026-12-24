@@ -5430,10 +5430,46 @@ signal_owned_process() {
 for outcome in 0 75 1; do
     signal_worker_tree TERM || exit 107
 done
+# A direct refusal can mean that the launch child has just called setsid.
+# Only that transition permits one more pass, bounded by the new group.
+# A close failure after delivery (1) must never cause a second request.
+rm -r 900004
+: >"$list"
+process_has_worker_group_identity() { return 1; }
+entered=${wrapper//700000/900005}
+signal_owned_process() {
+    [[ $1 == 900005 && $2 == 12345 && $4 == TERM ]] || exit 127
+    printf '%s %s %s\n' "$transition" "$3" "${5-direct}"
+    case $transition in
+        entered | refused | delivered) printf '%s\n' "$entered" >900005/stat ;;
+        replaced) printf '%s\n' "${entered%12345}12346" >900005/stat ;;
+    esac
+    [[ $# == 4 || $transition != entered ]] || return 0
+    [[ $transition != delivered ]] || return 1
+    return 75
+}
+mapfile() {
+    builtin mapfile "$@" || exit 113
+    if [[ ${*: -1} == child_pids && $transition == leader ]]; then
+        printf '%s\n' "$entered" >900005/stat
+    fi
+}
+for transition in entered refused delivered unchanged replaced leader; do
+    WORKER_PGID='' WORKER_PGID_START_TIME=''
+    printf '%s\n' "$wrapper" >900005/stat
+    signal_worker_tree TERM || exit 112
+    printf '%s registered %s\n' "$transition" "${WORKER_PGID:--}"
+done
 ''', '0 900006 12345\nchild group\n1 - -\nwrapper refused\nfailed\n1 - -\nfailed\nwrapper refused\n'
                  'wrapper changed\nwrapper changed\nchild sent\nchild refused\nwrapper refused\n'
                  'new 75\ndirect 900006\nnew 1\ndirect 900005\n'
-                 'session 0\nsession 75\nfallback 900004\nfallback 900006\nsession 1\n'),
+                 'session 0\nsession 75\nfallback 900004\nfallback 900006\nsession 1\n'
+                 'entered 700000 direct\nentered 900005 group\nentered registered 900005\n'
+                 'refused 700000 direct\nrefused 900005 group\nrefused 900005 direct\n'
+                 'refused registered 900005\ndelivered 700000 direct\ndelivered registered -\n'
+                 'unchanged 700000 direct\nunchanged registered -\n'
+                 'replaced 700000 direct\nreplaced registered -\n'
+                 'leader 900005 direct\nleader registered -\n'),
             ('download-video.sh', direct + ('download_worker_is_current', 'wait_for_download_exit',
                                             'private_paths_are_absent', 'process_directory_is_absent'), r'''
 DOWNLOAD_FORCE_STOP=false REUSE_CURRENT_SESSION=false DOWNLOAD_SESSION_ID=''
@@ -7323,7 +7359,8 @@ printf '%s\n' "$status"
                     if fault == 'interrupted':
                         self.assertIs(caught.exception, interrupt)
                     else:
-                        self.assertEqual(caught.exception.code, 1)
+                        # Only a refusal tells the caller that nothing was delivered.
+                        self.assertEqual(caught.exception.code, 75 if direct and fault == 'denied' else 1)
                         self.assertIs(caught.exception.__context__, denied if fault == 'denied' else failure)
                     if fault != 'close':
                         original = denied if not direct and fault == 'denied' else caught.exception
@@ -7422,7 +7459,7 @@ printf '%s\n' "$status"
                             (900001, signal.SIGSTOP), (900001, signal.SIGCONT)]
                     self.assertEqual(events, expected)
                     if scenario != 'complete':
-                        self.assertEqual(status, 1)
+                        self.assertEqual(status, 75 if direct else 1)
                     self.assertEqual(bound, [900001, 90000] if len(expected) == 4 or
                                      scenario == 'changed-parent' else [900001])
                     self.assertEqual(closed.call_args_list, [mock.call(fd) for fd in reversed(bound)])
@@ -7725,6 +7762,80 @@ wait "$WORKER_PID"
         process.communicate(timeout=5)
         self.assertEqual(process.returncode, 0)
         self.assertFalse(self.sample_consumers()['live'])
+
+    def test_gui_cancellation_follows_the_worker_into_its_session(self):
+        # The first shutdown request can arrive while the launch child still
+        # belongs to the GUI session. Let that child call setsid after the GUI
+        # read its SID and before the real pidfd helper checks it.
+        for gate in ('launch', 'started'):
+            os.mkfifo(self.root / gate, 0o600)
+        source = self.source_without_main('download-video-gui.sh')
+        helper = '\nsignal_owned_process() {\n'
+        self.assertEqual(source.count(helper), 1)
+        functions = self.root / 'gui-functions.sh'
+        functions.write_text(source.replace(helper, '\ndeliver_signal() {\n'), encoding='utf-8')
+        # Like the engine, act on CONT only after a graceful request.
+        engine = self.root / 'engine.sh'
+        engine.write_text('''#!/bin/bash
+trap 'printf TERM >>"$1/requests"; exit 143' TERM
+trap 'printf CONT >>"$1/requests"' CONT
+printf S >&7
+while [[ ! -e $1/release ]]; do sleep .05; done
+''', encoding='utf-8')
+        wrapper = self.root / 'gui.sh'
+        wrapper.write_text('''#!/bin/bash
+source "$1"
+FIXTURE_ROOT=$2
+SETSID_PROGRAM=$(command -v setsid) || exit 125
+TEMP_DIR=$2/session
+mkdir "${TEMP_DIR}" || exit 125
+PGID_FILE=${TEMP_DIR}/pgid
+LOG_FILE=${TEMP_DIR}/engine.log
+WORKER_IDENTITY_TOKEN=session-handoff-token
+COMMAND=(bash "$2/engine.sh" "$2")
+exec 8<>"$2/launch" 7<>"$2/started"
+setsid() {
+    IFS= read -r -t 10 -N 1 -u 8 gate || exit 125
+    exec "${SETSID_PROGRAM}" "$@"
+}
+signal_owned_process() {
+    local delivery_status=0 started=''
+    if [[ ! -e ${FIXTURE_ROOT}/deliveries ]]; then
+        printf G >&8 || exit 125
+        IFS= read -r -t 10 -N 1 -u 7 started || exit 125
+    fi
+    deliver_signal "$@" || delivery_status=$?
+    if [[ $3 == "${WORKER_PID}" ]]; then
+        printf 'worker'
+    else
+        printf 'launcher'
+    fi >>"${FIXTURE_ROOT}/deliveries"
+    printf ' %s %s %s\\n' "$4" "${5-direct}" "${delivery_status}" >>"${FIXTURE_ROOT}/deliveries"
+    return "${delivery_status}"
+}
+trap cleanup EXIT
+trap 'handle_gui_signal 143' TERM
+# Bash runs this trap inside the registration that start_download_worker opens.
+process_is_direct_child_of_original=$(declare -f process_is_direct_child_of) || exit 125
+eval "registered_${process_is_direct_child_of_original}"
+process_is_direct_child_of() {
+    [[ ${SIGNAL_REGISTRATION_ACTIVE} != true ]] || kill -TERM "${BASHPID}" || exit 125
+    registered_process_is_direct_child_of "$@"
+}
+start_download_worker
+exit 124
+''', encoding='utf-8')
+        process = self.launch(['bash', str(wrapper), str(functions), str(self.root)])
+        try:
+            _, errors = process.communicate(timeout=15)
+            self.assertEqual((process.returncode, errors), (143, b''))
+        finally:
+            (self.root / 'release').touch()
+        self.assertEqual((self.root / 'deliveries').read_text(encoding='utf-8'),
+                         'launcher TERM direct 75\nworker TERM group 0\n')
+        self.assertEqual((self.root / 'requests').read_text(encoding='utf-8'), 'TERM')
+        self.assertFalse((self.root / 'session').exists(), 'confirmed shutdown kept the private session')
+        self.assertFalse(self.sample_consumers()['live'], 'the engine survived a confirmed cancellation')
 
     @staticmethod
     def hls_witness_module():
