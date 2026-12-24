@@ -3452,8 +3452,11 @@ The automated suite checks, among other things:
   recovery. Reject empty, truncated, NUL-containing or miscapitalized records
   without altering the journal or links. Preserve both links and the journal
   when the active name is only a prefix of the recorded new target and the
-  old link was absent. Check case-sensitive cleanup under inherited glob
-  options, explicit/automatic rollback, and
+  old link was absent. Refuse journal removal and require failure with the
+  journal intact. Retry with a nonempty directory matching a temporary name.
+  Require successful replay, removal of a stale file and preservation of the
+  directory on both the replay and the next call without a journal.
+  Check case-sensitive cleanup under inherited glob options, explicit/automatic rollback, and
   x86_64 asset names and refusal before provisioning on unsupported platforms.
   Count every runtime probe of one update. An unchanged pair needs one complete
   validation. A file changed during the release lookup must run all its probes

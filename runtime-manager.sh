@@ -906,8 +906,7 @@ recover_activation_transaction() {
     [[ -d ${root} && ! -L ${root} && -x ${root} ]] || return 1
     [[ -e ${journal} || -L ${journal} ]] || {
         runtime_entry_is_absent "${journal}" || return 1
-        rm -f -- "${root}"/.current.*.new "${root}"/.previous.*.new \
-            "${root}"/.rejected.*.new "${root}"/.activation-journal.*.new 2>/dev/null || true
+        cleanup_activation_temporaries "${root}"
         return 0
     }
     if [[ -L ${journal} || ! -f ${journal} ]]; then
@@ -968,9 +967,16 @@ recover_activation_transaction() {
         return 1
     fi
 
-    rm -f -- "${journal}" "${root}"/.current.*.new "${root}"/.previous.*.new \
-        "${root}"/.rejected.*.new "${root}"/.activation-journal.*.new 2>/dev/null || return 1
+    rm -f -- "${journal}" || return 1
+    cleanup_activation_temporaries "${root}"
     return 0
+}
+
+cleanup_activation_temporaries() {
+    local root=$1
+    # Once the journal is gone, stale staging entries cannot invalidate replay.
+    rm -f -- "${root}"/.current.*.new "${root}"/.previous.*.new \
+        "${root}"/.rejected.*.new "${root}"/.activation-journal.*.new 2>/dev/null || true
 }
 
 recover_all_activation_transactions() {

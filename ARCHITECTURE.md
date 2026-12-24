@@ -1984,6 +1984,10 @@ An ordinary file at `previous` blocks replay and leaves the journal intact.
 When shell tests cannot find an activation link or the journal, recovery
 requires an explicit `ENOENT` result from a successful `lstat` probe before
 treating the name as absent. A lookup error stops recovery before cleanup.
+After restoring the links, recovery must remove the journal before it can
+report success. Once the journal is absent, cleanup of leftover staging
+entries is best effort. A directory matching a temporary name survives
+cleanup and cannot block recovery of the other component.
 
 The selected XDG data root is resolved once to a canonical physical path before
 use. Preserve a final newline in a symlink target until the line-safe path

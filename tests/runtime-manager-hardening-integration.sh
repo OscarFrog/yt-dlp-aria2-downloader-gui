@@ -1719,12 +1719,34 @@ test_missing_old_activation_journal() {
     done
     printf 'keep\n' >"${root}/.Current.1.new"
     printf 'stale\n' >"${root}/.current.1.new"
+    mkdir -- "${root}/.previous.2.new"
+    printf 'keep\n' >"${root}/.previous.2.new/data"
     printf 'old=-\nprevious=2.7.0\nnew=2.8.0\n' >"${root}/.activation-journal"
+    # Allow link publication but refuse to unlink the journal itself.
+    status=0
+    bash -c '
+        source "$1" || exit 89
+        rm() {
+            local path
+            for path in "$@"; do
+                [[ ${path} != */.activation-journal ]] || return 1
+            done
+            command rm "$@"
+        }
+        recover_activation_transaction "$2"
+    ' bash "${source_copy}" "${root}" || status=$?
+    assert_equals 1 "${status}" 'recovery ignored a journal removal failure'
+    assert_file_text_lf "${root}/.activation-journal" $'old=-\nprevious=2.7.0\nnew=2.8.0' \
+        'failed removal changed the journal' 'missing journal after failed removal'
+    # A directory matching a temporary name must survive both cleanup paths.
     bash -O nocaseglob -O failglob -c 'source "$1" || exit 89; recover_activation_transaction "$2"' \
-        bash "${source_copy}" "${root}"
+        bash "${source_copy}" "${root}" || fail 'stale directory blocked journal replay'
     assert_activation_journal_cleared "${root}" 'valid recovery left the journal'
     assert_file_text_lf "${root}/.Current.1.new" keep 'wrong-case file changed' 'missing wrong-case file'
     [[ ! -e ${root}/.current.1.new && ! -L ${root}/.current.1.new ]] || fail 'stale activation file retained'
+    bash -c 'source "$1" || exit 89; recover_activation_transaction "$2"' \
+        bash "${source_copy}" "${root}" || fail 'stale directory blocked recovery without a journal'
+    assert_file_text_lf "${root}/.previous.2.new/data" keep 'stale directory changed' 'missing stale directory'
     assert_link_target "${root}/current" 2.8.0 'valid recovery changed current'
     assert_link_target "${root}/previous" 2.7.0 'valid recovery changed previous'
     root="${TEST_ROOT}/journal-occupied"
