@@ -29,7 +29,7 @@ PY_PROCESS_ABSENCE
     [[ ${absent} == 1 ]]
 }
 
-# Group requests return 75 only before delivery or on a refused send.
+# Requests return 75 only before delivery or on a refused send.
 # Other failures (including close after delivery) must not trigger a retry.
 signal_owned_process() {
     python3 -I -B - "$@" <<'PY_SIGNAL_OWNED'
@@ -43,7 +43,7 @@ if len(sys.argv) not in (5, 6):
 pid, start, session, name, *scope = sys.argv[1:]
 if scope and (scope != ['group'] or name not in ('HUP', 'INT', 'TERM') or pid != session):
     sys.exit(1)
-refused = 75 if scope else 1
+refused = 75
 descriptor = None
 try:
     descriptor = os.pidfd_open(int(pid))

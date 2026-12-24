@@ -1409,7 +1409,7 @@ signal_worker_tree() {
     local children_file
     local candidate
     local signaled_target=false
-    local group_status=75 child_status
+    local group_status=75 child_status wrapper_status
     local -A attempted=()
     local candidate_start_time='' candidate_sid='' wrapper_sid=''
     local -a child_pids=()
@@ -1530,7 +1530,19 @@ signal_worker_tree() {
     if [[ ${group_status} == 75 && ${signaled_target} == false && -n ${WORKER_PID} ]] \
         && [[ ${attempted[${WORKER_PID}]-} != "${WORKER_PID_START_TIME}" ]] \
         && worker_pid_is_current false wrapper_sid; then
-        signal_owned_process "${WORKER_PID}" "${WORKER_PID_START_TIME}" "${wrapper_sid}" "${signal_name}" || true
+        wrapper_status=0
+        # shellcheck disable=SC2310 # Only a refusal permits renewed discovery.
+        signal_owned_process "${WORKER_PID}" "${WORKER_PID_START_TIME}" \
+            "${wrapper_sid}" "${signal_name}" || wrapper_status=$?
+        # shellcheck disable=SC2310 # Failed recovery ends this request.
+        if [[ ${wrapper_status} == 75 && -z ${WORKER_PGID} && ${wrapper_sid} != "${WORKER_PID}" ]] \
+            && recover_worker_pgid "${WORKER_PID}"; then
+            # The launch child can call setsid after the SID read above. That
+            # refusal must not lose the only graceful request. Authenticate
+            # the new session and repeat once, now with a registered group.
+            # A refusal in an unchanged session never permits a second send.
+            signal_worker_tree "${signal_name}"
+        fi
     fi
 }
 

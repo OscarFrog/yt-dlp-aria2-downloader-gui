@@ -822,13 +822,17 @@ the helper's responsibility, with the live helper connecting their lifetime to
 outer supervision. Graceful fallback to a single wrapper or child uses
 its observed start ticks and SID, which can still be the launching session
 before setsid. A failed pidfd send never retries that PID by number or
-establishes quiescence.
+establishes quiescence. If the helper refuses the GUI's request because the
+launch child has just entered its own session, the GUI authenticates that
+session as in normal registration and repeats the request once with the
+registered group. A refusal in an unchanged session stays final.
 
 For HUP, INT and TERM, the shared helper opens the leader's pidfd and
 rechecks that the PID, PGID and SID coincide and the start ticks still
 match. The Linux PIDFD_SIGNAL_PROCESS_GROUP flag selects that group.
-Status 75 means the group request was refused before delivery or by the
-kernel. It permits individual delivery only with separate authority.
+Status 75 means that a group or individual request was refused before
+delivery or by the kernel. After a group refusal it permits individual
+delivery only with separate authority.
 A close failure after delivery does not permit a second signal.
 The CLI checks its standalone anchor after observing each candidate.
 The GUI rechecks marked survivors, including the primary group after refusal,
@@ -889,6 +893,9 @@ A second failure ends monitoring with a technical error, without a final drain.
 During engine startup, both PGID and readiness polling retry a failed
 10 ms pause with isolated Python. Failure of both timers refuses registration
 and enters supervised shutdown. Neither timer can establish readiness.
+Both polls bind the launched PID to its recorded start ticks. An early exit
+ends them immediately and keeps its collected status even if another process
+has already reused the PID.
 During shutdown, the engine, GUI and standalone sentinel retry a failed
 polling pause with the required Python interpreter in isolated mode.
 This covers both GUI child slots and the worker tree. Neither timer can authorize
