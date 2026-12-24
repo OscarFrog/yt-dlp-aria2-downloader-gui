@@ -1865,6 +1865,7 @@ check_installed_activation_failure() {
                 chmod 0600 -- "${root}/deno/2.8.0/deno"
                 target=2.7.0
                 ;;
+            *) fail "unknown installed activation scenario: ${scenario}" ;;
         esac
         : >"${requests}"
         status=0
