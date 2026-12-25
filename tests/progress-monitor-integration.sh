@@ -1590,6 +1590,21 @@ ESTIMATES
     timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/absent" video "${dir}" >"${dir}/out"
     assert_file_has_line "${dir}/out" '95' 'exact midpoint of the remux phase'
 
+    # After a rejected record, a new time should clear the warning. An invalid
+    # timestamp in between must not replace the last usable remux update.
+    {
+        printf '%s\n' 'FFMPEG_PROGRESS_DURATION|1000' 'out_time_us=250'
+        head -c 1048577 /dev/zero | tr '\0' 'X'
+        printf '\n%s\n' 'out_time_us=invalid'
+    } >"${dir}/log"
+    timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/absent" video "${dir}" >"${dir}/out"
+    assert_file_contains "${dir}/out" 'oversized record' 'invalid time retained the warning'
+    printf '%s\n' 'out_time_us=500' >>"${dir}/log"
+    timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/absent" video "${dir}" >"${dir}/out"
+    assert_file_has_line "${dir}/out" '95' 'remux time advanced after the rejected record'
+    assert_file_has_line "${dir}/out" '# Remuxing the media into an MKV container...' \
+        'remux text recovered with its time'
+
     # Keep one component at zero. The other can contribute at most its
     # own size, including after size revisions and counterless completion.
     for variant in revised finished percent native-overrun aria-overrun \

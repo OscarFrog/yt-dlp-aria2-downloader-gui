@@ -978,7 +978,11 @@ process_line() {
             handle_ffmpeg_duration "${fields[@]:0:2}"
             ;;
         out_time_us=*)
+            local previous_time=${ffmpeg_out_time_us}
             handle_ffmpeg_progress "${line#out_time_us=}"
+            # Preserve the last accepted event across invalid or stale times.
+            ((ffmpeg_out_time_us > previous_time)) || return 0
+            message=${message_before_warning:-${message}}
             ;;
         \[#*)
             handle_aria_progress "${line}"
