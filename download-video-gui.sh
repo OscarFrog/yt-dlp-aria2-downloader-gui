@@ -2566,7 +2566,8 @@ save_settings() {
     fi
     mkdir -p -- "${CONFIG_DIR}" || return 1
     [[ ! -L ${CONFIG_DIR} ]] || return 1
-    chmod 700 -- "${CONFIG_DIR}" 2>/dev/null || return 1
+    # On a directory, GNU chmod 700 alone can preserve inherited setgid.
+    chmod 00700 -- "${CONFIG_DIR}" 2>/dev/null || return 1
     canonical_config=$(realpath -e -- "${CONFIG_DIR}" 2>/dev/null) \
         || return 1
     [[ ${canonical_config} == "${CONFIG_DIR}" ]] || return 1
@@ -3281,7 +3282,8 @@ Path: ${STATE_DIR}"
 Path: ${STATE_DIR}"
         exit 1
     fi
-    if ! chmod 700 -- "${STATE_DIR}" 2>/dev/null; then
+    # Clear inherited setgid before checking for exactly 0700.
+    if ! chmod 00700 -- "${STATE_DIR}" 2>/dev/null; then
         show_error "Unable to secure the application state directory.
 
 Path: ${STATE_DIR}"

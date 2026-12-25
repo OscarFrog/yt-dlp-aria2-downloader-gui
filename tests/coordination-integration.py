@@ -748,6 +748,37 @@ printf 'result %s\n' "$selected"
                     self.assertEqual(result.stdout, calls + b'result ' + expected + b'\n')
                     self.assertEqual(result.stderr, b'')
 
+    def test_gui_directories_clear_inherited_setgid(self):
+        """Keep exact private modes when the parent enables group inheritance."""
+        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+CONFIG_DIR="$PWD/parent/config" CONFIG_FILE="$PWD/parent/config/gui.conf"
+STATE_DIR="$PWD/parent/state" RUNTIME_TMPDIR="$PWD/runtime"
+PROFILE=audio OUTPUT_DIR=$PWD DOWNLOAD_SCRIPT=unused URL=https://example.invalid/fixture
+show_error() { printf '%s\n' "$1" >&2; }
+if [[ $1 == config ]]; then
+    save_settings "$PWD" audio
+    [[ -s $CONFIG_FILE ]] || exit 81
+else
+    prepare_gui_session
+    [[ -f $LOG_FILE && -p $PROGRESS_PIPE && -s $URL_FILE ]] || exit 82
+fi
+printf 'ready\n'
+'''
+        for kind in ('config', 'state'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as work:
+                root = Path(work).resolve()
+                parent = root / 'parent'
+                parent.mkdir(mode=0o700)
+                parent.chmod(0o2700)
+                (root / 'runtime').mkdir(mode=0o700)
+                result = subprocess.run(['bash', '-s', '--', kind], input=actor.encode(),
+                                        cwd=root, capture_output=True, timeout=5)
+                self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o2700)
+                self.assertEqual(stat.S_IMODE((parent / kind).stat().st_mode), 0o700)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b'ready\n', b''))
+
     def test_settings_publication_requires_both_writes(self):
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))

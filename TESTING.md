@@ -3078,6 +3078,8 @@ The automated suite checks, among other things:
   status 74 before the transaction.
   Require the GUI to continue
   after a settings write refusal or a log pruning veto in each case.
+  Create state and settings directories under a setgid parent. Require
+  mode 0700 on each directory, successful setup and unchanged parent mode.
   Fail the state or expired log metadata read after assigning all fields.
   Require the log to survive, a warning and continued startup. Verify normal
   removal of the same expired fixture without the injected failure.
