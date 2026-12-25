@@ -368,7 +368,9 @@ canonicalize_runtime_data_home() {
     # Keep any trailing LF introduced by a symlink until the safety check.
     if ! physical_path=$(realpath -m -- "${candidate}" 2>/dev/null && printf '.') \
         || [[ ${physical_path} != *$'\n.' ]]; then
-        error "unable to resolve ${description}."
+        if [[ ${4:-required} != optional ]]; then
+            error "unable to resolve ${description}."
+        fi
         return 73
     fi
     physical_path=${physical_path%$'\n.'}

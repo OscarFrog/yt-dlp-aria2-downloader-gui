@@ -337,6 +337,8 @@ EOF_REALPATH
     quiet=$(capture_empty_mock_logs "${CURL_LOG}" "${work}/refused")
     check_runtime_realpath_failure xdg "${DATA_HOME}" -ms
     check_runtime_realpath_failure runtime "${runtime_root}" -m
+    check_runtime_realpath_failure resolution "${parent}" -m \
+        'Warning: unsafe runtime-location registry parent; RPM final-erase cleanup may not discover a custom XDG_DATA_HOME.'
     check_runtime_realpath_failure parent "${parent}" -ms \
         'Warning: unsafe runtime-location registry parent; RPM final-erase cleanup may not discover a custom XDG_DATA_HOME.'
     [[ ! -e ${registry} && ! -L ${registry} ]] || fail 'unverified parent received a registry directory'
