@@ -321,10 +321,10 @@ claiming post-return immutability.
    cannot confirm shutdown, the GUI preserves its private session and reports
    the uncertainty; the admitted engine retains its reservation descriptors.
    A lost leader or unreadable descendant token revokes signaling authority,
-   not the observation-only cleanup veto. An unauthenticated numeric group is
-   retained until ESRCH proves absence or two complete, matching inventories
-   and revalidated identities establish zombie-only presence. Neither proof
-   grants authority to send a real signal to an unauthenticated group.
+   not the observation-only cleanup veto. The GUI checks both the group and
+   the session in two complete, matching inventories. ESRCH for the original
+   group allows empty inventories. Any remaining members must be revalidated
+   as zombies. Neither observation grants permission to signal the group.
 7. Require a successful worker and a private record naming a valid final path.
    A no-fork worker may finish before the GUI observes its group. Only the
    early-exit verdict with confirmed shutdown, collected status zero and an
