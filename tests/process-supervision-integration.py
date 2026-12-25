@@ -6562,6 +6562,19 @@ exec bash -c '[[ -z ${URL+x} && -z ${URL_HOST+x} ]]'
                     self.assertEqual(result.stdout, b'admitted\n')
                     self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_engine_normalizes_existing_record_under_inherited_noclobber(self):
+        media = self.root / 'media'
+        media.touch()
+        record = self.root / 'record'
+        record.write_text('./media\n', encoding='utf-8')
+        script = ('[[ $- == *C* ]] || exit 91\n' + self.source_without_main('download-video.sh')
+                  + '\nnormalize_path_record "$1" "$PWD"\n')
+        result = subprocess.run(['bash', '-s', '--', record], input=script, text=True, cwd=self.root,
+                                env=dict(PATH=os.defpath, HOME=str(self.root), SHELLOPTS='noclobber'),
+                                capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(record.read_bytes(), f'{media.resolve()}\n'.encode())
+
     def test_procfs_inventory_survives_inherited_noglob(self):
         # Both the entry point and the separate sentinel shell must see self.
         inventory = '''for task in /proc/[0-9]*/stat; do
@@ -7894,7 +7907,8 @@ wait "$WORKER_PID"
         # Model an early exit and an incomplete session inventory. Leave
         # stop_worker, the cleanup veto and the real Bash wait in place.
         wrapper = self.root / 'early-status.sh'
-        wrapper.write_text(self.source_without_main('download-video-gui.sh') + r'''
+        wrapper.write_text('[[ $2 != noclobber || $- == *C* ]] || exit 90\n'
+                           + self.source_without_main('download-video-gui.sh') + r'''
 LOG_FILE=$1/log
 PGID_FILE=$1/pgid
 COMMAND=(true)
@@ -7902,7 +7916,9 @@ case_name=$2
 checks=0
 setsid() { exit 73; }
 wait_for_worker_pgid() {
-    [[ $case_name != technical ]] || return 4
+    case $case_name in
+        2 | 3 | 4) return "$case_name" ;;
+    esac
     return 1
 }
 worker_pid_is_current() { return 1; }
@@ -7913,7 +7929,7 @@ worker_group_has_identity_token() { return 1; }
 worker_group_is_absent() {
     [[ -n $WORKER_PID && $WORKER_PID == "$WORKER_PGID" ]] || exit 91
     (( ++checks ))
-    [[ $case_name == clear || ( $case_name == transient && $checks == 2 ) ]]
+    [[ $case_name == clear || $case_name == noclobber || ( $case_name == transient && $checks == 2 ) ]]
 }
 signal_worker_tree() { exit 92; }
 wait() {
@@ -7922,6 +7938,11 @@ wait() {
 }
 gui_cleanup_warning() { printf 'retained %s\n' "$checks"; }
 show_error_with_log() { printf '%s\n' "$2"; }
+if [[ $case_name == cleanup ]]; then
+    wait_for_worker_exit() { printf 'cleanup %s\n' "$1"; return 1; }
+    stop_worker && exit 94
+    exit 0
+fi
 start_download_worker
 exit 93
 ''', encoding='utf-8')
@@ -7929,12 +7950,19 @@ exit 93
         unknown = 'The download process group could not be confirmed during startup.\n'
         for case, status, expected in (
                 ('clear', 73, 'collect 1\n' + collected),
+                ('noclobber', 73, 'collect 1\n' + collected),
                 ('transient', 73, 'collect 2\n' + collected),
-                ('technical', 1, 'retained 1\n' + unknown),
+                ('2', 1, 'retained 1\n' + unknown),
+                ('3', 1, 'retained 1\n' + unknown),
+                ('4', 1, 'retained 1\n' + unknown),
+                ('cleanup', 0, 'cleanup 1\n'),
                 ('persistent', 1, 'retained 2\n' + unknown)):
             with self.subTest(case=case):
+                # The GUI has already created its private log before launch.
+                (self.root / 'log').touch()
+                env = dict(os.environ, SHELLOPTS='noclobber') if case == 'noclobber' else None
                 result = subprocess.run(
-                    ['bash', str(wrapper), str(self.root), case],
+                    ['bash', str(wrapper), str(self.root), case], env=env,
                     cwd=self.root, capture_output=True, text=True, timeout=5)
                 self.assertEqual(result.returncode, status, (result.stdout, result.stderr))
                 self.assertEqual(result.stdout, expected)

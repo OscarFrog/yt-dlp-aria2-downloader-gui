@@ -1265,6 +1265,8 @@ write receipt, exact emitted bytes and filter status with producers exiting
 Unicode and control bytes, and HUP/INT/TERM through the engine supervisor.
 The process suite also injects `noglob` through `SHELLOPTS` and requires both
 entry points and a fresh child shell to find their own procfs stat records.
+With inherited `noclobber`, verify the engine normalizes an existing result
+record and the GUI reopens its private log without losing the worker status.
 For each entry point, admit a synthetic request with an inherited exported
 `URL` and separately under `allexport`. Require the exact value in the parent
 and check that the child receives neither the request nor its parsed host.
