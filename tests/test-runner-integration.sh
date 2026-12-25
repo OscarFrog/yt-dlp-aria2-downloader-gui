@@ -3996,12 +3996,13 @@ tests = Path(sys.argv[1])
 source = (tests / "runtime-manager-hardening-integration.sh").read_text()
 initial = [
     "test_runtime_setting_bounds", "test_runtime_command_and_lock_errors",
-    "test_xdg_data_home_hardening", "test_bounded_runtime_probes",
+    "test_xdg_data_home_hardening", "test_probe_shell_options",
+    "test_bounded_runtime_probes",
     "test_oversized_deno_versions", "test_invalid_runtime_path",
     "test_mismatched_ytdlp_candidate", "test_mismatched_deno_candidate",
     "test_release_location_and_archive_hardening", "test_symlinked_managed_data_root",
-    "test_signature_failure_bootstrap", "test_fresh_runtime_bootstrap",
-    "test_no_network_require",
+    "test_missing_empty_gpg_capture", "test_signature_failure_bootstrap",
+    "test_fresh_runtime_bootstrap", "test_no_network_require",
 ]
 admission = ["test_exact_active_runtime_admission", "test_deno_checksum_before_extraction"]
 rollback = ["test_runtime_link_exact_targets", "test_rollback_candidate_admission"]
@@ -4016,7 +4017,7 @@ expected_all = (initial + admission + rollback + recovery + invalid_active
 groups = {"validation": initial + admission + invalid_active,
           "rollback-admission": rollback, "recovery": recovery,
           "cache-identity": identity, "transactions": transactions}
-assert len(expected_all) == len(set(expected_all)) == 26
+assert len(expected_all) == len(set(expected_all)) == 28
 assert source.endswith('main "$@"\n')
 # Replace only test bodies at the final call site. Execute the real argument
 # parser, private initialization, dispatch and cleanup, with inert phases.

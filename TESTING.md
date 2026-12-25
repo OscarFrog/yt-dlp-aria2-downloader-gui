@@ -5685,6 +5685,12 @@ recovery matrices without imposing one serial deadline on all independent
 fixtures. The runner-manifest and phase-coverage controls require their union to
 execute every original phase exactly once. This retains stateful transaction
 stress without multiplying ten internal cycles by ten complete-suite wrappers.
+When adding or moving a phase, update the independent ordered lists and
+the expected unique phase count in `test_runtime_hardening_group_dispatch`
+in `tests/test-runner-integration.sh`. Its fixture replaces each listed phase
+with a recorder. A missing entry can run a real test in the inert fixture
+before the dispatch check compares the two sequences.
+
 For both components, rollback admission first proves that a direct probe
 can write its marker. An invalid version directory name must prevent that
 probe through the active link, explicit rollback and automatic recovery.
