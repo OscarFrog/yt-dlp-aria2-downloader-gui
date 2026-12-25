@@ -5233,14 +5233,20 @@ test_static_runtime_regression_contracts() {
     assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
         'parse_deno_version "${candidate}" version' \
         'managed Deno strips --version metadata before version-directory naming'
-    # shellcheck disable=SC2016 # Literal shell-source assertion.
-    assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
-        '--verify "${work}/SHA2-256SUMS.sig"' \
-        'yt-dlp checksum signature is passed to GPG'
-    # shellcheck disable=SC2016 # Literal shell-source assertion.
-    assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
-        '"${work}/SHA2-256SUMS" 2>&1); then' \
-        'yt-dlp signed SHA-256 manifest is verified with diagnostics preserved'
+    # shellcheck disable=SC2016 # Literal shell-source assertions.
+    assert_file_fragments_ordered "${SCRIPT_DIR}/runtime-manager.sh" \
+        'yt-dlp verifies the signed manifest with bounded GnuPG diagnostics' \
+        'capture_bounded_timed_output_impl() {' \
+        'exec_timed "${seconds}" "$@" 2>&1' \
+        'bootstrap_ytdlp_version() {' \
+        "capture_bounded_timed_output gpg_output 'GnuPG key import'" \
+        '--import "${YTDLP_PUBLIC_KEY}"; then' \
+        'print_probe_diagnostic "${gpg_output}"' \
+        "gpg_output=''" \
+        "capture_bounded_timed_output gpg_output 'GnuPG signature verification'" \
+        '--verify "${work}/SHA2-256SUMS.sig" "${work}/SHA2-256SUMS"; then' \
+        'print_probe_diagnostic "${gpg_output}"' \
+        'select_runtime_checksum "${work}/SHA2-256SUMS"'
     assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
         'dnf swap --assumeyes --allowerasing ffmpeg-free ffmpeg' \
         'Fedora bootstrap replaces ffmpeg-free'
