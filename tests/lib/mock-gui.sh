@@ -2412,6 +2412,15 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
         assert all('(default)' not in label for checked, label in retried.values()), name
         assert any('not both' in x for x in dialogs[2]), name
         assert selected['subtitles'] == expected_subtitles, name
+    # The first full track differs from the original recommendation.
+    # Clearing a conflict must agree with the same direct checklist.
+    german_first = copy.deepcopy(catalogue)
+    german_first['subtitles'] = [catalogue['subtitles'][2], catalogue['subtitles'][0]]
+    direct, _, _ = run('direct-both', {'audio': 'de', 'subtitles': 'de|fr'}, 0, german_first)
+    retried_selection, _, _ = run('retry-both', {
+        'audio': 'de', 'subtitles': [none_id + '|de|fr', 'de|fr']}, 0, german_first, count=3)
+    assert direct['default_subtitle'] == 'fr' and set(direct['subtitles']) == {'de', 'fr'}
+    assert retried_selection == direct, 'resolving a conflict changed the default subtitle'
     run('conflict-then-cancel', {'subtitles': none_id + '|fr',
         'cancel': {'stage': 'subtitles', 'occurrence': 2}}, 130, count=3)
     run('cancel-audio', {'cancel': 'audio'}, 130, count=1)

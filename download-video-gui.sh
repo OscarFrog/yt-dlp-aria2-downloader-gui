@@ -3800,7 +3800,7 @@ select_arte_tracks() {
                 checked=FALSE
                 if [[ "|${selected_subtitles}|" == *"|${id}|"* ]]; then
                     checked=TRUE
-                    if [[ ${id} == "${default_subtitle}" ]]; then
+                    if [[ ${subtitle_mode} != conflict && ${id} == "${default_subtitle}" ]]; then
                         label+=' (default)'
                     fi
                 fi
@@ -3826,7 +3826,8 @@ select_arte_tracks() {
         fi
         # Preserve all checked rows on conflict, including No subtitles. A
         # highlighted row is never a choice; only Zenity's checkbox IDs count.
-        default_subtitle=''
+        # Hide the default label during the retry. Keep the recommendation
+        # for update_arte_choice, which checks that the track is still selected.
         information='Subtitles: choose No subtitles OR subtitle tracks, not both. Uncheck one of these choices, then Continue.'
     done
     update_arte_choice "${state}" "${draft}" custom "${subtitle_mode}" \
