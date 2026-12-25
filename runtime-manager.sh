@@ -1426,7 +1426,10 @@ validate_deno() {
         esac
     fi
 
-    [[ ${supported} == true ]] || return 1
+    if [[ ${supported} != true ]]; then
+        error 'Deno runtime validation failed: Deno 2.3.0 or later is required.'
+        return 1
+    fi
     VALIDATED_DENO_VERSION=${version}
     VALIDATED_DENO_PATH=${candidate}
     VALIDATED_DENO_IDENTITY=${identity}

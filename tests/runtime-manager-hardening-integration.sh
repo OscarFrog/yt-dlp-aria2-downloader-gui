@@ -1015,6 +1015,16 @@ PY_CAPABILITY_READ
         'bounded Deno failure diagnostic'
     assert_runtime_diagnostic_size "${diagnostic_file}" 'Deno failure diagnostic'
 
+    make_deno "${deno_root}/2.2.9/deno" '2.2.9'
+    rm -f -- "${deno_root}/current"
+    ln -s 2.2.9 "${deno_root}/current"
+    status=0
+    MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" \
+        "${RUNTIME_MANAGER}" require >"${diagnostic_file}" 2>&1 || status=$?
+    assert_equals 69 "${status}" 'obsolete Deno version is rejected'
+    assert_file_contains "${diagnostic_file}" 'Deno 2.3.0 or later is required.' \
+        'obsolete Deno version reports the minimum'
+
     make_deno "${deno_root}/2.9.4/deno" '2.9.4+metadata'
     rm -f -- "${deno_root}/current"
     ln -s 2.9.4 "${deno_root}/current"
