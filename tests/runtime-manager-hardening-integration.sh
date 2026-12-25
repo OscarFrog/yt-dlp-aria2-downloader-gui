@@ -1305,7 +1305,9 @@ test_signature_failure_bootstrap() {
 }
 
 test_fresh_runtime_bootstrap() {
-    local fresh_data_home="${TEST_ROOT}/fresh-data"
+    local parent="${TEST_ROOT}/inherited-mode"
+    local fresh_data_home="${parent}/fresh-data"
+    local directory mode
     local fresh_runtime_root="${fresh_data_home}/yt-dlp-aria2-downloader/runtime"
     local fresh_ytdlp_root="${fresh_runtime_root}/yt-dlp"
     local fresh_deno_root="${fresh_runtime_root}/deno"
@@ -1314,6 +1316,8 @@ test_fresh_runtime_bootstrap() {
 
     # A completely empty managed-runtime tree must bootstrap both components.
     # This exercises the bootstrap paths, not only already-installed updates.
+    mkdir -p -- "${parent}"
+    chmod -- 2700 "${parent}"
     rm -rf -- "${fresh_data_home}"
     : >"${URL_LOG}"
     : >"${GPGCONF_LOG}"
@@ -1342,6 +1346,15 @@ test_fresh_runtime_bootstrap() {
         "${fresh_deno_root}/current" \
         2.9.5 \
         'fresh Deno bootstrap failed'
+
+    # Retention accepts private runtime directories with exactly mode 0700.
+    mode=$(stat -c '%a' -- "${parent}") || test_error 'Cannot inspect the bootstrap directory mode.'
+    assert_equals 2700 "${mode}" 'preserve the data parent mode'
+    for directory in "${fresh_runtime_root}" "${fresh_ytdlp_root}" "${fresh_deno_root}" \
+        "${fresh_ytdlp_root}/2026.07.04" "${fresh_deno_root}/2.9.5"; do
+        mode=$(stat -c '%a' -- "${directory}") || test_error 'Cannot inspect the bootstrap directory mode.'
+        assert_equals 700 "${mode}" 'clear inherited directory bits'
+    done
 
     grep -Fq \
         '/yt-dlp/yt-dlp/releases/download/2026.07.04/' \

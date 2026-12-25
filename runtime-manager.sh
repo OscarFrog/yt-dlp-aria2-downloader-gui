@@ -421,7 +421,7 @@ ensure_private_directory() {
         error "managed-runtime directory is not owned by the current user: ${path}"
         return 73
     fi
-    if ! chmod -- 700 "${path}"; then
+    if ! chmod -- 00700 "${path}"; then
         error "unable to secure managed-runtime directory: ${path}"
         return 73
     fi
@@ -1525,7 +1525,7 @@ install_ytdlp_candidate() {
         return 1
     fi
     mkdir -p -- "${version_dir}" || return 1
-    chmod -- 700 "${version_dir}" || return 1
+    chmod -- 00700 "${version_dir}" || return 1
     if retain_identical_runtime_file "${candidate}" "${version_dir}/${YTDLP_ASSET}"; then
         retention_status=0
     else
@@ -1583,7 +1583,7 @@ install_deno_candidate() {
         return 1
     fi
     mkdir -p -- "${version_dir}" || return 1
-    chmod -- 700 "${version_dir}" || return 1
+    chmod -- 00700 "${version_dir}" || return 1
     if retain_identical_runtime_file "${candidate}" "${version_dir}/deno"; then
         retention_status=0
     else
