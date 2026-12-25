@@ -937,7 +937,7 @@ set -e
 builtin printf 'returned %s\n' "$status"
 exit "$status"
 '''
-        for field in ('folder', 'profile', 'open', 'none'):
+        for field in ('folder', 'profile', 'open', 'none', 'posix', 'posix-neighbor'):
             with self.subTest(field=field), tempfile.TemporaryDirectory(prefix='gui preferences % ') as work:
                 root = Path(work).resolve()
                 config = root / 'config'
@@ -945,6 +945,13 @@ exit "$status"
                 saved = config / 'gui.conf'
                 saved.write_bytes(b'profile=video\n')
                 original = saved.lstat()
+                env = os.environ.copy()
+                neighbor = root / '--'
+                if field.startswith('posix'):
+                    env['POSIXLY_CORRECT'] = '1'
+                if field == 'posix-neighbor':
+                    neighbor.touch(mode=0o400)
+                    neighbor.chmod(0o400)
                 with ExitStack() as stack:
                     sink = subprocess.PIPE
                     if field == 'open':
@@ -952,7 +959,11 @@ exit "$status"
                         stack.callback(os.close, sink)
                         os.close(reader)
                     result = subprocess.run(['bash', '-s', '--', field], input=actor.encode(), cwd=root,
-                                            stdout=subprocess.PIPE, stderr=sink, timeout=5)
+                                            env=env, stdout=subprocess.PIPE, stderr=sink, timeout=5)
+                if field == 'posix-neighbor':
+                    self.assertEqual(stat.S_IMODE(neighbor.lstat().st_mode), 0o400)
+                elif field == 'posix':
+                    self.assertFalse(os.path.lexists(neighbor))
                 if field == 'open':
                     blocked, = config.glob('gui.conf.??????')
                     self.assertTrue(blocked.is_dir())
@@ -960,7 +971,7 @@ exit "$status"
                     self.assertEqual(set(config.iterdir()), {saved, blocked})
                 else:
                     self.assertEqual(list(config.iterdir()), [saved])
-                if field == 'none':
+                if field in ('none', 'posix', 'posix-neighbor'):
                     self.assertEqual((result.returncode, result.stdout), (0, b'returned 0\n'))
                     self.assertEqual(saved.read_bytes(), b'output_dir=' + os.fsencode(root) + b'\nprofile=audio\n')
                     self.assertEqual(stat.S_IMODE(saved.lstat().st_mode), 0o600)

@@ -2576,7 +2576,7 @@ save_settings() {
     mkdir -p -- "${CONFIG_DIR}" || return 1
     [[ ! -L ${CONFIG_DIR} ]] || return 1
     # On a directory, GNU chmod 700 alone can preserve inherited setgid.
-    chmod 00700 -- "${CONFIG_DIR}" 2>/dev/null || return 1
+    chmod -- 00700 "${CONFIG_DIR}" 2>/dev/null || return 1
     canonical_config=$(realpath -e -- "${CONFIG_DIR}" 2>/dev/null) \
         || return 1
     [[ ${canonical_config} == "${CONFIG_DIR}" ]] || return 1
@@ -2598,7 +2598,7 @@ save_settings() {
         rm -f -- "${temporary_file}" || true
         return 1
     }
-    if ! chmod 600 -- "${temporary_file}"; then
+    if ! chmod -- 600 "${temporary_file}"; then
         rm -f -- "${temporary_file}" || true
         return 1
     fi
@@ -3292,7 +3292,7 @@ Path: ${STATE_DIR}"
         exit 1
     fi
     # Clear inherited setgid before checking for exactly 0700.
-    if ! chmod 00700 -- "${STATE_DIR}" 2>/dev/null; then
+    if ! chmod -- 00700 "${STATE_DIR}" 2>/dev/null; then
         show_error "Unable to secure the application state directory.
 
 Path: ${STATE_DIR}"
@@ -3336,7 +3336,7 @@ Path: ${STATE_DIR}"
         show_error 'Unable to create the private progress pipe.'
         exit 1
     fi
-    if ! chmod 600 -- "${LOG_FILE}"; then
+    if ! chmod -- 600 "${LOG_FILE}"; then
         show_error 'Unable to secure the private live diagnostic log.'
         exit 1
     fi
@@ -3344,7 +3344,7 @@ Path: ${STATE_DIR}"
     PROGRESS_DIALOG_ERROR_FILE="${TEMP_DIR}/progress-dialog.stderr"
     if ! : >"${PROGRESS_MONITOR_ERROR_FILE}" \
         || ! : >"${PROGRESS_DIALOG_ERROR_FILE}" \
-        || ! chmod 600 -- \
+        || ! chmod -- 600 \
             "${PROGRESS_MONITOR_ERROR_FILE}" \
             "${PROGRESS_DIALOG_ERROR_FILE}"; then
         show_error 'Unable to create the private progress diagnostics.'
@@ -3362,7 +3362,7 @@ Path: ${STATE_DIR}"
         ARTE_SELECTION_FILE="${TEMP_DIR}/arte-selection.json"
     fi
     if ! printf '%s\n' "${URL}" >"${URL_FILE}" \
-        || ! chmod 600 -- "${URL_FILE}"; then
+        || ! chmod -- 600 "${URL_FILE}"; then
         show_error 'Unable to create the private URL transfer file.'
         exit 1
     fi

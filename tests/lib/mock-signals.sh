@@ -496,7 +496,7 @@ inject_media_checkpoint() {
                 [[ -n ${PRIVATE_ARIA2_STAGING_IDENTITY} ]] && matched=true
                 ;;
             marker)
-                [[ ${command_under_test} == 'chmod 600 -- "${staging_marker_path}"' &&
+                [[ ${command_under_test} == 'chmod -- 600 "${staging_marker_path}"' &&
                     ${staging_marker_path:-} == "${PRIVATE_ARIA2_STAGING}/${PRIVATE_ARIA2_STAGING_MARKER}" ]] \
                     && matched=true
                 ;;

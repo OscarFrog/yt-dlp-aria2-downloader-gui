@@ -1050,7 +1050,7 @@ acquire_output_lock() {
         if ! opened_identity=$(LC_ALL=C stat -Lc '%d:%i:%u' -- "/proc/${BASHPID}/fd/${lock_fd}") \
             || ! visible_identity=$(LC_ALL=C stat -c '%d:%i:%u' -- "${lock_file}") \
             || [[ ${opened_identity} != "${visible_identity}" || ${opened_identity##*:} != "${EUID}" ]] \
-            || ! chmod 600 -- "${lock_file}"; then
+            || ! chmod -- 600 "${lock_file}"; then
             finish_signal_registration
             error 'unable to authenticate the destination lock.'
             return 73
@@ -4112,7 +4112,7 @@ prepare_private_work_files() {
     YTDLP_BATCH_FILE_TMP=${batch_path}
     finish_signal_registration
     if ! printf '%s\n' "${URL}" >"${YTDLP_BATCH_FILE_TMP}" \
-        || ! chmod 600 -- "${YTDLP_BATCH_FILE_TMP}"; then
+        || ! chmod -- 600 "${YTDLP_BATCH_FILE_TMP}"; then
         error 'unable to secure the private yt-dlp URL batch file.'
         exit 13
     fi
@@ -4128,7 +4128,7 @@ prepare_private_work_files() {
         error 'unable to create the private aria2 staging directory.'
         exit 13
     fi
-    if ! chmod 700 -- "${PRIVATE_ARIA2_STAGING}"; then
+    if ! chmod -- 700 "${PRIVATE_ARIA2_STAGING}"; then
         finish_signal_registration
         error 'unable to secure the private aria2 staging directory.'
         exit 13
@@ -4149,7 +4149,7 @@ prepare_private_work_files() {
     staging_marker_path="${PRIVATE_ARIA2_STAGING}/${PRIVATE_ARIA2_STAGING_MARKER}"
     if ! printf '%s\n' "${PRIVATE_ARIA2_STAGING_MARKER_VALUE}" \
         >"${staging_marker_path}" \
-        || ! chmod 600 -- "${staging_marker_path}"; then
+        || ! chmod -- 600 "${staging_marker_path}"; then
         finish_signal_registration
         error 'unable to initialize private aria2 staging ownership metadata.'
         exit 13
@@ -4163,7 +4163,7 @@ prepare_private_work_files() {
 
     # shellcheck disable=SC2310 # Failure rejects partially initialized state.
     if ! : >"${PRIVATE_ARIA2_PLAN}" \
-        || ! chmod 600 -- "${PRIVATE_ARIA2_PLAN}" \
+        || ! chmod -- 600 "${PRIVATE_ARIA2_PLAN}" \
         || ! get_path_identity \
             PRIVATE_ARIA2_PLAN_IDENTITY \
             "${PRIVATE_ARIA2_PLAN}" regular-file; then
@@ -4173,7 +4173,7 @@ prepare_private_work_files() {
     # shellcheck disable=SC2310 # Failure rejects partially initialized state.
     if ! printf '%s\n' '# Netscape HTTP Cookie File' \
         >"${PRIVATE_ARIA2_COOKIE_JAR}" \
-        || ! chmod 600 -- "${PRIVATE_ARIA2_COOKIE_JAR}" \
+        || ! chmod -- 600 "${PRIVATE_ARIA2_COOKIE_JAR}" \
         || ! get_path_identity \
             PRIVATE_ARIA2_COOKIE_JAR_IDENTITY \
             "${PRIVATE_ARIA2_COOKIE_JAR}" regular-file; then
@@ -5403,7 +5403,7 @@ remux_hls_result() {
     fi
     HLS_REMUX_TMP=${pending_remux}
     # shellcheck disable=SC2310 # Failure rejects an unbound temporary inode.
-    if ! chmod 600 -- "${HLS_REMUX_TMP}" \
+    if ! chmod -- 600 "${HLS_REMUX_TMP}" \
         || ! get_path_identity \
             HLS_REMUX_TMP_IDENTITY "${HLS_REMUX_TMP}" regular-file; then
         finish_signal_registration

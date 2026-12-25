@@ -411,7 +411,7 @@ ensure_private_directory() {
         error "managed-runtime directory is not owned by the current user: ${path}"
         return 73
     fi
-    if ! chmod 700 -- "${path}"; then
+    if ! chmod -- 700 "${path}"; then
         error "unable to secure managed-runtime directory: ${path}"
         return 73
     fi
@@ -437,7 +437,7 @@ publish_runtime_marker() {
             : # Discard the unpublished file before replaying the signal.
         elif ! printf '%s\n' "$@" >"${temporary}"; then
             warning "unable to write ${description}."
-        elif ! chmod 600 -- "${temporary}"; then
+        elif ! chmod -- 600 "${temporary}"; then
             warning "unable to secure ${description}."
         elif [[ -z ${RUNTIME_REQUESTED_EXIT_STATUS} ]]; then
             if mv -Tf -- "${temporary}" "${destination}"; then
@@ -550,7 +550,7 @@ acquire_runtime_lock() {
         error 'the opened runtime update lock does not match its safe path.'
         return 73
     fi
-    if ! chmod 600 -- "${fd_path}"; then
+    if ! chmod -- 600 "${fd_path}"; then
         release_runtime_lock
         error 'unable to secure the runtime update lock.'
         return 73
@@ -983,7 +983,7 @@ write_activation_journal() {
         rm -f -- "${temporary}" || true
         return 1
     fi
-    chmod 600 -- "${temporary}" || {
+    chmod -- 600 "${temporary}" || {
         rm -f -- "${temporary}" || true
         return 1
     }
@@ -1475,7 +1475,7 @@ retain_identical_runtime_file() {
 
     inspect_installed_runtime_file "${installed}" || return $?
     if cmp -s -- "${candidate}" "${installed}"; then
-        if ! chmod 0755 -- "${installed}"; then
+        if ! chmod -- 0755 "${installed}"; then
             error 'unable to restore installed runtime executable permissions.'
             return 2
         fi
@@ -1515,7 +1515,7 @@ install_ytdlp_candidate() {
         return 1
     fi
     mkdir -p -- "${version_dir}" || return 1
-    chmod 700 -- "${version_dir}" || return 1
+    chmod -- 700 "${version_dir}" || return 1
     if retain_identical_runtime_file "${candidate}" "${version_dir}/${YTDLP_ASSET}"; then
         retention_status=0
     else
@@ -1573,7 +1573,7 @@ install_deno_candidate() {
         return 1
     fi
     mkdir -p -- "${version_dir}" || return 1
-    chmod 700 -- "${version_dir}" || return 1
+    chmod -- 700 "${version_dir}" || return 1
     if retain_identical_runtime_file "${candidate}" "${version_dir}/deno"; then
         retention_status=0
     else
@@ -1785,7 +1785,7 @@ bootstrap_ytdlp_version() {
         return 1
     fi
     finish_runtime_temp_registration
-    if ! chmod 700 -- "${gpg_home}"; then
+    if ! chmod -- 700 "${gpg_home}"; then
         cleanup_ytdlp_bootstrap_work
         return 1
     fi
@@ -1833,7 +1833,7 @@ bootstrap_ytdlp_version() {
         return 1
     fi
 
-    if ! chmod 0755 -- "${work}/${YTDLP_ASSET}"; then
+    if ! chmod -- 0755 "${work}/${YTDLP_ASSET}"; then
         cleanup_ytdlp_bootstrap_work
         return 1
     fi
@@ -1911,7 +1911,7 @@ bootstrap_deno_version() {
         remove_runtime_temporary work || true
         return 1
     fi
-    chmod 0755 -- "${work}/deno" || {
+    chmod -- 0755 "${work}/deno" || {
         remove_runtime_temporary work || true
         return 1
     }

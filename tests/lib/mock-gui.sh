@@ -2782,7 +2782,7 @@ select_output_dir() {
 }
 chmod() {
     command chmod "$@" || return
-    if [[ $1 == 600 && ${*: -1} == "${CONFIG_DIR}"/gui.conf.* ]]; then
+    if [[ $# == 3 && $1 == -- && $2 == 600 && $3 == "${CONFIG_DIR}"/gui.conf.* ]]; then
         printf 'inject %s\n' "${SIGNAL_UNDER_TEST}" || exit 70
         kill -"${SIGNAL_UNDER_TEST}" "${BASHPID}" || exit 70
     fi
