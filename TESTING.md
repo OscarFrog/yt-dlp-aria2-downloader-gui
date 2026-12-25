@@ -4988,6 +4988,10 @@ For GUI completion before group confirmation, check a valid result and a
 NUL-bearing record after collecting status zero. Refuse missing, mismatched
 or extended PGID records, an unconfirmed stop, an absent status, an engine
 error, a technical startup failure or a pending track selection.
+For an early exit with status 73, confirm collection on the first clear
+observation or after a single inconclusive one. Two consecutive vetoes must
+retain the worker without calling wait. A technical startup failure keeps
+the single observation. None of these inactive-tree cases may send a signal.
 For the engine, distinguish an interrupted wait from an attributed child
 status 143. Reject a different returned PID. A child exit of 127 must remain
 distinct from a missing result, which requires independent procfs proof of

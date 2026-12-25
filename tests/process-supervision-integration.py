@@ -7890,6 +7890,55 @@ wait "$WORKER_PID"
         self.assertEqual(process.returncode, 0)
         self.assertFalse(self.sample_consumers()['live'])
 
+    def test_gui_rechecks_early_worker_before_collecting_status(self):
+        # Model an early exit and an incomplete session inventory. Leave
+        # stop_worker, the cleanup veto and the real Bash wait in place.
+        wrapper = self.root / 'early-status.sh'
+        wrapper.write_text(self.source_without_main('download-video-gui.sh') + r'''
+LOG_FILE=$1/log
+PGID_FILE=$1/pgid
+COMMAND=(true)
+case_name=$2
+checks=0
+setsid() { exit 73; }
+wait_for_worker_pgid() {
+    [[ $case_name != technical ]] || return 4
+    return 1
+}
+worker_pid_is_current() { return 1; }
+process_is_running() { return 1; }
+worker_group_has_live_member() { return 1; }
+worker_group_is_current() { return 1; }
+worker_group_has_identity_token() { return 1; }
+worker_group_is_absent() {
+    [[ -n $WORKER_PID && $WORKER_PID == "$WORKER_PGID" ]] || exit 91
+    (( ++checks ))
+    [[ $case_name == clear || ( $case_name == transient && $checks == 2 ) ]]
+}
+signal_worker_tree() { exit 92; }
+wait() {
+    printf 'collect %s\n' "$checks"
+    builtin wait "$@"
+}
+gui_cleanup_warning() { printf 'retained %s\n' "$checks"; }
+show_error_with_log() { printf '%s\n' "$2"; }
+start_download_worker
+exit 93
+''', encoding='utf-8')
+        collected = 'The download process exited during startup with status 73.\n'
+        unknown = 'The download process group could not be confirmed during startup.\n'
+        for case, status, expected in (
+                ('clear', 73, 'collect 1\n' + collected),
+                ('transient', 73, 'collect 2\n' + collected),
+                ('technical', 1, 'retained 1\n' + unknown),
+                ('persistent', 1, 'retained 2\n' + unknown)):
+            with self.subTest(case=case):
+                result = subprocess.run(
+                    ['bash', str(wrapper), str(self.root), case],
+                    cwd=self.root, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, status, (result.stdout, result.stderr))
+                self.assertEqual(result.stdout, expected)
+
     def test_gui_completion_before_group_confirmation(self):
         # Fix the order without a delay. Model the startup verdict separately
         # from collection, and leave the production result validator in place.

@@ -326,7 +326,10 @@ claiming post-return immutability.
    group allows empty inventories. Any remaining members must be revalidated
    as zombies. Neither observation grants permission to signal the group.
 7. Require a successful worker and a private record naming a valid final path.
-   A no-fork worker may finish before the GUI observes its group. Only the
+   A no-fork worker may finish before the GUI observes its group. If startup
+   reports an early exit and the tree appears inactive, the GUI can repeat
+   the complete observation once before giving up on the child's status.
+   A second inconclusive check still prevents collection. Only the
    early-exit verdict with confirmed shutdown, collected status zero and an
    exact published launch PID may go directly to normal result validation.
    This grants no signaling authority. Videos awaiting a track selection

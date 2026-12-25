@@ -1685,11 +1685,18 @@ wait_for_worker_exit() {
 
 stop_worker() {
     local attempt
+    local startup_status=${1:-}
+    local exit_checks=1
     # Missing identity can also give status 1. Probe liveness before waiting.
     # shellcheck disable=SC2310
     if ! worker_tree_alive; then
+        # Only the early-exit verdict allows a fresh observation before
+        # giving up on the child's status. Both attempts require quiescence.
+        if [[ ${startup_status} == 1 ]]; then
+            exit_checks=2
+        fi
         # shellcheck disable=SC2310
-        wait_for_worker_exit 1
+        wait_for_worker_exit "${exit_checks}"
         return "$?"
     fi
 
@@ -3846,7 +3853,7 @@ start_download_worker() {
     if ((pgid_status != 0)); then
         launched_pid=${WORKER_PID}
         # shellcheck disable=SC2310
-        if ! stop_worker; then
+        if ! stop_worker "${pgid_status}"; then
             gui_cleanup_warning 'worker shutdown could not be confirmed after startup failed.'
         elif ((pgid_status == 1)) && [[ ${WAITED_WORKER_STATUS} == 0 && ${ARTE_VIDEO} == false &&
             -f ${PGID_FILE} && ! -L ${PGID_FILE} ]] \
