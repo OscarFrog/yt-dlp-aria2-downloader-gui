@@ -961,7 +961,11 @@ consumer, changed inventory or uncertain observation vetoes cleanup.
 The autonomous engine keeps an authenticated session-leader sentinel alive
 until every live same-session descendant has exited. If that leader disappears
 unexpectedly, its numeric PGID remains a cleanup veto, never renewed signaling
-authority. Observed live PGID/SID members prevent quiescence; when the leader
+authority. The engine can repeat a refused identity observation once for
+the registered no-fork sentinel before attempting a graceful group signal.
+This check never retries a delivery attempt.
+
+Observed live PGID/SID members prevent quiescence; when the leader
 cannot be authenticated and the process-table snapshot finds no live member,
 ESRCH from a signal-zero probe proves absence. A successful signal-zero probe
 can also describe an already stopped, unreaped zombie group. In that case the

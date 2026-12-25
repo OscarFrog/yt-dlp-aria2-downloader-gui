@@ -9493,6 +9493,48 @@ exit "$DOWNLOAD_STATUS"
                         expected = {'trace', 'active'} if case == 'retry' else {'trace'}
                         self.assertEqual({entry.name for entry in work.iterdir()}, expected)
 
+    def test_engine_rechecks_sentinel_before_group_delivery(self):
+        """One transient identity refusal must not divert INT to the ignoring sentinel."""
+        source = self.root / 'engine-functions.sh'
+        source.write_text(self.source_without_main('download-video.sh'), encoding='utf-8')
+        script = r'''
+source "$1"
+REUSE_CURRENT_SESSION=false
+DOWNLOAD_WORKER_PID=31
+DOWNLOAD_WORKER_PGID=31
+DOWNLOAD_WORKER_START_TIME=14
+DOWNLOAD_WORKER_PGID_START_TIME=14
+DOWNLOAD_PGID_FILE=''
+attempts=0
+download_group_is_current() {
+    (( ++attempts > 1 )) && [[ $scenario != lost ]]
+}
+download_group_has_live_member() { return 0; }
+download_worker_is_current() { printf 'direct\n'; return 1; }
+signal_owned_process() {
+    printf 'send %s\n' "$*"
+    [[ $scenario != ambiguous ]]
+}
+signal_download_session_members() { printf 'members %s\n' "$*"; }
+scenario=$2
+if [[ $scenario == starting ]]; then DOWNLOAD_PGID_FILE=pending; fi
+if [[ $scenario == wrapper ]]; then DOWNLOAD_WORKER_PID=30; fi
+signal_download_worker INT
+printf 'checks %s\n' "$attempts"
+'''
+        for case, expected in (
+                ('transient', 'send 31 14 31 INT group\nmembers INT 31 0\nchecks 2\n'),
+                ('ambiguous', 'send 31 14 31 INT group\nmembers INT 31 1\nchecks 2\n'),
+                ('lost', 'direct\nchecks 2\n'),
+                ('starting', 'direct\nchecks 1\n'),
+                ('wrapper', 'direct\nchecks 1\n')):
+            with self.subTest(case=case):
+                result = subprocess.run(
+                    ['bash', '-c', script, 'bash', str(source), case],
+                    cwd=self.root, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, expected)
+
     def test_engine_registration_pause_fallback(self):
         """A failed startup timer must neither exhaust the polls nor grant readiness."""
         source = self.root / 'engine-functions.sh'

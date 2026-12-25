@@ -1742,8 +1742,18 @@ signal_download_worker() {
     if [[ -n ${DOWNLOAD_WORKER_PGID} ]]; then
         # The sentinel can retire during the inventory. Pin the leader
         # again at delivery and never signal a remembered PGID by number.
+        # The no-fork sentinel ignores direct graceful requests. Recheck
+        # its identity once after registration, before a first send.
+        # Startup failure has its own stop request below.
         # shellcheck disable=SC2310 # Either predicate may safely revoke authority.
-        if download_group_is_current && download_group_has_live_member; then
+        if {
+            download_group_is_current || {
+                [[ ${signal_name} != KILL && -z ${DOWNLOAD_PGID_FILE:-} &&
+                    ${DOWNLOAD_WORKER_PID} == "${DOWNLOAD_WORKER_PGID}" &&
+                    ${DOWNLOAD_WORKER_START_TIME} == "${DOWNLOAD_WORKER_PGID_START_TIME}" ]] \
+                    && download_group_is_current
+            }
+        } && download_group_has_live_member; then
             if [[ ${signal_name} != KILL ]]; then
                 group_status=0
                 # shellcheck disable=SC2310 # Only a definite refusal permits individual fallback.
