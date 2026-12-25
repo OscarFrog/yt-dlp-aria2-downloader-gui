@@ -138,6 +138,7 @@ done
 printf '%s\n' "${PRIVATE_ARIA2_STAGING_MARKER_VALUE}" \
     >"${PRIVATE_ARIA2_STAGING}/${PRIVATE_ARIA2_STAGING_MARKER}"
 open_private_path_record "${PATH_RECORD_TMP}"
+get_path_identity RUNTIME_ATTESTATION_IDENTITY "${RUNTIME_ATTESTATION_TMP}" regular-file
 get_path_identity YTDLP_BATCH_PARENT_IDENTITY "${YTDLP_BATCH_FILE_TMP%/*}" directory
 get_path_identity YTDLP_BATCH_FILE_IDENTITY "${YTDLP_BATCH_FILE_TMP}" regular-file
 get_path_identity HLS_REMUX_TMP_IDENTITY "${HLS_REMUX_TMP}" regular-file

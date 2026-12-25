@@ -2399,6 +2399,62 @@ exit 42
                         self.assertEqual(media.read_bytes(), b'preserve')
                         self.assertEqual(marker.read_bytes(), b'yt-dlp-aria2-private-staging-v1\n')
 
+    def test_runtime_attestation_cleanup_rechecks_identity(self):
+        """A failed removal must not authorize EXIT to remove a replacement."""
+        source = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = r'''source ./engine
+project=$1
+fault=$2
+YTDLP_ARIA2_SKIP_RUNTIME_UPDATE=0
+YTDLP_ARIA2_MANAGED_RUNTIME_UPDATE=0
+is_supported_download_platform() { return 0; }
+require_engine_command() { :; }
+realpath() { [[ $3 == ./engine ]] || exit 81; printf '%s/download-video.sh\n' "$project"; }
+python3() { [[ $4 == --check-capabilities ]] || exit 82; }
+resolve_lock_root() { printf -v "$1" '%s' "$PWD"; }
+run_supervised_command() {
+    [[ $2 == prepare && $3 == require && /proc/$BASHPID/fd/1 -ef $RUNTIME_ATTESTATION_TMP ]] || exit 83
+    printf '%s\n' runtime-contract=1 "yt-dlp-path=$PWD/yt-dlp/2026.06.09/yt-dlp_linux" \
+        yt-dlp-version=2026.06.09 "deno-path=$PWD/deno/2.3.0/deno" deno-version=2.3.0
+    DOWNLOAD_STATUS=0
+}
+rm() {
+    [[ $# == 3 && $1 == -f && $2 == -- && $3 == "$PWD"/.runtime-attestation.???????? ]] || exit 84
+    if [[ ! -e attempted ]]; then
+        printf '%s\n' "$3" >attempted
+        if [[ $fault == replace ]]; then
+            mv -- "$3" held || exit 85
+            mv -- replacement "$3" || exit 86
+        fi
+        return 17
+    fi
+    command rm "$@"
+}
+trap cleanup EXIT
+initialize_runtime_dependencies
+exit 87
+'''
+        for fault in ('retry', 'replace'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as work:
+                root = Path(work).resolve()
+                (root / 'engine').write_text(source.removesuffix('main "$@"\n'), encoding='utf-8')
+                other = root / 'replacement'
+                other.write_bytes(b'preserve')
+                original = other.stat()
+                result = subprocess.run(['bash', '-c', actor, 'fixture', str(PROJECT), fault], cwd=root,
+                                        stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 17, result.stderr)
+                receipt = Path((root / 'attempted').read_text().removesuffix('\n'))
+                self.assertEqual(receipt.parent, root)
+                if fault == 'retry':
+                    self.assertFalse(os.path.lexists(receipt))
+                else:
+                    self.assertTrue(receipt.is_file(), result.stderr)
+                    self.assertTrue(os.path.samestat(original, receipt.lstat()))
+                    self.assertEqual(receipt.read_bytes(), b'preserve')
+                    self.assertIn(b'unable to confirm removal of the private runtime attestation', result.stderr)
+
     def test_capture_open_failure_precedes_worker_admission(self):
         source = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))

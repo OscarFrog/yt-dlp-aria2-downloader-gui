@@ -130,6 +130,7 @@ DEFERRED_SIGNAL_STATUS=''
 SIGNAL_REGISTRATION_ACTIVE=false
 REGISTRATION_ESCALATION_REQUESTED=false
 RUNTIME_ATTESTATION_TMP=''
+RUNTIME_ATTESTATION_IDENTITY=''
 REUSE_CURRENT_SESSION=${YTDLP_ARIA2_SUPERVISED_SESSION:-false}
 case ${REUSE_CURRENT_SESSION} in
     true | false) ;;
@@ -201,7 +202,12 @@ cleanup() {
         rm -f -- "${DOWNLOAD_READY_FILE}" "${DOWNLOAD_READY_FILE}.tmp" || true
     fi
     if [[ -n ${RUNTIME_ATTESTATION_TMP} ]]; then
-        rm -f -- "${RUNTIME_ATTESTATION_TMP}" || true
+        # A failed first removal can outlive the original directory entry.
+        # shellcheck disable=SC2310 # The helper checks identity before each removal.
+        if ! remove_recorded_private_aria2_sensitive_file \
+            "${RUNTIME_ATTESTATION_TMP}" "${RUNTIME_ATTESTATION_IDENTITY}"; then
+            engine_stderr 'Warning: unable to confirm removal of the private runtime attestation.'
+        fi
     fi
     if [[ -n ${PATH_RECORD_TMP} ]]; then
         if declare -F remove_owned_path_record_temp >/dev/null 2>&1; then
@@ -3734,12 +3740,13 @@ initialize_runtime_dependencies() {
             || [[ ${pending_attestation%/*} != "${OUTPUT_LOCK_ROOT}" ||
                 ${pending_attestation##*/} != .runtime-attestation.???????? ||
                 -L ${pending_attestation} || ! -f ${pending_attestation} ]] \
-            || ! attestation_attributes=$(LC_ALL=C stat -c '%u:%a:%h:%s' -- "${pending_attestation}" 2>/dev/null) \
-            || [[ ${attestation_attributes} != "${EUID}:600:1:0" ]]; then
+            || ! attestation_attributes=$(LC_ALL=C stat -c '%u:%a:%h:%s:%d:%i' -- "${pending_attestation}" 2>/dev/null) \
+            || [[ ! ${attestation_attributes} =~ ^${EUID}:600:1:0:([0123456789]+:[0123456789]+)$ ]]; then
             finish_signal_registration
             error 'unable to create the private runtime attestation file.'
             exit 70
         fi
+        RUNTIME_ATTESTATION_IDENTITY=${BASH_REMATCH[1]}
         RUNTIME_ATTESTATION_TMP=${pending_attestation}
         finish_signal_registration
         if ! { exec {attestation_fd}>"${RUNTIME_ATTESTATION_TMP}"; } 2>/dev/null; then
@@ -3763,8 +3770,10 @@ initialize_runtime_dependencies() {
             error 'unable to resolve the attested managed runtimes.'
             exit 69
         fi
-        rm -f -- "${RUNTIME_ATTESTATION_TMP}"
+        remove_recorded_private_aria2_sensitive_file \
+            "${RUNTIME_ATTESTATION_TMP}" "${RUNTIME_ATTESTATION_IDENTITY}"
         RUNTIME_ATTESTATION_TMP=''
+        RUNTIME_ATTESTATION_IDENTITY=''
     fi
     readonly YTDLP_BIN DENO_BIN MANAGED_RUNTIME_ATTESTED
     readonly MANAGED_YTDLP_VERSION MANAGED_DENO_VERSION
