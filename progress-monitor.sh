@@ -1098,18 +1098,13 @@ consume_log_data() {
     # complete >1 MiB string is unnecessarily expensive. pending_data therefore
     # contains only a bounded unterminated prefix.
     while [[ -n ${chunk} ]]; do
-        if [[ ${discarding_record} == true ]]; then
-            if [[ ${chunk} != *$'\n'* ]]; then
-                return 0
-            fi
-            chunk=${chunk#*$'\n'}
-            discarding_record=false
-            continue
-        fi
-
         if [[ ${chunk} == *$'\n'* ]]; then
             prefix=${chunk%%$'\n'*}
-            chunk=${chunk#*$'\n'}
+            chunk=${chunk:${#prefix}+1}
+            if [[ ${discarding_record} == true ]]; then
+                discarding_record=false
+                continue
+            fi
 
             if ((${#pending_data} + ${#prefix} > MAX_PENDING_CHARS)); then
                 pending_data=''
@@ -1124,6 +1119,9 @@ consume_log_data() {
             continue
         fi
 
+        if [[ ${discarding_record} == true ]]; then
+            return 0
+        fi
         if ((${#pending_data} + ${#chunk} > MAX_PENDING_CHARS)); then
             pending_data=''
             discarding_record=true
