@@ -814,6 +814,7 @@ CONFIG_FILE="$CONFIG_DIR/gui.conf"
 refuse=$1
 exec 3>&1
 if [[ $refuse == open ]]; then
+    mv() { exit 86; }
     mktemp() {
         command mktemp -d "$@" || exit 85
         builtin printf 'refused open\n' >&3
@@ -858,6 +859,7 @@ exit "$status"
                 if field == 'open':
                     blocked, = config.glob('gui.conf.??????')
                     self.assertTrue(blocked.is_dir())
+                    self.assertEqual(stat.S_IMODE(blocked.stat().st_mode), 0o700)
                     self.assertEqual(set(config.iterdir()), {saved, blocked})
                 else:
                     self.assertEqual(list(config.iterdir()), [saved])

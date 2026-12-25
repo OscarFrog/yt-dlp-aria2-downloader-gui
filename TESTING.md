@@ -3090,7 +3090,8 @@ The automated suite checks, among other things:
   the old inode and contents to survive without a staging file. Check both
   records and mode 0600 on success. Refuse the staging open with a
   readerless stderr pipe and require status 1 from the settings writer,
-  the original preferences and a directory still present at the refused path.
+  the original preferences and an unchanged directory mode at the refused
+  path. A failed open must never reach the publishing rename.
   Exercise the real folder capture with a synthetic Zenity reply. Preserve
   Unicode, require the terminating LF, and reject NUL and size mismatches.
   At the same capture boundary, change stdout just after measuring
