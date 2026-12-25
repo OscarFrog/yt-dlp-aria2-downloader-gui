@@ -1902,6 +1902,9 @@ an output larger than the capture pipe. Partial padding writes can exhaust pipe
 slots below nominal byte capacity. The identity-checked observation descriptor
 is closed before communicate, which must drain every byte and retain status 130;
 waiting before draining is rejected. No debugger is required by either profile.
+The Bash fixture's descendant writes its PID from the process image that
+waits for the signal. An exec after announcing readiness could leave the
+observer reading an empty environment from the previous image.
 Each signal scenario sets both mock selectors explicitly. Before dispatch,
 require distinct live processes carrying the scenario token and verify their
 parent-child relationship. The repeated-signal case also requires both to

@@ -134,16 +134,16 @@ if [[ " $* " == *' ./tests/runtime-manager-integration.sh '* ]]; then
     : "${MOCK_IMMEDIATE_MARKER:?}"
     : "${MOCK_DESCENDANT_MARKER:?}"
     printf '%s\n' "$$" >"${MOCK_IMMEDIATE_MARKER}"
-    "${REAL_BASH}" -c '
-        marker=$1
-        sleep_bin=$2
-        ignore_signals=$3
-        if [[ ${ignore_signals} == 1 ]]; then
-            trap "" HUP INT TERM
-        fi
-        printf "%s\n" "$$" >"${marker}"
-        exec "${sleep_bin}" 60
-    ' bash         "${MOCK_DESCENDANT_MARKER}"         "${REAL_SLEEP}"         "${MOCK_IGNORE_SIGNALS:-0}" &
+    # An environ descriptor opened before exec can read EOF after exec.
+    # Publish from the waiting process image, inheriting any ignored signals.
+    /usr/bin/python3 -I -S -B -c '
+import os
+from pathlib import Path
+import time
+
+Path(os.environ["MOCK_DESCENDANT_MARKER"]).write_text(str(os.getpid()))
+time.sleep(60)
+' &
     wait "$!"
 fi
 
