@@ -2106,6 +2106,9 @@ Neither interpreter startup nor uninterruptible I/O is bounded by the alarm.
 Removal with rm ignores group cancellation without an alarm. The manager
 waits for the foreground removal and can wait indefinitely if it stalls.
 A failed removal can be partial. It is reported and never retried.
+For private probe captures, the manager reports allocation and removal
+failures by probe name and suppresses raw tool diagnostics containing
+the temporary path.
 An allocation failure can occur after creation. If no authenticated name
 is available, the manager neither retries nor scans for a possible residue.
 The optional package records are written before locking. The manager

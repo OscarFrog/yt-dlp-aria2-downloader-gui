@@ -678,13 +678,13 @@ capture_bounded_timed_output_impl() {
     local -a pipeline_status=()
 
     capture_file=$(create_runtime_temporary \
-        --tmpdir="${RUNTIME_ROOT}" '.runtime-probe.XXXXXXXX') || {
+        --tmpdir="${RUNTIME_ROOT}" '.runtime-probe.XXXXXXXX' 2>/dev/null) || {
         error "unable to create a private capture for ${probe_name}."
         return 73
     }
     if [[ -n ${RUNTIME_REQUESTED_EXIT_STATUS} ]]; then
         # A fresh supervisor would have missed the cancellation during allocation.
-        retire_runtime_path -f -- "${capture_file}" \
+        retire_runtime_path -f -- "${capture_file}" 2>/dev/null \
             || error "unable to remove the private capture for ${probe_name}."
         return "${RUNTIME_REQUESTED_EXIT_STATUS}"
     fi
@@ -712,13 +712,13 @@ os.execlp("head", "head", "-c", sys.argv[2])
 
     capture_size=$(run_child stat -c '%s' -- "${capture_file}" 2>/dev/null) || {
         error "unable to inspect the bounded output from ${probe_name}."
-        retire_runtime_path -f -- "${capture_file}" \
+        retire_runtime_path -f -- "${capture_file}" 2>/dev/null \
             || error "unable to remove the private capture for ${probe_name}."
         return 70
     }
     if [[ ! ${capture_size} =~ ^[0-9]{1,7}$ ]]; then
         error "invalid bounded-output size from ${probe_name}."
-        retire_runtime_path -f -- "${capture_file}" \
+        retire_runtime_path -f -- "${capture_file}" 2>/dev/null \
             || error "unable to remove the private capture for ${probe_name}."
         return 70
     fi
@@ -729,7 +729,7 @@ os.execlp("head", "head", "-c", sys.argv[2])
     {
         IFS= read -r -d '' -n "$((RUNTIME_PROBE_MAX_BYTES + 1))" captured_output || read_status=$?
     } 2>/dev/null <"${capture_file}" || read_status=70
-    retire_runtime_path -f -- "${capture_file}" || {
+    retire_runtime_path -f -- "${capture_file}" 2>/dev/null || {
         error "unable to remove the private capture for ${probe_name}."
         return 70
     }

@@ -686,6 +686,26 @@ esac
         if not os.path.samestat(original, work.lstat()) or os.readlink(case / 'link') != 'work':
             raise AssertionError(('runtime diagnostic changed the entry', fault))
 
+    capture_probe = r'''source "$1" || exit 78
+RUNTIME_ROOT="$PWD"
+exec_timed() { printf 'ok'; }
+capture_bounded_timed_output reply witness 2 true
+'''
+    for tool, status, message in (
+            ('mktemp', 73, 'unable to create a private capture for witness.'),
+            ('rm', 70, 'unable to remove the private capture for witness.')):
+        case = partial_case / ('capture-' + tool)
+        case.mkdir(mode=0o700)
+        shim = case / tool
+        shim.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "${!#}" >hit\nprintf "%s\\n" "${!#}" >&2\nexit 91\n')
+        shim.chmod(0o700)
+        result = subprocess.run(['bash', '-c', 'export PATH="$PWD:$PATH"\n' + capture_probe, 'bash', str(source)],
+                                cwd=case, capture_output=True, timeout=5)
+        if not (case / 'hit').read_bytes().split(b'/')[-1].startswith(b'.runtime-probe.'):
+            raise AssertionError(('capture fault not reached', tool))
+        if (result.returncode, result.stdout, result.stderr) != (status, b'', f'Error: {message}\n'.encode()):
+            raise AssertionError(('private capture diagnostic', tool, result.returncode))
+
     def check_runtime_lookup(parent, expected_errno):
         for leaf in ('child', 'current', 'previous', '.activation-journal'):
             try:
