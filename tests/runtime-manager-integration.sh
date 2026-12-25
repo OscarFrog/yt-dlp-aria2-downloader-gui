@@ -574,6 +574,33 @@ exit "$status"
         if code and not os.path.samestat(original, (case / 'saved' / 'work').lstat()):
             raise AssertionError('temporary lookup error changed the registered directory')
 
+    shutdown_handoff = r'''source "$1" || exit 78
+record_status() { return "$1"; }
+on_exit() {
+    # Inject a different signal before the first cleanup command. Restore
+    # the original exit status exactly as the production EXIT trap sees it.
+    [[ $BASHPID == "$RUNTIME_CLEANUP_OWNER_BASHPID" ]] || exit 79
+    printf 'handoff %s\n' "$1"
+    builtin kill -s HUP -- "$BASHPID" || exit 80
+    record_status "$1"
+    cleanup_runtime_manager
+}
+remove_runtime_temporary() { printf '%s\n' "$1"; }
+release_runtime_lock() { printf 'unlock\n'; }
+trap 'on_exit "$?"' EXIT
+trap 'request_runtime_shutdown 143' TERM
+trap 'request_runtime_shutdown 129' HUP
+RUNTIME_TEMP_REGISTRATION_ACTIVE=$2
+builtin kill -s TERM -- "$BASHPID" || exit 81
+finish_runtime_temp_registration
+exit 82
+'''
+    for deferred in ('true', 'false'):
+        result = subprocess.run(['bash', '-c', shutdown_handoff, 'bash', str(source), deferred],
+                                cwd=partial_case, capture_output=True, timeout=5)
+        if (result.returncode, result.stdout, result.stderr) != (143, b'handoff 143\nstaged\ngpg\nwork\nunlock\n', b''):
+            raise AssertionError(('shutdown handoff', deferred, result.returncode, result.stdout, result.stderr))
+
     diagnostic_probe = r'''source "$1" || exit 78
 case $2 in
     registry)

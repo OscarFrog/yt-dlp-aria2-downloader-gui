@@ -63,12 +63,15 @@ request_runtime_shutdown() {
         RUNTIME_REQUESTED_EXIT_STATUS=${requested_status}
     fi
     [[ ${RUNTIME_TEMP_REGISTRATION_ACTIVE} == true ]] && return 0
+    # A second signal inside EXIT must not skip the three slots and unlock.
+    trap '' HUP INT TERM
     exit "${RUNTIME_REQUESTED_EXIT_STATUS}"
 }
 
 finish_runtime_temp_registration() {
     RUNTIME_TEMP_REGISTRATION_ACTIVE=false
     if [[ -n ${RUNTIME_REQUESTED_EXIT_STATUS} ]]; then
+        trap '' HUP INT TERM
         exit "${RUNTIME_REQUESTED_EXIT_STATUS}"
     fi
     return 0

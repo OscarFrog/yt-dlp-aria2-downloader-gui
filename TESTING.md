@@ -3507,6 +3507,9 @@ The automated suite checks, among other things:
   diagnostic in each case. Distinguish an unsafe registry parent from an
   invalid data root and an unreadable identity from a changed one. Exercise
   a rejected staging link and a failed removal without a retry.
+  Inject HUP at entry to EXIT after both immediate and deferred TERM.
+  Require the original status, the three retirement calls in order and
+  the final unlock.
 - runtime bootstrap cleanup on HUP/INT/TERM, including creation/registration
   windows, preservation of the first signal status and replaced inodes, partial
   install recovery, and lock retention until foreground writes and GnuPG cleanup
