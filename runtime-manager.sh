@@ -2690,63 +2690,53 @@ print_engine_runtime_attestation() {
     printf 'deno-version=%s\n' "${VALIDATED_DENO_VERSION}"
 }
 
-dispatch_runtime_command() {
+validate_runtime_command() {
     local command=${1:-}
 
     case ${command} in
-        require)
-            require_runtime
-            ;;
-        ensure)
-            ensure_runtime_locked
-            ;;
-        update)
-            update_runtime
+        require | ensure | update | versions)
+            (($# == 1)) || {
+                error "${command} takes no arguments."
+                return 2
+            }
             ;;
         prepare)
             (($# == 2)) || {
                 error 'prepare requires exactly one action: update or require.'
-                exit 2
+                return 2
             }
-            print_engine_runtime_attestation "$2"
+            [[ $2 == update || $2 == require ]] || {
+                error 'prepare requires an action: update or require.'
+                return 2
+            }
             ;;
-        path)
+        path | rollback)
             (($# == 2)) || {
-                error 'path requires exactly one component: yt-dlp or deno.'
-                exit 2
+                error "${command} requires exactly one component: yt-dlp or deno."
+                return 2
             }
-            case $2 in
-                yt-dlp | deno)
-                    component_path "$2"
-                    ;;
-                *)
-                    error "unknown runtime component for path: $2"
-                    exit 2
-                    ;;
-            esac
-            ;;
-        rollback)
-            (($# == 2)) || {
-                error 'rollback requires exactly one component: yt-dlp or deno.'
-                exit 2
+            [[ $2 == yt-dlp || $2 == deno ]] || {
+                error "unknown runtime component for ${command}: $2"
+                return 2
             }
-            case $2 in
-                yt-dlp | deno)
-                    rollback_runtime_locked "$2"
-                    ;;
-                *)
-                    error "unknown runtime component for rollback: $2"
-                    exit 2
-                    ;;
-            esac
-            ;;
-        versions)
-            print_runtime_versions
             ;;
         *)
             runtime_stderr "Usage: ${0##*/} {require|ensure|update|prepare update|prepare require|path yt-dlp|path deno|rollback yt-dlp|rollback deno|versions}"
-            exit 2
+            return 2
             ;;
+    esac
+}
+
+dispatch_runtime_command() {
+    case $1 in
+        require) require_runtime ;;
+        ensure) ensure_runtime_locked ;;
+        update) update_runtime ;;
+        prepare) print_engine_runtime_attestation "$2" ;;
+        path) component_path "$2" ;;
+        rollback) rollback_runtime_locked "$2" ;;
+        versions) print_runtime_versions ;;
+        *) return 2 ;;
     esac
 }
 
@@ -2758,6 +2748,8 @@ main() {
     trap 'request_runtime_shutdown 129' HUP
     trap 'request_runtime_shutdown 130' INT
     trap 'request_runtime_shutdown 143' TERM
+    # Reject malformed requests before creating managed directories or taking a lock.
+    validate_runtime_command "$@" || exit $?
     initialize_runtime_layout runtime_data_home || exit $?
     initialize_runtime_policy || exit $?
     initialize_runtime_platform || exit $?

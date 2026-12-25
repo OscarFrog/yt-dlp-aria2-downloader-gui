@@ -9234,7 +9234,7 @@ dispatch_runtime_command() {
     remove_runtime_temporary work || exit 82
     exit 83
 }
-main "$@"
+main require
 ''', encoding='utf-8')
         for step in ('stat', 'rm'):
             tool = self.root / step
@@ -9294,7 +9294,7 @@ initialize_runtime_layout() { return 0; }
 initialize_runtime_platform() { return 0; }
 prepare_runtime_storage() { record_runtime_data_home "$HOME/custom"; }
 dispatch_runtime_command() { exit 81; }
-main "$@"
+main require
 ''', encoding='utf-8')
         steps = ('mktemp', 'chmod', 'mv')
         for step in steps:
@@ -9366,7 +9366,7 @@ dispatch_runtime_command() {
     esac
     exit 83
 }
-main "$@"
+main require
 ''', encoding='utf-8')
         allocator = self.root / 'mktemp'
         allocator.write_text(r'''#!/usr/bin/env bash
@@ -9466,7 +9466,9 @@ initialize_runtime_layout() { return 0; }
 initialize_runtime_policy() { RUNTIME_VALIDATE_TIMEOUT_SECONDS=12; }
 initialize_runtime_platform() { return 0; }
 prepare_runtime_storage() { return 0; }
+fixture_args=("$@")
 dispatch_runtime_command() {
+    set -- "${fixture_args[@]}"
     SCRIPT_DIR=$1
     RUNTIME_ROOT=$2
     if [[ ${3:-} == allocation ]]; then
@@ -9481,7 +9483,7 @@ dispatch_runtime_command() {
     flock -x "$LOCK_FD" || exit 84
     validate_ytdlp "$2/probe"
 }
-main "$@"
+main require
 ''', encoding='utf-8')
         early = self.root / 'allocation'
         early.mkdir()

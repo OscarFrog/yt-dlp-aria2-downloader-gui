@@ -645,8 +645,8 @@ test_runtime_command_and_lock_errors() {
     local chmod_race_lock="${chmod_race_data}/yt-dlp-aria2-downloader/runtime/update.lock"
     local chmod_race_marker="${TEST_ROOT}/chmod-race-triggered"
     local failure_bin="${TEST_ROOT}/flock-failure-bin"
-    local invalid_data_home="${TEST_ROOT}/invalid-rollback-data"
-    local invalid_lock="${invalid_data_home}/yt-dlp-aria2-downloader/runtime/update.lock"
+    local invalid_data_home="${TEST_ROOT}/invalid-command-data"
+    local command='' command_error='' command_status=0
     local lock_error=''
     local lock_status=0
     local rollback_error=''
@@ -660,8 +660,20 @@ test_runtime_command_and_lock_errors() {
         || fail "invalid rollback arity returned ${rollback_status}, expected 2"
     grep -Fq 'rollback requires exactly one component' <<<"${rollback_error}" \
         || fail 'invalid rollback arity diagnostic is missing'
-    [[ ! -e ${invalid_lock} ]] \
-        || fail 'invalid rollback invocation acquired the runtime lock'
+    [[ ! -e ${invalid_data_home} ]] \
+        || fail 'invalid rollback invocation created runtime storage'
+
+    for command in require ensure update versions; do
+        command_status=0
+        command_error=$(
+            "${runtime_env[@]}" XDG_DATA_HOME="${invalid_data_home}" MOCK_NETWORK_FORBIDDEN=1 \
+                "${RUNTIME_MANAGER}" "${command}" yt-dlp 2>&1
+        ) || command_status=$?
+        [[ ${command_status} == 2 && ${command_error} == *"${command} takes no arguments."* ]] \
+            || fail "invalid ${command} invocation did not report a usage error"
+        [[ ! -e ${invalid_data_home} ]] \
+            || fail "invalid ${command} invocation created runtime storage"
+    done
 
     mkdir -p -- "${failure_bin}"
     cat >"${failure_bin}/flock" <<'EOF_FLOCK_FAILURE'

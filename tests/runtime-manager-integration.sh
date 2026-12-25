@@ -694,6 +694,7 @@ exit "$2"
 
     # Use main's EXIT trap and deliver HUP before the first local.
     early_exit = r'''source "$1" || exit 78
+requested_status=$2
 initialize_runtime_layout() { return 0; }
 initialize_runtime_policy() { return 0; }
 initialize_runtime_platform() { return 0; }
@@ -705,16 +706,17 @@ interrupt_entry() {
     builtin kill -s HUP -- "$BASHPID" || exit 80
 }
 dispatch_runtime_command() {
+    [[ $1 == require ]] || exit 82
     set -T
     trap interrupt_entry DEBUG
-    exit "$1"
+    exit "$requested_status"
 }
 remove_runtime_temporary() {
     bash -c '[[ ! -v RUNTIME_TEMP_REGISTRATION_ACTIVE ]]' || exit 81
     printf '%s\n' "$1"
 }
 release_runtime_lock() { printf 'unlock\n'; }
-main "$2"
+main require
 '''
     for status in (0, 42):
         result = subprocess.run(['bash', '-c', early_exit, 'bash', str(source), str(status)],
