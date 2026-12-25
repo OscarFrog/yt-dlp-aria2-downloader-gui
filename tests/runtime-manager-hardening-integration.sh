@@ -1349,6 +1349,7 @@ test_fresh_runtime_bootstrap() {
     local fresh_ytdlp_root="${fresh_runtime_root}/yt-dlp"
     local fresh_deno_root="${fresh_runtime_root}/deno"
     local attestation="${TEST_ROOT}/fresh-bootstrap.stdout"
+    local diagnostics="${TEST_ROOT}/fresh-bootstrap.stderr"
     local expected_attestation="${TEST_ROOT}/fresh-bootstrap.expected"
 
     # A completely empty managed-runtime tree must bootstrap both components.
@@ -1362,7 +1363,12 @@ test_fresh_runtime_bootstrap() {
     rm -f -- "${FD_LEAK_MARKER}" "${NETWORK_MARKER}" "${YTDLP_NETWORK_MARKER}"
 
     "${runtime_env[@]}" XDG_DATA_HOME="${fresh_data_home}" \
-        "${RUNTIME_MANAGER}" prepare update >"${attestation}"
+        "${RUNTIME_MANAGER}" prepare update >"${attestation}" 2>"${diagnostics}" || {
+        cat -- "${diagnostics}" >&2
+        fail 'fresh runtime bootstrap failed'
+    }
+    assert_file_not_contains "${diagnostics}" 'Error: no previous' \
+        'fresh installation must not report a failed explicit rollback'
     printf 'runtime-contract=1\nyt-dlp-path=%s\nyt-dlp-version=2026.07.04\ndeno-path=%s\ndeno-version=2.9.5\n' \
         "${fresh_ytdlp_root}/2026.07.04/${YTDLP_ASSET}" \
         "${fresh_deno_root}/2.9.5/deno" >"${expected_attestation}" \

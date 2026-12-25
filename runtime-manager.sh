@@ -2127,7 +2127,11 @@ rollback_component() {
     esac
 
     [[ -L ${root}/previous ]] || {
-        error "no previous ${component} runtime is available."
+        # A first installation has no rollback target. Recovery can still
+        # bootstrap it, while an explicit rollback must report the absence.
+        if [[ ${rejection} == remember || -e ${root}/previous ]]; then
+            error "no previous ${component} runtime is available."
+        fi
         return 1
     }
     read_runtime_link "${root}" previous previous_target "${rejection:-recover}" || {
@@ -2180,7 +2184,7 @@ recover_invalid_active_runtime() {
     if [[ -n ${update_permission} ]]; then
         printf -v "${update_permission}" '%s' false || return 1
     fi
-    warning "the active ${component} runtime is invalid; attempting rollback."
+    warning "no usable active ${component} runtime was found. Checking for a previous version."
     if rollback_component "${component}"; then
         return 0
     elif (($? != 1)); then
