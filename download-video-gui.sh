@@ -784,8 +784,7 @@ recover_worker_pgid() {
     if process_is_session_group_leader \
         "${worker_pid}" "${BASHPID}" candidate_start_time false \
         && [[ ${candidate_start_time} == "${WORKER_PID_START_TIME}" ]]; then
-        WORKER_PGID=${worker_pid}
-        WORKER_PGID_START_TIME=${candidate_start_time}
+        WORKER_PGID=${worker_pid} WORKER_PGID_START_TIME=${candidate_start_time}
         return 0
     fi
 
@@ -804,8 +803,7 @@ recover_worker_pgid() {
         if process_is_session_group_leader \
             "${candidate}" "${worker_pid}" candidate_start_time false \
             && worker_pid_is_current false; then
-            WORKER_PGID=${candidate}
-            WORKER_PGID_START_TIME=${candidate_start_time}
+            WORKER_PGID=${candidate} WORKER_PGID_START_TIME=${candidate_start_time}
             return 0
         fi
     done
@@ -2990,8 +2988,7 @@ wait_for_worker_pgid() {
                         # shellcheck disable=SC2310 # The published child must belong to this launch.
                         worker_pid_is_current false || return 3
                     fi
-                    WORKER_PGID=${candidate}
-                    WORKER_PGID_START_TIME=${candidate_start_time}
+                    WORKER_PGID=${candidate} WORKER_PGID_START_TIME=${candidate_start_time}
                     return 0
                 fi
             fi

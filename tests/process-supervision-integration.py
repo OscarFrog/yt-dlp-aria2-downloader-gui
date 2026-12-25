@@ -6976,6 +6976,49 @@ done
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, 'late 0 0\ngone 1 1\nuncertain 1 0\n')
 
+    def test_gui_publishes_worker_pgid_with_start_time(self):
+        """Observe the first command boundary after publication on all discovery routes."""
+        actor = self.source_without_main('download-video-gui.sh') + r'''
+WORKER_PID=$BASHPID WORKER_PID_START_TIME=777
+route=$1 expected=$WORKER_PID ticks=777 observed=false status=0
+[[ $route != *child ]] || expected=900013
+[[ $route != *stale ]] || ticks=888
+printf '%s\n' "$expected" >marker
+worker_pid_is_current() { [[ $1 == false ]]; }
+process_is_session_group_leader() {
+    [[ $1 == "$expected" && $3 == candidate_start_time ]] || return 1
+    printf -v "$3" '%s' "$ticks"
+}
+mapfile() {
+    [[ ${*: -1} == child_pids ]] || exit 92
+    [[ $route == recover-child ]] || return 1
+    child_pids=('900013 ')
+}
+observe() {
+    if [[ -n $WORKER_PGID || -n $WORKER_PGID_START_TIME ]]; then
+        trap - DEBUG
+        [[ $WORKER_PGID == "$expected" && $WORKER_PGID_START_TIME == 777 ]] || exit 91
+        observed=true
+    fi
+}
+set -T
+trap observe DEBUG
+case $route in
+    recover-*) recover_worker_pgid "$WORKER_PID" || status=$? ;;
+    file-*) wait_for_worker_pgid marker "$WORKER_PID" || status=$? ;;
+esac
+trap - DEBUG
+printf '%s %s\n' "$status" "$observed"
+'''
+        for via, refusal in (('recover', 1), ('file', 3)):
+            for kind in ('direct', 'child', 'stale'):
+                route = f'{via}-{kind}'
+                with self.subTest(route=route):
+                    result = subprocess.run(['bash', '-s', '--', route], cwd=self.root, input=actor.encode(),
+                                            timeout=5, capture_output=True)
+                    expected = f'{refusal} false\n'.encode() if kind == 'stale' else b'0 true\n'
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (0, expected, b''))
+
     def test_gui_signals_keep_authenticated_generation(self):
         # Change only the modeled /proc entry. Even a bad selection can reach
         # only the recording functions below, never a kernel signal.
