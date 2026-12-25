@@ -1012,7 +1012,10 @@ ownership information. An empty pathname, missing identity and open FD are not
 interchangeable states. Registration defers catchable signals until the
 identity/descriptor binding is complete; failed authentication grants no
 deletion authority. An unconfirmed worker stop vetoes resource cleanup before
-individual inode checks even begin. The EXIT handler sends its warnings
+individual inode checks even begin. Once the engine starts its EXIT handler,
+a new HUP, INT or TERM leaves the original status intact. The signal handler
+checks its immediate caller until cleanup masks these signals.
+The EXIT handler sends its warnings
 through a separate writer so a failed write or a broken diagnostic pipe
 cannot interrupt the wait, checkpoint or cleanup, or replace the saved status.
 

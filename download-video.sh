@@ -314,6 +314,11 @@ request_shutdown() {
     local signal_name=$1
     local exit_status=$2
 
+    # EXIT already owns the result while cleanup is entering its signal mask.
+    if [[ ${FUNCNAME[1]-} == cleanup ]]; then
+        return 0
+    fi
+
     if [[ ${SIGNAL_REGISTRATION_ACTIVE} == true ]]; then
         # A previous shutdown can outlive its worker into URL batch removal.
         if [[ -z ${DEFERRED_SIGNAL_STATUS} && ${SHUTDOWN_REQUESTED} != true ]]; then

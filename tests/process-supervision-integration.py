@@ -9394,6 +9394,37 @@ exit "$?"
             os.close(descriptor)
         return pid
 
+    def test_engine_signal_on_cleanup_entry(self):
+        """The EXIT handler owns the original result even before masking signals."""
+        source = self.root / 'engine-functions.sh'
+        source.write_text(self.source_without_main('download-video.sh'), encoding='utf-8')
+        script = r'''
+source "$1"
+DOWNLOAD_PGID_FILE=record
+trap cleanup EXIT
+trap 'request_shutdown TERM 143' TERM
+# Interrupt cleanup just after it saves the result in its local status.
+unset -v status
+set -T
+trap 'if [[ ${FUNCNAME[0]-} == cleanup && -v status && ! -e fired ]]; then
+    : >fired
+    builtin kill -s TERM "$BASHPID"
+fi' DEBUG
+exit "$2"
+'''
+        for status in (0, 42):
+            with self.subTest(status=status):
+                work = self.root / f'cleanup-{status}'
+                work.mkdir()
+                record = work / 'record'
+                record.touch()
+                result = subprocess.run(
+                    ['bash', '-c', script, 'bash', str(source), str(status)],
+                    cwd=work, start_new_session=True, capture_output=True, timeout=15)
+                self.assertTrue((work / 'fired').is_file(), 'signal did not reach cleanup')
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertFalse(record.exists(), 'signal interrupted cleanup')
+
     def test_engine_registration_record_ownership(self):
         """Only successful allocations confer cleanup responsibility in either launch mode."""
         source = self.root / 'engine-functions.sh'
