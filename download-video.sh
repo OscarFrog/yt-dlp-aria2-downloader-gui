@@ -5455,7 +5455,9 @@ open_publication_record() {
 
     [[ ! -e ${record} && ! -L ${record} ]] || return 1
     set -C
-    exec {publication_fd}>"${record}" || return 1
+    # Silence the open failure, leaving EXIT diagnostics visible during
+    # the subsequent identity checks.
+    { exec {publication_fd}>"${record}"; } 2>/dev/null || return 1
     # shellcheck disable=SC2310 # Only the file just created may be retired by EXIT.
     if ! get_path_identity created_identity "${record}" regular-file \
         || [[ ! ${record} -ef /proc/${BASHPID}/fd/${publication_fd} ]]; then
@@ -5584,7 +5586,7 @@ validate_and_publish_result() {
         fi
         emit_machine_postprocess started MediaPublication
         # shellcheck disable=SC2310 # Refuse the copy before admitting a worker.
-        if ! open_publication_record "${publication_record}" 2>/dev/null; then
+        if ! open_publication_record "${publication_record}"; then
             emit_machine_postprocess error MediaPublication
             error 'unable to open the private media publication record.'
             engine_stderr "Media passed validation before publication. Recheck the local recovery location before use: ${MEDIA_RETAINED_PATH}"

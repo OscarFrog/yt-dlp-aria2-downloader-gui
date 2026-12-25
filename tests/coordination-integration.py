@@ -2898,6 +2898,52 @@ exit 91
 
 
 class WorkspaceCleanupTests(unittest.TestCase):
+    def test_publication_interruption_keeps_cleanup_warning(self):
+        """A warning raised by EXIT must survive cancellation inside receipt creation."""
+        engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+        self.assertTrue(engine.endswith('main "$@"\n'))
+        actor = r'''
+MODE=video
+MACHINE_PROGRESS=false
+MEDIA_WORKSPACE=$PWD/work
+PRIVATE_ARIA2_METADATA=$PWD/meta
+PRIVATE_ARIA2_HELPER=fixture
+PATH_RECORD_FD_PATH=record
+get_path_identity MEDIA_WORKSPACE_IDENTITY "$MEDIA_WORKSPACE" directory || exit 81
+trap cleanup EXIT
+validate_final_media_file() { return 0; }
+python3() {
+    [[ $4 == cleanup-workspace ]] || exit 83
+    [[ $6 != "$MEDIA_WORKSPACE" ]]
+}
+get_path_identity() {
+    if [[ $1 == created_identity && $2 == "$PRIVATE_ARIA2_METADATA/published-path" ]]; then
+        [[ -f $2 ]] || exit 82
+        request_shutdown TERM 143
+    fi
+    printf -v "$1" '%s' "$(stat -c '%d:%i' -- "$2")"
+}
+run_supervised_command() { exit 84; }
+validate_and_publish_result
+exit 85
+'''
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            (root / 'work').mkdir()
+            (root / 'meta').mkdir()
+            media = root / 'work/clip.mkv'
+            media.write_bytes(b'local')
+            (root / 'record').write_bytes(os.fsencode(media) + b'\n')
+            script = engine.removesuffix('main "$@"\n') + actor
+            result = subprocess.run(['bash', '-s'], input=script.encode(), cwd=root,
+                                    capture_output=True, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (143, b''), result.stderr)
+            # The interrupted creation leaves the publication receipt unauthenticated.
+            expected = (b'Warning: preserving ambiguous private aria2 authentication metadata: meta\n'
+                        b'Warning: local media workspace cleanup was incomplete: ' + os.fsencode(media.parent) + b'\n')
+            self.assertEqual(result.stderr, expected)
+            self.assertEqual(media.read_bytes(), b'local')
+
     def test_remux_duration_interruption_keeps_cleanup_warning(self):
         """Suppress tool diagnostics without redirecting the engine's EXIT trap."""
         engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
