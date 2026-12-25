@@ -877,6 +877,7 @@ worker_group_is_current() {
             || return 1
         return 0
     fi
+    [[ ${1:-} != leader-only ]] || return 1
     worker_group_has_identity_token
 }
 
@@ -1116,7 +1117,7 @@ worker_group_is_absent() {
     [[ ${WORKER_PGID} =~ ^[1-9][0-9]*$ ]] || return 1
 
     # Losing the token revokes signaling authority, not cleanup ownership.
-    # ESRCH or revalidated zombie-only presence proves quiescence; an incomplete
+    # ESRCH allows empty inventories but does not prove session exit. An incomplete
     # observation never authorizes cleanup or a real termination signal.
     python3 -I -B - "${WORKER_PGID}" <<'PY_GUI_GROUP_ABSENT'
 import os
@@ -1170,10 +1171,12 @@ def group_member(fields, number):
 
 
 number = int(sys.argv[1])
+# A missing process group can still have live members in other groups of this session.
+group_missing = False
 try:
     os.kill(-number, 0)
 except ProcessLookupError:
-    sys.exit(0)
+    group_missing = True
 except OSError:
     sys.exit(1)
 # An orphaned zombie still makes kill(0) succeed, but owns no live descriptor
@@ -1190,7 +1193,7 @@ try:
             if not process_quiescent(path.parent.name, fields[19]):
                 sys.exit(1)
             zombies.append((path, fields[19]))
-    if not zombies:
+    if not zombies and not group_missing:
         sys.exit(1)
     # A member can fork after the first /proc enumeration and then become a
     # zombie. A second complete inventory must match before witnesses grant
@@ -1228,8 +1231,11 @@ worker_group_may_be_alive() {
     # shellcheck disable=SC2310 # These predicates distinguish presence from authority.
     if worker_group_has_live_member; then
         return 0
-    elif worker_group_is_current; then
+    elif worker_group_is_current leader-only; then
         return 1
+    # A surviving token holder is fresh evidence against cleanup.
+    elif worker_group_has_identity_token; then
+        return 0
     fi
     # shellcheck disable=SC2310 # This checked predicate reports only confirmed absence.
     ! worker_group_is_absent

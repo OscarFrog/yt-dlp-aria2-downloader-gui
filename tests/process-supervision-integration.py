@@ -6214,6 +6214,55 @@ sys.exit(status)
                 self.assertIs(type(result.exception.code), int)
                 self.assertEqual(result.exception.code, 0 if success else 1)
 
+    def test_gui_group_absence_rechecks_session_after_esrch(self):
+        # The original PGID can disappear while another group in the same
+        # session still owns a consumer. This fallback has no token witness.
+        filename = 'download-video-gui.sh'
+        source = (PROJECT / filename).read_text(encoding='utf-8')
+        marker = 'PY_GUI_GROUP_ABSENT'
+        opening = "<<'" + marker + "'\n"
+        self.assertEqual(source.count(opening), 1)
+        code = compile(source.split(opening, 1)[1].split('\n' + marker, 1)[0], filename, 'exec')
+        observer_dir, member = Path('/proc/102'), Path('/proc/103')
+        for case, error, status, scans in (
+                ('survivor', errno.ESRCH, 1, 1), ('late', errno.ESRCH, 1, 2),
+                ('empty', errno.ESRCH, 0, 2), ('unreadable', errno.ESRCH, 1, 2),
+                ('positive-empty', None, 1, 1), ('refused', errno.EPERM, 1, 0)):
+            with self.subTest(case=case):
+                visits, reads = [], []
+
+                def entries(directory):
+                    self.assertEqual(directory, Path('/proc'))
+                    visits.append(directory)
+                    present = case == 'survivor' or (case == 'late' and len(visits) == 2)
+                    return [observer_dir, member] if present else [observer_dir]
+
+                def read(path, **_kwargs):
+                    self.assertIn(path, (observer_dir / 'stat', member / 'stat'))
+                    reads.append(path)
+                    if case == 'unreadable' and len(visits) == 2:
+                        raise PermissionError(errno.EACCES, 'fixture read refused')
+                    row = 'S 1 103 101' if path.parent == member else 'R 1 102 102'
+                    return f'{path.parent.name} (fixture) {row}' + ' 0' * 15 + ' 14\n'
+
+                failure = OSError(error, 'fixture probe') if error is not None else None
+                with (mock.patch.object(sys, 'argv', [filename, '101']),
+                      mock.patch.object(os, 'kill', return_value=None, side_effect=failure) as probe,
+                      mock.patch.object(os, 'getpid', return_value=102),
+                      mock.patch.object(Path, 'iterdir', entries),
+                      mock.patch.object(Path, 'read_text', read),
+                      self.assertRaises(SystemExit) as result):
+                    exec(code, {})
+                probe.assert_called_once_with(-101, 0)
+                self.assertIs(type(result.exception.code), int)
+                self.assertEqual(result.exception.code, status)
+                self.assertEqual(len(visits), scans)
+                expected = [observer_dir / 'stat'] * scans
+                if case in ('survivor', 'late'):
+                    # Initial match followed by process_quiescent revalidating the leader.
+                    expected.extend([member / 'stat'] * 2)
+                self.assertEqual(reads, expected)
+
     def test_group_quiescence_rejects_fork_after_enumeration(self):
         program = '''import os, sys
 report, trigger, release = map(int, sys.argv[1:])
@@ -6658,7 +6707,7 @@ esac
             raw = Path(f'/proc/{pid}/stat').read_bytes()
             return raw.rsplit(b') ', 1)[1].decode('ascii').split()
 
-        def check_completion(mode, code, *, second_inventory):
+        def check_completion(mode, code, *, second_inventory, token_veto=False):
             root = self.root / f'{mode}-{len(self.processes)}'
             root.mkdir()
             (root / 'producer.py').write_text(producer)
@@ -6724,8 +6773,10 @@ esac
                 # exits with the original command's status through its EXIT trap.
                 released = b'exit 23\n' if mode == 'sentinel' else b'verdict 0  \n'
                 self.assertTrue(verdict in (retained, released), 'Bash emitted an invalid completion record')
-                self.assertEqual(verdict == retained, second_inventory,
-                                 'Bash completion disagreed with the selected inventory count')
+                self.assertEqual(verdict == retained, second_inventory or token_veto,
+                                 'Bash completion disagreed with the expected retention decision')
+                if token_veto:
+                    self.assertEqual((root / 'token-pid').read_text(encoding='ascii'), str(late_child))
                 observed = root / 'observed'
                 if second_inventory:
                     self.assertEqual(observed.read_bytes(), b'2', 'second inventory must read the live child')
@@ -6745,7 +6796,7 @@ esac
                 self.assertEqual(process.returncode, 23 if mode == 'sentinel' else 0)
                 self.assertTrue(record(events_read) == b'', 'Bash emitted data after its terminal record')
                 receipt = root / 'fallback'
-                if second_inventory:
+                if second_inventory or token_veto:
                     self.assertEqual((root / 'timer').read_bytes(), b'failed')
                     self.assertTrue(receipt.is_file(), 'polling pause failed without a timer fallback')
                     self.assertEqual(receipt.read_bytes(), b'fallback')
@@ -6784,8 +6835,49 @@ esac
             mutant = code[:start] + predicate.replace(guard, 'for observation in 1; do', 1) + code[end:]
             with self.subTest(target=mode, second_inventory=True):
                 check_completion(mode, original, second_inventory=True)
+            if mode == 'gui':
+                # The single scan misses B. An independent token observation
+                # must still retain the session before any absence fallback.
+                marker = "if process_has_worker_group_identity \"${process_pid}\" ''; then"
+                self.assertEqual(mutant.count(marker), 1)
+                token_probe = mutant.replace(
+                    marker, marker + '\n            printf "%s" "$process_pid" >"$ORACLE_ROOT/token-pid"', 1)
+                token_probe += '\nworker_group_is_absent() { exit 91; }\n'
+                with self.subTest(target=mode, second_inventory=False, token_veto=True):
+                    check_completion(mode, token_probe, second_inventory=False, token_veto=True)
+                # Isolate the inventory oracle with an admitted leader, as in
+                # the private procfs model. No token lookup can mask this fault.
+                mutant += '\nworker_group_is_current() { return 0; }\n'
             with self.subTest(target=mode, second_inventory=False):
                 check_completion(mode, mutant, second_inventory=False)
+
+    def test_gui_late_token_vetoes_cleanup(self):
+        """A live token holder observed after two empty snapshots still owns resources."""
+        source = self.root / 'gui-functions.sh'
+        source.write_text(self.source_without_main('download-video-gui.sh'), encoding='utf-8')
+        script = r'''
+source "$1"
+WORKER_PID=31
+WORKER_PGID=31
+WORKER_PGID_START_TIME=14
+WORKER_IDENTITY_TOKEN=fixture
+worker_group_has_live_member() { return 1; }
+process_is_session_group_leader() { return 1; }
+worker_group_has_identity_token() { [[ $scenario == late ]]; }
+worker_group_is_absent() { [[ $scenario == gone ]]; }
+for scenario in late gone uncertain; do
+    current=0
+    worker_group_is_current || current=$?
+    present=0
+    worker_group_may_be_alive || present=$?
+    printf '%s %s %s\n' "$scenario" "$current" "$present"
+done
+'''
+        result = subprocess.run(
+            ['bash', '-c', script, 'bash', str(source)],
+            cwd=self.root, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, 'late 0 0\ngone 1 1\nuncertain 1 0\n')
 
     def test_gui_signals_keep_authenticated_generation(self):
         # Change only the modeled /proc entry. Even a bad selection can reach
