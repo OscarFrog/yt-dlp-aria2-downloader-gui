@@ -866,6 +866,8 @@ read_runtime_link() {
         error "runtime link path is not a symbolic link: ${path}"
         return 1
     elif ! runtime_entry_is_absent "${path}"; then
+        error "unable to inspect the ${name} runtime link."
+        [[ ${4:-} != recover ]] || return 3
         return 1
     fi
     printf -v "${output_variable}" '%s' "${target}" || return 1
@@ -1088,11 +1090,12 @@ activate_version() {
     [[ -d ${root}/${version} && ! -L ${root}/${version} ]] || return 1
     recover_activation_transaction "${root}" || return 1
     read_runtime_link "${root}" current old_target || return 1
-    read_runtime_link "${root}" previous previous_before || return 1
 
+    # A repair of the active version leaves both pointers untouched.
     if [[ ${old_target} == "${version}" ]]; then
         return 0
     fi
+    read_runtime_link "${root}" previous previous_before || return 1
 
     write_activation_journal \
         "${root}" "${old_target}" "${previous_before}" "${version}" || return 1
@@ -1698,7 +1701,7 @@ check_runtime_download_paths() {
     local version=$2
     local component=$3
     local destination="${root}/${version}"
-    local _existing=''
+    local existing=''
     local asset=deno
     [[ ${component} != yt-dlp ]] || asset=${YTDLP_ASSET}
 
@@ -1709,8 +1712,9 @@ check_runtime_download_paths() {
     if [[ -d ${destination} ]]; then
         inspect_installed_runtime_file "${destination}/${asset}" || (($? == 1)) || return 1
     fi
-    read_runtime_link "${root}" current _existing || return 1
-    read_runtime_link "${root}" previous _existing || return 1
+    read_runtime_link "${root}" current existing || return 1
+    [[ ${existing} == "${version}" ]] && return 0
+    read_runtime_link "${root}" previous existing || return 1
     return 0
 }
 

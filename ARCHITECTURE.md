@@ -2029,8 +2029,12 @@ stops that recovery with status 1 before another activation or bootstrap.
 A missing active name or a failed executable probe can still trigger
 ordinary recovery. Explicit rollback keeps its single read.
 
-Before requesting assets, check the current and previous links and reject
-a version directory or an installed entry that already prevents installation.
+Before requesting assets, inspect the current link and reject a version
+directory or an installed entry that already prevents installation.
+Inspect previous before a switch. Repairing the active version in place
+leaves both links untouched and can proceed with an unusable previous
+entry. Activation must still replay any journal before comparing targets.
+An inconclusive absence probe stops automatic recovery with a diagnostic.
 Use the same file type inspection as the replacement decision. This check
 cannot reserve a name. Keep the validation at installation and activation.
 

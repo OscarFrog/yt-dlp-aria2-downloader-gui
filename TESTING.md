@@ -3446,7 +3446,10 @@ The automated suite checks, among other things:
   Then extend the searchable root until lookup of each activation link and
   the journal fails with ENAMETOOLONG. Prove existence by directory descriptor,
   require status 1 from each operation and preserve the output variable,
-  entry identities and journal bytes.
+  entry identities and journal bytes. Require one diagnostic for the
+  inconclusive current link inspection without printing its long path.
+  Check automatic and manual recovery on an uncertain lookup. Require
+  same-version repair to leave both links intact with an unusable previous.
   The `runtime-compat` mock group exercises versioned paths containing spaces,
   Unicode and `=`. It requires status 69 and the parser diagnostic before
   planning or downloading on unsupported records, NUL, missing or extra LF,

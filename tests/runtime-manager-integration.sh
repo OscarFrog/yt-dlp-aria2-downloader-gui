@@ -782,6 +782,43 @@ bootstrap_deno_version 2.8.0
         if result.returncode != 1 or diagnostic not in result.stderr or (case / 'started').exists():
             raise AssertionError(('unusable runtime destination', leaf, result.returncode))
 
+    repair = r'''source "$1" || exit 78
+check_runtime_download_paths "$PWD" 2.8.0 Deno || exit 81
+activate_version "$PWD" 2.8.0 || exit 82
+'''
+    case = partial_case / 'same-version'
+    (case / '2.8.0').mkdir(parents=True)
+    (case / 'current').symlink_to('2.8.0')
+    (case / 'previous').symlink_to('../unusable')
+    original_links = [(case / name).lstat() for name in ('current', 'previous')]
+    result = subprocess.run(['bash', '-c', repair, 'bash', str(source)], cwd=case, capture_output=True, timeout=5)
+    if result.returncode or result.stdout or result.stderr or (case / '.activation-journal').exists():
+        raise AssertionError(('same-version repair', result.returncode, result.stderr))
+    for name, old_link in zip(('current', 'previous'), original_links, strict=True):
+        if not os.path.samestat(old_link, (case / name).lstat()):
+            raise AssertionError(('repair replaced a runtime link', name))
+
+    unavailable = r'''source "$1" || exit 78
+DENO_ROOT="$PWD"
+runtime_entry_is_absent() { return 1; }
+reuse_installed_deno_version() { exit 91; }
+bootstrap_deno() { exit 92; }
+if [[ $2 == rollback ]]; then
+    rollback_component deno remember
+else
+    recover_invalid_active_runtime deno
+fi
+'''
+    case = partial_case / 'unknown-current'
+    case.mkdir()
+    (case / 'previous').symlink_to('2.8.0')
+    for action in ('rollback', 'recover'):
+        result = subprocess.run(['bash', '-c', unavailable, 'bash', str(source), action],
+                                cwd=case, capture_output=True, timeout=5)
+        if (result.returncode, result.stdout, result.stderr) != (
+                1, b'', b'Error: unable to inspect the current runtime link.\n'):
+            raise AssertionError(('inconclusive link inspection', action, result.returncode, result.stderr))
+
     def check_runtime_lookup(parent, expected_errno):
         for leaf in ('child', 'current', 'previous', '.activation-journal'):
             try:
@@ -902,7 +939,7 @@ recover_activation_transaction "$2"
 [[ $? == 1 ]] || exit 85
 '''
         result = subprocess.run(['bash', '-c', reserved, 'bash', source, tight], capture_output=True, timeout=5)
-        if result.returncode or result.stdout or result.stderr:
+        if result.returncode or result.stdout or result.stderr != b'Error: unable to inspect the current runtime link.\n':
             raise AssertionError(('uninspectable runtime entry', result.returncode, result.stderr))
         for name, receipt in saved.items():
             if not os.path.samestat(receipt, os.stat(name, dir_fd=descriptor, follow_symlinks=False)):
