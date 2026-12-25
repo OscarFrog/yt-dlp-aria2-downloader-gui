@@ -1822,6 +1822,21 @@ test_missing_old_activation_journal() {
     assert_link_target "${root}/current" 2.8.0 'activation conflict changed current'
     assert_link_target "${root}/previous" 2.7.0 'activation conflict changed previous'
 
+    # Identify the damaged journal without including the rejected field.
+    for invalid in $'old=../x\nprevious=-\nnew=2.8.0' $'old=-\nprevious=.x\nnew=2.8.0' \
+        $'old=-\nprevious=-\nnew=x/y'; do
+        printf '%s\n' "${invalid}" >"${root}/.activation-journal"
+        status=0
+        bash -c 'source "$1" || exit 89; recover_activation_transaction "$2"' \
+            bash "${source_copy}" "${root}" 2>"${root}/invalid.log" || status=$?
+        assert_equals 1 "${status}" 'invalid journal target'
+        assert_file_text_lf "${root}/invalid.log" "Error: invalid runtime activation journal: ${root}/.activation-journal" \
+            'journal target diagnostic' 'cannot inspect journal target diagnostic'
+        assert_file_text_lf "${root}/.activation-journal" "${invalid}" \
+            'invalid journal replaced' 'cannot inspect invalid journal'
+        assert_link_target "${root}/current" 2.8.0 'invalid target changed current'
+        assert_link_target "${root}/previous" 2.7.0 'invalid target changed previous'
+    done
     # The committed new target matches current even if a duplicate overrides
     # old. A missed rejection would therefore complete replay, not fail later.
     for invalid in $'old=\nprevious=-' $'old=-\nprevious=' \

@@ -1043,9 +1043,12 @@ recover_activation_transaction() {
         error "incomplete runtime activation journal: ${journal}"
         return 1
     }
-    [[ -z ${old_target} ]] || runtime_target_is_safe "${old_target}" || return 1
-    [[ -z ${previous_before} ]] || runtime_target_is_safe "${previous_before}" || return 1
-    runtime_target_is_safe "${new_target}" || return 1
+    if { [[ -n ${old_target} ]] && ! runtime_target_is_safe "${old_target}"; } \
+        || { [[ -n ${previous_before} ]] && ! runtime_target_is_safe "${previous_before}"; } \
+        || ! runtime_target_is_safe "${new_target}"; then
+        error "invalid runtime activation journal: ${journal}"
+        return 1
+    fi
 
     read_runtime_link "${root}" current current_target || return 1
     if [[ ${current_target} == "${new_target}" ]]; then
