@@ -269,16 +269,18 @@ warning() {
 validate_bounded_uint() {
     # Numeric/version protocols admit ASCII digits, not locale collation equivalents.
     local LC_ALL=C
-    local name=$1
+    local setting=$1
     local value=$2
     local minimum=$3
     local maximum=$4
     local output_variable=${5:-}
+    # Preserve the diagnostic label while naming the public setting to change.
+    local name=${output_variable:-${setting}}
     local normalized=''
     local numeric_value=0
 
     if [[ ! ${value} =~ ^0*([0-9]+)$ ]]; then
-        error "${name} must be an integer between ${minimum} and ${maximum}. [RUNTIME_SETTING] Correct or unset the corresponding runtime timeout setting before retrying."
+        error "${name} must be an integer between ${minimum} and ${maximum}. [RUNTIME_SETTING] Correct or unset ${setting} before retrying."
         return 1
     fi
     normalized=${BASH_REMATCH[1]}
@@ -286,13 +288,13 @@ validate_bounded_uint() {
     # All configured maxima are intentionally small. Bound digit length before
     # Bash arithmetic so a fixed-width integer overflow can never wrap into range.
     if ((${#normalized} > ${#maximum})); then
-        error "${name} must be an integer between ${minimum} and ${maximum}. [RUNTIME_SETTING] Correct or unset the corresponding runtime timeout setting before retrying."
+        error "${name} must be an integer between ${minimum} and ${maximum}. [RUNTIME_SETTING] Correct or unset ${setting} before retrying."
         return 1
     fi
 
     numeric_value=$((10#${normalized}))
     if ((numeric_value < minimum || numeric_value > maximum)); then
-        error "${name} must be an integer between ${minimum} and ${maximum}. [RUNTIME_SETTING] Correct or unset the corresponding runtime timeout setting before retrying."
+        error "${name} must be an integer between ${minimum} and ${maximum}. [RUNTIME_SETTING] Correct or unset ${setting} before retrying."
         return 1
     fi
 
@@ -2560,15 +2562,15 @@ initialize_runtime_policy() {
     CURL_RETRY_MAX_TIME_SECONDS=${YTDLP_ARIA2_RUNTIME_RETRY_MAX_TIME_SECONDS:-300}
     RUNTIME_VALIDATE_TIMEOUT_SECONDS=${YTDLP_ARIA2_RUNTIME_VALIDATE_TIMEOUT_SECONDS:-30}
     # Keep untrusted values separate from the fixed validation bounds.
-    validate_bounded_uint RUNTIME_LOCK_WAIT_SECONDS "${RUNTIME_LOCK_WAIT_SECONDS}" \
+    validate_bounded_uint YTDLP_ARIA2_RUNTIME_LOCK_WAIT_SECONDS "${RUNTIME_LOCK_WAIT_SECONDS}" \
         1 300 RUNTIME_LOCK_WAIT_SECONDS || return 64
-    validate_bounded_uint CURL_CONNECT_TIMEOUT_SECONDS "${CURL_CONNECT_TIMEOUT_SECONDS}" \
+    validate_bounded_uint YTDLP_ARIA2_RUNTIME_CONNECT_TIMEOUT_SECONDS "${CURL_CONNECT_TIMEOUT_SECONDS}" \
         1 300 CURL_CONNECT_TIMEOUT_SECONDS || return 64
-    validate_bounded_uint CURL_MAX_TIME_SECONDS "${CURL_MAX_TIME_SECONDS}" \
+    validate_bounded_uint YTDLP_ARIA2_RUNTIME_MAX_TIME_SECONDS "${CURL_MAX_TIME_SECONDS}" \
         10 1800 CURL_MAX_TIME_SECONDS || return 64
-    validate_bounded_uint CURL_RETRY_MAX_TIME_SECONDS "${CURL_RETRY_MAX_TIME_SECONDS}" \
+    validate_bounded_uint YTDLP_ARIA2_RUNTIME_RETRY_MAX_TIME_SECONDS "${CURL_RETRY_MAX_TIME_SECONDS}" \
         10 3600 CURL_RETRY_MAX_TIME_SECONDS || return 64
-    validate_bounded_uint RUNTIME_VALIDATE_TIMEOUT_SECONDS "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" \
+    validate_bounded_uint YTDLP_ARIA2_RUNTIME_VALIDATE_TIMEOUT_SECONDS "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" \
         5 120 RUNTIME_VALIDATE_TIMEOUT_SECONDS || return 64
     readonly RUNTIME_LOCK_WAIT_SECONDS CURL_CONNECT_TIMEOUT_SECONDS
     readonly CURL_MAX_TIME_SECONDS CURL_RETRY_MAX_TIME_SECONDS

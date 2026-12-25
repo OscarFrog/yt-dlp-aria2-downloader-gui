@@ -602,7 +602,7 @@ EOF_VALIDATION_EXTERNAL
                 || fail "${environment_name} invalid-value diagnostic is missing"
             assert_text_contains "${validation_error}" '[RUNTIME_SETTING]' \
                 'runtime setting failure has a stable diagnostic ID'
-            assert_text_contains "${validation_error}" 'Correct or unset' \
+            assert_text_contains "${validation_error}" "Correct or unset ${environment_name}" \
                 'runtime setting failure explains the corrective action'
             [[ ! -s ${validation_stdout} ]] \
                 || fail 'Runtime setting failure contaminated stdout.'
