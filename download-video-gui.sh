@@ -13,6 +13,8 @@ set -euo pipefail
 # An inherited export attribute survives assignment, even after set +a.
 # Keep the newly entered request local to this shell.
 set +amfC
+# An active ignore list can hide even our own procfs entry.
+[[ -z ${GLOBIGNORE-} ]] || unset GLOBIGNORE
 export -n URL
 umask 077
 

@@ -6581,7 +6581,8 @@ exec bash -c '[[ -z ${URL+x} && -z ${URL_HOST+x} ]]'
         # procfs pattern instead of leaving an orphaned sentinel behind.
         startup = self.root / 'startup'
         startup.write_text(r'''
-set -f
+set -fC
+GLOBIGNORE='*'
 sleep() {
     if [[ ${inventory_self_seen-} == false && ${process_path-} == '/proc/[1-9]*/stat' ]]; then
         exit 91
@@ -6608,14 +6609,15 @@ exit "$DOWNLOAD_STATUS"
 done
 exit 92'''
         for name in ('download-video.sh', 'download-video-gui.sh'):
-            with self.subTest(entry=name):
-                entry = self.root / name
-                entry.write_text('[[ $- == *f* ]] || exit 91\n' + self.source_without_main(name)
-                                 + '\n(\n' + inventory + '\n) || exit 93\nexec bash -c "$1"\n',
-                                 encoding='utf-8')
-                result = subprocess.run(['bash', str(entry), inventory], timeout=5,
-                                        env=dict(os.environ, SHELLOPTS='noglob'), capture_output=True)
-                self.assertEqual(result.returncode, 0, result.stderr)
+            for setup in ("GLOBIGNORE='*'", "readonly GLOBIGNORE=''"):
+                with self.subTest(entry=name, setup=setup):
+                    entry = self.root / name
+                    entry.write_text(f"[[ $- == *f* ]] || exit 91\n{setup}\n" + self.source_without_main(name)
+                                     + '\n(\n' + inventory + '\n) || exit 93\nexec bash -c "$1"\n',
+                                     encoding='utf-8')
+                    result = subprocess.run(['bash', str(entry), inventory], timeout=5,
+                                            env=dict(os.environ, SHELLOPTS='noglob'), capture_output=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_bash_quiescence_rejects_fork_after_enumeration(self):
         producer = '''import os, sys

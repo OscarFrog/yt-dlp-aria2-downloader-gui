@@ -13,6 +13,8 @@ set -euo pipefail
 # An inherited export attribute survives assignment, even after set +a.
 # Keep the newly entered request local to this shell.
 set +amfC
+# An active ignore list can hide even our own procfs entry.
+[[ -z ${GLOBIGNORE-} ]] || unset GLOBIGNORE
 export -n URL URL_HOST
 umask 077
 
@@ -2105,6 +2107,7 @@ run_supervised_command() {
             # BASH_ENV can re-enable noglob in this fresh sentinel shell.
             # Expand the process and thread inventories before testing them.
             set +f
+            [[ -z ${GLOBIGNORE-} ]] || unset GLOBIGNORE
             pgid_file=$1
             shift
             # The sentinel must survive the first graceful group signal so it

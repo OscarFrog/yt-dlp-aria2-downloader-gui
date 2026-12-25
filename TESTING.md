@@ -1265,9 +1265,10 @@ write receipt, exact emitted bytes and filter status with producers exiting
 Unicode and control bytes, and HUP/INT/TERM through the engine supervisor.
 The process suite also injects `noglob` through `SHELLOPTS` and requires both
 entry points and a fresh child shell to find their own procfs stat records.
-Exercise the standalone sentinel with a Bash startup file that enables
-`noglob` again. A successful child must still finish without a literal
-procfs pattern keeping the sentinel alive.
+Set `GLOBIGNORE='*'` before each entry point. Exercise the standalone
+sentinel with a Bash startup file that enables `noglob` and `noclobber`
+and sets the same ignore list. A successful child must still finish
+without a literal procfs pattern keeping the sentinel alive.
 With inherited `noclobber`, verify the engine normalizes an existing result
 record and the GUI reopens its private log without losing the worker status.
 For each entry point, admit a synthetic request with an inherited exported
