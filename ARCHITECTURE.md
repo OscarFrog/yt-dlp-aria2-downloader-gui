@@ -2029,6 +2029,11 @@ stops that recovery with status 1 before another activation or bootstrap.
 A missing active name or a failed executable probe can still trigger
 ordinary recovery. Explicit rollback keeps its single read.
 
+Before requesting assets, check the current and previous links and reject
+a version directory or an installed entry that already prevents installation.
+Use the same file type inspection as the replacement decision. This check
+cannot reserve a name. Keep the validation at installation and activation.
+
 Both installed-version reuse helpers return 0 after successful activation,
 1 when no local candidate passes admission and 2 when activation fails
 after admission. Only 1 can permit a download. For each component the

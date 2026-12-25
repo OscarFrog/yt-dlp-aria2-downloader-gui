@@ -1401,15 +1401,11 @@ validate_deno() {
     return 0
 }
 
-# A failed executable probe does not prove that installed bytes are damaged.
-# Compare against the authenticated, validated candidate before replacing a
-# version path that an earlier engine may still hold. Only status 1 permits
-# staging a replacement. A failed lookup must never count as absence.
-retain_identical_runtime_file() {
-    local candidate=$1
-    local installed=$2
+# Return 0 for an existing file to compare, 1 for a replaceable name,
+# and 2 for an unsupported or unobservable entry.
+inspect_installed_runtime_file() {
+    local installed=$1
     local inspection=''
-    local comparison_status=0
 
     # Inspect the final name without opening a FIFO or following a link.
     # Require an explicit verdict and a successful child before proceeding.
@@ -1435,7 +1431,7 @@ else:
 PY_RUNTIME_ENTRY
     ) || inspection=''
     case ${inspection} in
-        compare) ;;
+        compare) return 0 ;;
         replace) return 1 ;;
         unsupported)
             error 'refusing to replace an unsupported installed runtime entry.'
@@ -1446,6 +1442,18 @@ PY_RUNTIME_ENTRY
             return 2
             ;;
     esac
+}
+
+# A failed executable probe does not prove that installed bytes are damaged.
+# Compare against the authenticated, validated candidate before replacing a
+# version path that an earlier engine may still hold. Only status 1 permits
+# staging a replacement. A failed lookup must never count as absence.
+retain_identical_runtime_file() {
+    local candidate=$1
+    local installed=$2
+    local comparison_status=0
+
+    inspect_installed_runtime_file "${installed}" || return $?
     if cmp -s -- "${candidate}" "${installed}"; then
         if ! chmod 0755 -- "${installed}"; then
             error 'unable to restore installed runtime executable permissions.'
@@ -1683,6 +1691,29 @@ cleanup_ytdlp_bootstrap_work() {
     return "${cleanup_status}"
 }
 
+# Avoid fetching assets that cannot be published now. Repeat every admission
+# check before changing names, including the last component of the path.
+check_runtime_download_paths() {
+    local root=$1
+    local version=$2
+    local component=$3
+    local destination="${root}/${version}"
+    local _existing=''
+    local asset=deno
+    [[ ${component} != yt-dlp ]] || asset=${YTDLP_ASSET}
+
+    if [[ -L ${destination} || (-e ${destination} && ! -d ${destination}) ]]; then
+        error "unsafe ${component} version directory: ${destination}"
+        return 1
+    fi
+    if [[ -d ${destination} ]]; then
+        inspect_installed_runtime_file "${destination}/${asset}" || (($? == 1)) || return 1
+    fi
+    read_runtime_link "${root}" current _existing || return 1
+    read_runtime_link "${root}" previous _existing || return 1
+    return 0
+}
+
 bootstrap_ytdlp_version() {
     local version=$1
     local work=''
@@ -1701,6 +1732,7 @@ bootstrap_ytdlp_version() {
         error "could not complete activation of installed yt-dlp ${version}."
         return 1
     fi
+    check_runtime_download_paths "${YTDLP_ROOT}" "${version}" yt-dlp || return 1
     base_url="https://github.com/${YTDLP_RELEASE_REPOSITORY}/releases/download/${version}"
     RUNTIME_TEMP_REGISTRATION_ACTIVE=true
     work=$(create_runtime_temporary -d --tmpdir="${RUNTIME_ROOT}" '.yt-dlp-bootstrap.XXXXXXXX') || {
@@ -1809,6 +1841,7 @@ bootstrap_deno_version() {
         error "could not complete activation of installed Deno ${version}."
         return 1
     fi
+    check_runtime_download_paths "${DENO_ROOT}" "${version}" Deno || return 1
     base_url="https://github.com/${DENO_RELEASE_REPOSITORY}/releases/download/v${version}"
     RUNTIME_TEMP_REGISTRATION_ACTIVE=true
     work=$(create_runtime_temporary -d --tmpdir="${RUNTIME_ROOT}" '.deno-bootstrap.XXXXXXXX') || {

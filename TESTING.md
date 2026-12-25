@@ -3509,6 +3509,12 @@ The automated suite checks, among other things:
   Repeat the group TERM at the removal of a completed probe capture.
   Verify the bytes before release and the absence of the capture after
   exit, with one size check and a single removal.
+  Refuse capture creation and removal, preserving the probe diagnostic
+  without printing the temporary name. Interrupt reads of current and
+  previous with partial output. One recovered read of current must keep
+  the healthy version. An inconclusive second read must stop recovery
+  without rollback or bootstrap. Reject a directory at previous or at
+  the installed executable before allocating a download workspace.
   Refuse a journal lookup in ensure and rollback. Require one recovery
   diagnostic in each case. Distinguish an unsafe registry parent from an
   invalid data root and an unreadable identity from a changed one. Exercise

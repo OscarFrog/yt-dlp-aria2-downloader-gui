@@ -320,7 +320,7 @@ YTDLP_ASSET='yt-dlp_linux'
 DENO_ASSET='deno-x86_64-unknown-linux-gnu.zip'
 YTDLP_CHANNEL_VERSION_PATTERN='^[0-9]{4}\.[0-9]{2}\.[0-9]{2}$'
 YTDLP_RELEASE_REPOSITORY='yt-dlp/yt-dlp'
-mkdir -m 0700 -- "${RUNTIME_ROOT}"
+mkdir -m 0700 -- "${RUNTIME_ROOT}" "${YTDLP_ROOT}" "${DENO_ROOT}"
 trap cleanup_runtime_manager EXIT
 trap 'request_runtime_shutdown 129' HUP
 trap 'request_runtime_shutdown 130' INT
@@ -736,6 +736,21 @@ recover_invalid_active_runtime yt-dlp
             raise AssertionError(('automatic recovery after a failed link read', link, count, result.returncode))
         if result.stderr.count(b'unable to read runtime link:') != status:
             raise AssertionError(('runtime link diagnostic', link, count))
+
+    preflight = r'''source "$1" || exit 78
+DENO_ROOT="$PWD"
+RUNTIME_ROOT="$PWD"
+reuse_installed_deno_version() { return 1; }
+create_runtime_temporary() { : >started; return 93; }
+bootstrap_deno_version 2.8.0
+'''
+    for leaf, diagnostic in (('previous', b'not a symbolic link'), ('2.8.0/deno', b'unsupported installed')):
+        case = partial_case / ('blocked-' + Path(leaf).name)
+        (case / leaf).mkdir(parents=True)
+        result = subprocess.run(['bash', '-c', preflight, 'bash', str(source)], cwd=case,
+                                capture_output=True, timeout=5)
+        if result.returncode != 1 or diagnostic not in result.stderr or (case / 'started').exists():
+            raise AssertionError(('unusable runtime destination', leaf, result.returncode))
 
     def check_runtime_lookup(parent, expected_errno):
         for leaf in ('child', 'current', 'previous', '.activation-journal'):

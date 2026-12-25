@@ -8959,6 +8959,7 @@ exec "/usr/bin/$tool" "$@"
         self.assertTrue(source.endswith('main "$@"\n'))
         manager.write_text(source.removesuffix('main "$@"\n') + r'''
 export RUNTIME_ROOT=$1 TARGET=$2 PATH="${1%/*}:$PATH"
+YTDLP_ROOT=$1 DENO_ROOT=$1 YTDLP_ASSET=yt-dlp_linux
 initialize_runtime_layout() { return 0; }
 initialize_runtime_platform() { return 0; }
 prepare_runtime_storage() { return 0; }
