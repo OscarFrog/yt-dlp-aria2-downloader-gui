@@ -3135,10 +3135,6 @@ collect_download_request() {
     PROFILE=''
     OUTPUT_DIR=''
 
-    if [[ -z ${LAST_OUTPUT_DIR} || ! -d ${LAST_OUTPUT_DIR} ]]; then
-        LAST_OUTPUT_DIR=$(default_output_dir)
-    fi
-
     while true; do
         set +e
         select_url URL
@@ -3190,6 +3186,11 @@ collect_download_request() {
                 ;;
         esac
     done
+
+    # Resolve the folder only once the user reaches this dialog.
+    if [[ -z ${LAST_OUTPUT_DIR} || ! -d ${LAST_OUTPUT_DIR} ]]; then
+        LAST_OUTPUT_DIR=$(default_output_dir)
+    fi
 
     while true; do
         set +e

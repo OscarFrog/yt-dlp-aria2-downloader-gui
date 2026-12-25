@@ -706,6 +706,46 @@ exit "$code"
                     self.assertEqual(result.stderr, b'')
                     self.assertFalse(list(root.glob('zenity-capture.*')))
 
+    def test_initial_folder_is_resolved_only_when_requested(self):
+        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+stop=$1
+LAST_OUTPUT_DIR=''
+[[ $stop != previous ]] || LAST_OUTPUT_DIR=$PWD
+exec 3>&1
+xdg-user-dir() {
+    [[ $1 == DOWNLOAD ]] || exit 81
+    printf 'lookup\n' >&3
+    printf '%s\n' "$PWD"
+}
+select_url() {
+    printf 'url\n'
+    [[ $stop != url ]] || return 1
+    printf -v "$1" '%s' https://example.invalid/test
+}
+select_profile() {
+    printf 'profile\n'
+    [[ $stop != profile ]] || return 1
+    printf -v "$1" '%s' audio
+}
+select_output_dir() {
+    [[ $2 == "$PWD" ]] || exit 82
+    printf 'folder\n'
+    return 1
+}
+save_settings() { exit 83; }
+collect_download_request
+exit 84
+'''
+        for stop, expected in (('url', b'url\n'), ('profile', b'url\nprofile\n'),
+                               ('folder', b'url\nprofile\nlookup\nfolder\n'),
+                               ('previous', b'url\nprofile\nfolder\n')):
+            with self.subTest(stop=stop), tempfile.TemporaryDirectory() as work:
+                result = subprocess.run(['bash', '-s', '--', stop], input=actor.encode(),
+                                        cwd=work, capture_output=True, timeout=5)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, expected, b''))
+
     def test_initial_folder_requires_a_successful_single_path(self):
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))

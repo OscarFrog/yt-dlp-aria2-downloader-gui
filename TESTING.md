@@ -3097,6 +3097,9 @@ The automated suite checks, among other things:
   readerless stderr pipe and require status 1 from the settings writer,
   the original preferences and an unchanged directory mode at the refused
   path. A failed open must never reach the publishing rename.
+  Cancel at URL, profile and folder selection. Require no directory lookup
+  until the folder dialog is needed and none for a valid previous folder.
+  Do not save preferences on any of these cancellations.
   Exercise the real folder capture with a synthetic Zenity reply. Preserve
   Unicode, require the terminating LF, and reject NUL and size mismatches.
   At the same capture boundary, change stdout just after measuring
