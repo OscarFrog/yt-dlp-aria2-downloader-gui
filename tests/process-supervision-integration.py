@@ -1057,6 +1057,57 @@ class ObservationFailureTests(unittest.TestCase):
         snapshot.assert_called_once_with()
         self.assertFalse(getattr(unrelated, '__notes__', []))
 
+    def test_hls_selected_process_stat_refusal_is_fatal_and_private(self):
+        """One selected leader can refuse the second observation after a successful census."""
+        module = ProcessTests.hls_witness_module()
+        client = module.observer
+        witness = object.__new__(module.CancellationWitness)
+        pid = 45321
+        row = dict(parent=1, start=91357, state='R', group=78, session=78)
+        witness.records = {(pid, row['start']): row}
+        coords = dict(phase='query', source='unknown', pid=pid, tid=pid, start=0, task_start=0)
+        for operation, number in (('identity', errno.EIO), ('limit', errno.EOVERFLOW),
+                                  ('stat_state', errno.EIO), ('stat_group', errno.EIO)):
+            wire = dict(errno=number, operation=operation, **coords)
+            public = dict(schema=3, complete=True, errno=number, operation=operation,
+                          phase='query', source='unknown')
+            for flag, stage in ((False, 'before-nominal-term-return'), (True, 'after-nominal-term-return'),
+                                (None, None)):
+                packet = json.dumps({'error': wire}) + '\n'
+                with self.subTest(stage=stage, op=operation), io.BytesIO() as sent, io.BytesIO(packet.encode()) as reply:
+                    channel = object.__new__(client._Connection)
+                    channel.lock = client.threading.Lock()
+                    channel.process = SimpleNamespace(stdin=sent, stdout=reply)
+                    with (mock.patch.object(client, '_utility', return_value=channel),
+                          mock.patch.object(client, 'snapshot', return_value={pid: row}) as census,
+                          mock.patch.object(module, 'direct_children', return_value=set()),
+                          mock.patch.object(client, 'threads_are_quiescent') as group):
+                        with self.assertRaises(client.ObservationError) as caught:
+                            witness.sample(capture_after_term=flag)
+                    census.assert_called_once_with()
+                    group.assert_not_called()
+                    self.assertEqual(sent.getvalue(), b'STAT 45321\n')
+                    self.assertEqual((caught.exception.origin, caught.exception.errno), ('native', number))
+                    expected = [{'hls_selected_stat': public}]
+                    if stage:
+                        expected.append({'hls_capture_loop': stage})
+                    self.assertEqual([json.loads(s) for s in getattr(caught.exception, '__notes__', ())], expected)
+
+        for change in ({'pid': pid + 1}, {'tid': pid + 1}, {'start': 91357}, {'task_start': 91357},
+                       {'phase': 'sample'}, {'source': 'marker'}, {'complete': False}, {'errno': errno.ESRCH},
+                       {'operation': 'snapshot_group_sentinel'}, {'operation': 'fdinfo'}, {'extra': 'private'}):
+            detail = dict(coords, schema=3, complete=True, errno=errno.EIO, operation='stat_group') | change
+            first = client.ObservationError(errno.EIO, detail, origin='native')
+            first.add_note('prior evidence')
+            with (self.subTest(change=change), mock.patch.object(client, 'snapshot', return_value={pid: row}),
+                  mock.patch.object(module, 'direct_children', return_value=set()),
+                  mock.patch.object(module, 'identity', side_effect=first) as lookup):
+                with self.assertRaises(client.ObservationError) as caught:
+                    witness.sample()
+                self.assertIs(caught.exception, first)
+                self.assertEqual(first.__notes__, ['prior evidence'])
+                lookup.assert_called_once_with(pid)
+
     def test_hls_quiescence_failure_after_snapshot_keeps_only_public_evidence(self):
         """A successful census does not explain a later failure to check a group."""
         module = ProcessTests.hls_witness_module()

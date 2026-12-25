@@ -5670,7 +5670,15 @@ census categories above. Only the original bytes are classified. Even a
 complete kernel sentinel remains an EIO refusal here. No census exception,
 additional lookup or retry applies to that refusal.
 
-An HLS capture-loop census or group check refusal can carry a separate `hls_capture_loop`
+After recording a selected HLS process, the witness reads its identity again.
+A refused leader STAT at this step can carry an `hls_selected_stat` note with
+the same six public fields. The diagnostic must match the queried leader,
+zero start coordinates, query phase, unknown source and original errno.
+No PID, start time or field value is published. A refusal still fails the
+sample. It cannot establish disappearance or authorize another census.
+
+A refusal in the HLS capture loop during the census, selected identity
+recheck or group check can carry a separate `hls_capture_loop`
 note. Its value is `before-nominal-term-return` or `after-nominal-term-return`
 according to whether the nominal SIGTERM call has returned at that iteration.
 This note identifies the controller step only. The original observation error
