@@ -5315,8 +5315,10 @@ remux_hls_result() {
     fi
 
     emit_machine_postprocess started FFmpegVideoRemuxer
+    # The probe silences the tool itself. Leave stderr available to EXIT
+    # cleanup if either duration check receives an interruption.
     probe_duration_microseconds \
-        hls_source_duration_us "${hls_source_path}" 2>/dev/null
+        hls_source_duration_us "${hls_source_path}"
     if [[ ! ${hls_source_duration_us} =~ ^[1-9][0-9]*$ ]]; then
         emit_machine_postprocess error FFmpegVideoRemuxer
         error 'unable to determine the remux source duration; refusing an unverifiable remux.'
@@ -5409,7 +5411,7 @@ remux_hls_result() {
     finish_signal_registration
 
     probe_duration_microseconds \
-        hls_final_duration_us "${HLS_REMUX_TMP}" 2>/dev/null
+        hls_final_duration_us "${HLS_REMUX_TMP}"
     if [[ ! ${hls_final_duration_us} =~ ^[1-9][0-9]*$ ]]; then
         emit_machine_postprocess error FFmpegVideoRemuxer
         error 'unable to determine the remuxed MKV duration; refusing to publish an unverifiable result.'

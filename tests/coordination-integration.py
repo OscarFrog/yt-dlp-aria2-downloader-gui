@@ -2842,6 +2842,52 @@ exit 91
 
 
 class WorkspaceCleanupTests(unittest.TestCase):
+    def test_remux_duration_interruption_keeps_cleanup_warning(self):
+        """Suppress tool diagnostics without redirecting the engine's EXIT trap."""
+        engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+        self.assertTrue(engine.endswith('main "$@"\n'))
+        actor = r'''
+PATH_RECORD_FD_PATH=record
+PRIVATE_ARIA2_METADATA=$PWD
+PROCESS_SUPERVISOR=fixture
+MACHINE_PROGRESS=false
+trap cleanup EXIT
+stop_download_worker() { return 1; }
+run_supervised_command() {
+    DOWNLOAD_STATUS=0
+    if [[ $1 == ffmpeg ]]; then
+        [[ $stage == final && ${!#} == "$HLS_REMUX_TMP" ]] || exit 81
+        printf 'remux' >"$HLS_REMUX_TMP"
+        return 0
+    fi
+    [[ $1 == python3 && ${10} == ffprobe ]] || exit 82
+    printf 'external diagnostic\n' >&2
+    if [[ ${!#} == "$PWD/clip.ts" && $stage == final ]]; then
+        printf '1.000000\n'
+        return 0
+    fi
+    [[ $stage == source && ${!#} == "$PWD/clip.ts" ||
+        $stage == final && -n $HLS_REMUX_TMP && ${!#} == "$HLS_REMUX_TMP" ]] || exit 83
+    DOWNLOAD_WORKER_PID=fixture
+    REQUESTED_EXIT_STATUS=143
+}
+remux_hls_result
+exit 84
+'''
+        for stage in ('source', 'final'):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as work:
+                root = Path(work).resolve()
+                (root / 'clip.ts').write_bytes(b'source')
+                (root / 'record').write_bytes(os.fsencode(root / 'clip.ts') + b'\n')
+                script = engine.removesuffix('main "$@"\n') + f'stage={stage}\n' + actor
+                result = subprocess.run(['bash', '-s'], input=script.encode(), cwd=root,
+                                        capture_output=True, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (143, b''), result.stderr)
+                self.assertEqual(result.stderr, b'Warning: command shutdown could not be confirmed; '
+                                                b'preserving active temporary files.\n')
+                self.assertEqual((root / 'clip.ts').read_bytes(), b'source')
+                self.assertFalse((root / 'clip.mkv').exists())
+
     def test_publication_fallback_rechecks_parent_after_link_refusal(self):
         """Neither fallback may move a file on stale directory evidence."""
         engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
