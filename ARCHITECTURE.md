@@ -2001,7 +2001,10 @@ cleanup and cannot block recovery of the other component.
 The selected XDG data root is resolved once to a canonical physical path before
 use. Preserve a final newline in a symlink target until the line-safe path
 check rejects it. The optional registry uses the same resolution rule.
-Failure to split the path into components stops admission with status 73.
+During chain validation, failure of either realpath check or the component
+split stops required storage admission with status 73. A failed realpath check
+on the optional registry leaves the managed runtime usable and emits the
+registry warning once.
 Every existing component of that resolved path must be searchable by the caller,
 owned by root or the current user, and protected against replacement by other
 users. Link reads and recovery require a searchable component directory before

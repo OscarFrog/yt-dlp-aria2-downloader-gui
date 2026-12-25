@@ -316,8 +316,14 @@ validate_runtime_path_chain() {
 
     root_owner=$(LC_ALL=C stat -c '%u' -- / 2>/dev/null) || return 73
     [[ ${root_owner} =~ ^[0123456789]{1,10}$ ]] || return 73
-    logical_path=$(realpath -ms -- "${path}" 2>/dev/null) || return 1
-    physical_path=$(realpath -m -- "${path}" 2>/dev/null) || return 1
+    if ! logical_path=$(realpath -ms -- "${path}" 2>/dev/null) \
+        || ! physical_path=$(realpath -m -- "${path}" 2>/dev/null); then
+        # The optional registry already reports its own warning.
+        if [[ ${2:-required} != optional ]]; then
+            error 'unable to verify the managed-runtime directory path.'
+        fi
+        return 73
+    fi
     if [[ ${logical_path} != "${path}" || ${physical_path} != "${path}" ]]; then
         error "managed-runtime path is not canonical or crosses a symbolic link: ${path}"
         return 73
@@ -374,7 +380,7 @@ canonicalize_runtime_data_home() {
     # Resolve links once, validate the resulting physical chain, and use that
     # immutable spelling for every later operation. A replaced input symlink
     # therefore cannot redirect managed state after this point.
-    validate_runtime_path_chain "${physical_path}" || return $?
+    validate_runtime_path_chain "${physical_path}" "${4:-required}" || return $?
     printf -v "${output_variable}" '%s' "${physical_path}" || return 70
     return 0
 }
@@ -469,7 +475,7 @@ record_runtime_data_home() {
     # Anchor an initially safe symlink spelling before creating any registry
     # state, just as for the managed runtime's own data root.
     if ! canonicalize_runtime_data_home \
-        "${HOME}/.local/share" registry_data_home 'runtime-location registry parent'; then
+        "${HOME}/.local/share" registry_data_home 'runtime-location registry parent' optional; then
         warning 'unsafe runtime-location registry parent; RPM final-erase cleanup may not discover a custom XDG_DATA_HOME.'
         return 0
     fi
@@ -479,7 +485,7 @@ record_runtime_data_home() {
         warning 'unable to create runtime-location registry; RPM final-erase cleanup may not discover a custom XDG_DATA_HOME.'
         return 0
     fi
-    if ! validate_runtime_path_chain "${registry_root}"; then
+    if ! validate_runtime_path_chain "${registry_root}" optional; then
         warning 'runtime-location registry parent changed; preserving the unverified registry.'
         return 0
     fi

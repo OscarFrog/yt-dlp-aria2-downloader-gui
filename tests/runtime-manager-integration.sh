@@ -284,6 +284,68 @@ data=${DATA_HOME}" 'registry ownership records differ' 'cannot read registry own
     assert_mock_logs_stayed_empty "${curl_reference}" 'registry validation invoked the network' "${CURL_LOG}"
 }
 
+check_runtime_realpath_failure() {
+    local label=$1 target=$2 option=$3 warning=${4:-}
+    local work="${TEST_ROOT}/realpath" status=0
+    local receipt="${work}/${label}.hit" diagnostic="${work}/${label}.stderr"
+    local -a probe=(
+        "${runtime_env[@]}" HOME="${work}/home" PATH="${work}/bin:${MOCK_BIN}:${PATH}"
+        MOCK_REALPATH_TARGET="${target}" MOCK_REALPATH_OPTION="${option}"
+        MOCK_REALPATH_RECEIPT="${receipt}" "${RUNTIME_MANAGER}"
+    )
+
+    if [[ -z ${warning} ]]; then
+        "${probe[@]}" path deno >>"${work}/refused" 2>"${diagnostic}" || status=$?
+        assert_mock_receipt "${receipt}" "${option}" "${label} realpath refusal"
+        assert_equals 73 "${status}" "${label} storage validation"
+        assert_mock_receipt "${diagnostic}" 'Error: unable to verify the managed-runtime directory path.' \
+            "${label} storage diagnostic"
+    else
+        "${probe[@]}" prepare require >"${work}/${label}.stdout" 2>"${diagnostic}" || status=$?
+        assert_mock_receipt "${receipt}" "${option}" "${label} realpath refusal"
+        assert_equals 0 "${status}" "${label} offline preparation"
+        assert_runtime_attestation "${work}/${label}.stdout" "${label} offline preparation"
+        assert_mock_receipt "${diagnostic}" "${warning}" "${label} registry warning"
+    fi
+}
+
+test_runtime_realpath_failures() {
+    local work="${TEST_ROOT}/realpath" quiet=''
+    local parent="${work}/home/.local/share"
+    local registry="${parent}/yt-dlp-aria2-downloader"
+    local marker="${registry}/.package-runtime-data-home-v1"
+
+    mkdir -p -- "${parent}" "${work}/bin"
+    cat >"${work}/bin/realpath" <<'EOF_REALPATH'
+#!/usr/bin/env bash
+set -euo pipefail
+: "${MOCK_REALPATH_OPTION:?}" "${MOCK_REALPATH_TARGET:?}" "${MOCK_REALPATH_RECEIPT:?}"
+if [[ $# == 3 && $1 == "${MOCK_REALPATH_OPTION}" && $2 == -- && $3 == "${MOCK_REALPATH_TARGET}" ]]; then
+    # Exercise both a failure without stdout and a failed producer with valid stdout.
+    if [[ $1 == -m ]]; then
+        /usr/bin/realpath "$@"
+    fi
+    printf '%s\n' "$1" >>"${MOCK_REALPATH_RECEIPT}"
+    printf 'private path: %s\n' "$3" >&2
+    exit 68
+fi
+exec /usr/bin/realpath "$@"
+EOF_REALPATH
+    chmod 0755 -- "${work}/bin/realpath"
+    : >"${CURL_LOG}"
+    : >"${work}/refused"
+    quiet=$(capture_empty_mock_logs "${CURL_LOG}" "${work}/refused")
+    check_runtime_realpath_failure xdg "${DATA_HOME}" -ms
+    check_runtime_realpath_failure runtime "${runtime_root}" -m
+    check_runtime_realpath_failure parent "${parent}" -ms \
+        'Warning: unsafe runtime-location registry parent; RPM final-erase cleanup may not discover a custom XDG_DATA_HOME.'
+    [[ ! -e ${registry} && ! -L ${registry} ]] || fail 'unverified parent received a registry directory'
+    check_runtime_realpath_failure registry "${registry}" -m \
+        'Warning: runtime-location registry parent changed; preserving the unverified registry.'
+    [[ ! -e ${marker} && ! -L ${marker} ]] || fail 'unverified registry received runtime metadata'
+    assert_mock_logs_stayed_empty "${quiet}" 'unexpected request or refused path output' "${CURL_LOG}" "${work}/refused"
+}
+
 test_runtime_signal_cleanup() {
     # Real signals exercise the manager while a bounded foreground writer owns
     # its files. DEBUG injection covers the smaller allocation/identity window.
@@ -1473,6 +1535,7 @@ main() {
 
     prepare_runtime_manager_fixture
     test_runtime_registry_path_safety
+    test_runtime_realpath_failures
     test_runtime_signal_cleanup
     test_runtime_admission
     test_runtime_paths_and_locking
