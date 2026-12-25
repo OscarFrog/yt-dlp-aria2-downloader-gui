@@ -11,6 +11,9 @@
 # which makes behavior depend on the caller. Every fallible operation below is
 # checked explicitly instead; nounset and pipefail remain enabled.
 set -uo pipefail
+# Write to the private files just created by mktemp. Keep large probe
+# replies out of child environments even if the caller set allexport.
+set +aC
 # Match journal fields, link names and staging globs exactly even when
 # the caller exports interactive shell options.
 set +f
@@ -628,7 +631,8 @@ capture_bounded_timed_output_impl() {
     shift 3
 
     local capture_file=''
-    local captured_output=''
+    # An environment variable of the same name can still carry export.
+    local +x captured_output=''
     local capture_size=''
     local LC_ALL=C read_status=0
     local producer_status=0
@@ -718,7 +722,7 @@ os.execlp("head", "head", "-c", sys.argv[2])
 }
 
 print_probe_diagnostic() {
-    local diagnostic=$1
+    local +x diagnostic=$1
 
     [[ -n ${diagnostic} ]] || return 0
     if ((${#diagnostic} > RUNTIME_DIAGNOSTIC_MAX_CHARS)); then
@@ -730,7 +734,7 @@ print_probe_diagnostic() {
 
 run_ytdlp_probe() {
     local probe_dest=$1 candidate=$2
-    local probe_output=''
+    local +x probe_output=''
     local probe_status=0
     local write_status=0
     shift 2
@@ -1098,15 +1102,14 @@ version_is_older() {
 validate_ytdlp() {
     local LC_ALL=C
     local candidate=$1
-    local help=''
-    local impersonation=''
+    local +x help='' impersonation=''
     local client='[[:alpha:]][[:alnum:]_.-]*-[0-9][[:alnum:]_.-]*'
     local platform='(-|[[:alnum:]][[:alnum:]_.-]*)'
-    local option line
+    local +x option line
     local column=-1 help_bytes=0
     local help_status=0
     local -A available=()
-    local version_output='' identity=''
+    local +x version_output='' identity=''
 
     VALIDATED_YTDLP_VERSION=''
     VALIDATED_YTDLP_PATH=''
@@ -1255,8 +1258,7 @@ parse_deno_version() {
     local LC_ALL=C
     local candidate=$1
     local output_variable=$2
-    local output=''
-    local first_line=''
+    local +x output='' first_line=''
     local parsed_version=''
     local probe_status=0
 
@@ -1632,7 +1634,7 @@ bootstrap_ytdlp_version() {
     local work=''
     local gpg_home=''
     local sums_line=''
-    local gpg_output=''
+    local +x gpg_output=''
     local base_url=''
 
     [[ ${version} =~ ${YTDLP_CHANNEL_VERSION_PATTERN} ]] || return 1

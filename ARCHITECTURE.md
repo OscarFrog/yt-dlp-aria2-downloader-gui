@@ -2000,8 +2000,11 @@ interpreting an absent link or journal. Later operations
 never follow the original XDG spelling again. Lock acquisition
 revalidates that the opened descriptor and the named mode-`0600` lock are the
 same inode before and after `flock`, and distinguishes ordinary contention from
-an operational locking failure. Runtime probe output is bounded before it is
-captured in the shell. The reader rejects NUL and incomplete data before
+an operational locking failure. The manager disables inherited `noclobber`
+and `allexport` so it can write its private temporary files and avoid
+exporting large shell values. Probe buffers also drop inherited export
+attributes on local declaration. Runtime probe output is bounded before
+it is captured in the shell. The reader rejects NUL and incomplete data before
 interpreting versions or options. Invalid-version diagnostics use the same truncation
 limit as other probe failures. Environment timeout values are validated as whole
 decimal strings against fixed bounds after local path resolution and before

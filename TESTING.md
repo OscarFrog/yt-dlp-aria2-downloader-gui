@@ -3385,7 +3385,10 @@ The automated suite checks, among other things:
   pipe open in a separate session after the probe exits successfully, with
   SIGALRM initially ignored and blocked. Require the reader deadline,
   failure status 124, capture removal and a free lock while the writer
-  is still alive. Also check
+  is still alive. With inherited `allexport` and `noclobber`, check a
+  valid help listing larger than one Linux environment string and smaller
+  than the probe cap. Pre-export names matching the local buffers. Require
+  the exact offline attestation and empty diagnostics. Also check
   a successful Deno probe with a NUL inside the installed version, refusal of
   each missing fragment or private media switch with status 69, the exact
   diagnostic and no attestation despite misleading help text, including

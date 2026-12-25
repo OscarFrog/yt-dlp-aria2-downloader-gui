@@ -107,6 +107,9 @@ fi
 case \${operation} in
 --version) printf '%s\\n' '${version}' ;;
 --help)
+    if [[ \${MOCK_YTDLP_LARGE_HELP:-0} == 1 ]]; then
+        printf '%*s\\n' 140000 padding
+    fi
     printf '%s\\n' \\
     '--audio-format FORMAT' \\
     '--batch-file FILE' \\
@@ -789,6 +792,27 @@ assert_runtime_diagnostic_size() {
     [[ ${size} =~ ^[0123456789]+$ ]] || test_error "Invalid byte count for ${label}."
     ((${#size} <= 5 && 10#${size} < 20000)) \
         || fail "${label} was not bounded: ${size} bytes"
+}
+
+test_probe_shell_options() {
+    local options status
+    local expected="${TEST_ROOT}/large-help.expected"
+    local actual="${TEST_ROOT}/large-help.actual"
+    local errors="${TEST_ROOT}/large-help.errors"
+
+    # More than one Linux environment string can hold, within the probe cap.
+    # Explicitly exported names retain their attribute even after set +a.
+    printf 'runtime-contract=1\nyt-dlp-path=%s\nyt-dlp-version=2026.06.09\ndeno-path=%s\ndeno-version=2.8.0\n' \
+        "${ytdlp_root}/2026.06.09/${YTDLP_ASSET}" "${deno_root}/2.8.0/deno" >"${expected}"
+    for options in allexport noclobber; do
+        status=0
+        "${runtime_env[@]}" SHELLOPTS="${options}" captured_output='' probe_output='' help='' line='' \
+            MOCK_NETWORK_FORBIDDEN=1 MOCK_YTDLP_LARGE_HELP=1 \
+            "${RUNTIME_MANAGER}" prepare require >"${actual}" 2>"${errors}" || status=$?
+        assert_equals 0 "${status}" "valid large help with inherited ${options}"
+        cmp -s -- "${expected}" "${actual}" || fail "wrong attestation with inherited ${options}"
+        cmp -s -- /dev/null "${errors}" || fail "unexpected probe diagnostic with inherited ${options}"
+    done
 }
 
 test_bounded_runtime_probes() {
@@ -3037,6 +3061,7 @@ main() {
         test_runtime_setting_bounds
         test_runtime_command_and_lock_errors
         test_xdg_data_home_hardening
+        test_probe_shell_options
         test_bounded_runtime_probes
         test_oversized_deno_versions
         test_invalid_runtime_path
