@@ -137,12 +137,7 @@ sanitize_percent() {
     local integer_part
 
     value=${2:-}
-    value=${value#"${value%%[![:space:]]*}"}
-    value=${value%"${value##*[![:space:]]}"}
-    value=${value%%%}
-    value=${value#"${value%%[![:space:]]*}"}
-    value=${value%"${value##*[![:space:]]}"}
-    if [[ ${value} =~ ^([0-9]{1,3})([.][0-9]{1,6})?$ ]]; then
+    if [[ ${value} =~ ^[[:space:]]*([0-9]{1,3})([.][0-9]{1,6})?[[:space:]]*(%[[:space:]]*)?$ ]]; then
         integer_part=${BASH_REMATCH[1]}
         value=$((10#${integer_part}))
         if ((value > 100)); then
