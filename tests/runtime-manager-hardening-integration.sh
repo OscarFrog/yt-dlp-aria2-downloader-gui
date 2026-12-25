@@ -293,6 +293,10 @@ if [[ -n ${MOCK_DENO_EXTRACTION_MARKER:-} ]]; then
     : >"${MOCK_DENO_EXTRACTION_MARKER}"
 fi
 if [[ -n ${MOCK_DENO_REAL_ARCHIVE:-} ]]; then
+    # Simulate an extractor prompt before processing a valid member.
+    if IFS= read -r -t 1; then
+        printf 'unexpected input\n' >"${MOCK_DENO_EXTRACTION_MARKER:?}"
+    fi
     exec /usr/bin/unzip "$@"
 fi
 archive=''
@@ -1545,8 +1549,9 @@ PY_VALID_ZIP
         MOCK_DENO_REAL_ARCHIVE="${archive}" MOCK_DENO_WRONG_CHECKSUM=0 \
         MOCK_DENO_EXTRACTION_MARKER="${extraction}" MOCK_DENO_EXEC_MARKER="${execution}" \
         MOCK_YTDLP_STABLE_VERSION=2026.06.09 \
-        "${RUNTIME_MANAGER}" update >/dev/null
+        "${RUNTIME_MANAGER}" update <<<'parent input' >/dev/null
     [[ -e ${extraction} && -e ${execution} ]] || fail 'valid archive control did not execute'
+    [[ ! -s ${extraction} ]] || fail 'Deno extraction consumed input intended for the caller'
     assert_link_target "${root}/deno/current" 2.9.5 'valid checksum activates valid archive'
 }
 

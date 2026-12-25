@@ -1901,7 +1901,7 @@ bootstrap_deno_version() {
     if ! run_timed_in_dir "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" "${work}" \
         sha256sum --check CHECKSUM >/dev/null \
         || ! run_timed_in_dir "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" "${work}" \
-            unzip -q -- "${DENO_ASSET}" deno; then
+            unzip -q -- "${DENO_ASSET}" deno </dev/null; then
         error 'Deno bootstrap failed: checksum verification or extraction failed.'
         remove_runtime_temporary work || true
         return 1
