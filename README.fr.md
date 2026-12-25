@@ -457,6 +457,12 @@ Depuis un dossier ZIP/Git, téléchargez et préparez explicitement les runtimes
 ./runtime-manager.sh ensure
 ```
 
+Si la récupération automatique ne parvient pas à lire un lien de version,
+elle fait un second essai tant que le lien existe. Si la lecture échoue
+encore, vérifiez l’accès au répertoire des programmes et lancez
+`./runtime-manager.sh versions` avant de réessayer. Une nouvelle version
+peut déjà être active.
+
 Après un redémarrage du système, `ensure` ou `update` peut supprimer d’anciennes
 versions de yt-dlp et Deno sur les stockages locaux pris en charge. Les deux
 liens actifs doivent être inchangés depuis un démarrage antérieur. Le gestionnaire

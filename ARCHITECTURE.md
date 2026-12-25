@@ -2022,6 +2022,13 @@ preserves the verified active runtime. Explicit rollback and yt-dlp channel chan
 reports the channel of the validated active version. A different configured
 update channel takes effect when the corresponding build is activated.
 
+Before automatic rollback, a failed readlink on the active or previous
+link gets one fresh read if the name is still a link. Discard partial
+output from the first attempt. If no read succeeds, internal status 3
+stops that recovery with status 1 before another activation or bootstrap.
+A missing active name or a failed executable probe can still trigger
+ordinary recovery. Explicit rollback keeps its single read.
+
 Both installed-version reuse helpers return 0 after successful activation,
 1 when no local candidate passes admission and 2 when activation fails
 after admission. Only 1 can permit a download. For each component the

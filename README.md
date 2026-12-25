@@ -427,6 +427,11 @@ From a ZIP/Git directory, explicitly download and prepare missing runtimes with:
 ./runtime-manager.sh ensure
 ```
 
+If automatic recovery cannot read a version link, it retries the read
+once while the link exists. If reading still fails, check access to the
+runtime directory and run `./runtime-manager.sh versions` before retrying.
+A new version may already be active.
+
 After a system restart, `ensure` or `update` can reclaim older yt-dlp and
 Deno versions on supported local storage. Both active links must be unchanged
 since a previous boot. The manager keeps the current and previous versions,

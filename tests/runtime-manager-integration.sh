@@ -706,6 +706,37 @@ capture_bounded_timed_output reply witness 2 true
         if (result.returncode, result.stdout, result.stderr) != (status, b'', f'Error: {message}\n'.encode()):
             raise AssertionError(('private capture diagnostic', tool, result.returncode))
 
+    # A failed read of the active link must not roll back a healthy update.
+    recovery_probe = r'''source "$1" || exit 78
+YTDLP_ROOT="$PWD"
+YTDLP_ASSET=asset
+failures=$2
+readlink() {
+    if [[ ! -e attempted || $failures == 2 ]]; then
+        : >attempted
+        printf 'partial'
+        return 1
+    fi
+    command readlink "$@"
+}
+validate_installed_runtime() { [[ $2 == "$PWD/new/asset" ]]; }
+reuse_installed_ytdlp_version() { exit 91; }
+bootstrap_ytdlp() { exit 92; }
+recover_invalid_active_runtime yt-dlp
+'''
+    for link, count, status in (('current', 1, 0), ('current', 2, 1), ('previous', 2, 1)):
+        case = partial_case / f'read-{link}-{count}'
+        (case / 'new').mkdir(parents=True)
+        asset = case / 'new/asset'
+        asset.touch(mode=0o700)
+        (case / link).symlink_to('new')
+        result = subprocess.run(['bash', '-c', recovery_probe, 'bash', str(source), str(count)],
+                                cwd=case, capture_output=True, timeout=5)
+        if not (case / 'attempted').is_file() or result.returncode != status or result.stdout:
+            raise AssertionError(('automatic recovery after a failed link read', link, count, result.returncode))
+        if result.stderr.count(b'unable to read runtime link:') != status:
+            raise AssertionError(('runtime link diagnostic', link, count))
+
     def check_runtime_lookup(parent, expected_errno):
         for leaf in ('child', 'current', 'previous', '.activation-journal'):
             try:

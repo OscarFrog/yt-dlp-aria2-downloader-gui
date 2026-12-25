@@ -818,7 +818,7 @@ component_path() {
         *) return 2 ;;
     esac
 
-    read_runtime_link "${root}" current current_target || return 1
+    read_runtime_link "${root}" current current_target "${2:-}" || return $?
     [[ -n ${current_target} ]] || return 1
     [[ -d ${root}/${current_target} && ! -L ${root}/${current_target} ]] \
         || return 1
@@ -845,10 +845,18 @@ read_runtime_link() {
     [[ -d ${root} && ! -L ${root} && -x ${root} ]] || return 1
     if [[ -L ${path} ]]; then
         # The sentinel preserves trailing newlines through command substitution.
-        target=$(readlink -n -- "${path}" && printf '.') || {
-            error "unable to read runtime link: ${path}"
-            return 1
-        }
+        # Before automatic rollback only, confirm a failed read once on
+        # the same link name. Never combine partial bytes across attempts.
+        if ! target=$(readlink -n -- "${path}" && printf '.'); then
+            if [[ ${4:-} != recover || ! -L ${path} ]] \
+                || ! target=$(readlink -n -- "${path}" && printf '.'); then
+                error "unable to read runtime link: ${path}"
+                # Only automatic recovery needs to distinguish an uncertain
+                # observation from a confirmed missing or damaged runtime.
+                [[ ${4:-} != recover ]] || return 3
+                return 1
+            fi
+        fi
         target=${target%.}
         runtime_target_is_safe "${target}" || {
             error "runtime link has an unsafe target: ${path} -> ${target}"
@@ -2035,7 +2043,8 @@ rollback_component() {
         error "no previous ${component} runtime is available."
         return 1
     }
-    read_runtime_link "${root}" previous previous_target || {
+    read_runtime_link "${root}" previous previous_target "${rejection:-recover}" || {
+        (($? != 3)) || return 3
         error "invalid previous ${component} runtime target."
         return 1
     }
@@ -2069,12 +2078,14 @@ recover_invalid_active_runtime() {
     local update_permission=${2:-}
     local active=''
 
-    if active=$(component_path "${component}"); then
+    if active=$(component_path "${component}" recover); then
         case ${component} in
             yt-dlp) validate_installed_runtime yt-dlp "${active}" && return 0 ;;
             deno) validate_installed_runtime deno "${active}" && return 0 ;;
             *) return 2 ;;
         esac
+    elif (($? == 3)); then
+        return 1
     fi
 
     # A probe can fail after initial admission. Revoke the caller's update
@@ -2086,8 +2097,8 @@ recover_invalid_active_runtime() {
     if rollback_component "${component}"; then
         return 0
     elif (($? != 1)); then
-        # A verified previous version may already be active. Leave any
-        # unfinished transaction for recovery under the next lock.
+        # A previous link could not be read reliably, or a verified
+        # version may already be active. Leave recovery to the next lock.
         return 1
     fi
 
