@@ -1274,6 +1274,9 @@ record and the GUI reopens its private log without losing the worker status.
 For each entry point, admit a synthetic request with an inherited exported
 `URL` and separately under `allexport`. Require the exact value in the parent
 and check that the child receives neither the request nor its parsed host.
+Repeat under inherited `xtrace`, with and without `allexport`. Stop tracing
+before checking the values in the fixture. The admission itself must never
+print the synthetic host in the trace.
 The real-tool suite requires the loopback Unsupported URL, Generic identifier
 and HTTP reason witnesses for its selected yt-dlp binary, including each pinned
 CI matrix version. Raw witness output is inspected in memory only; regression

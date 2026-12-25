@@ -6585,10 +6585,12 @@ os._exit(0)
         request.write_bytes(b'https://fixture.invalid/synthetic\n')
         request.chmod(0o600)
         entries = {
-            'download-video.sh': 'parse_arguments --url-file "$1"\nresolve_requested_url\n[[ $URL_HOST == fixture.invalid ]] || exit 87',
+            'download-video.sh': 'parse_arguments --url-file "$1"\nresolve_requested_url\nset +x\n[[ $URL_HOST == fixture.invalid ]] || exit 87',
             'download-video-gui.sh': '''
-run_zenity_capture() { ZENITY_STATUS=0; printf -v "$1" '%s' 'https://fixture.invalid/synthetic'; }
-select_url URL''',
+request_file=$1
+run_zenity_capture() { ZENITY_STATUS=0; IFS= read -r "$1" <"$request_file"; }
+select_url URL
+set +x''',
         }
         observe = r'''
 [[ $URL == https://fixture.invalid/synthetic ]] || exit 89
@@ -6604,14 +6606,17 @@ exec bash -c '[[ -z ${URL+x} && -z ${URL_HOST+x} ]]'
             for inherited, precondition in (
                 (exported, before),
                 (dict(SHELLOPTS='allexport'), '[[ $- == *a* ]]'),
+                (dict(SHELLOPTS='xtrace'), '[[ $- == *x* ]]'),
+                (dict(SHELLOPTS='allexport:xtrace'), '[[ $- == *a* && $- == *x* ]]'),
             ):
-                with self.subTest(entry=name, inherited=list(inherited)):
+                with self.subTest(entry=name, inherited=inherited.get('SHELLOPTS', 'export')):
                     script = precondition + ' || exit 88\n' + self.source_without_main(name) + '\n' + admit + observe
                     result = subprocess.run(['bash', '-s', '--', request], input=script.encode(),
                                             env=dict(PATH=os.defpath, HOME=str(self.root), **inherited),
                                             timeout=5, capture_output=True)
                     self.assertEqual(result.stdout, b'admitted\n')
                     self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertFalse(b'fixture.invalid' in result.stderr, 'request present in the shell trace')
 
     def test_engine_normalizes_existing_record_under_inherited_noclobber(self):
         media = self.root / 'media'

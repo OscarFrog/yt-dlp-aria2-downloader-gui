@@ -12,7 +12,8 @@ set -euo pipefail
 # Reopen our private temporary files even with inherited noclobber.
 # An inherited export attribute survives assignment, even after set +a.
 # Keep the newly entered request local to this shell.
-set +amfC
+# Turn off shell tracing before reading the private request.
+set +amfCx
 # An active ignore list can hide even our own procfs entry.
 [[ -z ${GLOBIGNORE-} ]] || unset GLOBIGNORE
 export -n URL URL_HOST
