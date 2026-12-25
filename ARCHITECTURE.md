@@ -329,7 +329,8 @@ claiming post-return immutability.
    A no-fork worker may finish before the GUI observes its group. Only the
    early-exit verdict with confirmed shutdown, collected status zero and an
    exact published launch PID may go directly to normal result validation.
-   This grants no signaling authority. ARTE video still needs its selection.
+   This grants no signaling authority. Videos awaiting a track selection
+   still require that choice before completion.
    A late Cancel may also accept a collected status of 143 after confirmed
    shutdown and path resolution. A readable record never turns a missing
    status or a technical failure into success. Completion actions require
