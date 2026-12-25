@@ -176,13 +176,7 @@ terminate_installer_helper_if_child() {
     # still returns the caller's original conventional status.
     # Pin delivery before checking parent and start again. A reused PID
     # must never redirect TERM, even if the child exits after this check.
-    # A repeated group interrupt must not kill the sender while the helper
-    # still ignores INT. Scope the ignored signals to this process and exec
-    # in place so the sender can still verify its direct parent.
-    (
-        trap '' HUP INT TERM
-        exec python3 -I -B - "${INSTALLER_HELPER_PID}" "${wrapper_pid}" "${helper_start}"
-    ) <<'PY_INSTALLER_TERM'
+    python3 -I -B - "${INSTALLER_HELPER_PID}" "${wrapper_pid}" "${helper_start}" <<'PY_INSTALLER_TERM'
 import os
 import signal
 import sys
@@ -208,6 +202,22 @@ except (AttributeError, IndexError, OSError, ValueError, OverflowError):
 PY_INSTALLER_TERM
 }
 
+set_installer_shutdown_traps() {
+    trap 'request_installer_shutdown HUP 129' HUP
+    trap 'request_installer_shutdown INT 130' INT
+    trap 'request_installer_shutdown TERM 143' TERM
+}
+
+cancel_registered_installer_helper() {
+    # The first signal already owns the status and the helper has started.
+    # Ignore repeats before forking the sender so it inherits protection
+    # even before Python starts. The original helper must never inherit it.
+    trap '' HUP INT TERM
+    # shellcheck disable=SC2310 # A failed identity check must still lead back to wait.
+    terminate_installer_helper_if_child || true
+    set_installer_shutdown_traps
+}
+
 request_installer_shutdown() {
     local signal_name=$1
     local exit_status=$2
@@ -221,11 +231,7 @@ request_installer_shutdown() {
 
     case ${INSTALLER_HELPER_PHASE} in
         starting) INSTALLER_REQUESTED_SIGNAL=${signal_name} ;;
-        waiting)
-            # A failed identity probe must not abandon the outstanding wait.
-            # shellcheck disable=SC2310 # The helper may already have exited.
-            terminate_installer_helper_if_child || true
-            ;;
+        waiting) cancel_registered_installer_helper ;;
         *) exit "${exit_status}" ;;
     esac
 }
@@ -245,8 +251,7 @@ run_private_launcher_helper() {
     INSTALLER_HELPER_PHASE=waiting
 
     if [[ -n ${INSTALLER_REQUESTED_SIGNAL} ]]; then
-        # shellcheck disable=SC2310 # The helper may already have exited.
-        terminate_installer_helper_if_child || true
+        cancel_registered_installer_helper
     fi
 
     while true; do
@@ -316,9 +321,7 @@ dispatch_install_action() {
 }
 
 main() {
-    trap 'request_installer_shutdown HUP 129' HUP
-    trap 'request_installer_shutdown INT 130' INT
-    trap 'request_installer_shutdown TERM 143' TERM
+    set_installer_shutdown_traps
 
     validate_install_environment
     require_installer_commands

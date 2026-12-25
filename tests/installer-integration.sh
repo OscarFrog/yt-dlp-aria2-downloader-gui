@@ -2604,6 +2604,8 @@ PY_STOPPED_HELPER
     bash -c '
         set -euo pipefail
         source "$1"
+        set_installer_shutdown_traps
+        handlers=$(trap -p HUP INT TERM)
         probes=0
         mapfile() {
             ((++probes))
@@ -2613,6 +2615,7 @@ PY_STOPPED_HELPER
         INSTALLER_HELPER_PID=$2
         INSTALLER_HELPER_PHASE=waiting
         request_installer_shutdown TERM 143
+        [[ $(trap -p HUP INT TERM) == "$handlers" ]] || exit 92
         request_installer_shutdown INT 130
         [[ ${probes} == 2 && ${INSTALLER_REQUESTED_EXIT_STATUS} == 143 ]]
     ' bash "${installer_source_copy}" "${decoy_pid}" || waiting_status=$?
@@ -2754,6 +2757,17 @@ EOF_SIGNAL_VALIDATOR
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ ${1-} == -I && ${2-} == -B && ${3-} == - ]]; then
+    # HUP, INT and TERM must already be ignored in the wrapper before
+    # it forks the sender. Setting traps in the child leaves a gap.
+    ignored=''
+    while read -r field value; do
+        if [[ ${field} == SigIgn: ]]; then
+            ignored=${value}
+            break
+        fi
+    done <"/proc/${PPID}/status"
+    [[ ${ignored} =~ ^[[:xdigit:]]+$ ]] || exit 71
+    (((16#${ignored} & 0x4003) == 0x4003)) || exit 72
     # Replay the second interrupt on the signal sender alone. It must
     # survive to cancel the helper that still inherits INT ignored.
     kill -INT -- "$$"

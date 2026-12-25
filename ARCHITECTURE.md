@@ -122,9 +122,10 @@ The process name may contain a newline or a closing parenthesis. A failed
 read permits one fresh check. Neither an unverified PID nor an observed
 non-child is signalled. The isolated signal sender checks its own parent,
 opens a Linux pidfd and rechecks the target's direct parent and start ticks.
-The sender inherits HUP, INT and TERM ignored so a repeated group signal
-during Python startup cannot interrupt delivery. It replaces its subshell
-in place to preserve the direct parent check and the wrapper's traps.
+Once the helper has started and cancellation is pending, the wrapper
+ignores further HUP, INT and TERM while checking identity and starting
+the sender. The sender inherits this protection from creation. The wrapper
+restores its handlers even when the identity check refuses delivery.
 Only that descriptor can receive TERM. A changed identity or unavailable
 pidfd operation never triggers a numeric PID fallback.
 During registration the first signal is deferred. The wrapper disables

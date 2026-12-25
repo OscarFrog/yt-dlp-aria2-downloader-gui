@@ -2816,8 +2816,10 @@ The automated suite checks, among other things:
   Supply a stale parent and stale start ticks separately at the first
   observation. Require identity refusal after pidfd binding in each case.
   The child with mismatched ticks must accept a release and exit normally.
-  The delayed helper shim sends a second INT to the signal sender itself,
-  then replaces itself with that sender. Require the helper's own TERM
+  Verify that the wrapper restores all three handlers after a rejected
+  identity check. The delayed helper shim checks the wrapper's ignored
+  signal mask and sends a second INT to the sender before starting
+  the real Python interpreter. Require the helper's own TERM
   acknowledgement, collection and absence of any installed files even
   when the wrapper has already selected status 130.
   A missing log or failed search is a harness error (exit 2).
