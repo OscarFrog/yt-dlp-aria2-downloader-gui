@@ -5296,12 +5296,14 @@ test_static_runtime_regression_contracts() {
 
     # Executable staging must not depend on an executable /tmp, while the
     # separate GnuPG homedir stays short enough for Unix-domain socket paths.
-    # shellcheck disable=SC2016
     assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
-        'work=$(mktemp -d --tmpdir="${RUNTIME_ROOT}"' \
+        "work=\$(create_runtime_temporary -d --tmpdir=\"\${RUNTIME_ROOT}\" '.yt-dlp-bootstrap.XXXXXXXX')" \
         'yt-dlp executable bootstrap staging stays below RUNTIME_ROOT'
     assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
-        "gpg_home=\$(mktemp -d --tmpdir=/tmp '.yt-dlp-gpg.XXXXXXXX')" \
+        "work=\$(create_runtime_temporary -d --tmpdir=\"\${RUNTIME_ROOT}\" '.deno-bootstrap.XXXXXXXX')" \
+        'Deno executable bootstrap staging stays below RUNTIME_ROOT'
+    assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
+        "gpg_home=\$(create_runtime_temporary -d --tmpdir=/tmp '.yt-dlp-gpg.XXXXXXXX')" \
         'yt-dlp bootstrap keeps the GnuPG socket path short'
     assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
         'require)' 'runtime manager exposes strict no-network require mode'

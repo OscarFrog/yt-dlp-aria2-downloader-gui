@@ -577,6 +577,30 @@ run_child() (
     exec_runtime_child "$@"
 )
 
+# Only the command substitution and its child defer group shutdown here.
+# The manager still records it and needs the new name to dispose of the
+# object. Bound the single mktemp process without requiring GNU timeout.
+create_runtime_temporary() {
+    [[ ${BASHPID} != "${RUNTIME_CLEANUP_OWNER_BASHPID}" ]] || return 70
+    trap '' HUP INT TERM || return 1
+    # Replace the substitution shell. A waiting shell would retain the lock.
+    exec_runtime_child python3 -I -S -B - "$@" <<'PY_RUNTIME_MKTEMP'
+import os
+import signal
+import sys
+
+# The timer survives exec. A failed allocation may already have taken
+# effect, so never retry or try to identify an unknown name by scanning.
+signal.signal(signal.SIGALRM, signal.SIG_DFL)
+signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
+signal.alarm(5)
+try:
+    os.execvp("mktemp", ["mktemp", *sys.argv[1:]])
+except OSError:
+    raise SystemExit(73) from None
+PY_RUNTIME_MKTEMP
+}
+
 run_timed_in_dir() (
     local seconds=$1
     local directory=$2
@@ -639,7 +663,7 @@ capture_bounded_timed_output_impl() {
     local limiter_status=0
     local -a pipeline_status=()
 
-    capture_file=$(run_child mktemp \
+    capture_file=$(create_runtime_temporary \
         --tmpdir="${RUNTIME_ROOT}" '.runtime-probe.XXXXXXXX') || {
         error "unable to create a private capture for ${probe_name}."
         return 73
@@ -1652,7 +1676,7 @@ bootstrap_ytdlp_version() {
     fi
     base_url="https://github.com/${YTDLP_RELEASE_REPOSITORY}/releases/download/${version}"
     RUNTIME_TEMP_REGISTRATION_ACTIVE=true
-    work=$(mktemp -d --tmpdir="${RUNTIME_ROOT}" '.yt-dlp-bootstrap.XXXXXXXX') || {
+    work=$(create_runtime_temporary -d --tmpdir="${RUNTIME_ROOT}" '.yt-dlp-bootstrap.XXXXXXXX') || {
         finish_runtime_temp_registration
         return 1
     }
@@ -1662,7 +1686,7 @@ bootstrap_ytdlp_version() {
     fi
     finish_runtime_temp_registration
     RUNTIME_TEMP_REGISTRATION_ACTIVE=true
-    gpg_home=$(mktemp -d --tmpdir=/tmp '.yt-dlp-gpg.XXXXXXXX') || {
+    gpg_home=$(create_runtime_temporary -d --tmpdir=/tmp '.yt-dlp-gpg.XXXXXXXX') || {
         finish_runtime_temp_registration
         remove_runtime_temporary work || true
         return 1
@@ -1760,7 +1784,7 @@ bootstrap_deno_version() {
     fi
     base_url="https://github.com/${DENO_RELEASE_REPOSITORY}/releases/download/v${version}"
     RUNTIME_TEMP_REGISTRATION_ACTIVE=true
-    work=$(mktemp -d --tmpdir="${RUNTIME_ROOT}" '.deno-bootstrap.XXXXXXXX') || {
+    work=$(create_runtime_temporary -d --tmpdir="${RUNTIME_ROOT}" '.deno-bootstrap.XXXXXXXX') || {
         finish_runtime_temp_registration
         return 1
     }

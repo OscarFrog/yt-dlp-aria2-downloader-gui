@@ -8785,6 +8785,119 @@ sys.exit(module.supervise([sys.executable, '-c', 'raise SystemExit(83)'],
         self.assertNotIn(row['state'], ('T', 't', 'Z', 'X'))
         self.assertFalse((self.root / 'term').exists())
 
+    def test_runtime_group_term_during_temporary_allocation(self):
+        manager = self.root / 'manager.sh'
+        source = (PROJECT / 'runtime-manager.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        manager.write_text(source.removesuffix('main "$@"\n') + r'''
+export RUNTIME_ROOT=$1 TARGET=$2 PATH="${1%/*}:$PATH"
+initialize_runtime_layout() { return 0; }
+initialize_runtime_platform() { return 0; }
+prepare_runtime_storage() { return 0; }
+reuse_installed_ytdlp_version() { return 1; }
+reuse_installed_deno_version() { return 1; }
+run_timed() { [[ $2 == gpgconf ]]; }
+run_curl() { : >"$RUNTIME_ROOT/late"; return 1; }
+exec_timed() { : >"$RUNTIME_ROOT/late"; return 1; }
+dispatch_runtime_command() {
+    exec {LOCK_FD}>"$RUNTIME_ROOT/update.lock" || exit 81
+    flock -x "$LOCK_FD" || exit 82
+    case $TARGET in
+        .runtime-probe) capture_bounded_timed_output reply probe 5 true ;;
+        .deno-bootstrap) bootstrap_deno_version 2.8.0 ;;
+        *) bootstrap_ytdlp_version 2026.06.09 ;;
+    esac
+    exit 83
+}
+main "$@"
+''', encoding='utf-8')
+        allocator = self.root / 'mktemp'
+        allocator.write_text(r'''#!/usr/bin/env bash
+set -eu
+template=${!#}
+name=${template%.*}
+if [[ $name == .yt-dlp-gpg ]]; then
+    set -- -d --tmpdir="$RUNTIME_ROOT" "$template"
+fi
+path=$(/usr/bin/mktemp "$@")
+printf '%s\n' "$name" >>"$RUNTIME_ROOT/calls"
+if [[ $name == "$TARGET" ]]; then
+    # Hold the name back until the whole private group has received TERM.
+    printf '%s\n' "$BASHPID" >"$RUNTIME_ROOT/ready"
+    IFS= read -rt 5 answer <>"$RUNTIME_ROOT/gate"
+fi
+printf '%s\n' "$path"
+''', encoding='utf-8')
+        allocator.chmod(0o700)
+        for label in ('.runtime-probe', '.yt-dlp-bootstrap', '.yt-dlp-gpg', '.deno-bootstrap'):
+            with self.subTest(target=label), ExitStack() as stack:
+                root = self.root / label
+                root.mkdir()
+                os.mkfifo(root / 'gate')
+                gate = os.open(root / 'gate', os.O_RDWR | os.O_NONBLOCK)
+                stack.callback(os.close, gate)
+                p = self.launch(['bash', str(manager), str(root), label])
+                pid = int(self.wait_file(f'{label}/ready', p))
+                self.observer.claim(pid)
+                descriptor = os.pidfd_open(pid)
+                stack.callback(os.close, descriptor)
+                try:
+                    self.assertEqual(len(list(root.glob(label + '.*'))), 1)
+                    row = self.observer.stat(pid)
+                    self.assertIsNotNone(row)
+                    self.assertEqual(row['parent'], p.pid)
+                    lock = root / 'update.lock'
+                    self.assertFalse(any(f.samefile(lock) for f in Path(f'/proc/{pid}/fd').iterdir()))
+                    for member in (p.pid, pid):
+                        self.assertEqual(os.getsid(member), p.pid)
+                        self.assertEqual(os.getpgid(member), p.pid)
+                    self.assertIsNone(p.poll())
+                    os.killpg(p.pid, signal.SIGTERM)
+                finally:
+                    os.write(gate, b'go\n')
+                p.communicate(timeout=6)
+                self.assertEqual(p.returncode, 143)
+                self.assertTrue(self.timeout_pidfd_terminal(descriptor))
+                self.assertEqual(self.sample_consumers()['live'], {})
+                expected = ['.yt-dlp-bootstrap', label] if label == '.yt-dlp-gpg' else [label]
+                self.assertEqual((root / 'calls').read_text(encoding='ascii').splitlines(), expected)
+                self.assertEqual(sorted(x.name for x in root.iterdir()), ['calls', 'gate', 'ready', 'update.lock'])
+
+        # A non-cooperating allocator must still stop. No path is published,
+        # so the manager must never start the probe or retry the allocation.
+        root = self.root / 'stalled'
+        root.mkdir()
+        allocator.write_text(r'''#!/usr/bin/python3 -ISB
+import os
+from pathlib import Path
+import signal
+
+root = Path(os.environ["RUNTIME_ROOT"])
+with (root / "calls").open("a") as log:
+    print(os.getpid(), file=log)
+if signal.getsignal(signal.SIGTERM) != signal.SIG_IGN:
+    raise SystemExit(90)
+(root / "ready").write_text(str(os.getpid()))
+signal.pause()
+''', encoding='utf-8')
+        p = self.launch(['bash', str(manager), str(root), '.runtime-probe'])
+        pid = int(self.wait_file('stalled/ready', p))
+        self.observer.claim(pid)
+        with ExitStack() as stack:
+            descriptor = os.pidfd_open(pid)
+            stack.callback(os.close, descriptor)
+            for member in (p.pid, pid):
+                self.assertEqual(os.getsid(member), p.pid)
+                self.assertEqual(os.getpgid(member), p.pid)
+            self.assertIsNone(p.poll())
+            os.killpg(p.pid, signal.SIGTERM)
+            p.communicate(timeout=9)
+            self.assertEqual(p.returncode, 143)
+            self.assertTrue(self.timeout_pidfd_terminal(descriptor))
+            self.assertEqual(self.sample_consumers()['live'], {})
+        self.assertEqual((root / 'calls').read_text(encoding='ascii').splitlines(), [str(pid)])
+        self.assertEqual(sorted(x.name for x in root.iterdir()), ['calls', 'ready', 'update.lock'])
+
     def test_runtime_group_signal_waits_for_active_probe(self):
         import fcntl
 
@@ -8800,15 +8913,7 @@ dispatch_runtime_command() {
     SCRIPT_DIR=$1
     RUNTIME_ROOT=$2
     if [[ ${3:-} == allocation ]]; then
-        run_child() (
-            if [[ $1 == mktemp ]]; then
-                "$@" || exit 81
-                kill -TERM "$RUNTIME_CLEANUP_OWNER_BASHPID" || exit 82
-                : >"$RUNTIME_ROOT/injected"
-            else
-                exec_runtime_child "$@"
-            fi
-        )
+        export RUNTIME_ROOT RUNTIME_CLEANUP_OWNER_BASHPID PATH="$RUNTIME_ROOT:$PATH"
         exec_timed() { : >"$RUNTIME_ROOT/launched"; return 71; }
         capture_bounded_timed_output reply probe 12 true
         exit 83
@@ -8823,6 +8928,13 @@ main "$@"
 ''', encoding='utf-8')
         early = self.root / 'allocation'
         early.mkdir()
+        allocator = early / 'mktemp'
+        allocator.write_text(r'''#!/usr/bin/env bash
+/usr/bin/mktemp "$@" || exit 81
+kill -TERM "$RUNTIME_CLEANUP_OWNER_BASHPID" || exit 82
+: >"$RUNTIME_ROOT/injected"
+''', encoding='utf-8')
+        allocator.chmod(0o700)
         p = self.launch(['bash', str(manager), str(PROJECT), str(early), 'allocation'])
         p.communicate(timeout=5)
         self.assertEqual(p.returncode, 143)

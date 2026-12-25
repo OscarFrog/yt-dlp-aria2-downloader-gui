@@ -2725,7 +2725,12 @@ The automated suite checks, among other things:
   pidfds and absence of live consumers before pipe drain, released lock and
   removal of the workspace and capture. Deliver TERM during successful
   capture allocation too. Require the injection, no probe launch, capture
-  removal and status 143 through the manager's own traps;
+  removal and status 143 through the manager's own traps. Separately send
+  TERM to the private group between creation and publication of each probe
+  file, yt-dlp or Deno bootstrap directory and temporary GnuPG home. Require
+  exactly one allocation per expected name, no subsequent probe or transfer,
+  no residual object, no live consumer and status 143. Verify that a stalled
+  allocator cannot hold the manager indefinitely while ignoring TERM;
 - requested-signal status preservation when a supervised child exits during
   process-group discovery;
 - process identity, stale-generation refusal and signal destinations with

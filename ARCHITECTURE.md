@@ -2095,10 +2095,18 @@ capture before installation can proceed. A rejected capture can leave its
 destination unchanged, so the manager clears the previous diagnostic before
 verification. Ordinary timed commands use `run_timed` or
 `run_timed_in_dir` to create the process that executes the helper.
-The original manager retains the lock. If cancellation was recorded during
+The original manager retains the lock. For each probe file, bootstrap
+directory and temporary GnuPG home, the allocation subprocess ignores
+HUP, INT and TERM so a group cancellation cannot discard the new name
+between creation and handoff. The manager still records shutdown requests.
+The child arms a five-second alarm before replacing itself with mktemp.
+This timer covers mktemp, not interpreter startup or uninterruptible I/O.
+An allocation failure can occur after creation. If no authenticated name
+is available, the manager neither retries nor scans for a possible residue.
+If cancellation was recorded during
 capture allocation, it removes the capture and skips the probe. For an
 active probe it defers exit through capture disposal and preserves the
-first requested status. Bash waits for the foreground command
+first status recorded by its signal handlers. Bash waits for the foreground command
 or capture pipeline to finish before handling a pending signal; the timed
 helper does not finish while its private-session consumers are alive. EXIT
 cleanup is guarded by the original manager's BASHPID, so a command substitution
