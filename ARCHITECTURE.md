@@ -2110,6 +2110,9 @@ The optional package records are written before locking. The manager
 defers shutdown separately for each file through publication or disposal.
 It preserves a published ownership sentinel if the registry update fails
 or is interrupted. These two renames are independent.
+The registry points to one data root. A later successful publication
+replaces that pointer. It does not retain a history of earlier custom
+locations or authorize searching for them during package removal.
 If cancellation was recorded during
 capture allocation, it removes the capture and skips the probe. For an
 active probe it defers exit through capture disposal and preserves the

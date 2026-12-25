@@ -574,6 +574,64 @@ exit "$status"
         if code and not os.path.samestat(original, (case / 'saved' / 'work').lstat()):
             raise AssertionError('temporary lookup error changed the registered directory')
 
+    diagnostic_probe = r'''source "$1" || exit 78
+case $2 in
+    registry)
+        export HOME="$PWD"
+        record_runtime_data_home "$HOME/custom"
+        ;;
+    ensure|rollback)
+        YTDLP_ROOT="$PWD"
+        DENO_ROOT="$PWD"
+        acquire_runtime_lock_or_use_active() { printf -v "$1" true; }
+        acquire_runtime_lock() { return 0; }
+        run_child() { printf 'refused\n' >hit; return 91; }
+        ensure_runtime() { exit 94; }
+        rollback_component() { exit 95; }
+        if [[ $2 == ensure ]]; then ensure_runtime_locked; else rollback_runtime_locked deno; fi
+        ;;
+    type)
+        register_runtime_temporary staged "$PWD/link" regular-file
+        ;;
+    *)
+        register_runtime_temporary work "$PWD/work" directory || exit 79
+        export PATH="$PWD:$PATH"
+        status=0
+        remove_runtime_temporary work || status=$?
+        remove_runtime_temporary work || exit 80
+        exit "$status"
+        ;;
+esac
+'''
+    recovery_error = 'Error: unable to recover an interrupted runtime activation.\n'
+    for fault, status, message in (
+            ('registry', 0, 'Error: runtime-location registry parent did not resolve to a safe absolute non-root path.\n'
+                            'Warning: unsafe runtime-location registry parent; RPM final-erase cleanup may not discover a custom XDG_DATA_HOME.\n'),
+            ('ensure', 1, recovery_error), ('rollback', 1, recovery_error),
+            ('type', 73, 'Warning: preserving an unauthenticated runtime temporary path.\n'),
+            ('stat', 1, 'Warning: unable to verify runtime temporary identity; preserving the entry.\n'),
+            ('rm', 1, 'Warning: unable to remove a runtime temporary path.\n')):
+        case = partial_case / ('diagnostic-' + fault)
+        case.mkdir(mode=0o700)
+        work = case / 'work'
+        work.mkdir()
+        original = work.lstat()
+        (case / 'link').symlink_to('work')
+        (case / '.local').mkdir()
+        (case / '.local/share').symlink_to('unsafe\n')
+        if fault in ('stat', 'rm'):
+            tool = case / fault
+            tool.write_text('#!/usr/bin/env bash\nprintf "refused\\n" >>hit\nexit 91\n')
+            tool.chmod(0o700)
+        result = subprocess.run(['bash', '-c', diagnostic_probe, 'bash', str(source), fault],
+                                cwd=case, capture_output=True, text=True, timeout=5)
+        if fault in ('ensure', 'rollback', 'stat', 'rm') and (case / 'hit').read_bytes() != b'refused\n':
+            raise AssertionError(('expected exactly one refusal', fault))
+        if (result.returncode, result.stdout, result.stderr) != (status, '', message):
+            raise AssertionError(('runtime diagnostic', fault, result.returncode, result.stderr))
+        if not os.path.samestat(original, work.lstat()) or os.readlink(case / 'link') != 'work':
+            raise AssertionError(('runtime diagnostic changed the entry', fault))
+
     def check_runtime_lookup(parent, expected_errno):
         for leaf in ('child', 'current', 'previous', '.activation-journal'):
             try:

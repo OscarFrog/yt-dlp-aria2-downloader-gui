@@ -86,11 +86,17 @@ register_runtime_temporary() {
 
     [[ -z ${RUNTIME_TEMP_PATHS[${slot}]:-} ]] || return 70
     case ${kind} in
-        directory) [[ -d ${path} && ! -L ${path} ]] || return 73 ;;
-        regular-file) [[ -f ${path} && ! -L ${path} ]] || return 73 ;;
+        directory) [[ -d ${path} && ! -L ${path} ]] ;;
+        regular-file) [[ -f ${path} && ! -L ${path} ]] ;;
         *) return 70 ;;
-    esac
-    exec {temporary_fd}<"${path}" || return 73
+    esac || {
+        warning 'preserving an unauthenticated runtime temporary path.'
+        return 73
+    }
+    exec {temporary_fd}<"${path}" || {
+        warning 'unable to open a runtime temporary path for registration.'
+        return 73
+    }
     fd_path="/proc/${BASHPID}/fd/${temporary_fd}"
     opened_identity=$(LC_ALL=C exec_runtime_temporary_tool stat -Lc '%d:%i' -- "${fd_path}" 2>/dev/null) || opened_identity=''
     current_identity=$(LC_ALL=C exec_runtime_temporary_tool stat -c '%d:%i' -- "${path}" 2>/dev/null) || current_identity=''
@@ -133,11 +139,28 @@ PY_RUNTIME_ABSENCE
     [[ ${inspection} == absent ]]
 }
 
+runtime_temporary_matches() {
+    local path=$1
+    local expected=$2
+    local current_identity=''
+
+    if ! current_identity=$(LC_ALL=C exec_runtime_temporary_tool stat -c '%d:%i' -- "${path}" 2>/dev/null) \
+        || [[ ! ${current_identity} =~ ^[0123456789]+:[0123456789]+$ ]]; then
+        warning 'unable to verify runtime temporary identity; preserving the entry.'
+        return 1
+    fi
+    if [[ -L ${path} || ${current_identity} != "${expected}" ]]; then
+        warning "preserving an identity-changed runtime temporary path: ${path}"
+        return 1
+    fi
+    return 0
+}
+
 remove_runtime_temporary() {
     local slot=$1
     local path=${RUNTIME_TEMP_PATHS[${slot}]:-}
     local temporary_fd=${RUNTIME_TEMP_FDS[${slot}]:-}
-    local current_identity=''
+    local removal_flags=-f
     local removal_status=0
 
     [[ -n ${path} ]] || return 0
@@ -145,28 +168,22 @@ remove_runtime_temporary() {
     # still names the temporary. Retire the descriptor and registration first.
     RUNTIME_TEMP_REGISTRATION_ACTIVE=true
     if [[ -e ${path} || -L ${path} ]]; then
-        current_identity=$(LC_ALL=C exec_runtime_temporary_tool stat -c '%d:%i' -- "${path}" 2>/dev/null) || current_identity=''
-        if [[ -L ${path} ||
-            ${current_identity} != "${RUNTIME_TEMP_IDENTITIES[${slot}]}" ]]; then
-            warning "preserving an identity-changed runtime temporary path: ${path}"
+        if ! runtime_temporary_matches "${path}" "${RUNTIME_TEMP_IDENTITIES[${slot}]}"; then
             removal_status=1
         elif [[ ${slot} == gpg ]] \
             && ! run_timed 5 gpgconf --homedir "${path}" --kill gpg-agent \
                 >/dev/null 2>&1; then
             warning "preserving the temporary GnuPG home because agent shutdown failed: ${path}"
             removal_status=1
+        # Revalidate after external commands while the descriptor prevents
+        # inode reuse. A failed inspection never authorizes removal.
+        elif ! runtime_temporary_matches "${path}" "${RUNTIME_TEMP_IDENTITIES[${slot}]}"; then
+            removal_status=1
         else
-            # Agent shutdown is an external command: revalidate the pathname
-            # before removal while the held descriptor prevents inode reuse.
-            current_identity=$(LC_ALL=C exec_runtime_temporary_tool stat -c '%d:%i' -- "${path}" 2>/dev/null) || current_identity=''
-            if [[ -L ${path} ||
-                ${current_identity} != "${RUNTIME_TEMP_IDENTITIES[${slot}]}" ]]; then
-                warning "preserving an identity-changed runtime temporary path: ${path}"
+            [[ ${RUNTIME_TEMP_KINDS[${slot}]} != directory ]] || removal_flags=-rf
+            if ! retire_runtime_path "${removal_flags}" -- "${path}"; then
+                warning 'unable to remove a runtime temporary path.'
                 removal_status=1
-            elif [[ ${RUNTIME_TEMP_KINDS[${slot}]} == directory ]]; then
-                retire_runtime_path -rf -- "${path}" || removal_status=1
-            else
-                retire_runtime_path -f -- "${path}" || removal_status=1
             fi
         fi
     elif ! runtime_entry_is_absent "${path}"; then
@@ -337,16 +354,17 @@ canonicalize_runtime_data_home() {
     local output_variable=$2
     local physical_path=''
 
+    local description=${3:-XDG_DATA_HOME}
     # Keep any trailing LF introduced by a symlink until the safety check.
     if ! physical_path=$(realpath -m -- "${candidate}" 2>/dev/null && printf '.') \
         || [[ ${physical_path} != *$'\n.' ]]; then
-        error 'unable to resolve XDG_DATA_HOME.'
+        error "unable to resolve ${description}."
         return 73
     fi
     physical_path=${physical_path%$'\n.'}
     if [[ ${physical_path} != /* || ${physical_path} == / ||
         ${physical_path} == *$'\n'* || ${physical_path} == *$'\r'* ]]; then
-        error 'XDG_DATA_HOME did not resolve to a safe absolute non-root path.'
+        error "${description} did not resolve to a safe absolute non-root path."
         return 73
     fi
     # Resolve links once, validate the resulting physical chain, and use that
@@ -447,7 +465,7 @@ record_runtime_data_home() {
     # Anchor an initially safe symlink spelling before creating any registry
     # state, just as for the managed runtime's own data root.
     if ! canonicalize_runtime_data_home \
-        "${HOME}/.local/share" registry_data_home; then
+        "${HOME}/.local/share" registry_data_home 'runtime-location registry parent'; then
         warning 'unsafe runtime-location registry parent; RPM final-erase cleanup may not discover a custom XDG_DATA_HOME.'
         return 0
     fi
@@ -1035,8 +1053,11 @@ recover_all_activation_transactions() {
         -e ${DENO_ROOT}/.activation-journal || -L ${DENO_ROOT}/.activation-journal) ]]; then
         printf -v "$1" '%s' false || return 1
     fi
-    recover_activation_transaction "${YTDLP_ROOT}" || return 1
-    recover_activation_transaction "${DENO_ROOT}" || return 1
+    if ! recover_activation_transaction "${YTDLP_ROOT}" \
+        || ! recover_activation_transaction "${DENO_ROOT}"; then
+        error 'unable to recover an interrupted runtime activation.'
+        return 1
+    fi
     return 0
 }
 
@@ -2343,10 +2364,7 @@ update_runtime() {
         'unable to acquire the runtime update lock safely.' || return $?
     [[ ${lock_acquired} == true ]] || return 0
 
-    recover_all_activation_transactions collect_allowed || {
-        error 'unable to recover an interrupted runtime activation.'
-        return 1
-    }
+    recover_all_activation_transactions collect_allowed || return 1
     # Recovery is local when a healthy previous exists. Do not immediately
     # replace that recovered component with an unrelated network update.
     recover_invalid_active_runtimes update_ytdlp_allowed update_deno_allowed || return 1

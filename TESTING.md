@@ -3503,6 +3503,10 @@ The automated suite checks, among other things:
   Gate each of the three registration probes, both removal probes and the
   removal itself. Require TERM status 143, C-locale stat, the full sequence
   exactly once, no surviving child and no remaining work directory.
+  Refuse a journal lookup in ensure and rollback. Require one recovery
+  diagnostic in each case. Distinguish an unsafe registry parent from an
+  invalid data root and an unreadable identity from a changed one. Exercise
+  a rejected staging link and a failed removal without a retry.
 - runtime bootstrap cleanup on HUP/INT/TERM, including creation/registration
   windows, preservation of the first signal status and replaced inodes, partial
   install recovery, and lock retention until foreground writes and GnuPG cleanup
