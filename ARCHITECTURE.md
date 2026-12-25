@@ -122,11 +122,18 @@ The process name may contain a newline or a closing parenthesis. A failed
 read permits one fresh check. Neither an unverified PID nor an observed
 non-child is signalled. The isolated signal sender checks its own parent,
 opens a Linux pidfd and rechecks the target's direct parent and start ticks.
+Once the helper has started and cancellation is pending, the wrapper
+ignores further HUP, INT and TERM while checking identity and starting
+the sender. The sender inherits this protection from creation. The wrapper
+restores its handlers even when the identity check refuses delivery.
 Only that descriptor can receive TERM. A changed identity or unavailable
 pidfd operation never triggers a numeric PID fallback.
-During registration the first signal is deferred. Once the helper starts,
-only Bash's `wait -f -p` result confirms collection. With inherited job
-control, a stopped helper still owns its transaction until it terminates.
+During registration the first signal is deferred. The wrapper disables
+inherited job control locally before starting the helper. Otherwise Bash
+can report a stop status even with `wait -f` when the helper resumes and
+exits before Bash processes both changes. The helper stays in the wrapper's
+process group and owns its transaction until it terminates. The wrapper
+uses `wait -f -p` for collection and restores shell options on return.
 The wrapper resumes an interrupted wait even if procfs was unreadable.
 Persistent observation failure can prevent cancellation, so the helper may finish normally while
 the wrapper preserves the requested signal status.

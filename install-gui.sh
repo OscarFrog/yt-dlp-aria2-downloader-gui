@@ -202,6 +202,22 @@ except (AttributeError, IndexError, OSError, ValueError, OverflowError):
 PY_INSTALLER_TERM
 }
 
+set_installer_shutdown_traps() {
+    trap 'request_installer_shutdown HUP 129' HUP
+    trap 'request_installer_shutdown INT 130' INT
+    trap 'request_installer_shutdown TERM 143' TERM
+}
+
+cancel_registered_installer_helper() {
+    # The first signal already owns the status and the helper has started.
+    # Ignore repeats before forking the sender so it inherits protection
+    # even before Python starts. The original helper must never inherit it.
+    trap '' HUP INT TERM
+    # shellcheck disable=SC2310 # A failed identity check must still lead back to wait.
+    terminate_installer_helper_if_child || true
+    set_installer_shutdown_traps
+}
+
 request_installer_shutdown() {
     local signal_name=$1
     local exit_status=$2
@@ -215,34 +231,33 @@ request_installer_shutdown() {
 
     case ${INSTALLER_HELPER_PHASE} in
         starting) INSTALLER_REQUESTED_SIGNAL=${signal_name} ;;
-        waiting)
-            # A failed identity probe must not abandon the outstanding wait.
-            # shellcheck disable=SC2310 # The helper may already have exited.
-            terminate_installer_helper_if_child || true
-            ;;
+        waiting) cancel_registered_installer_helper ;;
         *) exit "${exit_status}" ;;
     esac
 }
 
 run_private_launcher_helper() {
+    local -
     local helper_status=0
     local completed_pid
 
+    # Bash can return a monitored job's stop status even with wait -f
+    # when resume and exit race. Disable job control before the fork and
+    # restore the caller's options on return.
+    set +m
     INSTALLER_HELPER_PHASE=starting
     python3 -I -B "${PRIVATE_LAUNCHER_HELPER}" "$@" &
     INSTALLER_HELPER_PID=$!
     INSTALLER_HELPER_PHASE=waiting
 
     if [[ -n ${INSTALLER_REQUESTED_SIGNAL} ]]; then
-        # shellcheck disable=SC2310 # The helper may already have exited.
-        terminate_installer_helper_if_child || true
+        cancel_registered_installer_helper
     fi
 
     while true; do
         helper_status=0
-        # With inherited job control a stopped child can also set the PID.
-        # Require termination, then distinguish a collected status from a
-        # trapped signal that interrupted the wait with the same code.
+        # Distinguish a collected status from a trapped signal that
+        # interrupted the wait with the same code.
         wait -f -p completed_pid "${INSTALLER_HELPER_PID}" || helper_status=$?
         if [[ -v completed_pid ]]; then
             break
@@ -306,9 +321,7 @@ dispatch_install_action() {
 }
 
 main() {
-    trap 'request_installer_shutdown HUP 129' HUP
-    trap 'request_installer_shutdown INT 130' INT
-    trap 'request_installer_shutdown TERM 143' TERM
+    set_installer_shutdown_traps
 
     validate_install_environment
     require_installer_commands

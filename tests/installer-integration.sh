@@ -2481,8 +2481,8 @@ test_installer_signal_supervision() {
     local -a signal_names=(HUP INT TERM)
     local -a signal_statuses=(129 130 143)
 
-    # A stopped job reports a status and PID to a plain wait under job
-    # control. Require the resumed helper's own success and collection.
+    # Even wait -f can retain the stop status if Bash launched a monitored
+    # job. Check how it starts as well as the resumed helper's real status.
     python3 -I -B - "${COPIED_PROJECT}/install-gui.sh" "${TEST_ROOT}" <<'PY_STOPPED_HELPER'
 from contextlib import suppress
 from pathlib import Path
@@ -2514,12 +2514,11 @@ wait() {
     printf 'wait %s %s\n' "${completed_pid:-missing}" "$rc"
     # The fixture still owns a stopped job if the wrapper returns early.
     if ((rc != 0)); then builtin wait -f "$INSTALLER_HELPER_PID" || :; fi
-    # If the controller resumes us before Bash handles STOP, also check
-    # the termination-only mode required with inherited job control.
-    if [[ $- == *m* && $1 != -f ]]; then exit 83; fi
+    if [[ $- == *m* || $1 != -f ]]; then exit 83; fi
     return "$rc"
 }
 source ./install-gui.sh uninstall
+[[ $- == *m* ]] || exit 84
 '''
 with tempfile.TemporaryDirectory(dir=sys.argv[2]) as work:
     root = Path(work).resolve(strict=True)
@@ -2543,6 +2542,10 @@ with tempfile.TemporaryDirectory(dir=sys.argv[2]) as work:
             try:
                 if int(stat.read_bytes().rsplit(b") ", 1)[1].split()[1]) != wrapper.pid:
                     raise RuntimeError("unexpected launcher parent")
+                # The wrapper leads a new session. A monitored job would
+                # lead its own group even if monitor were disabled later.
+                if os.getpgid(pid) != wrapper.pid:
+                    raise RuntimeError("launcher started with job control enabled")
                 signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
                 try:
                     deadline = time.monotonic() + 3
@@ -2601,6 +2604,8 @@ PY_STOPPED_HELPER
     bash -c '
         set -euo pipefail
         source "$1"
+        set_installer_shutdown_traps
+        handlers=$(trap -p HUP INT TERM)
         probes=0
         mapfile() {
             ((++probes))
@@ -2610,6 +2615,7 @@ PY_STOPPED_HELPER
         INSTALLER_HELPER_PID=$2
         INSTALLER_HELPER_PHASE=waiting
         request_installer_shutdown TERM 143
+        [[ $(trap -p HUP INT TERM) == "$handlers" ]] || exit 92
         request_installer_shutdown INT 130
         [[ ${probes} == 2 && ${INSTALLER_REQUESTED_EXIT_STATUS} == 143 ]]
     ' bash "${installer_source_copy}" "${decoy_pid}" || waiting_status=$?
@@ -2751,6 +2757,20 @@ EOF_SIGNAL_VALIDATOR
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ ${1-} == -I && ${2-} == -B && ${3-} == - ]]; then
+    # HUP, INT and TERM must already be ignored in the wrapper before
+    # it forks the sender. Setting traps in the child leaves a gap.
+    ignored=''
+    while read -r field value; do
+        if [[ ${field} == SigIgn: ]]; then
+            ignored=${value}
+            break
+        fi
+    done <"/proc/${PPID}/status"
+    [[ ${ignored} =~ ^[[:xdigit:]]+$ ]] || exit 71
+    (((16#${ignored} & 0x4003) == 0x4003)) || exit 72
+    # Replay the second interrupt on the signal sender alone. It must
+    # survive to cancel the helper that still inherits INT ignored.
+    kill -INT -- "$$"
     exec "${REAL_PYTHON:?}" "$@"
 fi
 exec "${0%/*}/"$'delay) \nshim' "${0%/*}/delay.sh" "$@"
