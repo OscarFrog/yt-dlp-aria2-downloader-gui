@@ -930,6 +930,8 @@ PY_CAPABILITY_READ
     assert_equals 69 "${status}" 'Deno version containing a NUL is rejected'
     assert_file_contains "${diagnostic_file}" 'invalid NUL in Deno runtime probe output.' \
         'invalid Deno version reached bounded capture'
+    assert_file_contains "${diagnostic_file}" 'Deno runtime validation failed: --version probe returned status 65.' \
+        'invalid Deno capture reports the probe status'
     status=0
     MOCK_YTDLP_OVERSIZED_HELP=1 MOCK_NETWORK_FORBIDDEN=1 \
         "${runtime_env[@]}" "${RUNTIME_MANAGER}" require >"${diagnostic_file}" 2>&1 || status=$?
@@ -937,6 +939,8 @@ PY_CAPABILITY_READ
         || fail "oversized yt-dlp help returned ${status}, expected 69"
     assert_file_contains "${diagnostic_file}" 'exceeded the 262144-byte output limit' \
         'oversized yt-dlp help diagnostic'
+    assert_file_contains "${diagnostic_file}" 'yt-dlp runtime validation failed: --help probe returned status 65.' \
+        'oversized yt-dlp help reports the probe status'
     assert_runtime_diagnostic_size "${diagnostic_file}" 'oversized yt-dlp diagnostic'
     # Confirm that find visited the physical runtime directory before accepting an empty scan.
     probe_entry=$(find "${runtime_root}" -maxdepth 1 \
@@ -1007,7 +1011,7 @@ PY_CAPABILITY_READ
         "${runtime_env[@]}" "${RUNTIME_MANAGER}" require >"${diagnostic_file}" 2>&1 || status=$?
     [[ ${status} == 69 ]] \
         || fail "failed Deno probe returned ${status}, expected 69"
-    assert_file_contains "${diagnostic_file}" 'Deno runtime validation failed: --version exited with status' \
+    assert_file_contains "${diagnostic_file}" 'Deno runtime validation failed: --version probe returned status 65.' \
         'bounded Deno failure diagnostic'
     assert_runtime_diagnostic_size "${diagnostic_file}" 'Deno failure diagnostic'
 

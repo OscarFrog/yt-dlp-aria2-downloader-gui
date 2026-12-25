@@ -1209,11 +1209,11 @@ validate_ytdlp() {
     # Read the identity first so a change during the probes prevents reuse.
     identity=$(runtime_file_identity "${candidate}" 2>/dev/null) || identity=''
 
-    if ! run_ytdlp_probe version_output "${candidate}" --version; then
-        error 'yt-dlp runtime validation failed: --version could not run.'
+    run_ytdlp_probe version_output "${candidate}" --version || {
+        error "yt-dlp runtime validation failed: --version probe returned status $?."
         print_probe_diagnostic "${version_output}"
         return 1
-    fi
+    }
     version_output=${version_output%%$'\n'*}
     if ! is_valid_ytdlp_version "${version_output}"; then
         error 'yt-dlp runtime validation failed: invalid version.'
@@ -1221,11 +1221,11 @@ validate_ytdlp() {
         return 1
     fi
 
-    if ! run_ytdlp_probe help "${candidate}" --help; then
-        error 'yt-dlp runtime validation failed: --help could not run.'
+    run_ytdlp_probe help "${candidate}" --help || {
+        error "yt-dlp runtime validation failed: --help probe returned status $?."
         print_probe_diagnostic "${help}"
         return 1
-    fi
+    }
 
     # Only the leftmost option column declares switches. Wrapped examples
     # can begin with an exact option name much farther to the right.
@@ -1318,11 +1318,11 @@ validate_ytdlp() {
         fi
     done
 
-    if ! run_ytdlp_probe impersonation "${candidate}" --list-impersonate-targets; then
-        error 'yt-dlp runtime validation failed: unable to enumerate impersonation targets.'
+    run_ytdlp_probe impersonation "${candidate}" --list-impersonate-targets || {
+        error "yt-dlp runtime validation failed: --list-impersonate-targets probe returned status $?."
         print_probe_diagnostic "${impersonation}"
         return 1
-    fi
+    }
 
     # The bounded probe includes diagnostics. Require a versioned client
     # and the available handler itself, never a dependency suggestion.
@@ -1357,7 +1357,7 @@ parse_deno_version() {
         probe_status=0
     else
         probe_status=$?
-        error "Deno runtime validation failed: --version exited with status ${probe_status}."
+        error "Deno runtime validation failed: --version probe returned status ${probe_status}."
         print_probe_diagnostic "${output}"
         return 1
     fi
