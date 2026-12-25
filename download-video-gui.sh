@@ -1779,44 +1779,42 @@ retained_log_identity_matches() {
     (($# == 2)) || return 2
     local candidate_file=$1
     local final_log_path=$2
-    local actual_identity=''
     local expected_identity=''
-    local identity_size=''
     local identities_match=false
 
     [[ -n ${TEMP_DIR} && -d ${TEMP_DIR} && ! -L ${TEMP_DIR} ]] || return 1
-    actual_identity=$(mktemp \
-        --tmpdir="${TEMP_DIR}" log-identity-actual.XXXXXX) || return 1
     expected_identity=$(mktemp \
-        --tmpdir="${TEMP_DIR}" log-identity-expected.XXXXXX) || {
-        rm -f -- "${actual_identity}" || true
-        return 1
-    }
+        --tmpdir="${TEMP_DIR}" log-identity-expected.XXXXXX) || return 1
     # shellcheck disable=SC2310 # Failure is converted to a false predicate.
     if write_retained_log_identity \
         "${expected_identity}" "${final_log_path}" \
-        && identity_size=$(stat -c '%s' -- "${expected_identity}" 2>/dev/null) \
-        && [[ ${identity_size} =~ ^[0-9]+$ ]] \
-        && ((identity_size > 0 && identity_size < LOG_MAX_BYTES)) \
-        && tail -c "${identity_size}" -- "${candidate_file}" \
-            >"${actual_identity}" 2>/dev/null; then
-        if python3 -I -S - "${expected_identity}" "${actual_identity}" <<'PY_LOG_IDENTITY_COMPARE'
+        && python3 -I -S - "${expected_identity}" "${candidate_file}" "${LOG_MAX_BYTES}" <<'PY_LOG_IDENTITY_COMPARE'
+import os
+import stat
 import sys
 
+limit = int(sys.argv[3])
 try:
     with open(sys.argv[1], "rb") as expected_file:
-        expected_identity = expected_file.read()
-    with open(sys.argv[2], "rb") as actual_file:
-        actual_identity = actual_file.read()
+        expected = expected_file.read(limit)
+    if not 0 < len(expected) < limit:
+        raise SystemExit(1)
+    # Compare exactly the expected suffix on one regular file descriptor.
+    fd = os.open(sys.argv[2], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as candidate:
+        metadata = os.fstat(fd)
+        if not stat.S_ISREG(metadata.st_mode) or not len(expected) <= metadata.st_size <= limit:
+            raise SystemExit(1)
+        candidate.seek(-len(expected), os.SEEK_END)
+        actual = candidate.read(len(expected) + 1)
 except OSError:
     raise SystemExit(1) from None
-raise SystemExit(0 if expected_identity == actual_identity else 1)
+raise SystemExit(0 if expected == actual else 1)
 PY_LOG_IDENTITY_COMPARE
-        then
-            identities_match=true
-        fi
+    then
+        identities_match=true
     fi
-    rm -f -- "${actual_identity}" "${expected_identity}" || true
+    rm -f -- "${expected_identity}" || true
     [[ ${identities_match} == true ]]
 }
 

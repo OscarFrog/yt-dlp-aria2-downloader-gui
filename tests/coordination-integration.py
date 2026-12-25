@@ -5570,12 +5570,15 @@ tail() {
         printf 'read\n' >&3
         return 74
     fi
+    if [[ $fault == nul && $path == "$TEMP_DIR"/log-identity.* ]]; then
+        # Keep the byte count but replace the last LF of the footer.
+        command head -c -1 -- "$path" || exit 94
+        printf '\0' || exit 95
+        printf 'nul\n' >&3
+        return 0
+    fi
     command tail "$@" || exit 82
     case $fault:$path in
-        grown:"$STATE_DIR"/download-*.log)
-            printf 'late bytes\n' >>"$path" || exit 91
-            printf 'grown\n' >&3
-            return 0 ;;
         extra:"$TEMP_DIR"/log-final-payload.*)
             printf 'unexpected bytes\n' || exit 90
             printf 'extra\n' >&3
@@ -5589,9 +5592,24 @@ tail() {
                 return 0
             fi
             path=$1 ;;
-        publish:"$STATE_DIR"/.download-*.log.part | final*:"$STATE_DIR"/download-*.log) ;;
         *) return 0 ;;
     esac
+    replace_observed_log "$path"
+}
+python3() {
+    # Swap only after the actual footer comparison, before revalidation.
+    command python3 "$@" || return 1
+    [[ $# == 6 && $4 == "$TEMP_DIR"/log-identity-expected.* ]] || return 0
+    case $fault:$5 in
+        grown:"$STATE_DIR"/download-*.log)
+            printf 'late bytes\n' >>"$5" || exit 91
+            printf 'grown\n' >&3 ;;
+        publish:"$STATE_DIR"/.download-*.log.part | final*:"$STATE_DIR"/download-*.log)
+            replace_observed_log "$5" ;;
+    esac
+}
+replace_observed_log() {
+    local path=$1
     command mv -- "$path" "$STATE_DIR/displaced" || exit 85
     command mv -- "$STATE_DIR/foreign" "$path" || exit 86
     printf '%s' "$path" >"$STATE_DIR/swapped" || exit 87
@@ -5632,7 +5650,7 @@ exit 7
             'final': b'the published diagnostic log failed final validation.',
             'final-failure': b'the published diagnostic log failed final validation.',
         }
-        sizes = {'prefix': 'open', 'extra': 'assembled', 'grown': 'final'}
+        sizes = {'prefix': 'open', 'extra': 'assembled', 'nul': 'assembled', 'grown': 'final'}
         bounds = ('measure', 'malformed', 'oversize', 'trim')
         for fault in ('normal', 'pattern', 'append', 'copy', 'bound', 'late', 'exact', *bounds, *sizes, *warnings):
             with self.subTest(fault=fault):
