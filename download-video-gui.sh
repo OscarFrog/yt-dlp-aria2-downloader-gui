@@ -1824,8 +1824,7 @@ validate_retained_log_candidate() {
     (($# == 2)) || return 2
     local output_variable=$1
     local candidate_file=$2
-    local log_mode=''
-    local log_owner=''
+    local log_metadata=''
     local log_size=''
     local resolved_log=''
     local resolved_log_name=''
@@ -1836,10 +1835,10 @@ validate_retained_log_candidate() {
     validate_private_state_directory resolved_state || return 1
     [[ -s ${candidate_file} && -f ${candidate_file} &&
         ! -L ${candidate_file} && -r ${candidate_file} ]] || return 1
-    log_owner=$(stat -c '%u' -- "${candidate_file}" 2>/dev/null) || return 1
-    log_mode=$(stat -c '%a' -- "${candidate_file}" 2>/dev/null) || return 1
-    log_size=$(stat -c '%s' -- "${candidate_file}" 2>/dev/null) || return 1
-    [[ ${log_owner} == "${EUID}" && ${log_mode} == 600 ]] || return 1
+    # Read these fields from the same observation on each validation.
+    log_metadata=$(LC_ALL=C stat -c '%u:%a:%s' -- "${candidate_file}" 2>/dev/null) || return 1
+    log_size=${log_metadata##*:}
+    [[ ${log_metadata} == "${EUID}:600:${log_size}" ]] || return 1
     [[ ${log_size} =~ ^[0-9]{1,10}$ ]] || return 1
     ((10#${log_size} <= LOG_MAX_BYTES)) || return 1
 
