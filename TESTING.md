@@ -4806,6 +4806,11 @@ and requires the late child in the second snapshot. Its single-inventory mutant
 must report the live child absent; an unrelated read error cannot mask that
 defect. A separate foreign-stat ESRCH witness requires conservative refusal,
 including rejection of a mutant that silently skips that error.
+The Bash late-fork test keeps the real glob, then selects the shell and the
+two reported children in the predicate under test. The complete predicate
+must read the live child in its second inventory. The single-inventory
+mutant must release without observing that child. The separate procfs model
+still checks uncertain lookups and rejects malformed or negative session IDs.
 The direct zombie-leader retirement oracle likewise enumerates only its complete
 known fixture, with real task/child/FD reads and real pidfd signals. Every subcase
 has separate resource paths so a conservatively refused predecessor cannot leave

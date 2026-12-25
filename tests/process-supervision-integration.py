@@ -6550,19 +6550,31 @@ os._exit(0)
         wrapper = '''#!/bin/bash
 source "${ORACLE_ROOT}/definitions.sh"
 set +e
+ORACLE_FIRED=false
+ORACLE_LATE_PID=''
+oracle_participant() {
+    [[ $1 == /proc/"$BASHPID"/stat || $1 == /proc/"$ORACLE_FIRST_PID"/stat ||
+        ( -n $ORACLE_LATE_PID && $1 == /proc/"$ORACLE_LATE_PID"/stat ) ]]
+}
 mapfile() {
-    local oracle_path=${process_path:-${process_dir:-}/stat}
-    local oracle_ack=''
+    local oracle_path=${process_path:-}
+    [[ $ORACLE_MODE != gui ]] || oracle_path=${process_dir:-}/stat
     if [[ ${ORACLE_FIRED:-false} != true && $# == 5 && $1 == -d && -z $2 &&
         $3 == -n && $4 == 1 && $5 == process_stat &&
-        -f ${ORACLE_ROOT}/a && ${oracle_path} == /proc/"$(<"${ORACLE_ROOT}/a")"/stat ]]; then
+        ${oracle_path} == /proc/"$ORACLE_FIRST_PID"/stat ]]; then
         ORACLE_FIRED=true
         # The caller's glob has expanded. Delay the real stat read until A
         # has forked B and become an unreaped zombie; never fabricate fields.
         printf 'barrier %s %s\\n' "$BASHPID" "$oracle_initial_wait_pid" >&"$ORACLE_EVENTS_FD"
-        builtin read -r -u "$ORACLE_ACK_FD" oracle_ack
+        builtin read -r -u "$ORACLE_ACK_FD" ORACLE_LATE_PID || exit 93
+        [[ $ORACLE_LATE_PID =~ ^[1-9][0-9]*$ ]] || exit 93
     fi
-    builtin mapfile "$@"
+    builtin mapfile "$@" || return 1
+    if [[ ${observation:-} == [12] && -n $ORACLE_LATE_PID && ${oracle_path} == /proc/"$ORACLE_LATE_PID"/stat &&
+        ${5:-} == process_stat && ! -e $ORACLE_ROOT/observed ]]; then
+        [[ ${process_stat[0]-} == "$ORACLE_LATE_PID ("*$'\\n' ]] || exit 94
+        printf '%s' "$observation" >"$ORACLE_ROOT/observed" || exit 94
+    fi
 }
 if [[ $ORACLE_MODE == gui ]]; then
     WORKER_IDENTITY_TOKEN=bash-fork-oracle-token
@@ -6577,7 +6589,8 @@ command_pid=$!
 readonly oracle_initial_wait_pid=$command_pid
 command_status=0
 wait "$command_pid" || command_status=$?
-builtin read -r -u "$ORACLE_ACK_FD" oracle_begin
+builtin read -r -u "$ORACLE_ACK_FD" ORACLE_FIRST_PID || exit 93
+[[ $ORACLE_FIRST_PID == "$(<"$ORACLE_ROOT/a")" ]] || exit 93
 # Inject after the command status is collected. Observe the actual fallback
 # independently of the status and the inventory oracle.
 python3() {
@@ -6680,7 +6693,7 @@ esac
                 orphan = reported_child(report_read)
                 # The departed leader can precede its child's readiness write.
                 # Begin enumeration only after the witness has published it.
-                os.write(ack_write, b'begin\n')
+                os.write(ack_write, f'{orphan}\n'.encode('ascii'))
                 barrier = re.fullmatch(rb'barrier %d ([1-9][0-9]*)\n' % process.pid, record(events_read))
                 if barrier is None:
                     self.fail('Bash barrier did not identify this shell and its original wait handle')
@@ -6690,7 +6703,7 @@ esac
                 while fields(orphan)[0] != 'Z':
                     self.assertLess(time.monotonic(), deadline, 'A did not become a zombie')
                     time.sleep(.005)
-                os.write(ack_write, b'read-stat\n')
+                os.write(ack_write, f'{late_child}\n'.encode('ascii'))
                 verdict = record(events_read)
                 zombie = fields(orphan)
                 witness = fields(late_child)
@@ -6713,6 +6726,11 @@ esac
                 self.assertTrue(verdict in (retained, released), 'Bash emitted an invalid completion record')
                 self.assertEqual(verdict == retained, second_inventory,
                                  'Bash completion disagreed with the selected inventory count')
+                observed = root / 'observed'
+                if second_inventory:
+                    self.assertEqual(observed.read_bytes(), b'2', 'second inventory must read the live child')
+                else:
+                    self.assertFalse(os.path.lexists(observed), 'first inventory included a later fork')
                 # The sentinel must subsequently accept zombie-only presence,
                 # retain the original command status, and exclude itself.
                 close_fd(release_write)
@@ -6750,11 +6768,22 @@ esac
                 start = code.index(name + '() {\n')
                 end = code.index('\n}\n', start) + 3
             predicate = code[start:end]
+            # Keep the actual glob and all reads of the pinned participants.
+            # An unrelated lookup refusal can otherwise mask the mutation.
+            if mode == 'gui':
+                loop = 'for process_dir in /proc/[0-9]*; do'
+                select_member = 'oracle_participant "$process_dir/stat" || continue'
+            else:
+                loop = 'for process_path in /proc/[1-9]*/stat; do'
+                select_member = 'oracle_participant "$process_path" || continue'
+            self.assertEqual(predicate.count(loop), 1)
+            predicate = predicate.replace(loop, loop + '\n' + select_member, 1)
+            original = code[:start] + predicate + code[end:]
             guard = 'for observation in 1 2; do'
             self.assertEqual(predicate.count(guard), 1)
             mutant = code[:start] + predicate.replace(guard, 'for observation in 1; do', 1) + code[end:]
             with self.subTest(target=mode, second_inventory=True):
-                check_completion(mode, code, second_inventory=True)
+                check_completion(mode, original, second_inventory=True)
             with self.subTest(target=mode, second_inventory=False):
                 check_completion(mode, mutant, second_inventory=False)
 
@@ -7113,11 +7142,12 @@ read() {
     elif [[ ${*: -1} == process_fields &&
         ${process_path:-${process_dir:-}/stat} == "$FIXTURE_ROOT/900000001/stat" ]]; then
         case $scenario in
-            member-ticks | bad-sid | padded-sid | double-zero-sid)
+            member-ticks | bad-sid | negative-sid | padded-sid | double-zero-sid)
                 [[ ${process_fields[3]} == "$fixture_session" && ${process_fields[0]} == Z ]] || exit 83
                 case $scenario in
                     member-ticks) [[ ${process_fields[19]} == 1_7 ]] || exit 84 ;;
                     bad-sid) process_fields[3]=1_7 ;;
+                    negative-sid) process_fields[3]=-1 ;;
                     padded-sid) process_fields[3]=0$fixture_session ;;
                     double-zero-sid) process_fields[3]=00 ;;
                 esac
@@ -7165,7 +7195,7 @@ printf '%s\n' "$status"
         for label, (probe, suffix, retained, released) in cases.items():
             self.assertEqual(probe.count('for observation in 1 2; do'), 1)
             faults = ('split', 'task-split', 'leader-split', 'short', 'member-ticks', 'task-ticks',
-                      'bad-sid', 'padded-sid', 'double-zero-sid', 'missing-tasks', 'lost-tasks')
+                      'bad-sid', 'negative-sid', 'padded-sid', 'double-zero-sid', 'missing-tasks', 'lost-tasks')
             foreign = ('foreign', 'foreign-zero', 'foreign-ticks', 'foreign-zero-ticks')
             lookups = ('open-loop', 'open-gone', 'read-loop', 'read-gone')
             for scenario in ('fork', 'one-pass', *foreign, 'zombie', 'empty-ifs', *faults, *lookups):
