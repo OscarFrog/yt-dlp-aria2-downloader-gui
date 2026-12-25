@@ -859,6 +859,11 @@ read_runtime_link() {
         fi
         target=${target%.}
         runtime_target_is_safe "${target}" || {
+            # Keep a malformed target on one diagnostic line in every locale.
+            local LC_ALL=C
+            if [[ ${target} == *[[:cntrl:]]* ]]; then
+                target=${target@Q}
+            fi
             error "runtime link has an unsafe target: ${path} -> ${target}"
             return 1
         }
