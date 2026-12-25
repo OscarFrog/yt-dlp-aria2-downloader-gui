@@ -314,8 +314,13 @@ validate_runtime_path_chain() {
     local mode_value=0
     local -a components=()
 
-    root_owner=$(LC_ALL=C stat -c '%u' -- / 2>/dev/null) || return 73
-    [[ ${root_owner} =~ ^[0123456789]{1,10}$ ]] || return 73
+    if ! root_owner=$(LC_ALL=C stat -c '%u' -- / 2>/dev/null) \
+        || [[ ! ${root_owner} =~ ^[0123456789]{1,10}$ ]]; then
+        if [[ ${2:-required} != optional ]]; then
+            error 'unable to verify filesystem root ownership for the managed runtime.'
+        fi
+        return 73
+    fi
     if ! logical_path=$(realpath -ms -- "${path}" 2>/dev/null) \
         || ! physical_path=$(realpath -m -- "${path}" 2>/dev/null); then
         # The optional registry already reports its own warning.
@@ -338,8 +343,13 @@ validate_runtime_path_chain() {
             error "managed-runtime path component is not a safe directory: ${current_path}"
             return 73
         fi
-        owner=$(LC_ALL=C stat -c '%u' -- "${current_path}" 2>/dev/null) || return 73
-        mode=$(LC_ALL=C stat -c '%a' -- "${current_path}" 2>/dev/null) || return 73
+        if ! owner=$(LC_ALL=C stat -c '%u' -- "${current_path}" 2>/dev/null) \
+            || ! mode=$(LC_ALL=C stat -c '%a' -- "${current_path}" 2>/dev/null); then
+            if [[ ${2:-required} != optional ]]; then
+                error 'unable to inspect managed-runtime directory ownership or permissions.'
+            fi
+            return 73
+        fi
         if [[ ${owner} != "${root_owner}" && ${owner} != "${EUID}" ]]; then
             error "managed-runtime path component has an unexpected owner: ${current_path}"
             return 73

@@ -728,6 +728,28 @@ case $2 in
         export HOME="$PWD"
         record_runtime_data_home "$HOME/custom"
         ;;
+    path-*)
+        fault=$2
+        stat() {
+            case "$fault:$2:$4" in
+                path-empty:%u:/)
+                    printf 'refused\n' >>hit
+                    return 0
+                    ;;
+                path-root:%u:/|path-owner:%u:"$PWD/work"|path-mode:%a:"$PWD/work"|path-optional:%a:"$PWD/work")
+                    # Plausible output must not hide a failure or expose raw stderr.
+                    command stat "$@" || exit 90
+                    printf 'refused\n' >>hit
+                    printf 'private stat diagnostic\n' >&2
+                    return 91
+                    ;;
+            esac
+            command stat "$@"
+        }
+        requirement=required
+        [[ $fault != path-optional ]] || requirement=optional
+        validate_runtime_path_chain "$PWD/work" "$requirement"
+        ;;
     ensure|rollback)
         YTDLP_ROOT="$PWD"
         DENO_ROOT="$PWD"
@@ -752,7 +774,12 @@ case $2 in
 esac
 '''
     recovery_error = 'Error: unable to recover an interrupted runtime activation.\n'
+    root_error = 'Error: unable to verify filesystem root ownership for the managed runtime.\n'
+    component_error = 'Error: unable to inspect managed-runtime directory ownership or permissions.\n'
     for fault, status, message in (
+            ('path-root', 73, root_error), ('path-empty', 73, root_error),
+            ('path-owner', 73, component_error), ('path-mode', 73, component_error),
+            ('path-optional', 73, ''),
             ('registry', 0, 'Error: runtime-location registry parent did not resolve to a safe absolute non-root path.\n'
                             'Warning: unsafe runtime-location registry parent; RPM final-erase cleanup may not discover a custom XDG_DATA_HOME.\n'),
             ('ensure', 1, recovery_error), ('rollback', 1, recovery_error),
@@ -773,7 +800,8 @@ esac
             tool.chmod(0o700)
         result = subprocess.run(['bash', '-c', diagnostic_probe, 'bash', str(source), fault],
                                 cwd=case, capture_output=True, text=True, timeout=5)
-        if fault in ('ensure', 'rollback', 'stat', 'rm') and (case / 'hit').read_bytes() != b'refused\n':
+        must_refuse = fault.startswith('path-') or fault in ('ensure', 'rollback', 'stat', 'rm')
+        if must_refuse and (case / 'hit').read_bytes() != b'refused\n':
             raise AssertionError(('expected exactly one refusal', fault))
         if (result.returncode, result.stdout, result.stderr) != (status, '', message):
             raise AssertionError(('runtime diagnostic', fault, result.returncode, result.stderr))
