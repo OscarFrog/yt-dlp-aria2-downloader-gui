@@ -4958,6 +4958,10 @@ a non-directory entry and an absent PID. Only the last permits collection
 when there is no group veto. In the first two cases the bounded attempt must retain the worker
 without entering wait. After a terminal state, exercise the independent
 group veto, collection of status 23 and preservation of an earlier 143.
+For GUI completion before group confirmation, check a valid result and a
+NUL-bearing record after collecting status zero. Refuse missing, mismatched
+or extended PGID records, an unconfirmed stop, an absent status, an engine
+error, a technical startup failure or a pending ARTE video selection.
 For the engine, distinguish an interrupted wait from an attributed child
 status 143. Reject a different returned PID. A child exit of 127 must remain
 distinct from a missing result, which requires independent procfs proof of

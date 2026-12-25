@@ -7763,6 +7763,63 @@ wait "$WORKER_PID"
         self.assertEqual(process.returncode, 0)
         self.assertFalse(self.sample_consumers()['live'])
 
+    def test_gui_completion_before_group_confirmation(self):
+        # Fix the order without a delay. Model the startup verdict separately
+        # from collection, and leave the production result validator in place.
+        wrapper = self.root / 'early-gui.sh'
+        wrapper.write_text(self.source_without_main('download-video-gui.sh') + r'''
+OUTPUT_DIR=$1
+RESULT_FILE=$1/result
+LOG_FILE=$1/log
+PGID_FILE=$1/pgid
+COMMAND=(true)
+case_name=$2
+verdict=$3
+[[ $case_name != arte ]] || ARTE_VIDEO=true
+setsid() {
+    case $case_name in
+        absent) : ;;
+        other) printf '0\n' >"$PGID_FILE" ;;
+        extra) printf '%s\nextra\n' "$BASHPID" >"$PGID_FILE" ;;
+        *) printf '%s\n' "$BASHPID" >"$PGID_FILE" ;;
+    esac
+    printf '%s\n' "$OUTPUT_DIR/media" >"$RESULT_FILE" || exit 90
+    [[ $case_name != invalid ]] || printf '\0' >>"$RESULT_FILE" || exit 91
+    [[ $case_name != failed ]] || exit 7
+    exit 0
+}
+wait_for_worker_pgid() { return "$verdict"; }
+stop_worker() {
+    local child='' result=0
+    wait -p child "$WORKER_PID" || result=$?
+    [[ ${child:-} == "$WORKER_PID" ]] || exit 92
+    [[ $case_name == missing ]] || WAITED_WORKER_STATUS=$result
+    [[ $case_name != uncertain ]]
+}
+gui_cleanup_warning() { :; }
+show_success_dialog() { printf 'ok %s\n' "$1"; }
+show_error_with_log() { printf 'error %s\n' "$2"; }
+start_download_worker
+exit 93
+''', encoding='utf-8')
+        (self.root / 'media').write_bytes(b'media')
+        startup = b'error The download process exited during startup with status 0.\n'
+        unknown = b'error The download process group could not be confirmed during startup.\n'
+        for case, pgid, status, message in (
+            ('valid', 1, 0, f'ok {self.root}/media\n'.encode()),
+            ('invalid', 1, 1, b'error The downloader completed, but the final media file could not be '
+                              b'confirmed inside the selected destination folder.\n'),
+            ('failed', 1, 7, b'error The download process exited during startup with status 7.\n'),
+            ('missing', 1, 1, unknown), ('uncertain', 1, 1, startup), ('arte', 1, 1, startup),
+            ('absent', 1, 1, startup), ('other', 1, 1, startup), ('extra', 1, 1, startup),
+            ('timeout', 2, 1, unknown), ('identity', 3, 1, unknown), ('delay', 4, 1, unknown),
+        ):
+            with self.subTest(case=case):
+                (self.root / 'pgid').unlink(missing_ok=True)
+                process = self.launch(['bash', str(wrapper), str(self.root), case, str(pgid)])
+                output, errors = process.communicate(timeout=10)
+                self.assertEqual((process.returncode, output, errors), (status, message, b''))
+
     def test_gui_cancellation_follows_the_worker_into_its_session(self):
         # The first shutdown request can arrive while the launch child still
         # belongs to the GUI session. Let that child call setsid after the GUI

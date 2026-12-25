@@ -3808,6 +3808,7 @@ start_download_worker() {
     local pgid_status
     local worker_start_time=''
     local worker_exit_status=''
+    local launched_pid='' published_pid='' record_size=''
 
     WORKER_ENGINE_SUPERVISION=true
     begin_signal_registration
@@ -3837,9 +3838,21 @@ start_download_worker() {
     pgid_status=$?
     set -e
     if ((pgid_status != 0)); then
+        launched_pid=${WORKER_PID}
         # shellcheck disable=SC2310
         if ! stop_worker; then
             gui_cleanup_warning 'worker shutdown could not be confirmed after startup failed.'
+        elif ((pgid_status == 1)) && [[ ${WAITED_WORKER_STATUS} == 0 && ${ARTE_VIDEO} == false &&
+            -f ${PGID_FILE} && ! -L ${PGID_FILE} ]] \
+            && { IFS= read -r published_pid <"${PGID_FILE}"; } 2>/dev/null \
+            && [[ ${published_pid} == "${launched_pid}" ]] \
+            && record_size=$(LC_ALL=C stat -Lc '%s' -- "${PGID_FILE}" 2>/dev/null) \
+            && [[ ${record_size} == "$((${#launched_pid} + 1))" ]]; then
+            # A no-fork worker can finish while the GUI is descheduled.
+            # The exact marker corroborates this launch only after collection.
+            WORKER_STATUS=0
+            handle_worker_result
+            exit 0
         fi
         if ((pgid_status == 1)) \
             && [[ ${WAITED_WORKER_STATUS} =~ ^[0-9]+$ ]]; then

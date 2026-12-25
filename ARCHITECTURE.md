@@ -326,6 +326,10 @@ claiming post-return immutability.
    and revalidated identities establish zombie-only presence. Neither proof
    grants authority to send a real signal to an unauthenticated group.
 7. Require a successful worker and a private record naming a valid final path.
+   A no-fork worker may finish before the GUI observes its group. Only the
+   early-exit verdict with confirmed shutdown, collected status zero and an
+   exact published launch PID may go directly to normal result validation.
+   This grants no signaling authority. ARTE video still needs its selection.
    A late Cancel may also accept a collected status of 143 after confirmed
    shutdown and path resolution. A readable record never turns a missing
    status or a technical failure into success. Completion actions require
