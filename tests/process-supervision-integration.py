@@ -6220,7 +6220,9 @@ report, trigger, release = map(int, sys.argv[1:])
 if os.fork():
     os._exit(23)
 os.write(report, ("A " + str(os.getpid()) + "\\n").encode())
-os.read(trigger, 1)
+# EOF on a failed barrier must not start an unregistered child.
+if os.read(trigger, 1) != b'F':
+    os._exit(0)
 if os.fork():
     os._exit(0)
 os.write(report, ("B " + str(os.getpid()) + "\\n").encode())
@@ -6536,7 +6538,9 @@ if os.fork():
     os._exit(23)
 (root / 'a').write_text(str(os.getpid()))
 os.write(report, (str(os.getpid()) + "\\n").encode())
-os.read(trigger, 1)
+# EOF on a failed barrier must not start an unregistered child.
+if os.read(trigger, 1) != b'F':
+    os._exit(0)
 if os.fork():
     os._exit(0)
 os.write(report, (str(os.getpid()) + "\\n").encode())
@@ -7476,7 +7480,8 @@ printf '%s\n' "$status"
         program = '''import os, sys, threading
 report, trigger, release = map(int, sys.argv[1:4])
 def fork_child():
-    os.read(trigger, 1)
+    if os.read(trigger, 1) != b'F':
+        return
     if os.fork() == 0:
         os.setsid()
         os.write(report, (str(os.getpid()) + "\\n").encode())

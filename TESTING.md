@@ -4798,6 +4798,9 @@ fixture while reading real task states, children and descriptors and delivering
 real pidfd signals. Their ambient-inventory control demonstrates how unrelated
 ESRCH can mask the intended missing-freeze mutation; separate uncertainty tests
 still require conservative production refusal.
+The fork fixtures require the explicit trigger byte before creating a late
+child. Closing the pipe during an earlier failure must leave no unregistered
+child for the next controller.
 The late-fork oracle also bounds enumeration to its real, pinned participants
 and requires the late child in the second snapshot. Its single-inventory mutant
 must report the live child absent; an unrelated read error cannot mask that
