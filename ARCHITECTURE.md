@@ -381,6 +381,10 @@ shutdown remains unconfirmed, cleanup preserves the session and live log, so
 later producer writes remain accessible by the same path. Only confirmed
 shutdown permits normal session removal; the snapshot is not automatically
 refreshed and does not claim to contain later writes.
+If a snapshot copy, window trim or redaction fails with a deferred GUI
+signal, confirmed shutdown permits one fresh attempt during cleanup.
+This applies only before staging begins. No retry follows a possible
+publication. A failure during cleanup preserves the original exit status.
 The GUI opens the track analysis FIFO for reading and writing before
 launching Zenity. The child opens its input before closing the inherited
 writer. A ready catalogue can therefore finish before the reader runs,

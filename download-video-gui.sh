@@ -2018,6 +2018,19 @@ retained_log_matches_pin() {
         ${candidate_file} -ef ${pinned_log} ]]
 }
 
+# Only for failed copies and filters before any staging file exists.
+# A pending signal sends us straight to EXIT. Cleanup may retry once
+# after confirming shutdown. Never infer a signal from a command status.
+discard_failed_log_snapshot() {
+    local warning=$1
+    shift
+    rm -f -- "$@" || true
+    gui_cleanup_warning "${warning}"
+    if [[ ${CLEANUP_DONE} == false && -n ${DEFERRED_SIGNAL_STATUS} ]]; then
+        LOG_RETENTION_ATTEMPTED=false
+    fi
+}
+
 retain_sanitized_log_impl() {
     local identity_snapshot=''
     local log_snapshot=''
@@ -2071,8 +2084,8 @@ retain_sanitized_log_impl() {
     retention_files+=("${identity_snapshot}")
     if ! tail -c "$((LOG_MAX_BYTES + 1))" -- "${LOG_FILE}" \
         >"${log_snapshot}" 2>/dev/null; then
-        rm -f -- "${retention_files[@]}" || true
-        gui_cleanup_warning 'unable to snapshot the diagnostic log.'
+        discard_failed_log_snapshot 'unable to snapshot the diagnostic log.' \
+            "${retention_files[@]}"
         return 0
     fi
     if ! snapshot_size=$(stat -c '%s' -- "${log_snapshot}" 2>/dev/null) \
@@ -2089,8 +2102,8 @@ retain_sanitized_log_impl() {
         # URL suffix can evade a matcher that starts at the URL scheme.
         if ! tail -c "${LOG_MAX_BYTES}" -- "${log_snapshot}" \
             | sed '1d' >"${truncated_snapshot}"; then
-            rm -f -- "${retention_files[@]}" || true
-            gui_cleanup_warning 'unable to bound the diagnostic snapshot.'
+            discard_failed_log_snapshot 'unable to bound the diagnostic snapshot.' \
+                "${retention_files[@]}"
             return 0
         fi
         sanitization_input=${truncated_snapshot}
@@ -2100,8 +2113,8 @@ retain_sanitized_log_impl() {
         -e 's#https?://[^[:space:]]+#[REDACTED_URL]#gI' \
         -e "s/${DIAGNOSTIC_SOURCE_PATTERN}/[REDACTED_SOURCE]/gI" \
         -- "${sanitization_input}" >"${sanitized_snapshot}"; then
-        rm -f -- "${retention_files[@]}" || true
-        gui_cleanup_warning 'unable to sanitize the diagnostic log.'
+        discard_failed_log_snapshot 'unable to sanitize the diagnostic log.' \
+            "${retention_files[@]}"
         return 0
     fi
     if [[ ! -s ${sanitized_snapshot} ]] \

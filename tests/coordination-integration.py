@@ -5554,6 +5554,14 @@ stat() {
     command stat "$@"
 }
 sed() {
+    if [[ $fault == interrupt-filter* && $1 == -E ]]; then
+        printf 'filter\n' >&3
+        if [[ $CLEANUP_DONE == false ]]; then
+            kill -TERM "$BASHPID"
+            return 74
+        fi
+        if [[ $fault == interrupt-filter-twice ]]; then return 74; fi
+    fi
     if [[ $fault == trim && ${!#} == "$TEMP_DIR"/session-diagnostic.* ]]; then
         printf 'trim\n' >&3
         return 74
@@ -5562,6 +5570,13 @@ sed() {
 }
 tail() {
     local path=$4
+    if [[ $fault == interrupt-copy && $path == "$LOG_FILE" ]]; then
+        printf 'copy\n' >&3
+        if [[ $CLEANUP_DONE == false ]]; then
+            kill -TERM "$BASHPID"
+            return 74
+        fi
+    fi
     if [[ $path == "$STATE_DIR/input" && $fault == late ]]; then
         # The producer crosses the limit after the caller inspected input.
         printf '%065536d\nKEPT\n' 0 >>"$path" || exit 93
@@ -5628,6 +5643,10 @@ case $fault in
         rc=0
         printf '\170\150\141\155\163\164\145\162' || rc=$?
         [[ $rc == 23 ]] || exit 92 ;;
+    interrupt-*)
+        trap 'handle_gui_signal 143' TERM
+        retain_sanitized_log
+        exit 96 ;;
     append | copy | bound | late | measure | malformed | oversize | trim | exact)
         append_session_diagnostic "$STATE_DIR/input" 'Monitor diagnostic:'
         printf 'dialog\n'
@@ -5652,13 +5671,17 @@ exit 7
         }
         sizes = {'prefix': 'open', 'extra': 'assembled', 'nul': 'assembled', 'grown': 'final'}
         bounds = ('measure', 'malformed', 'oversize', 'trim')
-        for fault in ('normal', 'pattern', 'append', 'copy', 'bound', 'late', 'exact', *bounds, *sizes, *warnings):
+        interrupted = ('interrupt-copy', 'interrupt-filter', 'interrupt-filter-twice')
+        for fault in ('normal', 'pattern', 'append', 'copy', 'bound', 'late', 'exact',
+                      *bounds, *sizes, *warnings, *interrupted):
             with self.subTest(fault=fault):
                 state = self.root / fault
                 session = state / 'session'
                 state.mkdir(mode=0o700)
                 session.mkdir(mode=0o700)
                 (session / 'live.log').write_bytes(b'diagnostic\n')
+                if fault in interrupted:
+                    (session / 'live.log').write_bytes(b'diagnostic https://example.invalid/private\n')
                 if fault == 'pattern':
                     (session / 'url.txt').write_bytes(b'private fixture\n')
                     (session / 'live.log').write_bytes(b'diagnostic \170\150\141\155\163\164\145\162\n')
@@ -5672,6 +5695,23 @@ exit 7
                     cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
                     capture_output=True, timeout=10, check=False,
                 )
+                if fault in interrupted:
+                    copy = fault == 'interrupt-copy'
+                    twice = fault == 'interrupt-filter-twice'
+                    self.assertEqual(result.returncode, 143, result.stderr)
+                    self.assertEqual(result.stdout, (b'copy\n' if copy else b'filter\n') * 2)
+                    stage = b'snapshot' if copy else b'sanitize'
+                    warning = b'Warning: unable to ' + stage + b' the diagnostic log.\n'
+                    self.assertEqual(result.stderr, warning * (2 if twice else 1))
+                    self.assertNotIn(session, state.iterdir())
+                    self.assertFalse(list(state.glob('.download-*.log.part')))
+                    logs = list(state.glob('download-*.log'))
+                    self.assertEqual(len(logs), 0 if twice else 1)
+                    if logs:
+                        data = logs[0].read_bytes()
+                        self.assertTrue(data.startswith(b'diagnostic [REDACTED_URL]\n'))
+                        self.assertNotIn(b'example.invalid', data)
+                    continue
                 if fault in ('normal', 'pattern'):
                     self.assertEqual(result.returncode, 7, result.stderr)
                     self.assertEqual((result.stdout, result.stderr), (b'', b''))
