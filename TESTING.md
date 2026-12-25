@@ -2816,7 +2816,10 @@ The automated suite checks, among other things:
   Supply a stale parent and stale start ticks separately at the first
   observation. Require identity refusal after pidfd binding in each case.
   The child with mismatched ticks must accept a release and exit normally.
-  The delayed helper shim must let the isolated signal sender run directly.
+  The delayed helper shim sends a second INT to the signal sender itself,
+  then replaces itself with that sender. Require the helper's own TERM
+  acknowledgement, collection and absence of any installed files even
+  when the wrapper has already selected status 130.
   A missing log or failed search is a harness error (exit 2).
   Move the validator's real capture pipe above descriptor 1023 when the
   hard limit allows. Check the exact 64 KiB prefix, truncation notice,

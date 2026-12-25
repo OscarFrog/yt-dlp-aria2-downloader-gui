@@ -176,7 +176,13 @@ terminate_installer_helper_if_child() {
     # still returns the caller's original conventional status.
     # Pin delivery before checking parent and start again. A reused PID
     # must never redirect TERM, even if the child exits after this check.
-    python3 -I -B - "${INSTALLER_HELPER_PID}" "${wrapper_pid}" "${helper_start}" <<'PY_INSTALLER_TERM'
+    # A repeated group interrupt must not kill the sender while the helper
+    # still ignores INT. Scope the ignored signals to this process and exec
+    # in place so the sender can still verify its direct parent.
+    (
+        trap '' HUP INT TERM
+        exec python3 -I -B - "${INSTALLER_HELPER_PID}" "${wrapper_pid}" "${helper_start}"
+    ) <<'PY_INSTALLER_TERM'
 import os
 import signal
 import sys

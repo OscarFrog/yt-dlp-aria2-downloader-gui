@@ -2754,6 +2754,9 @@ EOF_SIGNAL_VALIDATOR
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ ${1-} == -I && ${2-} == -B && ${3-} == - ]]; then
+    # Replay the second interrupt on the signal sender alone. It must
+    # survive to cancel the helper that still inherits INT ignored.
+    kill -INT -- "$$"
     exec "${REAL_PYTHON:?}" "$@"
 fi
 exec "${0%/*}/"$'delay) \nshim' "${0%/*}/delay.sh" "$@"
