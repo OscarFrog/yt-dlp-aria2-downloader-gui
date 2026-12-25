@@ -3793,8 +3793,13 @@ initialize_runtime_dependencies() {
             error 'unable to resolve the attested managed runtimes.'
             exit 69
         fi
+        # shellcheck disable=SC2310 # Preserve the first failure even if EXIT can retry successfully.
         remove_recorded_private_aria2_sensitive_file \
-            "${RUNTIME_ATTESTATION_TMP}" "${RUNTIME_ATTESTATION_IDENTITY}"
+            "${RUNTIME_ATTESTATION_TMP}" "${RUNTIME_ATTESTATION_IDENTITY}" || {
+            runtime_status=$?
+            error 'unable to confirm initial removal of the private runtime attestation.'
+            exit "${runtime_status}"
+        }
         RUNTIME_ATTESTATION_TMP=''
         RUNTIME_ATTESTATION_IDENTITY=''
     fi

@@ -2466,6 +2466,15 @@ run_supervised_command() {
         yt-dlp-version=2026.06.09 "deno-path=$PWD/deno/2.3.0/deno" deno-version=2.3.0
     DOWNLOAD_STATUS=0
 }
+stat() {
+    if [[ $fault == stat-once && $MANAGED_RUNTIME_ATTESTED == true && $# == 4 &&
+        $1 == -c && $2 == '%d:%i' && $3 == -- && $4 == "$PWD"/.runtime-attestation.???????? &&
+        ! -e attempted ]]; then
+        printf '%s\n' "$4" >attempted
+        return 17
+    fi
+    command stat "$@"
+}
 rm() {
     [[ $# == 3 && $1 == -f && $2 == -- && $3 == "$PWD"/.runtime-attestation.???????? ]] || exit 84
     if [[ ! -e attempted ]]; then
@@ -2482,7 +2491,7 @@ trap cleanup EXIT
 initialize_runtime_dependencies
 exit 87
 '''
-        for fault in ('retry', 'replace'):
+        for fault in ('retry', 'replace', 'stat-once'):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as work:
                 root = Path(work).resolve()
                 (root / 'engine').write_text(source.removesuffix('main "$@"\n'), encoding='utf-8')
@@ -2491,10 +2500,13 @@ exit 87
                 original = other.stat()
                 result = subprocess.run(['bash', '-c', actor, 'fixture', str(PROJECT), fault], cwd=root,
                                         stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
-                self.assertEqual(result.returncode, 17, result.stderr)
+                self.assertEqual(result.returncode, 1 if fault == 'stat-once' else 17, result.stderr)
                 receipt = Path((root / 'attempted').read_text().removesuffix('\n'))
                 self.assertEqual(receipt.parent, root)
-                if fault == 'retry':
+                if fault == 'stat-once':
+                    self.assertEqual(result.stdout, b'')
+                    self.assertEqual(result.stderr, b'Error: unable to confirm initial removal of the private runtime attestation.\n')
+                if fault != 'replace':
                     self.assertFalse(os.path.lexists(receipt))
                 else:
                     self.assertTrue(receipt.is_file(), result.stderr)
