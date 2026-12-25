@@ -1223,7 +1223,9 @@ open_progress_log() {
     # lost. Carriage-return console updates are normalized in memory.
     # Keep FD 3 in this shell. Suppress only Bash's redirection diagnostic,
     # which would otherwise reach the same failed stderr before ours.
-    if ! { exec 3<"${LOG_FILE}"; } 2>/dev/null; then
+    # In POSIX mode a special builtin can exit the shell on redirection
+    # failure. Keep the descriptor on success and the explicit status on error.
+    if ! { command exec 3<"${LOG_FILE}"; } 2>/dev/null; then
         monitor_stderr "Error: unable to open progress log: ${LOG_FILE}"
         return 66
     fi

@@ -2937,6 +2937,7 @@ initialize_progress_state() {
     printf 'log moved\n'
 }
 main admitted 1 result video ."""
+        posix_vanished_log = 'set -o posix\n' + vanished_log
         staging_platform = r"""grep() {
     [[ $# == 3 && $1 == -Eqx && $2 == 'ID=(fedora|"fedora")' && $3 == /etc/os-release ]] || exit 81
     printf 'platform probe\n'
@@ -2973,6 +2974,7 @@ require_install_tree_commands"""
             ('progress-monitor.sh', 'main missing 1 result video .', 66,
              b'Error: progress log is missing or unreadable: missing\n'),
             ('progress-monitor.sh', vanished_log, 66, b'Error: unable to open progress log: admitted\n'),
+            ('progress-monitor.sh', posix_vanished_log, 66, b'Error: unable to open progress log: admitted\n'),
             ('download-video.sh', plan, 39, b'Download failed during format planning with exit code 39.\n'),
             ('download-video.sh', 'DOWNLOAD_STATUS=143\nfinalize_download', 143, b'Download failed with exit code 143.\n'),
             ('download-video.sh', 'MACHINE_PROGRESS=false\nvalidate_hls_duration_parity 4000000 3000000 foreign', 65,
@@ -3040,7 +3042,7 @@ require_install_tree_commands"""
                             actor += 'exec 2>&-\n'
                         result = run_actor(root, actor + code + '\nexit 91', stderr=target)
                         markers = b'ready\n'
-                        if code == vanished_log:
+                        if code in (vanished_log, posix_vanished_log):
                             markers += b'log moved\n'
                             self.assertEqual((Path(root) / 'vanished').read_bytes(), b'log\n')
                             self.assertFalse(os.path.lexists(Path(root) / 'admitted'))
