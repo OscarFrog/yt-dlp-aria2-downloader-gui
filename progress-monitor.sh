@@ -920,15 +920,19 @@ process_line() {
     local -a fields=()
 
     [[ -n ${line} ]] || return 0
-    [[ ${line} != "${last_line}" ]] || return 0
-    last_line=${line}
+    # A repeated completion could otherwise claim the next fallback slot.
+    # Restore the previous display without applying the same event twice.
+    if [[ ${line} == "${last_line}" ]]; then
+        message=${message_before_warning:-${message}}
+        message_before_warning=''
+        return 0
+    fi
 
     case ${line} in
         'YTDLP_PREPARE|subtitles')
             if [[ ${phase} == analyzing ]]; then
                 message='Preparing and verifying the selected subtitles...'
             fi
-            return 0
             ;;
         'YTDLP_STORAGE|local-disk')
             # Keep storage diagnostics in the log without changing the display.
@@ -980,8 +984,12 @@ process_line() {
             handle_aria_progress "${line}"
             ;;
         *)
+            # Unrelated tool diagnostics do not separate progress events.
+            return 0
             ;;
     esac
+    last_line=${line}
+    message_before_warning=''
 }
 
 # Preserve the record delimiter so a newline cannot select a sibling path.
@@ -1106,7 +1114,7 @@ consume_log_data() {
 
             if ((${#pending_data} + ${#prefix} > MAX_PENDING_CHARS)); then
                 pending_data=''
-                last_line=''
+                message_before_warning=${message_before_warning:-${message}}
                 message='Progress information contained an oversized record; the download continues...'
                 continue
             fi
@@ -1120,7 +1128,7 @@ consume_log_data() {
         if ((${#pending_data} + ${#chunk} > MAX_PENDING_CHARS)); then
             pending_data=''
             discarding_record=true
-            last_line=''
+            message_before_warning=${message_before_warning:-${message}}
             message='Progress information contained an oversized record; the download continues...'
             return 0
         fi
@@ -1216,6 +1224,7 @@ initialize_progress_state() {
     display_percent=0
     message='Analyzing the webpage...'
     phase='analyzing'
+    message_before_warning=''
     ffmpeg_duration_us=0
     ffmpeg_out_time_us=0
     last_line=''
@@ -1246,8 +1255,7 @@ open_progress_log() {
 # if the worker is still writing. Completion depends on its separate receipt.
 discard_damaged_progress_record() {
     pending_data=''
-    # A repeated valid event must be able to replace the error message.
-    last_line=''
+    message_before_warning=${message_before_warning:-${message}}
     discarding_record=true
     message='Progress information is unavailable; the download continues...'
 }

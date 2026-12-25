@@ -893,6 +893,28 @@ EOF_OVERSIZED
             "repeated event after oversized record ${scenario}"
     done
 
+    # A legacy plan falls back to the next incomplete slot for an unknown
+    # ID. Restoring a repeated message must not finish the second slot.
+    event='YTDLP_PROGRESS_V2|m|x|finished|0|0|0|0|0|100%||'
+    expected=$(map_download_to_zenity "${VIDEO_FALLBACK_WEIGHT_VALUE}")
+    for scenario in oversized diagnostic; do
+        {
+            printf '%s\n' 'YTDLP_PLAN|m|v+a|v|a' "${event}"
+            if [[ ${scenario} == oversized ]]; then
+                head -c 1048577 /dev/zero | tr '\0' 'X'
+            fi
+            printf 'diagnostic\n%s\n' "${event}"
+        } >"${oversized_log}"
+        assert_status_split 0 "repeated completion ${scenario}" \
+            timeout 5s bash "${probe}" "${oversized_log}" 1 "${TEST_ROOT}/absent" video "${TEST_ROOT}"
+        assert_equals '' "${ASSERT_STDERR}" "repeated completion diagnostic ${scenario}"
+        assert_terminal_progress incomplete 0 0 3<"${capture}"
+        assert_file_has_line "${capture}" '# Downloading item 1/2 - 100%' \
+            "repeated completion retained its slot after ${scenario}"
+        maximum=$(max_percentage "${capture}")
+        assert_equals "${expected}" "${maximum}" "repeated completion did not advance the other slot after ${scenario}"
+    done
+
     # Removing the log path while the worker is alive must not create a busy loop.
     # The already-open descriptor remains safe, but no new records can arrive.
     start_scenario reader-unavailable video "${MONITOR}"
