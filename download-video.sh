@@ -4916,8 +4916,8 @@ execute_selected_transport() {
     if ! remove_owned_url_batch; then
         PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
         YTDLP_BATCH_FILE_TMP=''
-        finish_signal_registration
         error 'unable to remove the private yt-dlp URL batch file.'
+        finish_signal_registration
         # finalize_download reports the primary transfer failure or cancellation.
         ((DOWNLOAD_STATUS == 0)) || return 0
         exit 13

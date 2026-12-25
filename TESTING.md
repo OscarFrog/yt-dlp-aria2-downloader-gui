@@ -3103,7 +3103,9 @@ The automated suite checks, among other things:
   registered batch before normal removal and before EXIT. Verify the original
   status, neighbour inode and bytes, and normal disposal of an owned batch.
   Preserve failed transfer and cancellation statuses over secondary removal
-  errors. Replace the private aria2 input after registration. For simulated
+  errors. Defer INT then TERM during batch removal. Require exactly one
+  removal diagnostic and preservation of the initial INT status and the
+  replacement. Replace the private aria2 input after registration. For simulated
   transfer statuses 0, 29 and 143 require engine exits 13, 29 and 143,
   respectively, the cleanup diagnostic, and only the untouched replacement
   and ownership marker in the metadata directory.

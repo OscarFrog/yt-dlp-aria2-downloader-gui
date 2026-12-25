@@ -4277,6 +4277,9 @@ printf '%s\n' "$YTDLP_BATCH_FILE_TMP"
 inject_second_signal() {
     if [[ $BASH_COMMAND == remove_owned_url_batch && $SIGNAL_REGISTRATION_ACTIVE == true ]]; then
         trap - DEBUG
+        if [[ $CASE == deferred ]]; then
+            request_shutdown INT 130
+        fi
         request_shutdown TERM 143
         printf 'TERM during removal %s %s\n' "$REGISTRATION_ESCALATION_REQUESTED" "${DEFERRED_SIGNAL_STATUS:-none}"
     fi
@@ -4288,7 +4291,11 @@ run_supervised_ytdlp() {
             $4 == --output && $5 == "$3" && $6 == --load-info-json &&
             $7 == "$PRIVATE_ARIA2_METADATA/transfer-plan.json" ]] || exit 93
     fi
-    if [[ $CASE == cancel-* ]]; then
+    if [[ $CASE == deferred ]]; then
+        DOWNLOAD_STATUS=0
+        set -T
+        trap inject_second_signal DEBUG
+    elif [[ $CASE == cancel-* ]]; then
         signal_download_worker() { printf 'worker %s\n' "$1"; }
         DOWNLOAD_WORKER_PID=$BASHPID
         request_shutdown HUP 129
@@ -4312,7 +4319,7 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
         }
         invalid_templates = ('first-relative', 'first-truncated', 'last-empty',
                              'last-split', 'last-nul', 'last-failure', 'last-nul-failure')
-        for case in ('failed', 'cleanup', 'normal', 'replaced', 'transfer', 'cancel', *replacements,
+        for case in ('failed', 'cleanup', 'normal', 'replaced', 'transfer', 'cancel', 'deferred', *replacements,
                      'cancel-owned', 'cancel-replaced', 'arte-truncated', 'arte-read', *invalid_templates):
             replace, payload = replacements.get(case, ('', b''))
             transfer = {'transfer': 23, 'cancel': 143}.get(case, 0)
@@ -4359,6 +4366,10 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
                             self.assertEqual(lines[1:], [b'refused'])
                             self.assertEqual(result.returncode, 65)
                             self.assertIn(b'track selection could not be verified', result.stderr)
+                        elif case == 'deferred':
+                            self.assertEqual(lines[1:], [b'returned', b'TERM during removal true 130'])
+                            self.assertEqual(result.stderr.splitlines().count(
+                                b'Error: unable to remove the private yt-dlp URL batch file.'), 1)
                         elif interrupted:
                             self.assertEqual(lines[1:3], [b'returned', b'worker HUP'])
                             self.assertEqual(result.returncode, 129)
@@ -4395,7 +4406,8 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
                         self.assertEqual(result.returncode, 65 if case == 'arte-refused' else 42)
                         self.assertIn(b'preserving', result.stderr)
                     else:
-                        self.assertEqual(result.returncode, 129 if interrupted else transfer or 13)
+                        expected = 130 if case == 'deferred' else 129 if interrupted else transfer or 13
+                        self.assertEqual(result.returncode, expected)
                         if transfer:
                             self.assertIn(f'Download failed with exit code {transfer}.'.encode(), result.stderr)
                         self.assertIn(b'unable to remove the private yt-dlp URL batch file.', result.stderr)
