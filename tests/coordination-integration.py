@@ -1643,6 +1643,16 @@ read() {
                         if case.startswith('fault-'):
                             expected = (*expected[:2], b'receipt fault\n' + expected[2])
                         self.assertEqual((result.returncode, result.stdout, result.stderr), expected)
+                        if script == 'download-video-gui.sh' and case.startswith('fault-'):
+                            # A receipt diagnostic may lose its reader. The GUI
+                            # still owns the error dialog and must survive it.
+                            reader, writer = os.pipe()
+                            opened.callback(os.close, writer)
+                            os.close(reader)
+                            result = subprocess.run(['bash', *options, '-s'], input=actor, cwd=root,
+                                                    env=dict(os.environ, LC_ALL='C'),
+                                                    stdout=subprocess.PIPE, stderr=writer, timeout=5)
+                            self.assertEqual((result.returncode, result.stdout), expected[:2])
                         for link, target in links.items():
                             self.assertEqual(os.readlink(link), target)
                         normalized = valid and script == 'download-video.sh'

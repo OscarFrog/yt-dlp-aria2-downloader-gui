@@ -4108,14 +4108,11 @@ run_progress_dialog() {
     WORKER_STATUS=${worker_status}
 }
 
-# Resolve the final result and prove that it belongs to the selected directory.
-resolve_confirmed_final_path() {
-    (($# == 1)) || return 2
+# Preserve the final newline from realpath until the caller checks the path.
+read_confirmed_final_path() {
     local LC_ALL=C
-    local output_name=$1
     local candidate=''
     local result_path=''
-    local resolved=''
     local record_size=''
     local bytes=0
 
@@ -4141,7 +4138,20 @@ resolve_confirmed_final_path() {
     test "${bytes}" = "${record_size}" || return 1
 
     [[ -n ${candidate} && ! -L ${candidate} ]] || return 1
-    resolved=$(realpath -e -- "${candidate}" 2>/dev/null && printf '.') || return 1
+    realpath -e -- "${candidate}" 2>/dev/null && printf '.'
+}
+
+# Resolve the final result and prove that it belongs to the selected directory.
+resolve_confirmed_final_path() {
+    (($# == 1)) || return 2
+    local LC_ALL=C
+    local output_name=$1
+    local resolved=''
+
+    # Read the receipt inside the existing command substitution.
+    # A broken stderr pipe must not terminate the GUI before its dialog.
+    # shellcheck disable=SC2310 # The reader returns failures explicitly so the GUI can report them.
+    resolved=$(read_confirmed_final_path) || return 1
     [[ ${resolved} == /*$'\n.' ]] || return 1
     resolved=${resolved%$'\n.'}
     [[ ${resolved} != *$'\n'* && ${resolved} != *$'\r'* &&
