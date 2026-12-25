@@ -3031,6 +3031,9 @@ The automated suite checks, among other things:
   and secondary cleanup errors cannot convert the first failure into success;
 - `DiagnosticStatusTests` loads the engine, GUI, runtime manager and Fedora
   installer without running their entry points automatically. Invoke the
+  engine with an unsupported short option, with and without an attached
+  value, and an unknown long option with an equals sign. Require status 2,
+  empty stdout and no attached value anywhere in stderr. Invoke the
   engine entry point with inherited `nocasematch` and inject one classifier,
   reservation or build reply. Require literal protocol spelling, both valid
   transports and rejection of uppercase replies with status 65. Check

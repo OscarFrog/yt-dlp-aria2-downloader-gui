@@ -2567,6 +2567,24 @@ exit 86
                         else:
                             self.assertEqual(receipt.readlink(), root / 'missing')
 
+    def test_unknown_option_does_not_repeat_an_attached_value(self):
+        """A missing space after a short option must not turn its value into a diagnostic."""
+        for argument, expected in (
+                ('-xFixtureValue42', b'unknown option: -x'),
+                ('-oFixtureValue42', b'unknown option: -o'),
+                ('-x=FixtureValue42', b'unknown option: -x'),
+                ('--unknown=FixtureValue42', b'unknown option: --unknown'),
+                ('-x/FixtureValue42', b'unknown option'),
+                ('-x', b'unknown option: -x'),
+                ('--unknown', b'unknown option: --unknown')):
+            with self.subTest(argument=argument):
+                result = subprocess.run([str(PROJECT / 'download-video.sh'), argument],
+                                        stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
+                                        check=False)
+                self.assertEqual((result.returncode, result.stdout), (2, b''))
+                self.assertNotIn(b'FixtureValue42', result.stderr)
+                self.assertEqual(result.stderr.splitlines()[0], b'Error: ' + expected)
+
     def test_primary_status_survives_diagnostic_write_failure(self):
         # Load the entry points without main. No download, update, graphical
         # action or package transaction is needed for these refusals.

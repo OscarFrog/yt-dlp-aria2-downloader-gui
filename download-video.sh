@@ -3424,6 +3424,10 @@ parse_arguments() {
                 # arbitrary text. Only echo a conventional option name.
                 local option_name=${1%%=*}
                 if [[ ${option_name} =~ ^--?[abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-]+$ ]]; then
+                    # A short option can have a value attached without an equals sign.
+                    if [[ ${option_name} != --* ]]; then
+                        option_name=${option_name:0:2}
+                    fi
                     exit_usage_error "unknown option: ${option_name}"
                 fi
                 exit_usage_error 'unknown option'

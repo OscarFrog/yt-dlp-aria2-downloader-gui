@@ -340,6 +340,10 @@ Aide de la commande installée par paquet :
 yt-dlp-aria2-downloader --help
 ```
 
+Séparez une option courte de sa valeur par un espace, comme dans `-m audio`.
+Une forme non reconnue comme `-maudio` est refusée avec le code 2.
+Le diagnostic omet la valeur accolée.
+
 Une URL positionnelle peut apparaître dans les arguments des processus. Utilisez
 la GUI ou `--url-file FILE` avec un fichier privé vous appartenant si nécessaire.
 Les URL contenant `utilisateur:motdepasse@hôte` sont refusées. Utilisez
