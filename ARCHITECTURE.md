@@ -1904,7 +1904,11 @@ existing inode. Repair may atomically replace a damaged copy whose bytes differ
 from the verified candidate. At the final executable name, a verified install
 may also replace a link or FIFO by rename or fill a confirmed absence. Inspect
 that name without following links. Other non-regular entries and lookup errors
-block repair. An engine can retain an attested path across several activations
+block repair. If local reuse fails and comparison would require reading
+an unreadable regular file, stop before fetching assets. A valid execute-only
+binary can still be reused. For a readable copy, compare the verified bytes
+before restoring its executable mode.
+An engine can retain an attested path across several activations
 in one boot. Activation never removes an older version.
 
 Under the update lock, `ensure` and `update` mark validated active versions

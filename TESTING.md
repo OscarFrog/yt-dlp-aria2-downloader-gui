@@ -3528,6 +3528,10 @@ The automated suite checks, among other things:
   the healthy version. An inconclusive second read must stop recovery
   without rollback or bootstrap. Reject a directory at previous or at
   the installed executable before allocating a download workspace.
+  For both components, deny read access to a regular cached executable.
+  When the running user cannot read it, require only the two latest-version
+  lookups. Preserve its mode, inode, bytes and activation links. Also exercise
+  a readable copy without execute permission and a failed byte comparison.
   Inject HUP on entry to the actual EXIT cleanup before its first local
   command. Preserve both zero and nonzero statuses, retire each slot once,
   release the lock and keep the deferral flag out of cleanup tools.

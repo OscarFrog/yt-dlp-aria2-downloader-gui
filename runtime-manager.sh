@@ -1719,7 +1719,15 @@ check_runtime_download_paths() {
         return 1
     fi
     if [[ -d ${destination} ]]; then
-        inspect_installed_runtime_file "${destination}/${asset}" || (($? == 1)) || return 1
+        if inspect_installed_runtime_file "${destination}/${asset}"; then
+            # A regular file must be comparable before its mode can be restored.
+            if [[ ! -r ${destination}/${asset} ]]; then
+                error "cannot read the installed ${component} runtime for comparison. Preserving the installed file."
+                return 1
+            fi
+        else
+            (($? == 1)) || return 1
+        fi
     fi
     read_runtime_link "${root}" current existing || return 1
     [[ ${existing} == "${version}" ]] && return 0

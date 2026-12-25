@@ -2768,7 +2768,7 @@ test_cached_runtime_file_identity() {
     local target='' asset='' version='' old_version='' older_version=''
     local scenario='' log='' probe_target='' comparison_target=''
     local identity_before='' identity_after='' expected_hash='' actual_hash=''
-    local runtime_status=0
+    local runtime_status=0 observed_mode=''
     local other_release='' expected_yt='' expected_deno='' recovery_root='' first_checks=''
 
     check_bootstrap_cleanup_status
@@ -2840,7 +2840,7 @@ EOF_RUNTIME_IDENTITY_CMP
         expected_hash=$(sha256sum -- "${target}")
         expected_hash=${expected_hash%% *}
 
-        for scenario in transient comparison-error permissions damaged; do
+        for scenario in transient comparison-error unreadable permissions damaged; do
             rm -f -- "${component_root}/current" "${component_root}/previous"
             if [[ ${scenario} == damaged ]]; then
                 # Same-version repair must work even when no previous runtime
@@ -2853,6 +2853,13 @@ EOF_RUNTIME_IDENTITY_CMP
             fi
             if [[ ${scenario} == permissions ]]; then
                 chmod 0600 -- "${target}"
+            elif [[ ${scenario} == unreadable ]]; then
+                chmod 0000 -- "${target}"
+                # Effective access can survive mode 0000, notably as root.
+                if [[ -r ${target} ]]; then
+                    chmod 0755 -- "${target}"
+                    continue
+                fi
             fi
             identity_before=$(stat -c '%d:%i' -- "${target}")
             log="${case_root}/${scenario}.log"
@@ -2868,6 +2875,7 @@ EOF_RUNTIME_IDENTITY_CMP
             runtime_status=0
             "${runtime_env[@]}" XDG_DATA_HOME="${case_data}" \
                 PATH="${comparison_bin}:${MOCK_BIN}:${PATH}" \
+                MOCK_URL_LOG="${case_root}/${scenario}.requests" \
                 MOCK_IDENTITY_PROBE_TARGET="${probe_target}" \
                 MOCK_IDENTITY_PROBE_MARKER="${case_root}/${scenario}.probe" \
                 MOCK_IDENTITY_COMPARISON_TARGET="${comparison_target}" \
@@ -2876,10 +2884,6 @@ EOF_RUNTIME_IDENTITY_CMP
             assert_equals 0 "${runtime_status}" \
                 "${component} ${scenario} keeps verified runtimes usable"
             identity_after=$(stat -c '%d:%i' -- "${target}")
-            actual_hash=$(sha256sum -- "${target}")
-            actual_hash=${actual_hash%% *}
-            assert_equals "${expected_hash}" "${actual_hash}" \
-                "${component} ${scenario} retains or restores exact release bytes"
             if [[ -n ${probe_target} ]]; then
                 [[ -f ${case_root}/${scenario}.probe ]] \
                     || fail "${component} ${scenario} did not exercise a transient cache probe failure"
@@ -2891,7 +2895,19 @@ EOF_RUNTIME_IDENTITY_CMP
                 assert_equals "${identity_before}" "${identity_after}" \
                     "${component} ${scenario} preserves the installed inode"
             fi
-            if [[ ${scenario} == comparison-error ]]; then
+            if [[ ${scenario} == unreadable ]]; then
+                observed_mode=$(stat -c '%a' -- "${target}")
+                assert_equals 0 "${observed_mode}" "${component} preserves unreadable file mode"
+                assert_link_target "${component_root}/current" "${old_version}" "${component} keeps current"
+                assert_link_target "${component_root}/previous" "${older_version}" "${component} keeps previous"
+                assert_file_text_lf "${case_root}/${scenario}.requests" \
+                    $'https://github.com/yt-dlp/yt-dlp/releases/latest\nhttps://github.com/denoland/deno/releases/latest' \
+                    "${component} unreadable file must stop asset requests" 'cannot read update requests'
+                assert_file_contains "${log}" 'runtime for comparison. Preserving the installed file.' \
+                    "${component} unreadable file diagnostic"
+                # Restore read access only after checking the original inode and mode.
+                chmod 0600 -- "${target}"
+            elif [[ ${scenario} == comparison-error ]]; then
                 [[ -f ${case_root}/${scenario}.comparison ]] \
                     || fail "${component} comparison error was not injected"
                 assert_file_contains "${log}" \
@@ -2904,6 +2920,10 @@ EOF_RUNTIME_IDENTITY_CMP
                 assert_link_target "${component_root}/current" "${version}" \
                     "${component} ${scenario} activates the verified release"
             fi
+            actual_hash=$(sha256sum -- "${target}")
+            actual_hash=${actual_hash%% *}
+            assert_equals "${expected_hash}" "${actual_hash}" \
+                "${component} ${scenario} retains or restores exact release bytes"
         done
 
         # A good first probe does not authorize an update of a file that
