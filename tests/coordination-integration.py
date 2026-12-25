@@ -774,6 +774,63 @@ printf 'done\n'
                     if existing:
                         self.assertEqual(previous.stat().st_ino, inode)
 
+    def test_retention_open_errors_preserve_exit_with_no_stderr_reader(self):
+        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+STATE_DIR=$PWD/state
+TEMP_DIR=$STATE_DIR/session
+LOG_FILE=$TEMP_DIR/live.log
+fault=$1
+mktemp() {
+    local made
+    made=$(command mktemp "$@") || exit 81
+    case "$fault:${made##*/}" in
+        identity:log-identity.*) chmod 400 -- "$made" && printf 'identity\n' >observed || exit 82 ;;
+        pin:.download-*.log.part) chmod 000 -- "$made" && printf 'pin\n' >observed || exit 83 ;;
+        write:.download-*.log.part) printf '%s\n' "$made" >pin || exit 84 ;;
+    esac
+    printf '%s\n' "$made"
+}
+stat() {
+    if [[ $fault == write && $1 == -Lc && $2 == '%u:%a:%h:%s' &&
+        ${FUNCNAME[2]-} == publish_retained_log && ! -e observed ]]; then
+        local target
+        target=$(<pin)
+        [[ -f $target && ! -L $target && $target == "$STATE_DIR"/.download-*.log.part &&
+            $target -ef ${!#} ]] || exit 85
+        command stat "$@" || exit 86
+        # Refuse the reopen after the last successful mode check.
+        chmod 400 -- "$target" || exit 87
+        printf 'write\n' >observed
+        return 0
+    fi
+    command stat "$@"
+}
+trap cleanup EXIT
+exit 130
+'''
+        # Root can open the mode-000 and mode-0400 fixtures.
+        faults = ('normal',) if os.geteuid() == 0 else ('normal', 'identity', 'pin', 'write')
+        for fault in faults:
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                state = root / 'state'
+                state.mkdir(mode=0o700)
+                session = state / 'session'
+                session.mkdir(mode=0o700)
+                (session / 'live.log').write_bytes(b'Synthetic fixture\n')
+                reader, writer = os.pipe()
+                os.close(reader)
+                with os.fdopen(writer, 'wb') as sink:
+                    result = subprocess.run(['bash', '-s', '--', fault], input=actor.encode(), cwd=root,
+                                            stdout=subprocess.PIPE, stderr=sink, timeout=10)
+                if fault != 'normal':
+                    self.assertEqual((root / 'observed').read_bytes(), f'{fault}\n'.encode())
+                self.assertEqual((result.returncode, result.stdout), (130, b''))
+                self.assertNotIn(session, state.iterdir())
+                self.assertEqual(len(list(state.glob('download-*.log'))), int(fault == 'normal'))
+
     def test_gui_directories_clear_inherited_setgid(self):
         """Keep exact private modes when the parent enables group inheritance."""
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')

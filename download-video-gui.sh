@@ -1737,7 +1737,7 @@ write_retained_log_identity() {
         "${LOG_IDENTITY_SEPARATOR}" \
         "${final_log_name}" \
         "${final_log_path}" \
-        "${LOG_IDENTITY_SEPARATOR}" >"${output_file}"
+        "${LOG_IDENTITY_SEPARATOR}" 2>/dev/null >"${output_file}"
 }
 
 validate_private_state_directory() {
@@ -2136,7 +2136,7 @@ retain_sanitized_log_impl() {
     if [[ ! -f ${retained_file} || -L ${retained_file} ]] \
         || ! retained_file_identity=$(stat -c '%d:%i' -- "${retained_file}" 2>/dev/null) \
         || [[ -z ${retained_file_identity} ]] \
-        || ! exec {pinned_fd}<"${retained_file}"; then
+        || ! { exec {pinned_fd}<"${retained_file}"; } 2>/dev/null; then
         rm -f -- "${retention_files[@]}" || true
         gui_cleanup_warning 'unable to identify the diagnostic staging file.'
         return 0
@@ -2230,7 +2230,7 @@ publish_retained_log() {
     # shellcheck disable=SC2310 # Refuse to write after a name change.
     if ! retained_log_matches_pin \
         "${retained_file}" "${pinned_log}" "${state_identity}" 0 \
-        || ! exec {retained_fd}>"${pinned_log}"; then
+        || ! { exec {retained_fd}>"${pinned_log}"; } 2>/dev/null; then
         gui_cleanup_warning 'unable to open the diagnostic staging file.'
         return 1
     fi

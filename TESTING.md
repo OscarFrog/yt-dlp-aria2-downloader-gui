@@ -3081,6 +3081,11 @@ The automated suite checks, among other things:
   status 74 before the transaction.
   Require the GUI to continue
   after a settings write refusal or a log pruning veto in each case.
+  During EXIT with a readerless diagnostic pipe, require status 130 and
+  retirement of the private session. As an unprivileged user, refuse the
+  identity write and both staging opens in turn, including a mode change
+  between validation and reopening the pinned inode. Do not publish a log
+  on failure. Require a retained log in the successful control.
   Create state and settings directories under a setgid parent. Require
   mode 0700 on each directory, successful setup and unchanged parent mode.
   Fail the state or expired log metadata read after assigning all fields.
