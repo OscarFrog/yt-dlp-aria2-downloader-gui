@@ -1102,6 +1102,7 @@ assert_mock_rejected_payload() {
         || test_error 'Cannot prepare rejected-payload dialog logs.'
     env PATH="${bundle}/probe:${PATH}" \
         XDG_STATE_HOME="${proof}" MOCK_GUI_REAL="${bundle}/download-video-gui.sh" \
+        MOCK_FAKE_ENGINE_READY="${proof}/progress-ready" \
         MOCK_WHITESPACE_DIAGNOSTIC="${whitespace}" \
         MOCK_BOUNDED_WHITESPACE_DIAGNOSTIC="${bounded}" \
         MOCK_SNAPSHOT_KIND="${kind}" MOCK_SNAPSHOT_RECEIPT="${proof}/input" \
@@ -1320,7 +1321,13 @@ if (($# == 1)) && [[ $1 == --version ]]; then
     printf '%s\n' 'yt-dlp-aria2-downloader-gui 9.9.9'
     exit 0
 fi
-sleep 0.2
+# An exit before the GUI confirms the process group has a startup diagnostic.
+# Keep the worker alive until the progress dialog acknowledges this launch.
+for _ in {1..500}; do
+    [[ -s ${MOCK_FAKE_ENGINE_READY:?} ]] && break
+    sleep 0.01
+done
+[[ -s ${MOCK_FAKE_ENGINE_READY} ]] || exit 70
 if [[ ${MOCK_WHITESPACE_DIAGNOSTIC:-0} == 1 ]]; then
     printf '  \n\t\n'
     exit 7

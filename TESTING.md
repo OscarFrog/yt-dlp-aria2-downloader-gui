@@ -2088,7 +2088,11 @@ verify the cut inside the first URL and the intact second URL before checking
 the viewer bytes against the sole private publication. Each case uses fresh
 state and requires exactly one status receipt. A missing input, missing
 receipt or unobservable dialog log cannot establish confidentiality.
-For unpublishable payloads, require the exact five whitespace bytes, the
+For all three unpublishable payloads, keep the fake worker alive until
+the progress dialog writes a fresh, nonempty readiness file. Fail the
+fixture if the bounded wait expires. Early worker exits have a separate
+startup diagnostic and cannot establish the normal failure dialog.
+Require the exact five whitespace bytes, the
 oversized single-line suffix followed by an empty redaction input, or
 exactly 8 MiB with only the first byte nonblank. The last case must reach
 the second content check after reserving the footer. The other two must
