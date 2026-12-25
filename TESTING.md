@@ -3388,7 +3388,9 @@ The automated suite checks, among other things:
   is still alive. With inherited `allexport` and `noclobber`, check a
   valid help listing larger than one Linux environment string and smaller
   than the probe cap. Pre-export names matching the local buffers. Require
-  the exact offline attestation and empty diagnostics. Also check
+  the exact offline attestation and empty diagnostics. Remove an empty
+  GnuPG capture between the size check and the read. Require refusal
+  before activation without disclosing the capture path. Also check
   a successful Deno probe with a NUL inside the installed version, refusal of
   each missing fragment or private media switch with status 69, the exact
   diagnostic and no attestation despite misleading help text, including

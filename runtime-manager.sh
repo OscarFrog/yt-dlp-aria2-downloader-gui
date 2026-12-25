@@ -684,8 +684,11 @@ os.execlp("head", "head", "-c", sys.argv[2])
     fi
     # Read in bytes before any command substitution can join the two
     # sides of a NUL into a different version or option name.
-    IFS= read -r -d '' -n "$((RUNTIME_PROBE_MAX_BYTES + 1))" captured_output \
-        <"${capture_file}" || read_status=$?
+    # Opening the file can fail with status 1, just like EOF on an empty
+    # capture. Keep the redirection status separate from the read result.
+    {
+        IFS= read -r -d '' -n "$((RUNTIME_PROBE_MAX_BYTES + 1))" captured_output || read_status=$?
+    } 2>/dev/null <"${capture_file}" || read_status=70
     run_child rm -f -- "${capture_file}" || {
         error "unable to remove the private capture for ${probe_name}."
         return 70

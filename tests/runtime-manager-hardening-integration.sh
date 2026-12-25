@@ -1203,6 +1203,41 @@ test_symlinked_managed_data_root() {
         || fail 'symlinked managed data root changed target permissions'
 }
 
+test_missing_empty_gpg_capture() {
+    local data_home="${TEST_ROOT}/missing-empty-gpg"
+    local root="${data_home}/yt-dlp-aria2-downloader/runtime"
+    local shim="${TEST_ROOT}/capture-stat"
+    local real_stat status=0
+
+    # Make the measured empty file disappear before Bash opens it. An
+    # ordinary read at EOF also returns 1 for a valid empty GnuPG reply.
+    real_stat=$(command -v stat)
+    mkdir -p -- "${shim}"
+    cat >"${shim}/stat" <<'EOF_EMPTY_CAPTURE'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# == 4 && $1 == -c && $2 == '%s' && $3 == -- &&
+    $4 == "${MOCK_CAPTURE_ROOT:?}"/.runtime-probe.* && -f $4 && ! -s $4 ]]; then
+    "${REAL_STAT:?}" "$@"
+    rm -- "$4"
+    : >"${MOCK_CAPTURE_REMOVED:?}"
+    exit 0
+fi
+exec "${REAL_STAT:?}" "$@"
+EOF_EMPTY_CAPTURE
+    chmod 0700 -- "${shim}/stat"
+    "${runtime_env[@]}" PATH="${shim}:${MOCK_BIN}:${PATH}" XDG_DATA_HOME="${data_home}" \
+        REAL_STAT="${real_stat}" MOCK_CAPTURE_ROOT="${root}" MOCK_CAPTURE_REMOVED="${shim}/removed" \
+        "${RUNTIME_MANAGER}" ensure >"${shim}/out" 2>"${shim}/err" || status=$?
+    [[ -f ${shim}/removed ]] || test_error 'Empty GnuPG capture was not removed by the fixture.'
+    assert_equals 1 "${status}" 'missing empty GnuPG capture must stop bootstrap'
+    assert_file_contains "${shim}/err" 'unable to read the bounded output from GnuPG key import.' \
+        'missing empty GnuPG capture diagnostic'
+    assert_file_not_contains "${shim}/err" '.runtime-probe.' 'private capture path in diagnostics'
+    [[ ! -L ${root}/yt-dlp/current && ! -s ${shim}/out ]] \
+        || fail 'missing empty GnuPG output allowed activation or unexpected stdout'
+}
+
 test_signature_failure_bootstrap() {
     local verify_fail_data_home="${TEST_ROOT}/verify-fail-data"
     local verify_fail_runtime_root="${verify_fail_data_home}/yt-dlp-aria2-downloader/runtime"
@@ -3069,6 +3104,7 @@ main() {
         test_mismatched_deno_candidate
         test_release_location_and_archive_hardening
         test_symlinked_managed_data_root
+        test_missing_empty_gpg_capture
         test_signature_failure_bootstrap
         test_fresh_runtime_bootstrap
         test_no_network_require

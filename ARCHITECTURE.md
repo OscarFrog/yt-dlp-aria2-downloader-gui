@@ -2005,7 +2005,9 @@ and `allexport` so it can write its private temporary files and avoid
 exporting large shell values. Probe buffers also drop inherited export
 attributes on local declaration. Runtime probe output is bounded before
 it is captured in the shell. The reader rejects NUL and incomplete data before
-interpreting versions or options. Invalid-version diagnostics use the same truncation
+interpreting versions or options. An empty GnuPG reply is valid only if
+the capture opened successfully and the read reached EOF. Invalid-version
+diagnostics use the same truncation
 limit as other probe failures. Environment timeout values are validated as whole
 decimal strings against fixed bounds after local path resolution and before
 platform probes, lock acquisition or transfer.
