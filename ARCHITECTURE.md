@@ -2143,9 +2143,10 @@ a failed size inspection. It closes the inherited update lock before exec.
 The owning manager removes authenticated temporaries before releasing the lock.
 When acting on a shutdown request it ignores further HUP, INT and TERM
 before entering EXIT, including when replaying a deferred request.
-For an ordinary exit the first cleanup command saves the status and
-defers new requests until the owner ignores them. A signal can still
-precede that first command.
+On ordinary exit, the EXIT trap defers requests for the duration of the
+cleanup call, including function entry. The first local command saves
+the status and keeps the flag out of child environments. A signal can
+still precede the trap assignment.
 Once retirement starts, it defers HUP, INT and TERM through the removal
 decision, descriptor close and deregistration. EXIT processes only remaining
 slots, so a signal during a failed agent shutdown cannot trigger a second

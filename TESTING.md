@@ -3515,6 +3515,9 @@ The automated suite checks, among other things:
   the healthy version. An inconclusive second read must stop recovery
   without rollback or bootstrap. Reject a directory at previous or at
   the installed executable before allocating a download workspace.
+  Inject HUP on entry to the actual EXIT cleanup before its first local
+  command. Preserve both zero and nonzero statuses, retire each slot once,
+  release the lock and keep the deferral flag out of cleanup tools.
   Refuse a journal lookup in ensure and rollback. Require one recovery
   diagnostic in each case. Distinguish an unsafe registry parent from an
   invalid data root and an unreadable identity from a changed one. Exercise

@@ -628,6 +628,36 @@ exit "$2"
         if (result.returncode, result.stdout, result.stderr) != (status, b'entered\nstaged\ngpg\nwork\nunlock\n', b''):
             raise AssertionError(('ordinary exit', status, result.returncode, result.stdout, result.stderr))
 
+    # Use main's EXIT trap and deliver HUP before the first local.
+    early_exit = r'''source "$1" || exit 78
+initialize_runtime_layout() { return 0; }
+initialize_runtime_policy() { return 0; }
+initialize_runtime_platform() { return 0; }
+prepare_runtime_storage() { return 0; }
+interrupt_entry() {
+    [[ ${FUNCNAME[1]:-} == cleanup_runtime_manager ]] || return 0
+    trap - DEBUG
+    printf 'entered\n'
+    builtin kill -s HUP -- "$BASHPID" || exit 80
+}
+dispatch_runtime_command() {
+    set -T
+    trap interrupt_entry DEBUG
+    exit "$1"
+}
+remove_runtime_temporary() {
+    bash -c '[[ ! -v RUNTIME_TEMP_REGISTRATION_ACTIVE ]]' || exit 81
+    printf '%s\n' "$1"
+}
+release_runtime_lock() { printf 'unlock\n'; }
+main "$2"
+'''
+    for status in (0, 42):
+        result = subprocess.run(['bash', '-c', early_exit, 'bash', str(source), str(status)],
+                                cwd=partial_case, capture_output=True, timeout=5)
+        if (result.returncode, result.stdout, result.stderr) != (status, b'entered\nstaged\ngpg\nwork\nunlock\n', b''):
+            raise AssertionError(('early exit', status, result.returncode, result.stdout, result.stderr))
+
     diagnostic_probe = r'''source "$1" || exit 78
 case $2 in
     registry)

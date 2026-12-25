@@ -205,8 +205,8 @@ remove_runtime_temporary() {
 }
 
 cleanup_runtime_manager() {
-    # Save the status and defer new requests in the same command.
-    local status=$? RUNTIME_TEMP_REGISTRATION_ACTIVE=true
+    # Keep the trap's deferral flag local, including for external cleanup tools.
+    local +x status=$? RUNTIME_TEMP_REGISTRATION_ACTIVE=true
 
     # Command substitutions inherit shell state, but cannot release the parent
     # manager's lock or remove its bootstrap files when their own probe exits.
@@ -2710,7 +2710,8 @@ dispatch_runtime_command() {
 main() {
     local runtime_data_home=''
 
-    trap cleanup_runtime_manager EXIT
+    # Defer requests on function entry, before the first cleanup command.
+    trap 'RUNTIME_TEMP_REGISTRATION_ACTIVE=true cleanup_runtime_manager' EXIT
     trap 'request_runtime_shutdown 129' HUP
     trap 'request_runtime_shutdown 130' INT
     trap 'request_runtime_shutdown 143' TERM
