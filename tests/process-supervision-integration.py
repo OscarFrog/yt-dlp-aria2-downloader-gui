@@ -6575,6 +6575,32 @@ exec bash -c '[[ -z ${URL+x} && -z ${URL_HOST+x} ]]'
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(record.read_bytes(), f'{media.resolve()}\n'.encode())
 
+    def test_sentinel_resets_noglob_from_bash_startup(self):
+        # The sentinel runs a fresh noninteractive shell after the engine
+        # reset its own options. Bound the broken case at the first literal
+        # procfs pattern instead of leaving an orphaned sentinel behind.
+        startup = self.root / 'startup'
+        startup.write_text(r'''
+set -f
+sleep() {
+    if [[ ${inventory_self_seen-} == false && ${process_path-} == '/proc/[1-9]*/stat' ]]; then
+        exit 91
+    fi
+    command sleep "$@"
+}
+''', encoding='utf-8')
+        script = self.source_without_main('download-video.sh') + r'''
+OUTPUT_LOCK_ROOT=$PWD
+REUSE_CURRENT_SESSION=false
+trap cleanup EXIT
+export BASH_ENV=$PWD/startup
+run_supervised_command true
+exit "$DOWNLOAD_STATUS"
+'''
+        result = subprocess.run(['bash', '-s'], input=script.encode(), cwd=self.root,
+                                env=dict(PATH=os.defpath, HOME=str(self.root)), capture_output=True, timeout=10)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b'', b''))
+
     def test_procfs_inventory_survives_inherited_noglob(self):
         # Both the entry point and the separate sentinel shell must see self.
         inventory = '''for task in /proc/[0-9]*/stat; do

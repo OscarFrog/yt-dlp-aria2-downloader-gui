@@ -2096,6 +2096,9 @@ run_supervised_command() {
             --default-signal=TERM \
             bash -c '
             set -euo pipefail
+            # BASH_ENV can re-enable noglob in this fresh sentinel shell.
+            # Expand the process and thread inventories before testing them.
+            set +f
             pgid_file=$1
             shift
             # The sentinel must survive the first graceful group signal so it
