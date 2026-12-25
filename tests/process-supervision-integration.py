@@ -9611,7 +9611,12 @@ signal_download_session_members() { printf 'members %s\n' "$*"; }
 scenario=$2
 if [[ $scenario == starting ]]; then DOWNLOAD_PGID_FILE=pending; fi
 if [[ $scenario == wrapper ]]; then DOWNLOAD_WORKER_PID=30; fi
-signal_download_worker INT
+if [[ $scenario == generation ]]; then DOWNLOAD_WORKER_START_TIME=15; fi
+if [[ $scenario == force ]]; then
+    signal_download_worker KILL
+else
+    signal_download_worker INT
+fi
 printf 'checks %s\n' "$attempts"
 '''
         for case, expected in (
@@ -9619,6 +9624,8 @@ printf 'checks %s\n' "$attempts"
                 ('ambiguous', 'send 31 14 31 INT group\nmembers INT 31 1\nchecks 2\n'),
                 ('lost', 'direct\nchecks 2\n'),
                 ('starting', 'direct\nchecks 1\n'),
+                ('force', 'direct\nchecks 1\n'),
+                ('generation', 'direct\nchecks 1\n'),
                 ('wrapper', 'direct\nchecks 1\n')):
             with self.subTest(case=case):
                 result = subprocess.run(
