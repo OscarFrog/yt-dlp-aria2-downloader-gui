@@ -3409,11 +3409,17 @@ The automated suite checks, among other things:
   incomplete-list diagnostic even if the earlier examples cover all switches.
   Require it again when the last option was read successfully but the
   following read reports a distinct error instead of end of input.
-  Run the manager with a private PATH missing only `chmod` and require exit
-  127 before storage or registry creation. Without GNU `timeout`, require
+  Omit `chmod` and `env` in turn from a private PATH. Require exit 127 and
+  the missing command diagnostic before storage or registry creation.
+  Without GNU `timeout`, require
   the ordinary empty-store refusal and a complete five-line attestation
   with installed fixtures. The test driver still uses GNU `timeout` for the
-  lock-contention check. For invalid impersonation tables, compare the
+  lock-contention check. Hold the lock on another open file description
+  and block SIGALRM for the manager only. With a one-second lock wait,
+  rollback must return 75 with empty stdout and the acquisition diagnostic
+  before the independent five-second deadline. Check that the lock can
+  be acquired again after the holder exits.
+  For invalid impersonation tables, compare the
   selected reply, the three yt-dlp probe records and the exact diagnostic.
   Require exit 69 before the Deno probe, with empty stdout and curl logs.
   A mixed table with a usable target must also reach the Deno version probe.

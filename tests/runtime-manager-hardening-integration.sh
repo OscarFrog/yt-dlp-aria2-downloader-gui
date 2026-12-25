@@ -208,7 +208,7 @@ initialize_runtime_hardening_workspace() {
     validate_hardening_run_count \
         CONTENTION_RUNS RUNTIME_HARDENING_CONTENTION_RUNS
 
-    for command_name in bash chmod cmp env find flock grep ln mkdir mkfifo mktemp readlink rm rmdir sed sha256sum sleep stat uname; do
+    for command_name in bash chmod cmp env find flock grep ln mkdir mkfifo mktemp readlink rm rmdir sed sha256sum sleep stat timeout uname; do
         command -v "${command_name}" >/dev/null 2>&1 || {
             printf 'Error: required test command is absent: %s\n' "${command_name}" >&2
             exit 127
@@ -3059,7 +3059,7 @@ test_runtime_lock_hardening() {
             flock --exclusive 9
             : >"${ready}"
             trap 'exit 0' HUP INT TERM
-            # Keep contention active until the parent completes both probes.
+            # Keep contention active until the parent completes all probes.
             # Each wait child closes the lock descriptor so cleanup cannot
             # leave the fixture locked after terminating this holder shell.
             while true; do
@@ -3084,12 +3084,26 @@ test_runtime_lock_hardening() {
         if ((iteration == 1)); then
             MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" "${RUNTIME_MANAGER}" ensure >/dev/null 2>"${TEST_ROOT}/lock-ensure.err" || fail 'ensure did not reuse valid active runtimes during lock contention'
             grep -Fq 'another runtime update is in progress; using the active verified runtimes.' "${TEST_ROOT}/lock-ensure.err" || fail 'ensure contention fallback diagnostic is missing'
+
+            # Rollback cannot fall back to the active pair. Block SIGALRM only
+            # in the manager so the outer timeout can still stop a stuck flock.
+            status=0
+            MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" env --default-signal=ALRM \
+                timeout --signal=TERM --kill-after=2s 5s env --block-signal=ALRM \
+                "${RUNTIME_MANAGER}" rollback deno >"${TEST_ROOT}/lock-rollback.out" \
+                2>"${TEST_ROOT}/lock-rollback.err" || status=$?
+            assert_equals 75 "${status}" 'rollback lock contention with SIGALRM blocked'
+            [[ ! -s ${TEST_ROOT}/lock-rollback.out ]] || fail 'contended rollback wrote to stdout'
+            assert_file_text_lf "${TEST_ROOT}/lock-rollback.err" 'Error: unable to acquire the runtime update lock.' \
+                'contended rollback diagnostic' 'cannot read the rollback diagnostic'
         fi
 
         kill -TERM -- "${holder}" 2>/dev/null || true
         wait "${holder}" 2>/dev/null || true
         HOLDER_PID=''
     done
+    flock --exclusive --nonblock "${runtime_root}/update.lock" true \
+        || fail 'runtime update lock remained held after contention'
 }
 
 main() {

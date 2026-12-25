@@ -552,7 +552,8 @@ acquire_runtime_lock() {
         error 'the runtime update lock changed while it was being secured.'
         return 73
     fi
-    if flock --exclusive --wait "${RUNTIME_LOCK_WAIT_SECONDS}" \
+    # flock relies on SIGALRM for its deadline. A launcher may have blocked it.
+    if env --default-signal=ALRM flock --exclusive --wait "${RUNTIME_LOCK_WAIT_SECONDS}" \
         --conflict-exit-code 75 "${LOCK_FD}"; then
         lock_status=0
     else
@@ -2596,7 +2597,7 @@ initialize_runtime_platform() {
     readonly DENO_ASSET='deno-x86_64-unknown-linux-gnu.zip'
 
     for command_name in \
-        bash chmod cmp curl flock gpg gpgconf grep head install ln mkdir mktemp mv readlink realpath rm \
+        bash chmod cmp curl env flock gpg gpgconf grep head install ln mkdir mktemp mv readlink realpath rm \
         python3 sha256sum stat uname unzip; do
         command -v "${command_name}" >/dev/null 2>&1 || {
             error "required runtime-manager command is absent: ${command_name}"

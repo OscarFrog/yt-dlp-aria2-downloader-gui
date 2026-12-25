@@ -1100,7 +1100,7 @@ assert_runtime_attestation() {
 }
 
 test_runtime_admission() {
-    local no_chmod="${TEST_ROOT}/no-chmod" no_timeout="${TEST_ROOT}/no-timeout"
+    local missing='' no_timeout="${TEST_ROOT}/no-timeout"
     local empty_home="${TEST_ROOT}/admission-home"
     local refused="${TEST_ROOT}/refused.stdout" diagnostic="${TEST_ROOT}/admission.stderr"
     local attestation="${TEST_ROOT}/admission.stdout"
@@ -1119,9 +1119,9 @@ test_runtime_admission() {
 
     # Restrict only the manager's PATH. The test driver still uses timeout
     # to bound the independent path lookup under a held lock.
-    mkdir -- "${no_chmod}" "${no_timeout}" "${empty_home}"
+    mkdir -- "${TEST_ROOT}/no-chmod" "${TEST_ROOT}/no-env" "${no_timeout}" "${empty_home}"
     for command_name in \
-        bash chmod cmp curl flock gpg gpgconf grep head install ln mkdir mktemp mv readlink realpath rm \
+        bash chmod cmp curl env flock gpg gpgconf grep head install ln mkdir mktemp mv readlink realpath rm \
         python3 rpm sha256sum stat timeout uname unzip; do
         if [[ ${command_name} == curl ]]; then
             command_path="${MOCK_BIN}/curl"
@@ -1130,9 +1130,11 @@ test_runtime_admission() {
         fi
         [[ ${command_path} == /* && -f ${command_path} && -x ${command_path} ]] \
             || test_error "Invalid command fixture for ${command_name}."
-        if [[ ${command_name} != chmod ]]; then
-            ln -s -- "${command_path}" "${no_chmod}/${command_name}"
-        fi
+        for missing in chmod env; do
+            if [[ ${command_name} != "${missing}" ]]; then
+                ln -s -- "${command_path}" "${TEST_ROOT}/no-${missing}/${command_name}"
+            fi
+        done
         if [[ ${command_name} != timeout ]]; then
             ln -s -- "${command_path}" "${no_timeout}/${command_name}"
         fi
@@ -1141,14 +1143,17 @@ test_runtime_admission() {
     : >"${PROBE_LOG}"
     : >"${refused}"
     quiet=$(capture_empty_mock_logs "${CURL_LOG}" "${PROBE_LOG}" "${refused}")
-    "${isolated[@]}" PATH="${no_chmod}" HOME="${empty_home}" XDG_DATA_HOME="${empty_home}/data" \
-        "${RUNTIME_MANAGER}" require >>"${refused}" 2>"${diagnostic}" || status=$?
-    assert_equals 127 "${status}" 'missing chmod must fail before storage setup'
-    assert_mock_receipt "${diagnostic}" 'Error: required runtime-manager command is absent: chmod' \
-        'missing chmod diagnostic'
-    [[ ! -e ${empty_home}/data && ! -L ${empty_home}/data &&
-        ! -e ${empty_home}/.local && ! -L ${empty_home}/.local ]] \
-        || fail 'missing chmod allowed runtime storage or registry creation'
+    for missing in chmod env; do
+        status=0
+        "${isolated[@]}" PATH="${TEST_ROOT}/no-${missing}" HOME="${empty_home}" XDG_DATA_HOME="${empty_home}/data" \
+            "${RUNTIME_MANAGER}" require >>"${refused}" 2>"${diagnostic}" || status=$?
+        assert_equals 127 "${status}" "missing ${missing} must fail before storage setup"
+        assert_mock_receipt "${diagnostic}" "Error: required runtime-manager command is absent: ${missing}" \
+            "missing ${missing} diagnostic"
+        [[ ! -e ${empty_home}/data && ! -L ${empty_home}/data &&
+            ! -e ${empty_home}/.local && ! -L ${empty_home}/.local ]] \
+            || fail "missing ${missing} allowed runtime storage or registry creation"
+    done
 
     status=0
     "${isolated[@]}" PATH="${no_timeout}" HOME="${empty_home}" XDG_DATA_HOME="${empty_home}/data" \
