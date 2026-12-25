@@ -770,6 +770,7 @@ check_aria2_runtime() {
 check_aria2_capabilities() {
     local aria2_help
     local required_option
+    local required_status
     local netrc_status=0
 
     if ! aria2_help=$(LC_ALL=C aria2c --help=#all 2>&1); then
@@ -790,12 +791,19 @@ check_aria2_capabilities() {
         --summary-interval \
         --show-console-readout \
         --stderr; do
-        if ! grep -Eq -- \
-            "^[[:space:]]*(-[^,[:space:]]+,[[:space:]]+)?${required_option}([=[:space:]]|\[|$)" \
-            <<<"${aria2_help}"; then
-            error "this aria2c build does not support ${required_option}."
-            return 1
-        fi
+        # A failed redirection is not grep's own no-match verdict.
+        required_status=0
+        {
+            LC_ALL=C grep -Eq -- \
+                "^[[:space:]]*(-[^,[:space:]]+,[[:space:]]+)?${required_option}([=[:space:]]|\[|$)" \
+                || required_status=$?
+        } <<<"${aria2_help}" || required_status=2
+        case ${required_status} in
+            0) continue ;;
+            1) error "this aria2c build does not support ${required_option}." ;;
+            *) error "unable to inspect the aria2c ${required_option} capability." ;;
+        esac
+        return 1
     done
 
     ARIA2_SUPPORTS_NO_NETRC=false
@@ -818,15 +826,23 @@ check_aria2_capabilities() {
 
 check_setsid_capabilities() {
     local setsid_help
+    local setsid_status=2
 
-    if ! setsid_help=$(LC_ALL=C setsid --help 2>&1); then
-        error 'unable to inspect setsid capabilities.'
-        return 1
+    if setsid_help=$(LC_ALL=C setsid --help 2>&1); then
+        # A failed redirection is not grep's own no-match verdict.
+        setsid_status=0
+        {
+            LC_ALL=C grep -Eq -- \
+                '^[[:space:]]*(-[^[:space:]]+,[[:space:]]+)?--wait([=[:space:]]|$)' \
+                || setsid_status=$?
+        } <<<"${setsid_help}" || setsid_status=2
     fi
-    if ! grep -Eq -- \
-        '^[[:space:]]*(-[^[:space:]]+,[[:space:]]+)?--wait([=[:space:]]|$)' \
-        <<<"${setsid_help}"; then
-        error 'this version of setsid does not support --wait.'
+    if ((setsid_status != 0)); then
+        if ((setsid_status == 1)); then
+            error 'this version of setsid does not support --wait.'
+        else
+            error 'unable to inspect setsid capabilities.'
+        fi
         return 1
     fi
 }

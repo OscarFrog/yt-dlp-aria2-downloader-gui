@@ -2793,13 +2793,17 @@ The automated suite checks, among other things:
   and read/parse/permission errors cannot authorize cleanup;
 - Zenity timeout and unexpected-error handling;
 - folder-chooser fallback behavior on Zenity 4;
+- distinguish a missing `setsid --wait` option from a failed search after
+  matching it. Keep status 1 in the engine and 127 in the GUI, including
+  when the GUI must report the error on stderr.
 - minimum versions, suffixed yt-dlp versions, required capabilities, and
   behavior under a hostile inherited locale. At the direct HTTPS threshold
   for aria2 with GnuTLS, exercise mixed-case prereleases and build metadata
   alongside a distribution suffix and a word that only starts with `pre`;
 - aria2 help lines containing short-option aliases and builds that omit the
   optional netrc capability. Check the actual direct arguments with and
-  without support. Force a search failure after finding the option and
+  without support. Force a search failure after finding each of the optional
+  --no-netrc and the required --dir and --stderr switches separately, and
   require the capability diagnostic before transfer;
 - the portable installer test waits for the stable launcher's marker when GIO is
   available. `GIO_LAUNCH_TIMEOUT` accepts 1 through 9223372036854775807 seconds in

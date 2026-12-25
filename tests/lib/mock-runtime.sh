@@ -957,12 +957,13 @@ for version, backend, detector, status, expected in (
         assert result.stderr in permitted, (case, result.stderr)
 
 # Use the fixture's real help and force a failed search only after finding
-# the optional switch. A missing feature and an unreadable probe differ.
+# the requested switch. A missing feature and an unreadable probe differ.
 capability = engine[:-len(entry)] + r"""
+probe_option=$1
 grep() {
-    if [[ ${3:-} == *--no-netrc* ]]; then
+    if [[ ${3:-} == *"$probe_option"* ]]; then
         command grep "$@" || return 98
-        printf '%s\n' netrc-probe >&2
+        printf '%s\n' "probe:$probe_option" >&2
         return 2
     fi
     command grep "$@"
@@ -970,11 +971,12 @@ grep() {
 check_aria2_capabilities
 printf '%s\n' "continued:$ARIA2_SUPPORTS_NO_NETRC"
 """
-result = subprocess.run(['bash', '-s'], input=capability, capture_output=True, text=True, timeout=5)
-assert result.stderr.startswith('netrc-probe\n'), result
-assert (result.returncode, result.stdout, result.stderr) == (
-    1, '', 'netrc-probe\nError: unable to inspect the aria2c --no-netrc capability.\n'
-), result
+for option in ('--no-netrc', '--dir', '--stderr'):
+    result = subprocess.run(['bash', '-s', '--', option], input=capability, capture_output=True,
+                            text=True, timeout=5)
+    assert (result.returncode, result.stdout, result.stderr) == (
+        1, '', f'probe:{option}\nError: unable to inspect the aria2c {option} capability.\n'
+    ), (option, result)
 PY_ARIA2_VERSION_TEXT
 
     prepare_argument_log 'aria2-gnutls-https-native-fallback'

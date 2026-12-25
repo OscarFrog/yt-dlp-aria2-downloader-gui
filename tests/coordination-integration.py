@@ -244,6 +244,53 @@ exit 7
                     events = f'delivering {late}\nreturned\n'.encode('ascii') + retired
                     self.assertEqual((result.returncode, result.stdout, result.stderr), (7, events, b''))
 
+    def test_setsid_search_error_is_not_a_missing_option(self):
+        """A search failure after finding --wait must not blame the setsid build."""
+        actor = r'''
+fault=$1
+setsid() {
+    [[ $# == 1 && $1 == --help && $LC_ALL == C ]] || exit 81
+    if [[ $fault == missing ]]; then
+        printf '%s\n' '  -x, --extra   mentions --wait only in a description'
+    else
+        printf '%s\n' '  -w, --wait    wait for the command'
+    fi
+}
+grep() {
+    if [[ $fault == missing ]]; then command grep "$@"; return; fi
+    command grep "$@" || exit 82
+    return 2
+}
+if [[ $2 == gui ]]; then
+    zenity() { exit 83; }
+    initialize_zenity_command() { :; }
+    resolve_script_dir() { printf -v "$1" '%s' "$PWD"; }
+    python3() { [[ $4 == --check-capabilities ]] || exit 84; }
+    resolve_runtime_tmpdir() { printf -v "$1" '%s' "$PWD"; }
+    initialize_gui_paths() { :; }
+    run_zenity_capture() { [[ $2 == --error ]] || exit 85; ZENITY_STATUS=1; }
+    initialize_gui_environment
+else
+    check_setsid_capabilities
+fi
+exit 86
+'''
+        for name, role, status in (('download-video.sh', 'engine', 1), ('download-video-gui.sh', 'gui', 127)):
+            source = (PROJECT / name).read_text(encoding='utf-8')
+            self.assertTrue(source.endswith('main "$@"\n'))
+            script = source.removesuffix('main "$@"\n') + actor
+            for fault, message in (('missing', 'this version of setsid does not support --wait.'),
+                                   ('search', 'unable to inspect setsid capabilities.')):
+                with self.subTest(role=role, fault=fault), tempfile.TemporaryDirectory() as work:
+                    for helper in ('private-process-signals.sh', 'private-process-supervisor.py'):
+                        (Path(work) / helper).touch()
+                    result = subprocess.run(['bash', '-s', '--', fault, role], input=script.encode(),
+                                            cwd=work, capture_output=True, timeout=5)
+                    if role == 'gui':
+                        message = message[0].upper() + message[1:]
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (status, b'', f'Error: {message}\n'.encode()))
+
     def test_engine_protocol_tokens_ignore_inherited_case_matching(self):
         """A valid receipt must reach identity checks even in a case-folding parent."""
         engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')

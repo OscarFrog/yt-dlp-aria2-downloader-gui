@@ -3025,6 +3025,7 @@ wait_for_worker_pgid() {
 initialize_gui_environment() {
     local command_name
     local setsid_help
+    local setsid_status=2
     local version_output=''
     local version_value=''
 
@@ -3084,14 +3085,21 @@ initialize_gui_environment() {
         fi
     done
 
-    setsid_help=$(LC_ALL=C setsid --help 2>&1) || {
-        show_error 'Unable to inspect setsid capabilities.'
-        exit 127
-    }
-    if ! grep -Eq -- \
-        '^[[:space:]]*(-[^[:space:]]+,[[:space:]]+)?--wait([=[:space:]]|$)' \
-        <<<"${setsid_help}"; then
-        show_error 'This version of setsid does not support --wait.'
+    if setsid_help=$(LC_ALL=C setsid --help 2>&1); then
+        # A failed redirection is not grep's own no-match verdict.
+        setsid_status=0
+        {
+            LC_ALL=C grep -Eq -- \
+                '^[[:space:]]*(-[^[:space:]]+,[[:space:]]+)?--wait([=[:space:]]|$)' \
+                || setsid_status=$?
+        } <<<"${setsid_help}" || setsid_status=2
+    fi
+    if ((setsid_status != 0)); then
+        if ((setsid_status == 1)); then
+            show_error 'This version of setsid does not support --wait.'
+        else
+            show_error 'Unable to inspect setsid capabilities.'
+        fi
         exit 127
     fi
 
