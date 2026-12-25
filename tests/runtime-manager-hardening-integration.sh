@@ -2532,7 +2532,7 @@ EOF_RUNTIME_STAGE_PROBE
 
 check_runtime_checksum_selection() {
     local probe_bin="${TEST_ROOT}/checksum-bin"
-    local scenario data_home root expected status receipt
+    local scenario data_home root expected status receipt diagnostic
     local -a prepare=()
     mkdir -m 0700 -- "${probe_bin}"
     cat >"${probe_bin}/grep" <<'EOF_CHECKSUM_READER'
@@ -2595,6 +2595,10 @@ EOF_CHECKSUM_STATUS
         fi
     done
     for scenario in read-error duplicate near-name; do
+        diagnostic='cannot select a unique checksum entry.'
+        if [[ ${scenario} == read-error ]]; then
+            diagnostic='checksum manifest search failed with status 2.'
+        fi
         data_home="${TEST_ROOT}/sums-${scenario}"
         make_recovery_fixture "${data_home}"
         root="${data_home}/yt-dlp-aria2-downloader/runtime"
@@ -2609,14 +2613,14 @@ EOF_CHECKSUM_STATUS
             "${scenario} did not reach the expected manifests" 'cannot check manifest injection'
         assert_link_target "${root}/deno/current" 2.8.0 "${scenario} changed active Deno"
         assert_link_target "${root}/deno/previous" 2.7.0 "${scenario} changed previous Deno"
-        assert_file_contains "${data_home}/err" 'Deno bootstrap failed: cannot select a unique checksum entry.' \
+        assert_file_contains "${data_home}/err" "Deno bootstrap failed: ${diagnostic}" \
             "${scenario} missed the Deno manifest rejection"
         if [[ ${scenario} == near-name ]]; then
             assert_link_target "${root}/yt-dlp/current" 2026.07.04 'unrelated valid manifest was rejected'
         else
             assert_link_target "${root}/yt-dlp/current" 2026.06.09 "${scenario} changed active yt-dlp"
             assert_link_target "${root}/yt-dlp/previous" 2026.03.17 "${scenario} changed previous yt-dlp"
-            assert_file_contains "${data_home}/err" 'yt-dlp bootstrap failed: cannot select a unique checksum entry.' \
+            assert_file_contains "${data_home}/err" "yt-dlp bootstrap failed: ${diagnostic}" \
                 "${scenario} missed the yt-dlp manifest rejection"
         fi
     done

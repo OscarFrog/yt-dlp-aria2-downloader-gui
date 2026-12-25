@@ -1708,13 +1708,25 @@ latest_deno_version() {
 # The two fixed asset names use only ASCII letters, digits, dots, - and _.
 # Match dots literally. A second entry makes even identical sums ambiguous.
 select_runtime_checksum() {
-    local manifest=$1 asset=$2 output_variable=$3
-    local entry=''
+    local manifest=$1 asset=$2 output_variable=$3 component=$4
+    local entry='' search_status=0 write_status=0
 
     entry=$(LC_ALL=C grep -I -m 2 -Ex -- \
-        "[[:xdigit:]]{64}[[:blank:]]+\\*?${asset//./[.]}" "${manifest}") || return 1
-    [[ -n ${entry} && ${entry} != *$'\n'* ]] || return 1
-    printf -v "${output_variable}" '%s' "${entry}"
+        "[[:xdigit:]]{64}[[:blank:]]+\\*?${asset//./[.]}" "${manifest}") || search_status=$?
+    # A failed search can leave a complete-looking line on stdout.
+    if ((search_status > 1)); then
+        error "${component} bootstrap failed: checksum manifest search failed with status ${search_status}."
+        return 1
+    fi
+    if ((search_status != 0)) || [[ -z ${entry} || ${entry} == *$'\n'* ]]; then
+        error "${component} bootstrap failed: cannot select a unique checksum entry."
+        return 1
+    fi
+    printf -v "${output_variable}" '%s' "${entry}" || {
+        write_status=$?
+        error "${component} bootstrap failed: cannot store the selected checksum entry."
+        return "${write_status}"
+    }
 }
 
 cleanup_ytdlp_bootstrap_work() {
@@ -1832,8 +1844,7 @@ bootstrap_ytdlp_version() {
         return 1
     fi
 
-    if ! select_runtime_checksum "${work}/SHA2-256SUMS" "${YTDLP_ASSET}" sums_line; then
-        error 'yt-dlp bootstrap failed: cannot select a unique checksum entry.'
+    if ! select_runtime_checksum "${work}/SHA2-256SUMS" "${YTDLP_ASSET}" sums_line yt-dlp; then
         cleanup_ytdlp_bootstrap_work
         return 1
     fi
@@ -1904,8 +1915,7 @@ bootstrap_deno_version() {
         remove_runtime_temporary work || true
         return 1
     fi
-    if ! select_runtime_checksum "${work}/${checksum_file}" "${DENO_ASSET}" checksum_line; then
-        error 'Deno bootstrap failed: cannot select a unique checksum entry.'
+    if ! select_runtime_checksum "${work}/${checksum_file}" "${DENO_ASSET}" checksum_line Deno; then
         remove_runtime_temporary work || true
         return 1
     fi
