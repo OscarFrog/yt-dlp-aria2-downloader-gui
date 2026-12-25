@@ -601,6 +601,33 @@ exit 82
         if (result.returncode, result.stdout, result.stderr) != (143, b'handoff 143\nstaged\ngpg\nwork\nunlock\n', b''):
             raise AssertionError(('shutdown handoff', deferred, result.returncode, result.stdout, result.stderr))
 
+    # A first shutdown request after saving an ordinary EXIT status must
+    # not skip any slot. Inject just before the ownership test.
+    entry = root / 'exit-interruption.sh'
+    guard = '    [[ ${BASHPID} == "${RUNTIME_CLEANUP_OWNER_BASHPID}" ]] || return 0'
+    fixture = source.read_text()
+    if fixture.count(guard) != 1:
+        raise AssertionError('missing or ambiguous owner guard')
+    entry.write_text(fixture.replace(guard, r'''
+    printf 'entered\n'
+    builtin kill -s HUP -- "$BASHPID" || exit 80
+''' + guard))
+    ordinary_exit = r'''source "$1" || exit 78
+remove_runtime_temporary() {
+    printf '%s\n' "$1"
+    finish_runtime_temp_registration
+}
+release_runtime_lock() { printf 'unlock\n'; }
+trap cleanup_runtime_manager EXIT
+trap 'request_runtime_shutdown 129' HUP
+exit "$2"
+'''
+    for status in (0, 42):
+        result = subprocess.run(['bash', '-c', ordinary_exit, 'bash', str(entry), str(status)],
+                                cwd=partial_case, capture_output=True, timeout=5)
+        if (result.returncode, result.stdout, result.stderr) != (status, b'entered\nstaged\ngpg\nwork\nunlock\n', b''):
+            raise AssertionError(('ordinary exit', status, result.returncode, result.stdout, result.stderr))
+
     diagnostic_probe = r'''source "$1" || exit 78
 case $2 in
     registry)

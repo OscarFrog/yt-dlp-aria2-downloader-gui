@@ -205,7 +205,8 @@ remove_runtime_temporary() {
 }
 
 cleanup_runtime_manager() {
-    local status=$?
+    # Save the status and defer new requests in the same command.
+    local status=$? RUNTIME_TEMP_REGISTRATION_ACTIVE=true
 
     # Command substitutions inherit shell state, but cannot release the parent
     # manager's lock or remove its bootstrap files when their own probe exits.
@@ -213,8 +214,8 @@ cleanup_runtime_manager() {
     # A late request must not interrupt temporary retirement or lock release.
     trap '' HUP INT TERM
     trap - EXIT
-    # The saved status already includes any requested shutdown. Do not replay
-    # it between slots and skip the remaining cleanup or lock release.
+    # Keep the status that brought us here. A request received during
+    # handoff must not be replayed between slots or before unlock.
     local RUNTIME_REQUESTED_EXIT_STATUS=''
     remove_runtime_temporary staged || true
     remove_runtime_temporary gpg || true

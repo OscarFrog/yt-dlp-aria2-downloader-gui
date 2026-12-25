@@ -3513,6 +3513,8 @@ The automated suite checks, among other things:
   Inject HUP at entry to EXIT after both immediate and deferred TERM.
   Require the original status, the three retirement calls in order and
   the final unlock.
+  For ordinary exits 0 and 42, inject the first HUP immediately after
+  saving the status. Verify that retirement cannot replay the request.
 - runtime bootstrap cleanup on HUP/INT/TERM, including creation/registration
   windows, preservation of the first signal status and replaced inodes, partial
   install recovery, and lock retention until foreground writes and GnuPG cleanup
