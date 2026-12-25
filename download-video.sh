@@ -944,20 +944,24 @@ resolve_lock_root() {
 
 resolve_coordination_roots() {
     local candidates='' root
+    local diagnostic='unable to authenticate every historical coordination directory; refusing admission.'
     # One root can be valid after alias deduplication. Require the final
     # delimiter and a separate end marker before trusting a short read.
     # shellcheck disable=SC2310 # Capture checks both pipeline statuses.
-    if ! capture_aria2_reply candidates coordination-roots; then
-        error 'unable to authenticate every historical coordination directory; refusing admission.'
+    if ! capture_aria2_reply candidates coordination-roots \
+        || ! mapfile -t RESOURCE_LOCK_ROOTS <<<"${candidates}"$'\n.' \
+        || ((${#RESOURCE_LOCK_ROOTS[@]} < 2)) \
+        || [[ ${RESOURCE_LOCK_ROOTS[-1]} != . ]]; then
+        error "${diagnostic}"
         return 73
     fi
-    mapfile -t RESOURCE_LOCK_ROOTS <<<"${candidates}"$'\n.' || return 73
-    ((${#RESOURCE_LOCK_ROOTS[@]} >= 2)) || return 73
-    [[ ${RESOURCE_LOCK_ROOTS[-1]} == . ]] || return 73
     unset 'RESOURCE_LOCK_ROOTS[-1]'
     RESOURCE_REGISTRY_OPTIONS=()
     for root in "${RESOURCE_LOCK_ROOTS[@]}"; do
-        [[ ${root} == /* && -d ${root} && ! -L ${root} ]] || return 73
+        if [[ ${root} != /* || ! -d ${root} || -L ${root} ]]; then
+            error "${diagnostic}"
+            return 73
+        fi
         RESOURCE_REGISTRY_OPTIONS+=(--registry "${root}")
     done
     RESOURCE_LOCK_ROOT=${RESOURCE_LOCK_ROOTS[0]}

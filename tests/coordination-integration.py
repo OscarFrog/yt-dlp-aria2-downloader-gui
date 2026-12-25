@@ -4279,23 +4279,31 @@ mapfile() {
     if [[ $# != 2 || $1 != -t ]]; then exit 90; fi
     if [[ $COORDINATION_READ_CASE == prefix ]]; then
         builtin mapfile -n 1 "$@" || exit 91
+    elif [[ $COORDINATION_READ_CASE == missing-end ]]; then
+        builtin mapfile -n 2 "$@" || exit 91
     else
         builtin mapfile "$@" || exit 92
     fi
     printf 'read %s\n' "${RESOURCE_LOCK_ROOTS[0]}" >&2 || exit 93
+    if [[ $COORDINATION_READ_CASE == absent ]]; then
+        RESOURCE_LOCK_ROOTS[1]="$COORDINATION_FIXTURE/absent"
+    fi
     [[ $COORDINATION_READ_CASE != error ]] || return 1
 }
 acquire_output_lock "$PWD/output/$COORDINATION_READ_CASE"
 printf '%s\0' "${RESOURCE_LOCK_ROOTS[@]}" -- "$RESOURCE_LOCK_ROOT" "${RESOURCE_REGISTRY_OPTIONS[@]}"
 '''
-        for case in ('alias', 'error', 'prefix', 'healthy'):
+        for case in ('alias', 'error', 'prefix', 'missing-end', 'absent', 'healthy'):
             with self.subTest(case=case):
                 (self.output / case).mkdir()
                 before = [set(path.glob('*.lock')) for path in self.registries]
                 env = dict(self.env, COORDINATION_READ_CASE=case)
                 result = subprocess.run(['bash', '-c', actor], cwd=self.root, env=env,
                                         capture_output=True, timeout=10)
-                self.assertEqual(result.stderr, b'read ' + os.fsencode(self.registries[0]) + b'\n')
+                expected_stderr = b'read ' + os.fsencode(self.registries[0]) + b'\n'
+                if case not in ('healthy', 'alias'):
+                    expected_stderr += b'Error: unable to authenticate every historical coordination directory; refusing admission.\n'
+                self.assertEqual(result.stderr, expected_stderr)
                 roots = self.registries[:1] if case == 'alias' else self.registries
                 self.assertTrue(all(path.is_dir() for path in roots))
                 locks = [len(set(path.glob('*.lock')) - old)
