@@ -3503,6 +3503,9 @@ The automated suite checks, among other things:
   Gate each of the three registration probes, both removal probes and the
   removal itself. Require TERM status 143, C-locale stat, the full sequence
   exactly once, no surviving child and no remaining work directory.
+  Inspect the removal process before it executes the real rm. Require
+  ignored HUP, INT and TERM, no inherited update lock and no pending alarm.
+  Check that the real operation removes a nonempty work directory.
   Refuse a journal lookup in ensure and rollback. Require one recovery
   diagnostic in each case. Distinguish an unsafe registry parent from an
   invalid data root and an unreadable identity from a changed one. Exercise

@@ -8785,6 +8785,45 @@ sys.exit(module.supervise([sys.executable, '-c', 'raise SystemExit(83)'],
         self.assertNotIn(row['state'], ('T', 't', 'Z', 'X'))
         self.assertFalse((self.root / 'term').exists())
 
+    def test_runtime_removal_has_no_allocation_alarm(self):
+        manager = self.root / 'manager.sh'
+        source = (PROJECT / 'runtime-manager.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        manager.write_text(source.removesuffix('main "$@"\n') + r'''
+export PATH="$1:$PATH"
+exec {LOCK_FD}>"$1/update.lock" || exit 81
+flock -x "$LOCK_FD" || exit 82
+register_runtime_temporary work "$1/work" directory || exit 83
+remove_runtime_temporary work || exit 84
+release_runtime_lock
+''', encoding='utf-8')
+        tool = self.root / 'rm'
+        tool.write_text(r'''#!/usr/bin/python3 -ISB
+from pathlib import Path
+import os
+import signal
+import sys
+
+root = Path(__file__).parent
+assert sys.argv[1:] == ["-rf", "--", str(root / "work")]
+assert all(signal.getsignal(s) == signal.SIG_IGN for s in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM))
+lock = (root / "update.lock").stat()
+assert not any(f.exists() and os.path.samestat(f.stat(), lock) for f in Path("/proc/self/fd").iterdir())
+# Check the inherited timer directly, without delaying every stress run.
+(root / "alarm").write_text(str(signal.alarm(0)))
+os.execv("/usr/bin/rm", ["rm", *sys.argv[1:]])
+''', encoding='utf-8')
+        tool.chmod(0o700)
+        work = self.root / 'work'
+        work.mkdir()
+        (work / 'result').touch()
+        p = self.launch(['bash', str(manager), str(self.root)])
+        out, err = p.communicate(timeout=6)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertEqual((out, err), (b'', b''))
+        self.assertEqual((self.root / 'alarm').read_bytes(), b'0')
+        self.assertFalse(os.path.lexists(work))
+
     def test_runtime_temporary_group_retirement(self):
         manager = self.root / 'manager.sh'
         source = (PROJECT / 'runtime-manager.sh').read_text(encoding='utf-8')

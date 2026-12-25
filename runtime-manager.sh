@@ -608,7 +608,10 @@ create_runtime_temporary() {
 }
 
 retire_runtime_path() (
-    exec_runtime_temporary_tool rm "$@"
+    # A recursive removal can still be making progress after five seconds.
+    # Do not impose an allocation deadline on an irreversible operation.
+    trap '' HUP INT TERM || return 1
+    exec_runtime_child rm "$@"
 )
 
 run_timed_in_dir() (
