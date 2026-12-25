@@ -1106,6 +1106,7 @@ consume_log_data() {
 
             if ((${#pending_data} + ${#prefix} > MAX_PENDING_CHARS)); then
                 pending_data=''
+                last_line=''
                 message='Progress information contained an oversized record; the download continues...'
                 continue
             fi
@@ -1119,6 +1120,7 @@ consume_log_data() {
         if ((${#pending_data} + ${#chunk} > MAX_PENDING_CHARS)); then
             pending_data=''
             discarding_record=true
+            last_line=''
             message='Progress information contained an oversized record; the download continues...'
             return 0
         fi

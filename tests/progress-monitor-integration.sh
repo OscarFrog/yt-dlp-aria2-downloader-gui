@@ -866,6 +866,33 @@ test_monitor_reader_lifecycle() {
         'valid progress after oversized record is preserved'
     finish_success '/tmp/oversized-record-recovery.webm'
 
+    # Render once after the drain. A repeated event must replace the warning
+    # whether the record ends in the block crossing the limit or in the next.
+    local event='YTDLP_PROGRESS_V2|media|251|downloading|250|1000|0|0|0|25.0%|500KiB/s|00:06'
+    local oversized_log="${TEST_ROOT}/oversized.log"
+    sed '$d' "${MONITOR}" >"${probe}"
+    cat >>"${probe}" <<'EOF_OVERSIZED'
+process_is_running() { return 1; }
+main "$@" >"$5/drain-capture"
+EOF_OVERSIZED
+    for scenario in same-block next-block; do
+        {
+            if [[ ${scenario} == next-block ]]; then
+                # Start the oversized record one byte before a 64 KiB boundary.
+                printf '%*s\n' "$((65536 - 3 - ${#event}))" ''
+            fi
+            printf '%s\n' "${event}"
+            head -c 1048577 /dev/zero | tr '\0' 'X'
+            printf '\n%s\n' "${event}"
+        } >"${oversized_log}"
+        assert_status_split 0 "oversized event ${scenario}" \
+            timeout 5s bash "${probe}" "${oversized_log}" 1 "${TEST_ROOT}/absent" audio "${TEST_ROOT}"
+        assert_equals '' "${ASSERT_STDERR}" "oversized event diagnostic ${scenario}"
+        assert_terminal_progress incomplete 0 0 3<"${capture}"
+        assert_file_contains "${capture}" 'Downloading the audio track - 25%' \
+            "repeated event after oversized record ${scenario}"
+    done
+
     # Removing the log path while the worker is alive must not create a busy loop.
     # The already-open descriptor remains safe, but no new records can arrive.
     start_scenario reader-unavailable video "${MONITOR}"
