@@ -244,6 +244,21 @@ for fd_path in /proc/$$/fd/*; do
     target=$(readlink -- "${fd_path}" 2>/dev/null || true)
     [[ ${target} != */yt-dlp-aria2-downloader/runtime/update.lock ]] || : >"${MOCK_FD_LEAK_MARKER:?}"
 done
+if [[ -n ${MOCK_GPG_OUTPUT:-} ]]; then
+    for arg in "$@"; do
+        case ${MOCK_GPG_OUTPUT}:${arg} in
+            import:--import)
+                printf '%262145s' x >&2
+                exit 0
+                ;;
+            verify:--import) printf '%s\n' 'successful import diagnostic' >&2 ;;
+            verify:--verify)
+                printf 'bad\0output' >&2
+                exit 0
+                ;;
+        esac
+    done
+fi
 if [[ ${MOCK_GPG_VERIFY_FAIL:-0} == 1 ]]; then
     for arg in "$@"; do
         if [[ ${arg} == --verify ]]; then
@@ -1171,6 +1186,7 @@ test_signature_failure_bootstrap() {
     local verify_failure_status=0
     local verify_failure_error=''
     local unverified_candidates=''
+    local operation='' output_error=''
 
     # A fresh bootstrap must refuse a yt-dlp candidate whose signed manifest
     # cannot be verified. Import remains successful; only --verify is mutated.
@@ -1199,6 +1215,30 @@ test_signature_failure_bootstrap() {
         [[ -z ${unverified_candidates} ]] \
             || fail 'signature-failure bootstrap retained an unverified yt-dlp candidate'
     fi
+
+    # A successful command cannot authorize installation with an invalid capture.
+    for operation in import verify; do
+        verify_failure_status=0
+        "${runtime_env[@]}" XDG_DATA_HOME="${TEST_ROOT}/gpg-${operation}" \
+            MOCK_GPG_OUTPUT="${operation}" "${RUNTIME_MANAGER}" ensure \
+            >"${TEST_ROOT}/gpg.out" 2>"${TEST_ROOT}/gpg.err" || verify_failure_status=$?
+        [[ ${verify_failure_status} == 1 && ! -s ${TEST_ROOT}/gpg.out ]] \
+            || fail "invalid GnuPG ${operation} output did not stop bootstrap"
+        [[ ! -L ${TEST_ROOT}/gpg-${operation}/yt-dlp-aria2-downloader/runtime/yt-dlp/current ]] \
+            || fail "invalid GnuPG ${operation} output allowed activation"
+        if [[ ${operation} == import ]]; then
+            output_error='GnuPG key import exceeded the 262144-byte output limit.'
+            assert_file_contains "${TEST_ROOT}/gpg.err" '[diagnostic truncated]' \
+                'oversized GnuPG diagnostic was not truncated'
+        else
+            output_error='invalid NUL in GnuPG signature verification output.'
+            if grep -Fq 'successful import diagnostic' "${TEST_ROOT}/gpg.err"; then
+                fail 'verification repeated a stale import diagnostic'
+            fi
+        fi
+        assert_file_contains "${TEST_ROOT}/gpg.err" "${output_error}" \
+            "missing bounded GnuPG ${operation} diagnostic"
+    done
 }
 
 test_fresh_runtime_bootstrap() {

@@ -5708,6 +5708,11 @@ For fresh yt-dlp installations, close stderr or direct it to a full device.
 Record the actual verifier status once and require the complete engine receipt
 on success. With a wrong digest and the same full device require verification
 failure, an empty receipt and no installation or active link.
+For GnuPG commands that exit successfully, emit 262,145 bytes during key
+import or a NUL during signature verification. Require status 1, an empty
+receipt and no active yt-dlp link. Check that the oversized diagnostic is
+truncated and that a rejected verification capture never repeats the
+successful import message.
 The bootstrap cleanup fixture reports a failure after removing the GnuPG
 home, the yt-dlp workspace or the Deno workspace. It checks the exact
 removal sequence, preserves any initial signature failure and requires

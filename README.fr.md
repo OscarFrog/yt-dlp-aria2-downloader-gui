@@ -445,6 +445,12 @@ Le téléchargement lent d’un runtime peut durer jusqu’à 30 minutes par fic
 mais s’arrête après 30 secondes sans réelle progression. Définissez
 `YTDLP_ARIA2_RUNTIME_MAX_TIME_SECONDS` entre 10 et 1800 pour accorder moins de temps.
 
+Lors de l’installation de yt-dlp, le gestionnaire contrôle la sortie de
+GnuPG à l’import de la clé et à la vérification de la signature.
+L’installation s’arrête si une commande échoue, si sa sortie dépasse
+262 144 octets ou contient un octet nul, ou si le lecteur attend encore
+six secondes après le délai de validation.
+
 Depuis un dossier ZIP/Git, téléchargez et préparez explicitement les runtimes manquants avec :
 
 ```bash

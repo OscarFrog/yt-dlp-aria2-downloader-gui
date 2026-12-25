@@ -2084,8 +2084,11 @@ itself with `head`. Linux preserves this timer across exec. The reader gets
 the probe timeout plus six seconds for the producer's five-second shutdown
 grace and final output. On expiry the manager rejects the incomplete capture
 and preserves a nonzero producer status, otherwise reporting 124. It sends
-no signal to the detached writer. The same supervisor replacement runs inside
-GnuPG command substitutions. Ordinary timed commands use `run_timed` or
+no signal to the detached writer. GnuPG key import and signature verification
+use this same bounded capture. Each must succeed with a complete text
+capture before installation can proceed. A rejected capture can leave its
+destination unchanged, so the manager clears the previous diagnostic before
+verification. Ordinary timed commands use `run_timed` or
 `run_timed_in_dir` to create the process that executes the helper.
 The original manager retains the lock. If cancellation was recorded during
 capture allocation, it removes the capture and skips the probe. For an

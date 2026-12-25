@@ -416,6 +416,11 @@ A slow runtime download can take up to 30 minutes per file, but stops after
 30 seconds without real progress. Set `YTDLP_ARIA2_RUNTIME_MAX_TIME_SECONDS`
 between 10 and 1800 to allow less time.
 
+During yt-dlp installation, the manager checks GnuPG output when importing
+the key and verifying the signature. Installation stops if either command
+fails, its output exceeds 262,144 bytes or contains a NUL byte, or the
+reader is still waiting six seconds after the validation interval.
+
 From a ZIP/Git directory, explicitly download and prepare missing runtimes with:
 
 ```bash

@@ -1680,18 +1680,22 @@ bootstrap_ytdlp_version() {
         return 1
     fi
 
-    if ! gpg_output=$(exec_timed "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" \
-        gpg --batch --homedir "${gpg_home}" --import "${YTDLP_PUBLIC_KEY}" 2>&1); then
+    if ! capture_bounded_timed_output gpg_output 'GnuPG key import' \
+        "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" \
+        gpg --batch --homedir "${gpg_home}" --import "${YTDLP_PUBLIC_KEY}"; then
         error 'yt-dlp bootstrap failed: unable to import the signing key.'
-        runtime_stderr "${gpg_output}"
+        print_probe_diagnostic "${gpg_output}"
         cleanup_ytdlp_bootstrap_work
         return 1
     fi
-    if ! gpg_output=$(exec_timed "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" \
+    # A rejected capture can leave its destination unchanged.
+    gpg_output=''
+    if ! capture_bounded_timed_output gpg_output 'GnuPG signature verification' \
+        "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" \
         gpg --batch --homedir "${gpg_home}" \
-        --verify "${work}/SHA2-256SUMS.sig" "${work}/SHA2-256SUMS" 2>&1); then
+        --verify "${work}/SHA2-256SUMS.sig" "${work}/SHA2-256SUMS"; then
         error 'yt-dlp bootstrap failed: SHA-256 manifest signature verification failed.'
-        runtime_stderr "${gpg_output}"
+        print_probe_diagnostic "${gpg_output}"
         cleanup_ytdlp_bootstrap_work
         return 1
     fi
