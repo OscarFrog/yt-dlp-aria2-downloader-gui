@@ -92,9 +92,9 @@ register_runtime_temporary() {
     esac
     exec {temporary_fd}<"${path}" || return 73
     fd_path="/proc/${BASHPID}/fd/${temporary_fd}"
-    opened_identity=$(LC_ALL=C stat -Lc '%d:%i' -- "${fd_path}" 2>/dev/null) || opened_identity=''
-    current_identity=$(LC_ALL=C stat -c '%d:%i' -- "${path}" 2>/dev/null) || current_identity=''
-    owner=$(LC_ALL=C stat -Lc '%u' -- "${fd_path}" 2>/dev/null) || owner=''
+    opened_identity=$(LC_ALL=C exec_runtime_temporary_tool stat -Lc '%d:%i' -- "${fd_path}" 2>/dev/null) || opened_identity=''
+    current_identity=$(LC_ALL=C exec_runtime_temporary_tool stat -c '%d:%i' -- "${path}" 2>/dev/null) || current_identity=''
+    owner=$(LC_ALL=C exec_runtime_temporary_tool stat -Lc '%u' -- "${fd_path}" 2>/dev/null) || owner=''
     if [[ ! ${opened_identity} =~ ^[0123456789]+:[0123456789]+$ ||
         ${opened_identity} != "${current_identity}" || ${owner} != "${EUID}" ||
         -L ${path} ]]; then
@@ -145,7 +145,7 @@ remove_runtime_temporary() {
     # still names the temporary. Retire the descriptor and registration first.
     RUNTIME_TEMP_REGISTRATION_ACTIVE=true
     if [[ -e ${path} || -L ${path} ]]; then
-        current_identity=$(LC_ALL=C stat -c '%d:%i' -- "${path}" 2>/dev/null) || current_identity=''
+        current_identity=$(LC_ALL=C exec_runtime_temporary_tool stat -c '%d:%i' -- "${path}" 2>/dev/null) || current_identity=''
         if [[ -L ${path} ||
             ${current_identity} != "${RUNTIME_TEMP_IDENTITIES[${slot}]}" ]]; then
             warning "preserving an identity-changed runtime temporary path: ${path}"
@@ -158,15 +158,15 @@ remove_runtime_temporary() {
         else
             # Agent shutdown is an external command: revalidate the pathname
             # before removal while the held descriptor prevents inode reuse.
-            current_identity=$(LC_ALL=C stat -c '%d:%i' -- "${path}" 2>/dev/null) || current_identity=''
+            current_identity=$(LC_ALL=C exec_runtime_temporary_tool stat -c '%d:%i' -- "${path}" 2>/dev/null) || current_identity=''
             if [[ -L ${path} ||
                 ${current_identity} != "${RUNTIME_TEMP_IDENTITIES[${slot}]}" ]]; then
                 warning "preserving an identity-changed runtime temporary path: ${path}"
                 removal_status=1
             elif [[ ${RUNTIME_TEMP_KINDS[${slot}]} == directory ]]; then
-                rm -rf -- "${path}" || removal_status=1
+                retire_runtime_path -rf -- "${path}" || removal_status=1
             else
-                rm -f -- "${path}" || removal_status=1
+                retire_runtime_path -f -- "${path}" || removal_status=1
             fi
         fi
     elif ! runtime_entry_is_absent "${path}"; then
@@ -417,7 +417,7 @@ publish_runtime_marker() {
             fi
         fi
         if [[ ${published} != true ]]; then
-            rm -f -- "${temporary}" || warning "unable to discard unpublished ${description}."
+            retire_runtime_path -f -- "${temporary}" || warning "unable to discard unpublished ${description}."
         fi
     fi
     finish_runtime_temp_registration
@@ -560,29 +560,35 @@ run_child() (
     exec_runtime_child "$@"
 )
 
-# Only the command substitution and its child defer group shutdown here.
-# The manager still records it and needs the new name to dispose of the
-# object. Bound the single mktemp process without requiring GNU timeout.
-create_runtime_temporary() {
+# Keep the owner responsive to shutdown while a short, single-process
+# operation finishes. No extra shell should wait with a copy of the lock.
+exec_runtime_temporary_tool() {
     [[ ${BASHPID} != "${RUNTIME_CLEANUP_OWNER_BASHPID}" ]] || return 70
     trap '' HUP INT TERM || return 1
-    # Replace the substitution shell. A waiting shell would retain the lock.
-    exec_runtime_child python3 -I -S -B - "$@" <<'PY_RUNTIME_MKTEMP'
+    exec_runtime_child python3 -I -S -B - "$@" <<'PY_RUNTIME_TEMPORARY'
 import os
 import signal
 import sys
 
-# The timer survives exec. A failed allocation may already have taken
+# The timer survives exec. A failed operation may already have taken
 # effect, so never retry or try to identify an unknown name by scanning.
 signal.signal(signal.SIGALRM, signal.SIG_DFL)
 signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
 signal.alarm(5)
 try:
-    os.execvp("mktemp", ["mktemp", *sys.argv[1:]])
+    os.execvp(sys.argv[1], sys.argv[1:])
 except OSError:
     raise SystemExit(73) from None
-PY_RUNTIME_MKTEMP
+PY_RUNTIME_TEMPORARY
 }
+
+create_runtime_temporary() {
+    exec_runtime_temporary_tool mktemp "$@"
+}
+
+retire_runtime_path() (
+    exec_runtime_temporary_tool rm "$@"
+)
 
 run_timed_in_dir() (
     local seconds=$1

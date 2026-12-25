@@ -2100,7 +2100,10 @@ directory, temporary GnuPG home and package marker, the allocator ignores
 HUP, INT and TERM so a group cancellation cannot discard the new name
 between creation and handoff. The manager still records shutdown requests.
 The child arms a five-second alarm before replacing itself with mktemp.
-This timer covers mktemp, not interpreter startup or uninterruptible I/O.
+Temporary registration and retirement use the same signal handling and
+per-command timer for the identity checks with stat and removal with rm.
+Neither interpreter startup nor uninterruptible I/O is bounded by the alarm.
+An interrupted removal can be partial. It is reported and never retried.
 An allocation failure can occur after creation. If no authenticated name
 is available, the manager neither retries nor scans for a possible residue.
 The optional package records are written before locking. The manager

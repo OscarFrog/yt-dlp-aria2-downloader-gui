@@ -3499,6 +3499,10 @@ The automated suite checks, among other things:
   manager during successful allocation and during failed chmod and rename
   for each record. Require status 143, no unpublished temporary and an
   intact ownership sentinel when the second record is interrupted.
+- temporary registration and retirement under process group cancellation.
+  Gate each of the three registration probes, both removal probes and the
+  removal itself. Require TERM status 143, C-locale stat, the full sequence
+  exactly once, no surviving child and no remaining work directory.
 - runtime bootstrap cleanup on HUP/INT/TERM, including creation/registration
   windows, preservation of the first signal status and replaced inodes, partial
   install recovery, and lock retention until foreground writes and GnuPG cleanup

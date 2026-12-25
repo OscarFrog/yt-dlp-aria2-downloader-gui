@@ -8785,6 +8785,66 @@ sys.exit(module.supervise([sys.executable, '-c', 'raise SystemExit(83)'],
         self.assertNotIn(row['state'], ('T', 't', 'Z', 'X'))
         self.assertFalse((self.root / 'term').exists())
 
+    def test_runtime_temporary_group_retirement(self):
+        manager = self.root / 'manager.sh'
+        source = (PROJECT / 'runtime-manager.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        manager.write_text(source.removesuffix('main "$@"\n') + r'''
+export HOME=$1 TARGET=$2 PATH="${1%/*}:$PATH"
+initialize_runtime_layout() { return 0; }
+initialize_runtime_platform() { return 0; }
+prepare_runtime_storage() { return 0; }
+dispatch_runtime_command() {
+    RUNTIME_TEMP_REGISTRATION_ACTIVE=true
+    register_runtime_temporary work "$HOME/work" directory || { finish_runtime_temp_registration; exit 81; }
+    finish_runtime_temp_registration
+    remove_runtime_temporary work || exit 82
+    exit 83
+}
+main "$@"
+''', encoding='utf-8')
+        for step in ('stat', 'rm'):
+            tool = self.root / step
+            tool.write_text(r'''#!/usr/bin/env bash
+set -eu
+tool=${0##*/}
+if [[ $tool == stat && $LC_ALL != C ]]; then exit 90; fi
+printf '%s\n' "$tool" >>"$HOME/calls"
+mapfile -t calls <"$HOME/calls"
+if [[ ${#calls[@]} == "$TARGET" ]]; then
+    printf '%s\n' "$BASHPID" >"$HOME/ready"
+    IFS= read -rt 5 answer <>"$HOME/gate"
+fi
+exec "/usr/bin/$tool" "$@"
+''', encoding='utf-8')
+            tool.chmod(0o700)
+        expected = ['stat'] * 5 + ['rm']
+        for index in range(1, len(expected) + 1):
+            with self.subTest(call=index), ExitStack() as stack:
+                root = self.root / str(index)
+                root.mkdir()
+                (root / 'work').mkdir()
+                os.mkfifo(root / 'gate')
+                gate = os.open(root / 'gate', os.O_RDWR | os.O_NONBLOCK)
+                stack.callback(os.close, gate)
+                p = self.launch(['bash', str(manager), str(root), str(index)])
+                try:
+                    pid = int(self.wait_file(f'{index}/ready', p))
+                    self.observer.claim(pid)
+                    for member in (p.pid, pid):
+                        self.assertEqual(os.getsid(member), p.pid)
+                        self.assertEqual(os.getpgid(member), p.pid)
+                    self.assertIsNone(p.poll())
+                    os.killpg(p.pid, signal.SIGTERM)
+                finally:
+                    os.write(gate, b'go\n')
+                out, err = p.communicate(timeout=6)
+                self.assertEqual(p.returncode, 143, err)
+                self.assertEqual((out, err), (b'', b''))
+                self.assertEqual((root / 'calls').read_text().splitlines(), expected)
+                self.assertFalse(os.path.lexists(root / 'work'))
+                self.assertEqual(self.sample_consumers()['live'], {})
+
     def test_runtime_marker_interruption(self):
         manager = self.root / 'manager.sh'
         source = (PROJECT / 'runtime-manager.sh').read_text(encoding='utf-8')
