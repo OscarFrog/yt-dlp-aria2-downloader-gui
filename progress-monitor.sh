@@ -1001,23 +1001,32 @@ result_file_confirms_output() {
     local final_path=''
     local resolved_path=''
     local record_size=''
+    local result_fd='' read_status=0
     local bytes=0
 
     # Bash read discards NUL. Count the bytes and actual LF delimiters so
     # a shortened record cannot silently name a different existing file.
     [[ -f ${RESULT_FILE} && -s ${RESULT_FILE} ]] || return 1
     record_size=$(LC_ALL=C stat -Lc '%s' -- "${RESULT_FILE}" 2>/dev/null) || return 1
-    # A loop's status loses the final read error, even with errexit.
+    # Silence only the open. A broken stderr pipe must not trigger the
+    # progress reader's PIPE trap, but later read diagnostics must survive.
+    if ! { command exec {result_fd}<"${RESULT_FILE}"; } 2>/dev/null; then
+        monitor_stderr 'Error: unable to open the download result.'
+        return 1
+    fi
+    # Retain the terminal read status across descriptor cleanup.
     while :; do
         IFS= read -r candidate || {
-            (($? == 1)) || return 1
+            read_status=$?
             break
         }
         bytes=$((bytes + ${#candidate} + 1))
         if [[ -n ${candidate} ]]; then
             final_path=${candidate}
         fi
-    done <"${RESULT_FILE}" || return 1
+    done <&"${result_fd}" || read_status=2
+    command exec {result_fd}<&- || return 1
+    ((read_status == 1)) || return 1
     if [[ -n ${candidate} ]]; then
         bytes=$((bytes + ${#candidate}))
         final_path=${candidate}
@@ -1320,8 +1329,10 @@ monitor_worker_progress() {
 report_progress_completion() {
     # The atomic result file is necessary but not sufficient: confirm that its
     # final path names an actual regular file before presenting 100 percent.
+    # A read diagnostic sent to a broken stderr pipe must not run the
+    # parent's progress-reader PIPE trap before the final status is emitted.
     # shellcheck disable=SC2310 # Predicate failure is the expected incomplete case.
-    if result_file_confirms_output; then
+    if (result_file_confirms_output); then
         phase='verifying'
         message='Verifying the final media file...'
         emit_progress "${VERIFY_PERCENT}" "${message}"

@@ -2938,6 +2938,30 @@ initialize_progress_state() {
 }
 main admitted 1 result video ."""
         posix_vanished_log = 'set -o posix\n' + vanished_log
+        vanished_result = r"""printf 'log\n' >progress
+printf '%s\n' "$PWD/foreign" >receipt
+process_is_running() { return 1; }
+stat() {
+    [[ $# == 4 && $1 == -Lc && $2 == %s && $3 == -- && $4 == receipt ]] || exit 81
+    command stat "$@" && mv -- receipt moved-result
+}
+main progress 1 receipt video .
+exit 0"""
+        failed_result = r"""printf 'log\n' >progress
+printf '%s\n' "$PWD/foreign" >receipt
+process_is_running() { return 1; }
+read() {
+    local status=0
+    builtin read "$@" || status=$?
+    if [[ $status == 1 && /dev/stdin -ef $PWD/receipt ]]; then
+        printf 'read reached\n' >read-marker
+        printf 'receipt fault\n' >&2 || exit 84
+        return 74
+    fi
+    return "$status"
+}
+main progress 1 receipt video .
+exit 0"""
         staging_platform = r"""grep() {
     [[ $# == 3 && $1 == -Eqx && $2 == 'ID=(fedora|"fedora")' && $3 == /etc/os-release ]] || exit 81
     printf 'platform probe\n'
@@ -2975,6 +2999,8 @@ require_install_tree_commands"""
              b'Error: progress log is missing or unreadable: missing\n'),
             ('progress-monitor.sh', vanished_log, 66, b'Error: unable to open progress log: admitted\n'),
             ('progress-monitor.sh', posix_vanished_log, 66, b'Error: unable to open progress log: admitted\n'),
+            ('progress-monitor.sh', vanished_result, 0, b'Error: unable to open the download result.\n'),
+            ('progress-monitor.sh', failed_result, 0, b'receipt fault\n'),
             ('download-video.sh', plan, 39, b'Download failed during format planning with exit code 39.\n'),
             ('download-video.sh', 'DOWNLOAD_STATUS=143\nfinalize_download', 143, b'Download failed with exit code 143.\n'),
             ('download-video.sh', 'MACHINE_PROGRESS=false\nvalidate_hls_duration_parity 4000000 3000000 foreign', 65,
@@ -3047,6 +3073,21 @@ require_install_tree_commands"""
                             self.assertEqual((Path(root) / 'vanished').read_bytes(), b'log\n')
                             self.assertFalse(os.path.lexists(Path(root) / 'admitted'))
                             (Path(root) / 'vanished').unlink()
+                        elif code in (vanished_result, failed_result):
+                            markers += (b'1\n# Analyzing the webpage...\n'
+                                        b'1\n# Download ended before the final file was confirmed.\n')
+                            receipt = Path(root) / 'receipt'
+                            if code == vanished_result:
+                                moved = Path(root) / 'moved-result'
+                                self.assertEqual(moved.read_bytes(), os.fsencode(f'{foreign}\n'))
+                                self.assertFalse(os.path.lexists(receipt))
+                                moved.unlink()
+                            else:
+                                marker = Path(root) / 'read-marker'
+                                self.assertEqual(marker.read_bytes(), b'read reached\n')
+                                self.assertEqual(receipt.read_bytes(), os.fsencode(f'{foreign}\n'))
+                                marker.unlink()
+                                receipt.unlink()
                         elif code in (dialog, diagnostic):
                             markers += b'dialog failed\n'
                         elif code == settings:
