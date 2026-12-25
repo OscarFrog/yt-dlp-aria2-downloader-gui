@@ -766,13 +766,24 @@ test_xdg_data_home_hardening() {
     mkdir -p -- "${neighbor}" "${line_target}" "${alias_home}/.local"
     ln -s -- "${line_target}" "${alias_home}/.local/share"
     status=0
-    "${runtime_env[@]}" XDG_DATA_HOME="${alias_home}/.local/share" \
+    "${runtime_env[@]}" HOME="${alias_home}" XDG_DATA_HOME="${alias_home}/.local/share" \
         "${RUNTIME_MANAGER}" path yt-dlp >"${TEST_ROOT}/alias.stdout" \
         2>"${TEST_ROOT}/alias.stderr" || status=$?
     [[ ${status} == 73 && ! -s ${TEST_ROOT}/alias.stdout ]] \
         || fail "line-unsafe physical XDG root returned ${status} or published a path"
     assert_file_contains "${TEST_ROOT}/alias.stderr" \
         'XDG_DATA_HOME did not resolve to a safe absolute non-root path' 'physical XDG refusal'
+
+    # The same spelling selected by default must identify its actual source.
+    status=0
+    "${runtime_env[@]}" HOME="${alias_home}" XDG_DATA_HOME='' \
+        "${RUNTIME_MANAGER}" path yt-dlp >"${TEST_ROOT}/default.stdout" \
+        2>"${TEST_ROOT}/default.stderr" || status=$?
+    [[ ${status} == 73 && ! -s ${TEST_ROOT}/default.stdout ]] \
+        || fail "line-unsafe default data home returned ${status} or published a path"
+    assert_mock_receipt "${TEST_ROOT}/default.stderr" \
+        'Error: the default data directory (~/.local/share) did not resolve to a safe absolute non-root path.' \
+        'physical default data refusal'
     assert_mock_receipt "${registry_marker}" "${symlink_target}" 'refusal preserves prior registry'
 
     # An unsafe optional registry must not prevent use of a valid runtime.

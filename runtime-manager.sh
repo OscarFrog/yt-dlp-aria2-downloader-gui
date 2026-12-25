@@ -2517,6 +2517,7 @@ initialize_runtime_layout() {
     local output_variable=$1
     local data_home=''
     local canonical_data_home=''
+    local data_home_description='XDG_DATA_HOME'
 
     if [[ -z ${HOME:-} || ${HOME} != /* || ${HOME} == / ||
         ${HOME} == *$'\n'* || ${HOME} == *$'\r'* ]]; then
@@ -2524,12 +2525,13 @@ initialize_runtime_layout() {
         return 64
     fi
 
-    data_home=${XDG_DATA_HOME:-${HOME}/.local/share}
+    data_home=${XDG_DATA_HOME:-}
     if [[ ${data_home} != /* || ${data_home} == / ||
         ${data_home} == *$'\n'* || ${data_home} == *$'\r'* ]]; then
         data_home="${HOME}/.local/share"
+        data_home_description='the default data directory (~/.local/share)'
     fi
-    canonicalize_runtime_data_home "${data_home}" canonical_data_home || return $?
+    canonicalize_runtime_data_home "${data_home}" canonical_data_home "${data_home_description}" || return $?
     data_home=${canonical_data_home}
     readonly RUNTIME_ROOT="${data_home}/${APP_ID}/runtime"
     readonly YTDLP_ROOT="${RUNTIME_ROOT}/yt-dlp"
