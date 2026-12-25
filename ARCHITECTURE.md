@@ -2096,13 +2096,17 @@ destination unchanged, so the manager clears the previous diagnostic before
 verification. Ordinary timed commands use `run_timed` or
 `run_timed_in_dir` to create the process that executes the helper.
 The original manager retains the lock. For each probe file, bootstrap
-directory and temporary GnuPG home, the allocation subprocess ignores
+directory, temporary GnuPG home and package marker, the allocator ignores
 HUP, INT and TERM so a group cancellation cannot discard the new name
 between creation and handoff. The manager still records shutdown requests.
 The child arms a five-second alarm before replacing itself with mktemp.
 This timer covers mktemp, not interpreter startup or uninterruptible I/O.
 An allocation failure can occur after creation. If no authenticated name
 is available, the manager neither retries nor scans for a possible residue.
+The optional package records are written before locking. The manager
+defers shutdown separately for each file through publication or disposal.
+It preserves a published ownership sentinel if the registry update fails
+or is interrupted. These two renames are independent.
 If cancellation was recorded during
 capture allocation, it removes the capture and skips the probe. For an
 active probe it defers exit through capture disposal and preserves the

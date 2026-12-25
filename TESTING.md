@@ -3495,6 +3495,10 @@ The automated suite checks, among other things:
   curl stall options in the call log. Simulate an error after the real rename
   of `current` and `rejected`. Verify status 1, the actual links, journal replay
   and diagnostics that account for possible changes despite the error.
+- runtime marker cleanup before lock acquisition. Deliver TERM to the
+  manager during successful allocation and during failed chmod and rename
+  for each record. Require status 143, no unpublished temporary and an
+  intact ownership sentinel when the second record is interrupted.
 - runtime bootstrap cleanup on HUP/INT/TERM, including creation/registration
   windows, preservation of the first signal status and replaced inodes, partial
   install recovery, and lock retention until foreground writes and GnuPG cleanup

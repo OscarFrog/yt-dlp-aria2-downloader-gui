@@ -8785,6 +8785,63 @@ sys.exit(module.supervise([sys.executable, '-c', 'raise SystemExit(83)'],
         self.assertNotIn(row['state'], ('T', 't', 'Z', 'X'))
         self.assertFalse((self.root / 'term').exists())
 
+    def test_runtime_marker_interruption(self):
+        manager = self.root / 'manager.sh'
+        source = (PROJECT / 'runtime-manager.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        manager.write_text(source.removesuffix('main "$@"\n') + r'''
+export HOME=$1 TARGET=$2 STEP=$3 PATH="${1%/*}:$PATH"
+initialize_runtime_layout() { return 0; }
+initialize_runtime_platform() { return 0; }
+prepare_runtime_storage() { record_runtime_data_home "$HOME/custom"; }
+dispatch_runtime_command() { exit 81; }
+main "$@"
+''', encoding='utf-8')
+        steps = ('mktemp', 'chmod', 'mv')
+        for step in steps:
+            tool = self.root / step
+            tool.write_text(r'''#!/usr/bin/env bash
+set -eu
+tool=${0##*/}
+if [[ $tool == "$STEP" && $* == *"$TARGET."* ]]; then
+    if [[ $tool == mktemp ]]; then path=$(/usr/bin/mktemp "$@"); fi
+    printf '%s\n' "$tool" >>"$HOME/interruptions"
+    IFS= read -rt 5 answer <>"$HOME/gate"
+    if [[ $tool == mktemp ]]; then
+        printf '%s\n' "$path"
+        exit 0
+    fi
+    exit 1
+fi
+exec "/usr/bin/$tool" "$@"
+''', encoding='utf-8')
+            tool.chmod(0o700)
+        for target in ('.runtime-owner', '.runtime-data-home'):
+            for step in steps:
+                with self.subTest(target=target, step=step), ExitStack() as stack:
+                    home = self.root / f'{target}-{step}'
+                    home.mkdir(mode=0o700)
+                    os.mkfifo(home / 'gate')
+                    gate = os.open(home / 'gate', os.O_RDWR | os.O_NONBLOCK)
+                    stack.callback(os.close, gate)
+                    p = self.launch(['bash', str(manager), str(home), target, step])
+                    try:
+                        self.assertEqual(self.wait_file(f'{home.name}/interruptions', p), step + '\n')
+                        self.assertEqual(len(list(home.rglob(target + '.*'))), 1)
+                        self.assertIsNone(p.poll())
+                        descriptor = os.pidfd_open(p.pid)
+                        stack.callback(os.close, descriptor)
+                        signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+                    finally:
+                        os.write(gate, b'go\n')
+                    out, err = p.communicate(timeout=6)
+                    self.assertEqual(p.returncode, 143, err)
+                    self.assertEqual(out, b'')
+                    self.assertEqual((home / 'interruptions').read_text(), step + '\n')
+                    files = sorted(x.name for x in home.rglob('*') if not x.is_dir() and x.name != 'gate')
+                    prior = ['.package-runtime-owner-v1'] if target == '.runtime-data-home' else []
+                    self.assertEqual(files, [*prior, 'interruptions'])
+
     def test_runtime_group_term_during_temporary_allocation(self):
         manager = self.root / 'manager.sh'
         source = (PROJECT / 'runtime-manager.sh').read_text(encoding='utf-8')

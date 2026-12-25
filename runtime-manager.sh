@@ -388,6 +388,42 @@ ensure_private_directory() {
     return 0
 }
 
+# Defer shutdown only while this invocation owns a marker temporary. A
+# completed rename transfers the file to the package cleanup protocol.
+publish_runtime_marker() {
+    local destination=$1
+    local template=$2
+    local description=$3
+    local temporary=''
+    local published=false
+    shift 3
+
+    RUNTIME_TEMP_REGISTRATION_ACTIVE=true
+    if ! temporary=$(create_runtime_temporary --tmpdir="${destination%/*}" "${template}") \
+        || [[ -z ${temporary} ]]; then
+        warning "unable to create ${description}."
+    else
+        if [[ -n ${RUNTIME_REQUESTED_EXIT_STATUS} ]]; then
+            : # Discard the unpublished file before replaying the signal.
+        elif ! printf '%s\n' "$@" >"${temporary}"; then
+            warning "unable to write ${description}."
+        elif ! chmod 600 -- "${temporary}"; then
+            warning "unable to secure ${description}."
+        elif [[ -z ${RUNTIME_REQUESTED_EXIT_STATUS} ]]; then
+            if mv -Tf -- "${temporary}" "${destination}"; then
+                published=true
+            else
+                warning "unable to publish ${description}."
+            fi
+        fi
+        if [[ ${published} != true ]]; then
+            rm -f -- "${temporary}" || warning "unable to discard unpublished ${description}."
+        fi
+    fi
+    finish_runtime_temp_registration
+    [[ ${published} == true ]]
+}
+
 record_runtime_data_home() {
     local data_home=$1
     local registry_data_home=''
@@ -395,8 +431,6 @@ record_runtime_data_home() {
     local managed_data_root="${data_home}/${APP_ID}"
     local marker=''
     local sentinel="${managed_data_root}/${RUNTIME_OWNER_SENTINEL}"
-    local marker_temporary=''
-    local sentinel_temporary=''
 
     # The sentinel is a non-secret ownership proof used by RPM final-removal
     # cleanup. It makes a custom marker alone insufficient to authorize deletion.
@@ -405,36 +439,9 @@ record_runtime_data_home() {
         return 0
     fi
 
-    sentinel_temporary=$(
-        mktemp \
-            --tmpdir="${managed_data_root}" \
-            '.runtime-owner.XXXXXXXX'
-    ) || {
-        warning 'unable to create runtime ownership sentinel.'
-        return 0
-    }
-
-    if ! printf 'app=%s
-uid=%s
-home=%s
-data=%s
-' \
-        "${APP_ID}" "${EUID}" "${HOME%/}" "${data_home}" \
-        >"${sentinel_temporary}"; then
-        rm -f -- "${sentinel_temporary}" || true
-        warning 'unable to write runtime ownership sentinel.'
-        return 0
-    fi
-    if ! chmod 600 -- "${sentinel_temporary}"; then
-        rm -f -- "${sentinel_temporary}" || true
-        warning 'unable to secure runtime ownership sentinel.'
-        return 0
-    fi
-    if ! mv -Tf -- "${sentinel_temporary}" "${sentinel}"; then
-        rm -f -- "${sentinel_temporary}" || true
-        warning 'unable to publish runtime ownership sentinel.'
-        return 0
-    fi
+    publish_runtime_marker "${sentinel}" '.runtime-owner.XXXXXXXX' \
+        'runtime ownership sentinel' "app=${APP_ID}" "uid=${EUID}" \
+        "home=${HOME%/}" "data=${data_home}" || return 0
 
     # The standard registry is a separate path when XDG_DATA_HOME is custom.
     # Anchor an initially safe symlink spelling before creating any registry
@@ -455,32 +462,8 @@ data=%s
         return 0
     fi
 
-    marker_temporary=$(
-        mktemp \
-            --tmpdir="${registry_root}" \
-            '.runtime-data-home.XXXXXXXX'
-    ) || {
-        warning 'unable to create runtime-location marker.'
-        return 0
-    }
-
-    if ! printf '%s
-' "${data_home}" >"${marker_temporary}"; then
-        rm -f -- "${marker_temporary}" || true
-        warning 'unable to write runtime-location marker.'
-        return 0
-    fi
-    if ! chmod 600 -- "${marker_temporary}"; then
-        rm -f -- "${marker_temporary}" || true
-        warning 'unable to secure runtime-location marker.'
-        return 0
-    fi
-    if ! mv -Tf -- "${marker_temporary}" "${marker}"; then
-        rm -f -- "${marker_temporary}" || true
-        warning 'unable to publish runtime-location marker.'
-        return 0
-    fi
-
+    publish_runtime_marker "${marker}" '.runtime-data-home.XXXXXXXX' \
+        'runtime-location marker' "${data_home}" || return 0
     return 0
 }
 
