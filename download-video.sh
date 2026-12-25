@@ -280,8 +280,8 @@ cleanup() {
     if [[ -n ${MEDIA_WORKSPACE} && (${ARTE_MEDIA_VALIDATION_PENDING} == true ||
         ${MEDIA_WORKSPACE_HANDOFF_PENDING} == true) ]]; then
         engine_stderr \
-            "Warning: Media validation or publication did not finish; preserving local media for inspection: ${MEDIA_WORKSPACE}" \
-            'These files are not a validated final result and will not be resumed or published automatically.'
+            "Warning: preserving local media for inspection: ${MEDIA_WORKSPACE}" \
+            'Check the destination for a completed download. These working files will not be resumed or published automatically.'
     elif [[ -n ${MEDIA_WORKSPACE} && ${active_media_staging_safe} == true &&
         ${MEDIA_WORKSPACE_CLEANUP_SAFE} == true ]]; then
         local -a retained_options=()
