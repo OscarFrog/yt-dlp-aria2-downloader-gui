@@ -2795,10 +2795,13 @@ The automated suite checks, among other things:
   broken stderr. Confirm each diagnostic on the working stream, preserve
   status 2 for usage, 127 for a missing command, 69 for an unsupported
   platform and 1 for an invalid data path, with no stdout or installation.
-- Under inherited Bash job control, stop a disposable launcher helper after
+- Start the wrapper with inherited Bash job control in a new session.
+  Confirm its disposable launcher helper stays in the wrapper's process
+  group and job control is disabled during the wait. Stop the helper after
   its PID and the waiter's PID argument agree. Observe the stopped state,
   resume the same helper by pidfd and require its completion message before
   the collected PID and status zero. A stop status cannot finish the wrapper.
+  Check that the caller regains job control on return.
 - After installer cancellation, check the exit status and rollback separately
   from the captured diagnostics. Require a readable regular log without a
   symlink. An empty log is valid. A traceback in the wrapper or process-group

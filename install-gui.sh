@@ -225,9 +225,14 @@ request_installer_shutdown() {
 }
 
 run_private_launcher_helper() {
+    local -
     local helper_status=0
     local completed_pid
 
+    # Bash can return a monitored job's stop status even with wait -f
+    # when resume and exit race. Disable job control before the fork and
+    # restore the caller's options on return.
+    set +m
     INSTALLER_HELPER_PHASE=starting
     python3 -I -B "${PRIVATE_LAUNCHER_HELPER}" "$@" &
     INSTALLER_HELPER_PID=$!
@@ -240,9 +245,8 @@ run_private_launcher_helper() {
 
     while true; do
         helper_status=0
-        # With inherited job control a stopped child can also set the PID.
-        # Require termination, then distinguish a collected status from a
-        # trapped signal that interrupted the wait with the same code.
+        # Distinguish a collected status from a trapped signal that
+        # interrupted the wait with the same code.
         wait -f -p completed_pid "${INSTALLER_HELPER_PID}" || helper_status=$?
         if [[ -v completed_pid ]]; then
             break
