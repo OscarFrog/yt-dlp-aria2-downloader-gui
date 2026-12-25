@@ -684,7 +684,7 @@ capture_bounded_timed_output_impl() {
     }
     if [[ -n ${RUNTIME_REQUESTED_EXIT_STATUS} ]]; then
         # A fresh supervisor would have missed the cancellation during allocation.
-        run_child rm -f -- "${capture_file}" \
+        retire_runtime_path -f -- "${capture_file}" \
             || error "unable to remove the private capture for ${probe_name}."
         return "${RUNTIME_REQUESTED_EXIT_STATUS}"
     fi
@@ -711,13 +711,15 @@ os.execlp("head", "head", "-c", sys.argv[2])
     limiter_status=${pipeline_status[1]}
 
     capture_size=$(run_child stat -c '%s' -- "${capture_file}" 2>/dev/null) || {
-        run_child rm -f -- "${capture_file}" || true
         error "unable to inspect the bounded output from ${probe_name}."
+        retire_runtime_path -f -- "${capture_file}" \
+            || error "unable to remove the private capture for ${probe_name}."
         return 70
     }
     if [[ ! ${capture_size} =~ ^[0-9]{1,7}$ ]]; then
-        run_child rm -f -- "${capture_file}" || true
         error "invalid bounded-output size from ${probe_name}."
+        retire_runtime_path -f -- "${capture_file}" \
+            || error "unable to remove the private capture for ${probe_name}."
         return 70
     fi
     # Read in bytes before any command substitution can join the two
@@ -727,7 +729,7 @@ os.execlp("head", "head", "-c", sys.argv[2])
     {
         IFS= read -r -d '' -n "$((RUNTIME_PROBE_MAX_BYTES + 1))" captured_output || read_status=$?
     } 2>/dev/null <"${capture_file}" || read_status=70
-    run_child rm -f -- "${capture_file}" || {
+    retire_runtime_path -f -- "${capture_file}" || {
         error "unable to remove the private capture for ${probe_name}."
         return 70
     }

@@ -3506,6 +3506,9 @@ The automated suite checks, among other things:
   Inspect the removal process before it executes the real rm. Require
   ignored HUP, INT and TERM, no inherited update lock and no pending alarm.
   Check that the real operation removes a nonempty work directory.
+  Repeat the group TERM at the removal of a completed probe capture.
+  Verify the bytes before release and the absence of the capture after
+  exit, with one size check and a single removal.
   Refuse a journal lookup in ensure and rollback. Require one recovery
   diagnostic in each case. Distinguish an unsafe registry parent from an
   invalid data root and an unreadable identity from a changed one. Exercise

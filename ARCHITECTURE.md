@@ -2123,6 +2123,8 @@ or capture pipeline to finish before handling a pending signal; the timed
 helper does not finish while its private-session consumers are alive. EXIT
 cleanup is guarded by the original manager's BASHPID, so a command substitution
 or probe subshell cannot remove its bootstrap files or release its lock.
+The capture removal command ignores group cancellation, including after
+a failed size inspection. It closes the inherited update lock before exec.
 The owning manager removes authenticated temporaries before releasing the lock.
 When acting on a shutdown request it ignores further HUP, INT and TERM
 before entering EXIT, including when replaying a deferred request.
