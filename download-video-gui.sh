@@ -3483,6 +3483,16 @@ wait_for_arte_catalogue() {
         show_error_with_log 'Track analysis failed' 'The track analysis dialog failed.'
         exit 1
     elif [[ ${catalogue_ready} != true ]]; then
+        # A failed liveness probe alone cannot establish exit. Only collect
+        # after confirming quiescence of the worker and its group.
+        # shellcheck disable=SC2310 # The bounded check handles failures explicitly.
+        if [[ -n ${WORKER_PID} && -n ${WORKER_PGID} ]] \
+            && wait_for_worker_exit 1 \
+            && [[ ${WAITED_WORKER_STATUS} =~ ^[1-9][0-9]*$ ]]; then
+            show_error_with_log 'Track analysis failed' \
+                "The download process exited during track analysis with status ${WAITED_WORKER_STATUS}."
+            exit 1
+        fi
         show_error_with_log 'Track analysis failed' 'No track catalogue was produced. The programme may be unavailable; inspect the diagnostic log and retry.'
         exit 1
     fi

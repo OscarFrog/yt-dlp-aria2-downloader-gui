@@ -334,6 +334,10 @@ claiming post-return immutability.
    exact published launch PID may go directly to normal result validation.
    This grants no signaling authority. Videos awaiting a track selection
    still require that choice before completion.
+   If the analysis dialog closes successfully without a catalogue, report
+   a nonzero engine status only after confirmed shutdown and collection.
+   An uncertain observation or a zero exit without a catalogue keeps the
+   missing-catalogue diagnostic. The GUI returns 1 for either failure.
    A late Cancel may also accept a collected status of 143 after confirmed
    shutdown and path resolution. A readable record never turns a missing
    status or a technical failure into success. Completion actions require

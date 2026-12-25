@@ -3722,6 +3722,9 @@ The GUI selection fixture delays the reader until the parent has sent
 both progress records and closed the FIFO. Require 0, 100 and EOF in order.
 A failed channel open must report the specific error before any dialog
 child is registered, even if stderr is a pipe without readers.
+After successful dialog completion without a catalogue, distinguish a
+confirmed engine failure (65) from a zero exit without output. Preserve GUI
+status 1 in both cases. Show the engine status only after collecting it.
 For a stalled analysis dialog, require the specific
 error, retain the dialog PID through EXIT and avoid a replacement window.
 Fail each polling pause independently with a live child. Check the channel

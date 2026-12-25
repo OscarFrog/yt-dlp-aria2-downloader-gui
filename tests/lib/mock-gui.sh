@@ -2484,9 +2484,9 @@ if sys.argv[2] == 'ready':
     temporary.write_text('{}')
     temporary.chmod(0o600)
     os.replace(temporary, target)
-elif sys.argv[2] == 'missing':
+elif sys.argv[2] in ('missing', 'empty'):
     pathlib.Path(sys.argv[1]).with_suffix('.refused').touch(exist_ok=False)
-    sys.exit(65)
+    sys.exit(65 if sys.argv[2] == 'missing' else 0)
 while True:
     time.sleep(0.2)
 ''')
@@ -2682,10 +2682,13 @@ COMMAND=(python3 -I -B "$4" "${ARTE_CATALOG_FILE}" "$5")
 start_download_worker
 wait_for_arte_catalogue
 '''
+    exited = (b'with-log\0Track analysis failed\0The download process exited during track analysis '
+              b'with status 65.\0')
     missing = (b'with-log\0Track analysis failed\0No track catalogue was produced. '
                b'The programme may be unavailable; inspect the diagnostic log and retry.\0')
     for name, config, expected, progress in (
-        ('ready', {}, 0, b'0\n100\n'), ('cancel', {'cancel': 'analysis'}, 130, b'cancel\n'), ('missing', {}, 1, b'0\n'),
+        ('ready', {}, 0, b'0\n100\n'), ('cancel', {'cancel': 'analysis'}, 130, b'cancel\n'),
+        ('missing', {}, 1, b'0\n'), ('empty', {}, 1, b'0\n'),
     ):
         case = root / ('analysis-' + name)
         case.mkdir(mode=0o700)
@@ -2698,18 +2701,18 @@ wait_for_arte_catalogue
                                 timeout=15, check=False)
         if result.returncode != expected:
             raise AssertionError(f'analysis-{name}: expected {expected}, got {result.returncode}')
-        if result.stdout != (missing if name == 'missing' else b''):
+        if result.stdout != {'missing': exited, 'empty': missing}.get(name, b''):
             raise AssertionError(f'analysis-{name}: unexpected diagnostic path')
         session = case / 'session'
         if (case / 'analysis-progress').read_bytes() != progress:
             raise AssertionError(f'analysis-{name}: unexpected dialog events')
-        # Only the missing engine returns naturally. The looping workers must be reaped after TERM.
-        worker_status = 65 if name == 'missing' else 143
+        # Both absent-catalogue engines return naturally. Reap looping workers after TERM.
+        worker_status = {'missing': 65, 'empty': 0}.get(name, 143)
         cleanup = f'{expected} 0 0 {worker_status}\n'.encode('ascii')
         if (session / 'analysis-cleanup').read_bytes() != cleanup:
             raise AssertionError(f'analysis-{name}: unconfirmed cleanup or missing worker status')
-        if name == 'missing' and (not (session / 'catalogue.refused').is_file()
-                                  or os.path.lexists(session / 'catalogue.json')):
+        if name in ('missing', 'empty') and (not (session / 'catalogue.refused').is_file()
+                                             or os.path.lexists(session / 'catalogue.json')):
             raise AssertionError('analysis-missing: engine refusal was not observed')
         if name == 'ready' and (session / 'catalogue.json').read_bytes() != b'{}':
             raise AssertionError('analysis-ready: engine did not publish the catalogue')
