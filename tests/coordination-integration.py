@@ -748,6 +748,32 @@ printf 'result %s\n' "$selected"
                     self.assertEqual(result.stdout, calls + b'result ' + expected + b'\n')
                     self.assertEqual(result.stderr, b'')
 
+    def test_legacy_staging_report_restores_glob_options(self):
+        source = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+OUTPUT_DIR=$PWD
+before=$BASHOPTS
+report_abandoned_private_aria2_staging
+[[ $BASHOPTS == "$before" ]] || exit 91
+printf 'done\n'
+'''
+        for options in ('', 'nullglob', 'failglob', 'failglob:nullglob'):
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as work:
+                previous = Path(work) / '.yt-dlp-aria2.aBCd1234'
+                warning = b'Warning: preserving legacy staging for manual inspection: .yt-dlp-aria2.aBCd1234\n'
+                for existing in (False, True):
+                    if existing:
+                        previous.mkdir()
+                        inode = previous.stat().st_ino
+                    result = subprocess.run(['bash', '-s'], input=actor.encode(), cwd=work, timeout=5,
+                                            env=dict(PATH=os.defpath, HOME=work, BASHOPTS=options),
+                                            capture_output=True)
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (0, b'done\n', warning if existing else b''))
+                    if existing:
+                        self.assertEqual(previous.stat().st_ino, inode)
+
     def test_gui_directories_clear_inherited_setgid(self):
         """Keep exact private modes when the parent enables group inheritance."""
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')

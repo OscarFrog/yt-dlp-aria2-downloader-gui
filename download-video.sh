@@ -2802,10 +2802,18 @@ report_abandoned_private_aria2_staging() {
     # Old sessions have no retained identity or live descriptor in this process.
     # A marker, owner, age or familiar basename cannot authorize deletion.
     # Only active, descriptor-bound temporaries are removed by cleanup.
+    local restore_failglob=false
+    if shopt -q failglob; then
+        shopt -u failglob
+        restore_failglob=true
+    fi
     for candidate in "${OUTPUT_DIR}"/.yt-dlp-aria2.????????; do
         [[ -e ${candidate} || -L ${candidate} ]] || continue
         engine_stderr "Warning: preserving legacy staging for manual inspection: ${candidate##*/}"
     done
+    if [[ ${restore_failglob} == true ]]; then
+        shopt -s failglob
+    fi
 }
 
 # The engine and the validator can receive different signals. The engine's

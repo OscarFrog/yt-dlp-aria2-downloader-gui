@@ -5895,6 +5895,11 @@ with a mode-`0755` marker must survive. Local audio/video success cases require
 active staging removal; identity replacements and active directory/marker mode
 changes must instead preserve ambiguous state with an explicit diagnostic.
 
+Exercise the legacy staging report in an empty destination and with an old
+directory. Inherit each combination of Bash failglob and nullglob. Require
+the original options on return, an unchanged directory inode and a warning
+only for the existing entry.
+
 The network mocks require complete, regular, non-link path receipts. Each
 planned transfer records cookies and the plan. A completed aria2 phase adds
 cookies and its input, and native replay adds cookies and the replay plan.
