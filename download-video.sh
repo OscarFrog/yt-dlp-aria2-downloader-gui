@@ -1696,6 +1696,10 @@ signal_download_session_members() {
             || [[ ${stat_record[0]-} != *$'\n' ]]; then
             continue
         fi
+        # A matching fourth field in a full record has a space on each side.
+        # This only skips unrelated records. A hit still requires both reads
+        # and all identity checks before delivery.
+        [[ ${stat_record[0]} == *" ${session_id} "* ]] || continue
         IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || continue
         ((${#fields[@]} > 19)) || continue
         [[ ${fields[3]} == "${session_id}" ]] || continue
