@@ -107,6 +107,9 @@ fi
 case \${operation} in
 --version) printf '%s\\n' '${version}' ;;
 --help)
+    if [[ \${MOCK_YTDLP_LARGE_HELP:-0} == 1 ]]; then
+        printf '%*s\\n' 140000 padding
+    fi
     printf '%s\\n' \\
     '--audio-format FORMAT' \\
     '--batch-file FILE' \\
@@ -205,7 +208,7 @@ initialize_runtime_hardening_workspace() {
     validate_hardening_run_count \
         CONTENTION_RUNS RUNTIME_HARDENING_CONTENTION_RUNS
 
-    for command_name in bash chmod cmp env find flock grep ln mkdir mkfifo mktemp readlink rm rmdir sed sha256sum sleep stat uname; do
+    for command_name in bash chmod cmp env find flock grep ln mkdir mkfifo mktemp readlink rm rmdir sed sha256sum sleep stat timeout uname; do
         command -v "${command_name}" >/dev/null 2>&1 || {
             printf 'Error: required test command is absent: %s\n' "${command_name}" >&2
             exit 127
@@ -244,6 +247,21 @@ for fd_path in /proc/$$/fd/*; do
     target=$(readlink -- "${fd_path}" 2>/dev/null || true)
     [[ ${target} != */yt-dlp-aria2-downloader/runtime/update.lock ]] || : >"${MOCK_FD_LEAK_MARKER:?}"
 done
+if [[ -n ${MOCK_GPG_OUTPUT:-} ]]; then
+    for arg in "$@"; do
+        case ${MOCK_GPG_OUTPUT}:${arg} in
+            import:--import)
+                printf '%262145s' x >&2
+                exit 0
+                ;;
+            verify:--import) printf '%s\n' 'successful import diagnostic' >&2 ;;
+            verify:--verify)
+                printf 'bad\0output' >&2
+                exit 0
+                ;;
+        esac
+    done
+fi
 if [[ ${MOCK_GPG_VERIFY_FAIL:-0} == 1 ]]; then
     for arg in "$@"; do
         if [[ ${arg} == --verify ]]; then
@@ -275,6 +293,10 @@ if [[ -n ${MOCK_DENO_EXTRACTION_MARKER:-} ]]; then
     : >"${MOCK_DENO_EXTRACTION_MARKER}"
 fi
 if [[ -n ${MOCK_DENO_REAL_ARCHIVE:-} ]]; then
+    # Simulate an extractor prompt before processing a valid member.
+    if IFS= read -r -t 1; then
+        printf 'unexpected input\n' >"${MOCK_DENO_EXTRACTION_MARKER:?}"
+    fi
     exec /usr/bin/unzip "$@"
 fi
 archive=''
@@ -580,7 +602,7 @@ EOF_VALIDATION_EXTERNAL
                 || fail "${environment_name} invalid-value diagnostic is missing"
             assert_text_contains "${validation_error}" '[RUNTIME_SETTING]' \
                 'runtime setting failure has a stable diagnostic ID'
-            assert_text_contains "${validation_error}" 'Correct or unset' \
+            assert_text_contains "${validation_error}" "Correct or unset ${environment_name}" \
                 'runtime setting failure explains the corrective action'
             [[ ! -s ${validation_stdout} ]] \
                 || fail 'Runtime setting failure contaminated stdout.'
@@ -744,13 +766,24 @@ test_xdg_data_home_hardening() {
     mkdir -p -- "${neighbor}" "${line_target}" "${alias_home}/.local"
     ln -s -- "${line_target}" "${alias_home}/.local/share"
     status=0
-    "${runtime_env[@]}" XDG_DATA_HOME="${alias_home}/.local/share" \
+    "${runtime_env[@]}" HOME="${alias_home}" XDG_DATA_HOME="${alias_home}/.local/share" \
         "${RUNTIME_MANAGER}" path yt-dlp >"${TEST_ROOT}/alias.stdout" \
         2>"${TEST_ROOT}/alias.stderr" || status=$?
     [[ ${status} == 73 && ! -s ${TEST_ROOT}/alias.stdout ]] \
         || fail "line-unsafe physical XDG root returned ${status} or published a path"
     assert_file_contains "${TEST_ROOT}/alias.stderr" \
         'XDG_DATA_HOME did not resolve to a safe absolute non-root path' 'physical XDG refusal'
+
+    # The same spelling selected by default must identify its actual source.
+    status=0
+    "${runtime_env[@]}" HOME="${alias_home}" XDG_DATA_HOME='' \
+        "${RUNTIME_MANAGER}" path yt-dlp >"${TEST_ROOT}/default.stdout" \
+        2>"${TEST_ROOT}/default.stderr" || status=$?
+    [[ ${status} == 73 && ! -s ${TEST_ROOT}/default.stdout ]] \
+        || fail "line-unsafe default data home returned ${status} or published a path"
+    assert_mock_receipt "${TEST_ROOT}/default.stderr" \
+        'Error: the default data directory (~/.local/share) did not resolve to a safe absolute non-root path.' \
+        'physical default data refusal'
     assert_mock_receipt "${registry_marker}" "${symlink_target}" 'refusal preserves prior registry'
 
     # An unsafe optional registry must not prevent use of a valid runtime.
@@ -774,6 +807,27 @@ assert_runtime_diagnostic_size() {
     [[ ${size} =~ ^[0123456789]+$ ]] || test_error "Invalid byte count for ${label}."
     ((${#size} <= 5 && 10#${size} < 20000)) \
         || fail "${label} was not bounded: ${size} bytes"
+}
+
+test_probe_shell_options() {
+    local options status
+    local expected="${TEST_ROOT}/large-help.expected"
+    local actual="${TEST_ROOT}/large-help.actual"
+    local errors="${TEST_ROOT}/large-help.errors"
+
+    # More than one Linux environment string can hold, within the probe cap.
+    # Explicitly exported names retain their attribute even after set +a.
+    printf 'runtime-contract=1\nyt-dlp-path=%s\nyt-dlp-version=2026.06.09\ndeno-path=%s\ndeno-version=2.8.0\n' \
+        "${ytdlp_root}/2026.06.09/${YTDLP_ASSET}" "${deno_root}/2.8.0/deno" >"${expected}"
+    for options in allexport noclobber; do
+        status=0
+        "${runtime_env[@]}" SHELLOPTS="${options}" captured_output='' probe_output='' help='' line='' \
+            MOCK_NETWORK_FORBIDDEN=1 MOCK_YTDLP_LARGE_HELP=1 \
+            "${RUNTIME_MANAGER}" prepare require >"${actual}" 2>"${errors}" || status=$?
+        assert_equals 0 "${status}" "valid large help with inherited ${options}"
+        cmp -s -- "${expected}" "${actual}" || fail "wrong attestation with inherited ${options}"
+        cmp -s -- /dev/null "${errors}" || fail "unexpected probe diagnostic with inherited ${options}"
+    done
 }
 
 test_bounded_runtime_probes() {
@@ -1048,6 +1102,30 @@ test_mismatched_deno_candidate() {
         || fail 'mismatched Deno candidate was activated'
 }
 
+assert_rejected_release_url() {
+    local component=$1 repository=$2 location=$3 diagnostic=$4
+    local data_home='' root='' status=0
+    local override=MOCK_YTDLP_EFFECTIVE_URL_OVERRIDE
+
+    data_home=$(mktemp -d -- "${TEST_ROOT}/release-url.XXXXXXXX")
+    root="${data_home}/yt-dlp-aria2-downloader/runtime"
+    if [[ ${component} == deno ]]; then
+        override=MOCK_DENO_EFFECTIVE_URL_OVERRIDE
+        make_ytdlp "${root}/yt-dlp/2026.06.09/${YTDLP_ASSET}" 2026.06.09
+        ln -s 2026.06.09 "${root}/yt-dlp/current"
+    fi
+    : >"${URL_LOG}"
+    "${runtime_env[@]}" XDG_DATA_HOME="${data_home}" "${override}=${location}" \
+        "${RUNTIME_MANAGER}" ensure >"${data_home}/out" 2>"${data_home}/err" || status=$?
+    assert_equals 1 "${status}" "${component} rejected release URL"
+    assert_equals "https://github.com/${repository}/releases/latest" "$(<"${URL_LOG}")" \
+        "${component} rejection stops before any download"
+    [[ ! -s ${data_home}/out && ! -L ${root}/${component}/current ]] \
+        || fail "${component} rejection produced output or activated a runtime"
+    assert_file_contains "${data_home}/err" "${diagnostic}" "${component} release diagnostic"
+    assert_file_not_contains "${data_home}/err" "${location}" "${component} release URL disclosure"
+}
+
 test_release_location_and_archive_hardening() {
     local deno_redirect_data="${TEST_ROOT}/deno-redirect-data"
     local deno_redirect_root="${deno_redirect_data}/yt-dlp-aria2-downloader/runtime/deno"
@@ -1084,6 +1162,19 @@ test_release_location_and_archive_hardening() {
         <<<"${error_output}" || fail 'cross-host Deno redirect diagnostic is missing'
     [[ ! -L ${deno_redirect_root}/current ]] \
         || fail 'cross-host Deno redirect activated a runtime'
+
+    assert_rejected_release_url yt-dlp yt-dlp/yt-dlp \
+        'https://github.com/yt-dlp/yt-dlp/releases' \
+        'yt-dlp latest-release lookup returned an invalid tag URL.'
+    assert_rejected_release_url yt-dlp yt-dlp/yt-dlp \
+        'https://github.com/yt-dlp/yt-dlp/releases/tag/2026.08.20.123456' \
+        'yt-dlp latest-release lookup returned an invalid stable version tag.'
+    assert_rejected_release_url deno denoland/deno \
+        'https://github.com/denoland/deno/releases/tag/2.9.5' \
+        'Deno latest-release lookup returned an invalid stable tag URL.'
+    assert_rejected_release_url deno denoland/deno \
+        'https://github.com/denoland/deno-other/releases/tag/v2.9.5' \
+        'Deno latest-release lookup escaped the expected GitHub repository.'
 
     status=0
     error_output=$(
@@ -1127,6 +1218,41 @@ test_symlinked_managed_data_root() {
         || fail 'symlinked managed data root changed target permissions'
 }
 
+test_missing_empty_gpg_capture() {
+    local data_home="${TEST_ROOT}/missing-empty-gpg"
+    local root="${data_home}/yt-dlp-aria2-downloader/runtime"
+    local shim="${TEST_ROOT}/capture-stat"
+    local real_stat status=0
+
+    # Make the measured empty file disappear before Bash opens it. An
+    # ordinary read at EOF also returns 1 for a valid empty GnuPG reply.
+    real_stat=$(command -v stat)
+    mkdir -p -- "${shim}"
+    cat >"${shim}/stat" <<'EOF_EMPTY_CAPTURE'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# == 4 && $1 == -c && $2 == '%s' && $3 == -- &&
+    $4 == "${MOCK_CAPTURE_ROOT:?}"/.runtime-probe.* && -f $4 && ! -s $4 ]]; then
+    "${REAL_STAT:?}" "$@"
+    rm -- "$4"
+    : >"${MOCK_CAPTURE_REMOVED:?}"
+    exit 0
+fi
+exec "${REAL_STAT:?}" "$@"
+EOF_EMPTY_CAPTURE
+    chmod 0700 -- "${shim}/stat"
+    "${runtime_env[@]}" PATH="${shim}:${MOCK_BIN}:${PATH}" XDG_DATA_HOME="${data_home}" \
+        REAL_STAT="${real_stat}" MOCK_CAPTURE_ROOT="${root}" MOCK_CAPTURE_REMOVED="${shim}/removed" \
+        "${RUNTIME_MANAGER}" ensure >"${shim}/out" 2>"${shim}/err" || status=$?
+    [[ -f ${shim}/removed ]] || test_error 'Empty GnuPG capture was not removed by the fixture.'
+    assert_equals 1 "${status}" 'missing empty GnuPG capture must stop bootstrap'
+    assert_file_contains "${shim}/err" 'unable to read the bounded output from GnuPG key import.' \
+        'missing empty GnuPG capture diagnostic'
+    assert_file_not_contains "${shim}/err" '.runtime-probe.' 'private capture path in diagnostics'
+    [[ ! -L ${root}/yt-dlp/current && ! -s ${shim}/out ]] \
+        || fail 'missing empty GnuPG output allowed activation or unexpected stdout'
+}
+
 test_signature_failure_bootstrap() {
     local verify_fail_data_home="${TEST_ROOT}/verify-fail-data"
     local verify_fail_runtime_root="${verify_fail_data_home}/yt-dlp-aria2-downloader/runtime"
@@ -1134,6 +1260,7 @@ test_signature_failure_bootstrap() {
     local verify_failure_status=0
     local verify_failure_error=''
     local unverified_candidates=''
+    local operation='' output_error=''
 
     # A fresh bootstrap must refuse a yt-dlp candidate whose signed manifest
     # cannot be verified. Import remains successful; only --verify is mutated.
@@ -1162,10 +1289,36 @@ test_signature_failure_bootstrap() {
         [[ -z ${unverified_candidates} ]] \
             || fail 'signature-failure bootstrap retained an unverified yt-dlp candidate'
     fi
+
+    # A successful command cannot authorize installation with an invalid capture.
+    for operation in import verify; do
+        verify_failure_status=0
+        "${runtime_env[@]}" XDG_DATA_HOME="${TEST_ROOT}/gpg-${operation}" \
+            MOCK_GPG_OUTPUT="${operation}" "${RUNTIME_MANAGER}" ensure \
+            >"${TEST_ROOT}/gpg.out" 2>"${TEST_ROOT}/gpg.err" || verify_failure_status=$?
+        [[ ${verify_failure_status} == 1 && ! -s ${TEST_ROOT}/gpg.out ]] \
+            || fail "invalid GnuPG ${operation} output did not stop bootstrap"
+        [[ ! -L ${TEST_ROOT}/gpg-${operation}/yt-dlp-aria2-downloader/runtime/yt-dlp/current ]] \
+            || fail "invalid GnuPG ${operation} output allowed activation"
+        if [[ ${operation} == import ]]; then
+            output_error='GnuPG key import exceeded the 262144-byte output limit.'
+            assert_file_contains "${TEST_ROOT}/gpg.err" '[diagnostic truncated]' \
+                'oversized GnuPG diagnostic was not truncated'
+        else
+            output_error='invalid NUL in GnuPG signature verification output.'
+            if grep -Fq 'successful import diagnostic' "${TEST_ROOT}/gpg.err"; then
+                fail 'verification repeated a stale import diagnostic'
+            fi
+        fi
+        assert_file_contains "${TEST_ROOT}/gpg.err" "${output_error}" \
+            "missing bounded GnuPG ${operation} diagnostic"
+    done
 }
 
 test_fresh_runtime_bootstrap() {
-    local fresh_data_home="${TEST_ROOT}/fresh-data"
+    local parent="${TEST_ROOT}/inherited-mode"
+    local fresh_data_home="${parent}/fresh-data"
+    local directory mode
     local fresh_runtime_root="${fresh_data_home}/yt-dlp-aria2-downloader/runtime"
     local fresh_ytdlp_root="${fresh_runtime_root}/yt-dlp"
     local fresh_deno_root="${fresh_runtime_root}/deno"
@@ -1174,6 +1327,8 @@ test_fresh_runtime_bootstrap() {
 
     # A completely empty managed-runtime tree must bootstrap both components.
     # This exercises the bootstrap paths, not only already-installed updates.
+    mkdir -p -- "${parent}"
+    chmod -- 2700 "${parent}"
     rm -rf -- "${fresh_data_home}"
     : >"${URL_LOG}"
     : >"${GPGCONF_LOG}"
@@ -1202,6 +1357,15 @@ test_fresh_runtime_bootstrap() {
         "${fresh_deno_root}/current" \
         2.9.5 \
         'fresh Deno bootstrap failed'
+
+    # Retention accepts private runtime directories with exactly mode 0700.
+    mode=$(stat -c '%a' -- "${parent}") || test_error 'Cannot inspect the bootstrap directory mode.'
+    assert_equals 2700 "${mode}" 'preserve the data parent mode'
+    for directory in "${fresh_runtime_root}" "${fresh_ytdlp_root}" "${fresh_deno_root}" \
+        "${fresh_ytdlp_root}/2026.07.04" "${fresh_deno_root}/2.9.5"; do
+        mode=$(stat -c '%a' -- "${directory}") || test_error 'Cannot inspect the bootstrap directory mode.'
+        assert_equals 700 "${mode}" 'clear inherited directory bits'
+    done
 
     grep -Fq \
         '/yt-dlp/yt-dlp/releases/download/2026.07.04/' \
@@ -1409,8 +1573,9 @@ PY_VALID_ZIP
         MOCK_DENO_REAL_ARCHIVE="${archive}" MOCK_DENO_WRONG_CHECKSUM=0 \
         MOCK_DENO_EXTRACTION_MARKER="${extraction}" MOCK_DENO_EXEC_MARKER="${execution}" \
         MOCK_YTDLP_STABLE_VERSION=2026.06.09 \
-        "${RUNTIME_MANAGER}" update >/dev/null
+        "${RUNTIME_MANAGER}" update <<<'parent input' >/dev/null
     [[ -e ${extraction} && -e ${execution} ]] || fail 'valid archive control did not execute'
+    [[ ! -s ${extraction} ]] || fail 'Deno extraction consumed input intended for the caller'
     assert_link_target "${root}/deno/current" 2.9.5 'valid checksum activates valid archive'
 }
 
@@ -1686,6 +1851,21 @@ test_missing_old_activation_journal() {
     assert_link_target "${root}/current" 2.8.0 'activation conflict changed current'
     assert_link_target "${root}/previous" 2.7.0 'activation conflict changed previous'
 
+    # Identify the damaged journal without including the rejected field.
+    for invalid in $'old=../x\nprevious=-\nnew=2.8.0' $'old=-\nprevious=.x\nnew=2.8.0' \
+        $'old=-\nprevious=-\nnew=x/y'; do
+        printf '%s\n' "${invalid}" >"${root}/.activation-journal"
+        status=0
+        bash -c 'source "$1" || exit 89; recover_activation_transaction "$2"' \
+            bash "${source_copy}" "${root}" 2>"${root}/invalid.log" || status=$?
+        assert_equals 1 "${status}" 'invalid journal target'
+        assert_file_text_lf "${root}/invalid.log" "Error: invalid runtime activation journal: ${root}/.activation-journal" \
+            'journal target diagnostic' 'cannot inspect journal target diagnostic'
+        assert_file_text_lf "${root}/.activation-journal" "${invalid}" \
+            'invalid journal replaced' 'cannot inspect invalid journal'
+        assert_link_target "${root}/current" 2.8.0 'invalid target changed current'
+        assert_link_target "${root}/previous" 2.7.0 'invalid target changed previous'
+    done
     # The committed new target matches current even if a duplicate overrides
     # old. A missed rejection would therefore complete replay, not fail later.
     for invalid in $'old=\nprevious=-' $'old=-\nprevious=' \
@@ -1719,12 +1899,34 @@ test_missing_old_activation_journal() {
     done
     printf 'keep\n' >"${root}/.Current.1.new"
     printf 'stale\n' >"${root}/.current.1.new"
+    mkdir -- "${root}/.previous.2.new"
+    printf 'keep\n' >"${root}/.previous.2.new/data"
     printf 'old=-\nprevious=2.7.0\nnew=2.8.0\n' >"${root}/.activation-journal"
+    # Allow link publication but refuse to unlink the journal itself.
+    status=0
+    bash -c '
+        source "$1" || exit 89
+        rm() {
+            local path
+            for path in "$@"; do
+                [[ ${path} != */.activation-journal ]] || return 1
+            done
+            command rm "$@"
+        }
+        recover_activation_transaction "$2"
+    ' bash "${source_copy}" "${root}" || status=$?
+    assert_equals 1 "${status}" 'recovery ignored a journal removal failure'
+    assert_file_text_lf "${root}/.activation-journal" $'old=-\nprevious=2.7.0\nnew=2.8.0' \
+        'failed removal changed the journal' 'missing journal after failed removal'
+    # A directory matching a temporary name must survive both cleanup paths.
     bash -O nocaseglob -O failglob -c 'source "$1" || exit 89; recover_activation_transaction "$2"' \
-        bash "${source_copy}" "${root}"
+        bash "${source_copy}" "${root}" || fail 'stale directory blocked journal replay'
     assert_activation_journal_cleared "${root}" 'valid recovery left the journal'
     assert_file_text_lf "${root}/.Current.1.new" keep 'wrong-case file changed' 'missing wrong-case file'
     [[ ! -e ${root}/.current.1.new && ! -L ${root}/.current.1.new ]] || fail 'stale activation file retained'
+    bash -c 'source "$1" || exit 89; recover_activation_transaction "$2"' \
+        bash "${source_copy}" "${root}" || fail 'stale directory blocked recovery without a journal'
+    assert_file_text_lf "${root}/.previous.2.new/data" keep 'stale directory changed' 'missing stale directory'
     assert_link_target "${root}/current" 2.8.0 'valid recovery changed current'
     assert_link_target "${root}/previous" 2.7.0 'valid recovery changed previous'
     root="${TEST_ROOT}/journal-occupied"
@@ -1817,6 +2019,171 @@ SH_ACTIVATION_SIGNAL
     done
 }
 
+check_installed_activation_failure() {
+    local scenario data_home root action target status
+    local log="${TEST_ROOT}/installed-activation.err"
+    local requests="${TEST_ROOT}/installed-activation.urls"
+
+    # Refuse journal removal after the real link swap. An installed version
+    # that passed validation must never be downloaded again to repair a link.
+    for scenario in update yt-dlp deno; do
+        data_home="${TEST_ROOT}/installed-activation-${scenario}"
+        make_recovery_fixture "${data_home}"
+        root="${data_home}/yt-dlp-aria2-downloader/runtime"
+        action=ensure
+        case ${scenario} in
+            update)
+                action=update
+                make_ytdlp "${root}/yt-dlp/2026.07.04/${YTDLP_ASSET}" 2026.07.04
+                make_deno "${root}/deno/2.9.5/deno" 2.9.5
+                ;;
+            yt-dlp)
+                chmod 0600 -- "${root}/yt-dlp/2026.06.09/${YTDLP_ASSET}"
+                target=2026.03.17
+                ;;
+            deno)
+                chmod 0600 -- "${root}/deno/2.8.0/deno"
+                target=2.7.0
+                ;;
+            *) fail "unknown installed activation scenario: ${scenario}" ;;
+        esac
+        : >"${requests}"
+        status=0
+        "${runtime_env[@]}" XDG_DATA_HOME="${data_home}" MOCK_URL_LOG="${requests}" \
+            bash -s -- "${RUNTIME_MANAGER}" "${action}" >/dev/null 2>"${log}" <<'SH_INSTALLED_ACTIVATION' || status=$?
+rm() {
+    [[ ${3:-} != */.activation-journal ]] || return 73
+    command rm "$@"
+}
+source "$1" "$2"
+SH_INSTALLED_ACTIVATION
+        if [[ ${scenario} == update ]]; then
+            assert_equals 0 "${status}" 'optional update after a failed activation'
+            assert_link_target "${root}/yt-dlp/current" 2026.07.04 'installed yt-dlp activation'
+            assert_link_target "${root}/deno/current" 2.9.5 'installed Deno activation'
+            [[ -f ${root}/yt-dlp/.activation-journal && -f ${root}/deno/.activation-journal ]] \
+                || fail 'interrupted update lost an activation journal'
+            cmp -s -- "${requests}" <(
+                printf '%s\n' \
+                    'https://github.com/yt-dlp/yt-dlp/releases/latest' \
+                    'https://github.com/denoland/deno/releases/latest'
+            ) || fail 'activation failure fetched assets for a verified local version'
+            assert_file_contains "${log}" 'could not complete activation of installed yt-dlp 2026.07.04.' \
+                'missing yt-dlp activation diagnostic'
+            assert_file_contains "${log}" 'could not complete activation of installed Deno 2.9.5.' \
+                'missing Deno activation diagnostic'
+            assert_file_contains "${log}" 'yt-dlp update check failed. Rechecking the active runtime.' \
+                'yt-dlp activation warning'
+            assert_file_contains "${log}" 'Deno update check failed. Rechecking the active runtime.' \
+                'Deno activation warning'
+        else
+            assert_equals 1 "${status}" "${scenario} interrupted automatic rollback"
+            assert_link_target "${root}/${scenario}/current" "${target}" "${scenario} rollback target"
+            [[ -f ${root}/${scenario}/.activation-journal ]] || fail 'rollback lost its journal'
+            [[ ! -s ${requests} ]] || fail "${scenario} activation failure triggered bootstrap"
+            assert_file_contains "${log}" "could not complete ${scenario} rollback" 'rollback diagnostic'
+        fi
+        MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" XDG_DATA_HOME="${data_home}" \
+            "${RUNTIME_MANAGER}" ensure >/dev/null
+        assert_activation_journal_cleared "${root}/yt-dlp" 'yt-dlp retry retained its journal'
+        assert_activation_journal_cleared "${root}/deno" 'Deno retry retained its journal'
+    done
+}
+
+check_activation_recovery_downloads() {
+    local component scenario data root asset old new pin files status inode
+    local bin="${TEST_ROOT}/activation-recovery-bin"
+    mkdir -- "${bin}"
+    # After the first failed journal publication, refuse one version probe
+    # per path. The files themselves stay unchanged and remain executable.
+    cat >"${bin}/python3" <<'PYTHON_ACTIVATION_PROBE'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -f ${MOCK_CASE}/blocked && ${!#} == --version ]]; then
+    for argument in "$@"; do
+        if [[ ${argument} == "${MOCK_ACTIVE}" ]]; then
+            marker="${MOCK_CASE}/old"
+        elif [[ ${argument} == "${MOCK_CANDIDATE}" && ${MOCK_SCENARIO} != retry ]]; then
+            marker="${MOCK_CASE}/new"
+        else
+            continue
+        fi
+        if [[ ! -e ${marker} ]]; then
+            : >"${marker}"
+            exit 124
+        fi
+    done
+fi
+exec /usr/bin/python3 "$@"
+PYTHON_ACTIVATION_PROBE
+    chmod 0755 -- "${bin}/python3"
+
+    for component in yt-dlp deno; do
+        if [[ ${component} == yt-dlp ]]; then
+            asset=${YTDLP_ASSET} old=2026.06.09 new=2026.07.04
+            pin=MOCK_DENO_LATEST_VERSION=2.8.0
+        else
+            asset=deno old=2.8.0 new=2.9.5
+            pin=MOCK_YTDLP_STABLE_VERSION=2026.06.09
+        fi
+        for scenario in installed fresh retry; do
+            data="${TEST_ROOT}/activation-recovery-${component}-${scenario}"
+            make_recovery_fixture "${data}"
+            root="${data}/yt-dlp-aria2-downloader/runtime/${component}"
+            rm -- "${root}/previous"
+            if [[ ${scenario} != fresh ]]; then
+                if [[ ${component} == yt-dlp ]]; then
+                    make_ytdlp "${root}/${new}/${asset}" "${new}"
+                else
+                    make_deno "${root}/${new}/${asset}" "${new}"
+                fi
+            fi
+            status=0
+            "${runtime_env[@]}" XDG_DATA_HOME="${data}" PATH="${bin}:${MOCK_BIN}:${PATH}" "${pin}" \
+                MOCK_CASE="${data}" MOCK_ROOT="${root}" MOCK_SCENARIO="${scenario}" \
+                MOCK_ACTIVE="${root}/${old}/${asset}" MOCK_CANDIDATE="${root}/${new}/${asset}" \
+                MOCK_URL_LOG="${data}/urls" bash -s -- "${RUNTIME_MANAGER}" \
+                >"${data}/receipt" 2>"${data}/log" <<'SH_ACTIVATION_RETRY' || status=$?
+mv() {
+    if [[ ${!#} == "${MOCK_ROOT}/.activation-journal" && ! -e ${MOCK_CASE}/blocked ]]; then
+        stat -c '%d:%i' -- "${MOCK_CANDIDATE}" >"${MOCK_CASE}/inode" || exit 70
+        sha256sum -- "${MOCK_CANDIDATE}" >"${MOCK_CASE}/hash" || exit 70
+        : >"${MOCK_CASE}/blocked"
+        return 73
+    fi
+    command mv "$@"
+}
+source "$1" prepare update
+SH_ACTIVATION_RETRY
+            [[ -f ${data}/blocked && -f ${data}/old ]] || fail "${component} missed activation or active probe failure"
+            files=$(grep -c '/releases/download/' "${data}/urls") \
+                || (($? == 1)) || test_error 'Cannot count activation downloads.'
+            if [[ ${scenario} == fresh ]]; then
+                if [[ ${component} == yt-dlp ]]; then
+                    assert_equals 3 "${files}" 'one yt-dlp download set'
+                else
+                    assert_equals 2 "${files}" 'one Deno download set'
+                fi
+            else
+                assert_equals 0 "${files}" "${component} repeated download after failed activation"
+            fi
+            inode=$(stat -c '%d:%i' -- "${root}/${new}/${asset}")
+            assert_equals "$(<"${data}/inode")" "${inode}" 'candidate inode'
+            sha256sum --check --status "${data}/hash" || fail 'activation retry changed candidate bytes'
+            assert_activation_journal_cleared "${root}" 'journal after retry'
+            if [[ ${scenario} == retry ]]; then
+                assert_equals 0 "${status}" 'local activation retry'
+                assert_link_target "${root}/current" "${new}" 'retry target'
+                assert_file_contains "${data}/receipt" "${component}-version=${new}" 'retry receipt'
+            else
+                [[ -f ${data}/new && ! -s ${data}/receipt ]] || fail "${component} missing refusal or unexpected receipt"
+                assert_equals 1 "${status}" 'activation retry with failed admission'
+                assert_link_target "${root}/current" "${old}" 'failed retry target'
+            fi
+        done
+    done
+}
+
 test_runtime_updates() {
     local deno_inode_after=''
     local deno_inode_before=''
@@ -1828,6 +2195,8 @@ test_runtime_updates() {
     local status=0
     local split_error="${TEST_ROOT}/version-split.err"
 
+    check_installed_activation_failure
+    check_activation_recovery_downloads
     # Scenario group: exact-tag stable update, Deno update, nightly opt-in, then stable.
     : >"${URL_LOG}"
     rm -f -- "${FD_LEAK_MARKER}"
@@ -1894,6 +2263,34 @@ SH_VERSION_READ
         assert_link_target "${deno_root}/current" 2.9.5 'unverified Deno comparison'
     done
 
+    # A stable rollback blocks intermediate stable offers, not a channel change.
+    "${runtime_env[@]}" "${RUNTIME_MANAGER}" rollback yt-dlp >/dev/null
+    : >"${URL_LOG}"
+    "${runtime_env[@]}" MOCK_YTDLP_STABLE_VERSION=2026.07.01 \
+        "${RUNTIME_MANAGER}" update >/dev/null 2>"${split_error}"
+    assert_link_target "${ytdlp_root}/current" 2026.06.09 'intermediate stable release undid rollback'
+    assert_link_target "${ytdlp_root}/rejected" 2026.07.04 'stable rollback record changed'
+    assert_file_contains "${split_error}" 'keeping yt-dlp 2026.06.09' 'stable rollback threshold'
+    assert_file_not_contains "${URL_LOG}" '/download/' 'intermediate stable asset requested'
+
+    YTDLP_ARIA2_YTDLP_CHANNEL=nightly "${runtime_env[@]}" "${RUNTIME_MANAGER}" update >/dev/null
+    assert_link_target "${ytdlp_root}/current" 2026.08.20.123456 'stable -> nightly failed'
+    # Replace the stable record by leaving the nightly build. Stable is eligible.
+    "${runtime_env[@]}" "${RUNTIME_MANAGER}" rollback yt-dlp >/dev/null
+    assert_link_target "${ytdlp_root}/current" 2026.06.09 'nightly rollback target'
+    assert_link_target "${ytdlp_root}/rejected" 2026.08.20.123456 'nightly rollback record'
+    "${runtime_env[@]}" "${RUNTIME_MANAGER}" update >/dev/null
+    assert_link_target "${ytdlp_root}/current" 2026.07.04 'nightly -> stable failed'
+    assert_link_target "${ytdlp_root}/previous" 2026.06.09 'intermediate activation lost previous'
+    YTDLP_ARIA2_YTDLP_CHANNEL=nightly "${runtime_env[@]}" "${RUNTIME_MANAGER}" update \
+        >/dev/null 2>"${split_error}"
+    assert_link_target "${ytdlp_root}/current" 2026.07.04 'nightly update undid rollback'
+    assert_file_contains "${split_error}" 'keeping yt-dlp 2026.07.04' 'nightly rollback record ignored'
+    assert_file_not_contains "${split_error}" 'Run rollback' 'incorrect automatic return advice'
+    "${runtime_env[@]}" "${RUNTIME_MANAGER}" rollback yt-dlp >/dev/null
+    assert_link_target "${ytdlp_root}/current" 2026.06.09 'rollback did not follow previous'
+    "${runtime_env[@]}" "${RUNTIME_MANAGER}" rollback yt-dlp >/dev/null
+
     YTDLP_ARIA2_YTDLP_CHANNEL=nightly "${runtime_env[@]}" "${RUNTIME_MANAGER}" update >/dev/null
     assert_link_target "${ytdlp_root}/current" 2026.08.20.123456 'stable -> nightly failed'
     "${runtime_env[@]}" "${RUNTIME_MANAGER}" update >/dev/null
@@ -1908,13 +2305,22 @@ SH_VERSION_READ
     "${runtime_env[@]}" "${RUNTIME_MANAGER}" rollback deno >/dev/null
     assert_link_target "${deno_root}/current" 2.8.0 \
         'Deno rollback did not select the prior runtime'
-    # An explicit rollback stays in place for as long as the release that
-    # the user left remains the latest one.
+    # An explicit rollback protects the selected version until a newer offer.
     "${runtime_env[@]}" "${RUNTIME_MANAGER}" update >/dev/null 2>"${split_error}"
     assert_link_target "${deno_root}/current" 2.8.0 'Deno update undid an explicit rollback'
     assert_file_contains "${split_error}" \
-        'keeping deno 2.8.0 because 2.9.5 was rolled back. Run rollback deno again to return to it.' \
+        'keeping deno 2.8.0. Release 2.9.5 is not newer than the rollback threshold 2.9.5.' \
         'retained Deno rollback diagnostic'
+    : >"${URL_LOG}"
+    "${runtime_env[@]}" MOCK_DENO_LATEST_VERSION=2.9.0 \
+        "${RUNTIME_MANAGER}" update >/dev/null 2>"${split_error}"
+    assert_link_target "${deno_root}/current" 2.8.0 'intermediate Deno version undid rollback'
+    assert_file_contains "${split_error}" 'keeping deno 2.8.0. Release 2.9.0 is not newer than the rollback threshold 2.9.5.' \
+        'intermediate Deno version diagnostic'
+    "${runtime_env[@]}" MOCK_DENO_LATEST_VERSION=02.009.005 \
+        "${RUNTIME_MANAGER}" update >/dev/null 2>"${split_error}"
+    assert_file_contains "${split_error}" 'keeping deno 2.8.0' 'numeric equality ignored rollback'
+    assert_file_not_contains "${URL_LOG}" '/download/' 'blocked Deno asset requested'
     # An unreadable record is not permission to install that release.
     rm -f -- "${deno_root}/rejected"
     mkdir -- "${deno_root}/rejected"
@@ -1925,7 +2331,7 @@ SH_VERSION_READ
     "${runtime_env[@]}" "${RUNTIME_MANAGER}" rollback deno >/dev/null 2>"${split_error}" || status=$?
     assert_equals 1 "${status}" 'unrecorded rollback status'
     assert_link_target "${deno_root}/current" 2.9.5 'unrecorded rollback was not activated'
-    assert_file_contains "${split_error}" 'the rolled back version could not be recorded' \
+    assert_file_contains "${split_error}" 'could not confirm the rollback record' \
         'unrecorded rollback diagnostic'
     rmdir -- "${deno_root}/rejected"
     # Another rollback returns to the newer release and records the older one.
@@ -1934,7 +2340,14 @@ SH_VERSION_READ
     assert_link_target "${deno_root}/rejected" 2.8.0 'second rollback kept the first record'
     "${runtime_env[@]}" "${RUNTIME_MANAGER}" update >/dev/null
     assert_link_target "${deno_root}/current" 2.9.5 'second rollback did not restore updates'
-    # A record for another release never blocks the current one.
+    # Recovery can leave the recorded version active again.
+    ln -sfn -- 2.9.5 "${deno_root}/rejected"
+    "${runtime_env[@]}" MOCK_DENO_LATEST_VERSION=2.9.0 \
+        "${RUNTIME_MANAGER}" update >/dev/null 2>"${split_error}"
+    assert_file_contains "${split_error}" \
+        'keeping deno 2.9.5. Release 2.9.0 is not newer than the rollback threshold 2.9.5.' \
+        'recovered Deno version diagnostic'
+    # An offer newer than the rejected version is eligible.
     "${runtime_env[@]}" "${RUNTIME_MANAGER}" rollback deno >/dev/null
     ln -sfn -- 2.9.4 "${deno_root}/rejected"
     "${runtime_env[@]}" "${RUNTIME_MANAGER}" update >/dev/null
@@ -1944,6 +2357,45 @@ SH_VERSION_READ
         || fail 'unable to inspect reactivated Deno identity'
     assert_equals "${deno_inode_before}" "${deno_inode_after}" \
         'reactivating Deno replaced immutable runtime bytes'
+    check_rollback_publication_status
+}
+
+check_rollback_publication_status() {
+    local leaf=''
+    local status=0
+    local log="${TEST_ROOT}/rollback-publication.err"
+
+    # Return failure after the real rename. The next rollback replays the
+    # interrupted activation before it tries to record its own exclusion.
+    for leaf in current rejected; do
+        status=0
+        "${runtime_env[@]}" bash -s -- "${RUNTIME_MANAGER}" "${deno_root}/${leaf}" \
+            >/dev/null 2>"${log}" <<'SH_ROLLBACK_RENAME' || status=$?
+fault_path=$2
+mv() {
+    command mv "$@" || return $?
+    if [[ ${!#} == "${fault_path}" ]]; then
+        return 73
+    fi
+    return 0
+}
+source "$1" rollback deno
+SH_ROLLBACK_RENAME
+        assert_equals 1 "${status}" "late ${leaf} publication failure"
+        if [[ ${leaf} == current ]]; then
+            assert_link_target "${deno_root}/current" 2.8.0 'late current failure lost activation'
+            assert_link_target "${deno_root}/rejected" 2.9.4 'failed activation changed the record'
+            [[ -f ${deno_root}/.activation-journal ]] || fail 'activation journal missing'
+            assert_file_contains "${log}" "Run 'runtime-manager.sh versions' before retrying." \
+                'late activation failure diagnostic'
+        else
+            assert_link_target "${deno_root}/current" 2.9.5 'late record failure lost activation'
+            assert_link_target "${deno_root}/rejected" 2.8.0 'late record failure lost exclusion'
+            assert_activation_journal_cleared "${deno_root}" 'rollback retained the activation journal'
+            assert_file_contains "${log}" 'could not confirm the rollback record for 2.8.0' \
+                'late record failure diagnostic'
+        fi
+    done
 }
 
 check_bootstrap_cleanup_status() {
@@ -2345,7 +2797,7 @@ test_cached_runtime_file_identity() {
     local target='' asset='' version='' old_version='' older_version=''
     local scenario='' log='' probe_target='' comparison_target=''
     local identity_before='' identity_after='' expected_hash='' actual_hash=''
-    local runtime_status=0
+    local runtime_status=0 observed_mode=''
     local other_release='' expected_yt='' expected_deno='' recovery_root='' first_checks=''
 
     check_bootstrap_cleanup_status
@@ -2417,7 +2869,7 @@ EOF_RUNTIME_IDENTITY_CMP
         expected_hash=$(sha256sum -- "${target}")
         expected_hash=${expected_hash%% *}
 
-        for scenario in transient comparison-error permissions damaged; do
+        for scenario in transient comparison-error unreadable permissions damaged; do
             rm -f -- "${component_root}/current" "${component_root}/previous"
             if [[ ${scenario} == damaged ]]; then
                 # Same-version repair must work even when no previous runtime
@@ -2430,6 +2882,13 @@ EOF_RUNTIME_IDENTITY_CMP
             fi
             if [[ ${scenario} == permissions ]]; then
                 chmod 0600 -- "${target}"
+            elif [[ ${scenario} == unreadable ]]; then
+                chmod 0000 -- "${target}"
+                # Effective access can survive mode 0000, notably as root.
+                if [[ -r ${target} ]]; then
+                    chmod 0755 -- "${target}"
+                    continue
+                fi
             fi
             identity_before=$(stat -c '%d:%i' -- "${target}")
             log="${case_root}/${scenario}.log"
@@ -2445,6 +2904,7 @@ EOF_RUNTIME_IDENTITY_CMP
             runtime_status=0
             "${runtime_env[@]}" XDG_DATA_HOME="${case_data}" \
                 PATH="${comparison_bin}:${MOCK_BIN}:${PATH}" \
+                MOCK_URL_LOG="${case_root}/${scenario}.requests" \
                 MOCK_IDENTITY_PROBE_TARGET="${probe_target}" \
                 MOCK_IDENTITY_PROBE_MARKER="${case_root}/${scenario}.probe" \
                 MOCK_IDENTITY_COMPARISON_TARGET="${comparison_target}" \
@@ -2453,10 +2913,6 @@ EOF_RUNTIME_IDENTITY_CMP
             assert_equals 0 "${runtime_status}" \
                 "${component} ${scenario} keeps verified runtimes usable"
             identity_after=$(stat -c '%d:%i' -- "${target}")
-            actual_hash=$(sha256sum -- "${target}")
-            actual_hash=${actual_hash%% *}
-            assert_equals "${expected_hash}" "${actual_hash}" \
-                "${component} ${scenario} retains or restores exact release bytes"
             if [[ -n ${probe_target} ]]; then
                 [[ -f ${case_root}/${scenario}.probe ]] \
                     || fail "${component} ${scenario} did not exercise a transient cache probe failure"
@@ -2468,7 +2924,19 @@ EOF_RUNTIME_IDENTITY_CMP
                 assert_equals "${identity_before}" "${identity_after}" \
                     "${component} ${scenario} preserves the installed inode"
             fi
-            if [[ ${scenario} == comparison-error ]]; then
+            if [[ ${scenario} == unreadable ]]; then
+                observed_mode=$(stat -c '%a' -- "${target}")
+                assert_equals 0 "${observed_mode}" "${component} preserves unreadable file mode"
+                assert_link_target "${component_root}/current" "${old_version}" "${component} keeps current"
+                assert_link_target "${component_root}/previous" "${older_version}" "${component} keeps previous"
+                assert_file_text_lf "${case_root}/${scenario}.requests" \
+                    $'https://github.com/yt-dlp/yt-dlp/releases/latest\nhttps://github.com/denoland/deno/releases/latest' \
+                    "${component} unreadable file must stop asset requests" 'cannot read update requests'
+                assert_file_contains "${log}" 'runtime for comparison. Preserving the installed file.' \
+                    "${component} unreadable file diagnostic"
+                # Restore read access only after checking the original inode and mode.
+                chmod 0600 -- "${target}"
+            elif [[ ${scenario} == comparison-error ]]; then
                 [[ -f ${case_root}/${scenario}.comparison ]] \
                     || fail "${component} comparison error was not injected"
                 assert_file_contains "${log}" \
@@ -2481,6 +2949,10 @@ EOF_RUNTIME_IDENTITY_CMP
                 assert_link_target "${component_root}/current" "${version}" \
                     "${component} ${scenario} activates the verified release"
             fi
+            actual_hash=$(sha256sum -- "${target}")
+            actual_hash=${actual_hash%% *}
+            assert_equals "${expected_hash}" "${actual_hash}" \
+                "${component} ${scenario} retains or restores exact release bytes"
         done
 
         # A good first probe does not authorize an update of a file that
@@ -2540,7 +3012,7 @@ test_repeated_rollbacks() {
 
 test_invalid_rollback_targets() {
     local status=0
-    local rollback_error=''
+    local rollback_error='' expected_error=''
 
     # Missing, unsafe, and invalid previous targets must fail with the exact
     # rollback status and the canonical validator diagnostics.
@@ -2575,8 +3047,21 @@ test_invalid_rollback_targets() {
     ) || status=$?
     [[ ${status} == 1 ]] \
         || fail "newline-bearing previous rollback returned ${status}, expected 1"
-    grep -Fq 'invalid previous yt-dlp runtime target.' <<<"${rollback_error}" \
-        || fail 'rollback did not reject the newline target at the canonical validator'
+    expected_error="Error: runtime link has an unsafe target: ${ytdlp_root}/previous -> \$'2026.08.20.123456\\ninvalid'"
+    expected_error+=$'\nError: invalid previous yt-dlp runtime target.'
+    assert_equals "${expected_error}" "${rollback_error}" \
+        'rollback must quote the line break and report the failed validation'
+
+    rm -f -- "${ytdlp_root}/previous"
+    ln -s $'invalid/\tname' "${ytdlp_root}/previous"
+    status=0
+    rollback_error=$(
+        "${runtime_env[@]}" "${RUNTIME_MANAGER}" rollback yt-dlp 2>&1
+    ) || status=$?
+    assert_equals 1 "${status}" 'rollback with a tab in a rejected target'
+    expected_error="Error: runtime link has an unsafe target: ${ytdlp_root}/previous -> \$'invalid/\\tname'"
+    expected_error+=$'\nError: invalid previous yt-dlp runtime target.'
+    assert_equals "${expected_error}" "${rollback_error}" 'rollback must quote the tab in the rejected target'
 
     rm -f -- "${ytdlp_root}/previous"
     ln -s 2026.08.20.123456 "${ytdlp_root}/previous"
@@ -2623,7 +3108,7 @@ test_runtime_lock_hardening() {
             flock --exclusive 9
             : >"${ready}"
             trap 'exit 0' HUP INT TERM
-            # Keep contention active until the parent completes both probes.
+            # Keep contention active until the parent completes all probes.
             # Each wait child closes the lock descriptor so cleanup cannot
             # leave the fixture locked after terminating this holder shell.
             while true; do
@@ -2648,12 +3133,26 @@ test_runtime_lock_hardening() {
         if ((iteration == 1)); then
             MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" "${RUNTIME_MANAGER}" ensure >/dev/null 2>"${TEST_ROOT}/lock-ensure.err" || fail 'ensure did not reuse valid active runtimes during lock contention'
             grep -Fq 'another runtime update is in progress; using the active verified runtimes.' "${TEST_ROOT}/lock-ensure.err" || fail 'ensure contention fallback diagnostic is missing'
+
+            # Rollback cannot fall back to the active pair. Block SIGALRM only
+            # in the manager so the outer timeout can still stop a stuck flock.
+            status=0
+            MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" env --default-signal=ALRM \
+                timeout --signal=TERM --kill-after=2s 5s env --block-signal=ALRM \
+                "${RUNTIME_MANAGER}" rollback deno >"${TEST_ROOT}/lock-rollback.out" \
+                2>"${TEST_ROOT}/lock-rollback.err" || status=$?
+            assert_equals 75 "${status}" 'rollback lock contention with SIGALRM blocked'
+            [[ ! -s ${TEST_ROOT}/lock-rollback.out ]] || fail 'contended rollback wrote to stdout'
+            assert_file_text_lf "${TEST_ROOT}/lock-rollback.err" 'Error: unable to acquire the runtime update lock.' \
+                'contended rollback diagnostic' 'cannot read the rollback diagnostic'
         fi
 
         kill -TERM -- "${holder}" 2>/dev/null || true
         wait "${holder}" 2>/dev/null || true
         HOLDER_PID=''
     done
+    flock --exclusive --nonblock "${runtime_root}/update.lock" true \
+        || fail 'runtime update lock remained held after contention'
 }
 
 main() {
@@ -2688,6 +3187,7 @@ main() {
         test_runtime_setting_bounds
         test_runtime_command_and_lock_errors
         test_xdg_data_home_hardening
+        test_probe_shell_options
         test_bounded_runtime_probes
         test_oversized_deno_versions
         test_invalid_runtime_path
@@ -2695,6 +3195,7 @@ main() {
         test_mismatched_deno_candidate
         test_release_location_and_archive_hardening
         test_symlinked_managed_data_root
+        test_missing_empty_gpg_capture
         test_signature_failure_bootstrap
         test_fresh_runtime_bootstrap
         test_no_network_require

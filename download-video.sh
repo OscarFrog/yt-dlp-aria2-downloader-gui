@@ -9,9 +9,13 @@
 set -euo pipefail
 # Keep children in our group until setsid and expand /proc inventories even
 # when the caller exports monitor or noglob through SHELLOPTS.
+# Reopen our private temporary files even with inherited noclobber.
 # An inherited export attribute survives assignment, even after set +a.
 # Keep the newly entered request local to this shell.
-set +amf
+# Turn off shell tracing before reading the private request.
+set +amfCx
+# An active ignore list can hide even our own procfs entry.
+[[ -z ${GLOBIGNORE-} ]] || unset GLOBIGNORE
 export -n URL URL_HOST
 umask 077
 
@@ -129,6 +133,7 @@ DEFERRED_SIGNAL_STATUS=''
 SIGNAL_REGISTRATION_ACTIVE=false
 REGISTRATION_ESCALATION_REQUESTED=false
 RUNTIME_ATTESTATION_TMP=''
+RUNTIME_ATTESTATION_IDENTITY=''
 REUSE_CURRENT_SESSION=${YTDLP_ARIA2_SUPERVISED_SESSION:-false}
 case ${REUSE_CURRENT_SESSION} in
     true | false) ;;
@@ -200,7 +205,12 @@ cleanup() {
         rm -f -- "${DOWNLOAD_READY_FILE}" "${DOWNLOAD_READY_FILE}.tmp" || true
     fi
     if [[ -n ${RUNTIME_ATTESTATION_TMP} ]]; then
-        rm -f -- "${RUNTIME_ATTESTATION_TMP}" || true
+        # A failed first removal can outlive the original directory entry.
+        # shellcheck disable=SC2310 # The helper checks identity before each removal.
+        if ! remove_recorded_private_aria2_sensitive_file \
+            "${RUNTIME_ATTESTATION_TMP}" "${RUNTIME_ATTESTATION_IDENTITY}"; then
+            engine_stderr 'Warning: unable to confirm removal of the private runtime attestation.'
+        fi
     fi
     if [[ -n ${PATH_RECORD_TMP} ]]; then
         if declare -F remove_owned_path_record_temp >/dev/null 2>&1; then
@@ -280,8 +290,8 @@ cleanup() {
     if [[ -n ${MEDIA_WORKSPACE} && (${ARTE_MEDIA_VALIDATION_PENDING} == true ||
         ${MEDIA_WORKSPACE_HANDOFF_PENDING} == true) ]]; then
         engine_stderr \
-            "Warning: Media validation or publication did not finish; preserving local media for inspection: ${MEDIA_WORKSPACE}" \
-            'These files are not a validated final result and will not be resumed or published automatically.'
+            "Warning: preserving local media for inspection: ${MEDIA_WORKSPACE}" \
+            'Check the destination for a completed download. These working files will not be resumed or published automatically.'
     elif [[ -n ${MEDIA_WORKSPACE} && ${active_media_staging_safe} == true &&
         ${MEDIA_WORKSPACE_CLEANUP_SAFE} == true ]]; then
         local -a retained_options=()
@@ -313,6 +323,11 @@ cleanup() {
 request_shutdown() {
     local signal_name=$1
     local exit_status=$2
+
+    # EXIT already owns the result while cleanup is entering its signal mask.
+    if [[ ${FUNCNAME[1]-} == cleanup ]]; then
+        return 0
+    fi
 
     if [[ ${SIGNAL_REGISTRATION_ACTIVE} == true ]]; then
         # A previous shutdown can outlive its worker into URL batch removal.
@@ -756,6 +771,7 @@ check_aria2_runtime() {
 check_aria2_capabilities() {
     local aria2_help
     local required_option
+    local required_status
     local netrc_status=0
 
     if ! aria2_help=$(LC_ALL=C aria2c --help=#all 2>&1); then
@@ -776,12 +792,19 @@ check_aria2_capabilities() {
         --summary-interval \
         --show-console-readout \
         --stderr; do
-        if ! grep -Eq -- \
-            "^[[:space:]]*(-[^,[:space:]]+,[[:space:]]+)?${required_option}([=[:space:]]|\[|$)" \
-            <<<"${aria2_help}"; then
-            error "this aria2c build does not support ${required_option}."
-            return 1
-        fi
+        # A failed redirection is not grep's own no-match verdict.
+        required_status=0
+        {
+            LC_ALL=C grep -Eq -- \
+                "^[[:space:]]*(-[^,[:space:]]+,[[:space:]]+)?${required_option}([=[:space:]]|\[|$)" \
+                || required_status=$?
+        } <<<"${aria2_help}" || required_status=2
+        case ${required_status} in
+            0) continue ;;
+            1) error "this aria2c build does not support ${required_option}." ;;
+            *) error "unable to inspect the aria2c ${required_option} capability." ;;
+        esac
+        return 1
     done
 
     ARIA2_SUPPORTS_NO_NETRC=false
@@ -804,15 +827,23 @@ check_aria2_capabilities() {
 
 check_setsid_capabilities() {
     local setsid_help
+    local setsid_status=2
 
-    if ! setsid_help=$(LC_ALL=C setsid --help 2>&1); then
-        error 'unable to inspect setsid capabilities.'
-        return 1
+    if setsid_help=$(LC_ALL=C setsid --help 2>&1); then
+        # A failed redirection is not grep's own no-match verdict.
+        setsid_status=0
+        {
+            LC_ALL=C grep -Eq -- \
+                '^[[:space:]]*(-[^[:space:]]+,[[:space:]]+)?--wait([=[:space:]]|$)' \
+                || setsid_status=$?
+        } <<<"${setsid_help}" || setsid_status=2
     fi
-    if ! grep -Eq -- \
-        '^[[:space:]]*(-[^[:space:]]+,[[:space:]]+)?--wait([=[:space:]]|$)' \
-        <<<"${setsid_help}"; then
-        error 'this version of setsid does not support --wait.'
+    if ((setsid_status != 0)); then
+        if ((setsid_status == 1)); then
+            error 'this version of setsid does not support --wait.'
+        else
+            error 'unable to inspect setsid capabilities.'
+        fi
         return 1
     fi
 }
@@ -938,20 +969,24 @@ resolve_lock_root() {
 
 resolve_coordination_roots() {
     local candidates='' root
+    local diagnostic='unable to authenticate every historical coordination directory; refusing admission.'
     # One root can be valid after alias deduplication. Require the final
     # delimiter and a separate end marker before trusting a short read.
     # shellcheck disable=SC2310 # Capture checks both pipeline statuses.
-    if ! capture_aria2_reply candidates coordination-roots; then
-        error 'unable to authenticate every historical coordination directory; refusing admission.'
+    if ! capture_aria2_reply candidates coordination-roots \
+        || ! mapfile -t RESOURCE_LOCK_ROOTS <<<"${candidates}"$'\n.' \
+        || ((${#RESOURCE_LOCK_ROOTS[@]} < 2)) \
+        || [[ ${RESOURCE_LOCK_ROOTS[-1]} != . ]]; then
+        error "${diagnostic}"
         return 73
     fi
-    mapfile -t RESOURCE_LOCK_ROOTS <<<"${candidates}"$'\n.' || return 73
-    ((${#RESOURCE_LOCK_ROOTS[@]} >= 2)) || return 73
-    [[ ${RESOURCE_LOCK_ROOTS[-1]} == . ]] || return 73
     unset 'RESOURCE_LOCK_ROOTS[-1]'
     RESOURCE_REGISTRY_OPTIONS=()
     for root in "${RESOURCE_LOCK_ROOTS[@]}"; do
-        [[ ${root} == /* && -d ${root} && ! -L ${root} ]] || return 73
+        if [[ ${root} != /* || ! -d ${root} || -L ${root} ]]; then
+            error "${diagnostic}"
+            return 73
+        fi
         RESOURCE_REGISTRY_OPTIONS+=(--registry "${root}")
     done
     RESOURCE_LOCK_ROOT=${RESOURCE_LOCK_ROOTS[0]}
@@ -1015,7 +1050,7 @@ acquire_output_lock() {
         if ! opened_identity=$(LC_ALL=C stat -Lc '%d:%i:%u' -- "/proc/${BASHPID}/fd/${lock_fd}") \
             || ! visible_identity=$(LC_ALL=C stat -c '%d:%i:%u' -- "${lock_file}") \
             || [[ ${opened_identity} != "${visible_identity}" || ${opened_identity##*:} != "${EUID}" ]] \
-            || ! chmod 600 -- "${lock_file}"; then
+            || ! chmod -- 600 "${lock_file}"; then
             finish_signal_registration
             error 'unable to authenticate the destination lock.'
             return 73
@@ -1661,6 +1696,10 @@ signal_download_session_members() {
             || [[ ${stat_record[0]-} != *$'\n' ]]; then
             continue
         fi
+        # A matching fourth field in a full record has a space on each side.
+        # This only skips unrelated records. A hit still requires both reads
+        # and all identity checks before delivery.
+        [[ ${stat_record[0]} == *" ${session_id} "* ]] || continue
         IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || continue
         ((${#fields[@]} > 19)) || continue
         [[ ${fields[3]} == "${session_id}" ]] || continue
@@ -1737,8 +1776,18 @@ signal_download_worker() {
     if [[ -n ${DOWNLOAD_WORKER_PGID} ]]; then
         # The sentinel can retire during the inventory. Pin the leader
         # again at delivery and never signal a remembered PGID by number.
+        # The no-fork sentinel ignores direct graceful requests. Recheck
+        # its identity once after registration, before a first send.
+        # Startup failure has its own stop request below.
         # shellcheck disable=SC2310 # Either predicate may safely revoke authority.
-        if download_group_is_current && download_group_has_live_member; then
+        if {
+            download_group_is_current || {
+                [[ ${signal_name} != KILL && -z ${DOWNLOAD_PGID_FILE:-} &&
+                    ${DOWNLOAD_WORKER_PID} == "${DOWNLOAD_WORKER_PGID}" &&
+                    ${DOWNLOAD_WORKER_START_TIME} == "${DOWNLOAD_WORKER_PGID_START_TIME}" ]] \
+                    && download_group_is_current
+            }
+        } && download_group_has_live_member; then
             if [[ ${signal_name} != KILL ]]; then
                 group_status=0
                 # shellcheck disable=SC2310 # Only a definite refusal permits individual fallback.
@@ -2076,6 +2125,10 @@ run_supervised_command() {
             --default-signal=TERM \
             bash -c '
             set -euo pipefail
+            # BASH_ENV can re-enable noglob in this fresh sentinel shell.
+            # Expand the process and thread inventories before testing them.
+            set +f
+            [[ -z ${GLOBIGNORE-} ]] || unset GLOBIGNORE
             pgid_file=$1
             shift
             # The sentinel must survive the first graceful group signal so it
@@ -2753,10 +2806,18 @@ report_abandoned_private_aria2_staging() {
     # Old sessions have no retained identity or live descriptor in this process.
     # A marker, owner, age or familiar basename cannot authorize deletion.
     # Only active, descriptor-bound temporaries are removed by cleanup.
+    local restore_failglob=false
+    if shopt -q failglob; then
+        shopt -u failglob
+        restore_failglob=true
+    fi
     for candidate in "${OUTPUT_DIR}"/.yt-dlp-aria2.????????; do
         [[ -e ${candidate} || -L ${candidate} ]] || continue
         engine_stderr "Warning: preserving legacy staging for manual inspection: ${candidate##*/}"
     done
+    if [[ ${restore_failglob} == true ]]; then
+        shopt -s failglob
+    fi
 }
 
 # The engine and the validator can receive different signals. The engine's
@@ -3392,6 +3453,10 @@ parse_arguments() {
                 # arbitrary text. Only echo a conventional option name.
                 local option_name=${1%%=*}
                 if [[ ${option_name} =~ ^--?[abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-]+$ ]]; then
+                    # A short option can have a value attached without an equals sign.
+                    if [[ ${option_name} != --* ]]; then
+                        option_name=${option_name:0:2}
+                    fi
                     exit_usage_error "unknown option: ${option_name}"
                 fi
                 exit_usage_error 'unknown option'
@@ -3711,12 +3776,13 @@ initialize_runtime_dependencies() {
             || [[ ${pending_attestation%/*} != "${OUTPUT_LOCK_ROOT}" ||
                 ${pending_attestation##*/} != .runtime-attestation.???????? ||
                 -L ${pending_attestation} || ! -f ${pending_attestation} ]] \
-            || ! attestation_attributes=$(LC_ALL=C stat -c '%u:%a:%h:%s' -- "${pending_attestation}" 2>/dev/null) \
-            || [[ ${attestation_attributes} != "${EUID}:600:1:0" ]]; then
+            || ! attestation_attributes=$(LC_ALL=C stat -c '%u:%a:%h:%s:%d:%i' -- "${pending_attestation}" 2>/dev/null) \
+            || [[ ! ${attestation_attributes} =~ ^${EUID}:600:1:0:([0123456789]+:[0123456789]+)$ ]]; then
             finish_signal_registration
             error 'unable to create the private runtime attestation file.'
             exit 70
         fi
+        RUNTIME_ATTESTATION_IDENTITY=${BASH_REMATCH[1]}
         RUNTIME_ATTESTATION_TMP=${pending_attestation}
         finish_signal_registration
         if ! { exec {attestation_fd}>"${RUNTIME_ATTESTATION_TMP}"; } 2>/dev/null; then
@@ -3740,8 +3806,15 @@ initialize_runtime_dependencies() {
             error 'unable to resolve the attested managed runtimes.'
             exit 69
         fi
-        rm -f -- "${RUNTIME_ATTESTATION_TMP}"
+        # shellcheck disable=SC2310 # Preserve the first failure even if EXIT can retry successfully.
+        remove_recorded_private_aria2_sensitive_file \
+            "${RUNTIME_ATTESTATION_TMP}" "${RUNTIME_ATTESTATION_IDENTITY}" || {
+            runtime_status=$?
+            error 'unable to confirm initial removal of the private runtime attestation.'
+            exit "${runtime_status}"
+        }
         RUNTIME_ATTESTATION_TMP=''
+        RUNTIME_ATTESTATION_IDENTITY=''
     fi
     readonly YTDLP_BIN DENO_BIN MANAGED_RUNTIME_ATTESTED
     readonly MANAGED_YTDLP_VERSION MANAGED_DENO_VERSION
@@ -4039,7 +4112,7 @@ prepare_private_work_files() {
     YTDLP_BATCH_FILE_TMP=${batch_path}
     finish_signal_registration
     if ! printf '%s\n' "${URL}" >"${YTDLP_BATCH_FILE_TMP}" \
-        || ! chmod 600 -- "${YTDLP_BATCH_FILE_TMP}"; then
+        || ! chmod -- 600 "${YTDLP_BATCH_FILE_TMP}"; then
         error 'unable to secure the private yt-dlp URL batch file.'
         exit 13
     fi
@@ -4055,7 +4128,7 @@ prepare_private_work_files() {
         error 'unable to create the private aria2 staging directory.'
         exit 13
     fi
-    if ! chmod 700 -- "${PRIVATE_ARIA2_STAGING}"; then
+    if ! chmod -- 700 "${PRIVATE_ARIA2_STAGING}"; then
         finish_signal_registration
         error 'unable to secure the private aria2 staging directory.'
         exit 13
@@ -4076,7 +4149,7 @@ prepare_private_work_files() {
     staging_marker_path="${PRIVATE_ARIA2_STAGING}/${PRIVATE_ARIA2_STAGING_MARKER}"
     if ! printf '%s\n' "${PRIVATE_ARIA2_STAGING_MARKER_VALUE}" \
         >"${staging_marker_path}" \
-        || ! chmod 600 -- "${staging_marker_path}"; then
+        || ! chmod -- 600 "${staging_marker_path}"; then
         finish_signal_registration
         error 'unable to initialize private aria2 staging ownership metadata.'
         exit 13
@@ -4090,7 +4163,7 @@ prepare_private_work_files() {
 
     # shellcheck disable=SC2310 # Failure rejects partially initialized state.
     if ! : >"${PRIVATE_ARIA2_PLAN}" \
-        || ! chmod 600 -- "${PRIVATE_ARIA2_PLAN}" \
+        || ! chmod -- 600 "${PRIVATE_ARIA2_PLAN}" \
         || ! get_path_identity \
             PRIVATE_ARIA2_PLAN_IDENTITY \
             "${PRIVATE_ARIA2_PLAN}" regular-file; then
@@ -4100,7 +4173,7 @@ prepare_private_work_files() {
     # shellcheck disable=SC2310 # Failure rejects partially initialized state.
     if ! printf '%s\n' '# Netscape HTTP Cookie File' \
         >"${PRIVATE_ARIA2_COOKIE_JAR}" \
-        || ! chmod 600 -- "${PRIVATE_ARIA2_COOKIE_JAR}" \
+        || ! chmod -- 600 "${PRIVATE_ARIA2_COOKIE_JAR}" \
         || ! get_path_identity \
             PRIVATE_ARIA2_COOKIE_JAR_IDENTITY \
             "${PRIVATE_ARIA2_COOKIE_JAR}" regular-file; then
@@ -4856,8 +4929,8 @@ execute_selected_transport() {
     if ! remove_owned_url_batch; then
         PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
         YTDLP_BATCH_FILE_TMP=''
-        finish_signal_registration
         error 'unable to remove the private yt-dlp URL batch file.'
+        finish_signal_registration
         # finalize_download reports the primary transfer failure or cancellation.
         ((DOWNLOAD_STATUS == 0)) || return 0
         exit 13
@@ -5295,8 +5368,10 @@ remux_hls_result() {
     fi
 
     emit_machine_postprocess started FFmpegVideoRemuxer
+    # The probe silences the tool itself. Leave stderr available to EXIT
+    # cleanup if either duration check receives an interruption.
     probe_duration_microseconds \
-        hls_source_duration_us "${hls_source_path}" 2>/dev/null
+        hls_source_duration_us "${hls_source_path}"
     if [[ ! ${hls_source_duration_us} =~ ^[1-9][0-9]*$ ]]; then
         emit_machine_postprocess error FFmpegVideoRemuxer
         error 'unable to determine the remux source duration; refusing an unverifiable remux.'
@@ -5328,7 +5403,7 @@ remux_hls_result() {
     fi
     HLS_REMUX_TMP=${pending_remux}
     # shellcheck disable=SC2310 # Failure rejects an unbound temporary inode.
-    if ! chmod 600 -- "${HLS_REMUX_TMP}" \
+    if ! chmod -- 600 "${HLS_REMUX_TMP}" \
         || ! get_path_identity \
             HLS_REMUX_TMP_IDENTITY "${HLS_REMUX_TMP}" regular-file; then
         finish_signal_registration
@@ -5389,7 +5464,7 @@ remux_hls_result() {
     finish_signal_registration
 
     probe_duration_microseconds \
-        hls_final_duration_us "${HLS_REMUX_TMP}" 2>/dev/null
+        hls_final_duration_us "${HLS_REMUX_TMP}"
     if [[ ! ${hls_final_duration_us} =~ ^[1-9][0-9]*$ ]]; then
         emit_machine_postprocess error FFmpegVideoRemuxer
         error 'unable to determine the remuxed MKV duration; refusing to publish an unverifiable result.'
@@ -5421,7 +5496,9 @@ open_publication_record() {
 
     [[ ! -e ${record} && ! -L ${record} ]] || return 1
     set -C
-    exec {publication_fd}>"${record}" || return 1
+    # Silence the open failure, leaving EXIT diagnostics visible during
+    # the subsequent identity checks.
+    { exec {publication_fd}>"${record}"; } 2>/dev/null || return 1
     # shellcheck disable=SC2310 # Only the file just created may be retired by EXIT.
     if ! get_path_identity created_identity "${record}" regular-file \
         || [[ ! ${record} -ef /proc/${BASHPID}/fd/${publication_fd} ]]; then
@@ -5550,7 +5627,7 @@ validate_and_publish_result() {
         fi
         emit_machine_postprocess started MediaPublication
         # shellcheck disable=SC2310 # Refuse the copy before admitting a worker.
-        if ! open_publication_record "${publication_record}" 2>/dev/null; then
+        if ! open_publication_record "${publication_record}"; then
             emit_machine_postprocess error MediaPublication
             error 'unable to open the private media publication record.'
             engine_stderr "Media passed validation before publication. Recheck the local recovery location before use: ${MEDIA_RETAINED_PATH}"

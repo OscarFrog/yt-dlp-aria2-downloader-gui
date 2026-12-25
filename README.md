@@ -324,6 +324,10 @@ For packaged help:
 yt-dlp-aria2-downloader --help
 ```
 
+Separate a short option from its value with a space, as in `-m audio`.
+An unrecognized short option such as `-maudio` is rejected with status 2.
+The diagnostic omits the attached value.
+
 A positional URL can appear in process arguments. Use the GUI or `--url-file FILE`
 with a private, user-owned file when that matters. URLs containing
 `user:password@host` are rejected. Use lowercase `http://` or `https://`
@@ -416,11 +420,21 @@ A slow runtime download can take up to 30 minutes per file, but stops after
 30 seconds without real progress. Set `YTDLP_ARIA2_RUNTIME_MAX_TIME_SECONDS`
 between 10 and 1800 to allow less time.
 
+During yt-dlp installation, the manager checks GnuPG output when importing
+the key and verifying the signature. Installation stops if either command
+fails, its output exceeds 262,144 bytes or contains a NUL byte, or the
+reader is still waiting six seconds after the validation interval.
+
 From a ZIP/Git directory, explicitly download and prepare missing runtimes with:
 
 ```bash
 ./runtime-manager.sh ensure
 ```
+
+If automatic recovery cannot read a version link, it retries the read
+once while the link exists. If reading still fails, check access to the
+runtime directory and run `./runtime-manager.sh versions` before retrying.
+A new version may already be active.
 
 After a system restart, `ensure` or `update` can reclaim older yt-dlp and
 Deno versions on supported local storage. Both active links must be unchanged
@@ -435,8 +449,23 @@ If a verified previous version is available, roll back the affected component:
 ./runtime-manager.sh rollback deno
 ```
 
-Updates keep the version you chose until a release newer than the one you left
-is available. Run the same command again to return to the version you left.
+After a successful rollback, updates on the channel you left skip releases
+up to and including the version you left. You can switch yt-dlp channels.
+If you switch back while that limit still applies, the other channel's build
+can stay active until a newer release is available on the selected channel.
+If the active runtime fails validation, even because a probe times out,
+automatic recovery can restore the version you left. If another process
+keeps the probe output open, the reader stops waiting six seconds after
+the configured probe interval and the check fails.
+Running the command again selects the previous verified version, which may
+have changed after an update. If rollback reports an error, check
+`./runtime-manager.sh versions` before retrying. The active version may
+already have changed.
+
+If activating a verified version fails, the manager can retry with the local
+file. It will not download that same version again during the command.
+If recovery fails, run `./runtime-manager.sh ensure` again. A new command
+can download a missing or invalid runtime.
 
 </details>
 

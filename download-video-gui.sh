@@ -9,9 +9,13 @@
 set -euo pipefail
 # Keep children in our group until setsid and expand /proc inventories even
 # when the caller exports monitor or noglob through SHELLOPTS.
+# Reopen our private log even with inherited noclobber.
 # An inherited export attribute survives assignment, even after set +a.
 # Keep the newly entered request local to this shell.
-set +amf
+# Turn off shell tracing before reading the private request.
+set +amfCx
+# An active ignore list can hide even our own procfs entry.
+[[ -z ${GLOBIGNORE-} ]] || unset GLOBIGNORE
 export -n URL
 umask 077
 
@@ -780,8 +784,7 @@ recover_worker_pgid() {
     if process_is_session_group_leader \
         "${worker_pid}" "${BASHPID}" candidate_start_time false \
         && [[ ${candidate_start_time} == "${WORKER_PID_START_TIME}" ]]; then
-        WORKER_PGID=${worker_pid}
-        WORKER_PGID_START_TIME=${candidate_start_time}
+        WORKER_PGID=${worker_pid} WORKER_PGID_START_TIME=${candidate_start_time}
         return 0
     fi
 
@@ -800,8 +803,7 @@ recover_worker_pgid() {
         if process_is_session_group_leader \
             "${candidate}" "${worker_pid}" candidate_start_time false \
             && worker_pid_is_current false; then
-            WORKER_PGID=${candidate}
-            WORKER_PGID_START_TIME=${candidate_start_time}
+            WORKER_PGID=${candidate} WORKER_PGID_START_TIME=${candidate_start_time}
             return 0
         fi
     done
@@ -877,6 +879,7 @@ worker_group_is_current() {
             || return 1
         return 0
     fi
+    [[ ${1:-} != leader-only ]] || return 1
     worker_group_has_identity_token
 }
 
@@ -1116,7 +1119,7 @@ worker_group_is_absent() {
     [[ ${WORKER_PGID} =~ ^[1-9][0-9]*$ ]] || return 1
 
     # Losing the token revokes signaling authority, not cleanup ownership.
-    # ESRCH or revalidated zombie-only presence proves quiescence; an incomplete
+    # ESRCH allows empty inventories but does not prove session exit. An incomplete
     # observation never authorizes cleanup or a real termination signal.
     python3 -I -B - "${WORKER_PGID}" <<'PY_GUI_GROUP_ABSENT'
 import os
@@ -1170,10 +1173,12 @@ def group_member(fields, number):
 
 
 number = int(sys.argv[1])
+# A missing process group can still have live members in other groups of this session.
+group_missing = False
 try:
     os.kill(-number, 0)
 except ProcessLookupError:
-    sys.exit(0)
+    group_missing = True
 except OSError:
     sys.exit(1)
 # An orphaned zombie still makes kill(0) succeed, but owns no live descriptor
@@ -1190,7 +1195,7 @@ try:
             if not process_quiescent(path.parent.name, fields[19]):
                 sys.exit(1)
             zombies.append((path, fields[19]))
-    if not zombies:
+    if not zombies and not group_missing:
         sys.exit(1)
     # A member can fork after the first /proc enumeration and then become a
     # zombie. A second complete inventory must match before witnesses grant
@@ -1228,8 +1233,11 @@ worker_group_may_be_alive() {
     # shellcheck disable=SC2310 # These predicates distinguish presence from authority.
     if worker_group_has_live_member; then
         return 0
-    elif worker_group_is_current; then
+    elif worker_group_is_current leader-only; then
         return 1
+    # A surviving token holder is fresh evidence against cleanup.
+    elif worker_group_has_identity_token; then
+        return 0
     fi
     # shellcheck disable=SC2310 # This checked predicate reports only confirmed absence.
     ! worker_group_is_absent
@@ -1679,11 +1687,18 @@ wait_for_worker_exit() {
 
 stop_worker() {
     local attempt
+    local startup_status=${1:-}
+    local exit_checks=1
     # Missing identity can also give status 1. Probe liveness before waiting.
     # shellcheck disable=SC2310
     if ! worker_tree_alive; then
+        # Only the early-exit verdict allows a fresh observation before
+        # giving up on the child's status. Both attempts require quiescence.
+        if [[ ${startup_status} == 1 ]]; then
+            exit_checks=2
+        fi
         # shellcheck disable=SC2310
-        wait_for_worker_exit 1
+        wait_for_worker_exit "${exit_checks}"
         return "$?"
     fi
 
@@ -1722,7 +1737,7 @@ write_retained_log_identity() {
         "${LOG_IDENTITY_SEPARATOR}" \
         "${final_log_name}" \
         "${final_log_path}" \
-        "${LOG_IDENTITY_SEPARATOR}" >"${output_file}"
+        "${LOG_IDENTITY_SEPARATOR}" 2>/dev/null >"${output_file}"
 }
 
 validate_private_state_directory() {
@@ -1764,44 +1779,42 @@ retained_log_identity_matches() {
     (($# == 2)) || return 2
     local candidate_file=$1
     local final_log_path=$2
-    local actual_identity=''
     local expected_identity=''
-    local identity_size=''
     local identities_match=false
 
     [[ -n ${TEMP_DIR} && -d ${TEMP_DIR} && ! -L ${TEMP_DIR} ]] || return 1
-    actual_identity=$(mktemp \
-        --tmpdir="${TEMP_DIR}" log-identity-actual.XXXXXX) || return 1
     expected_identity=$(mktemp \
-        --tmpdir="${TEMP_DIR}" log-identity-expected.XXXXXX) || {
-        rm -f -- "${actual_identity}" || true
-        return 1
-    }
+        --tmpdir="${TEMP_DIR}" log-identity-expected.XXXXXX) || return 1
     # shellcheck disable=SC2310 # Failure is converted to a false predicate.
     if write_retained_log_identity \
         "${expected_identity}" "${final_log_path}" \
-        && identity_size=$(stat -c '%s' -- "${expected_identity}" 2>/dev/null) \
-        && [[ ${identity_size} =~ ^[0-9]+$ ]] \
-        && ((identity_size > 0 && identity_size < LOG_MAX_BYTES)) \
-        && tail -c "${identity_size}" -- "${candidate_file}" \
-            >"${actual_identity}" 2>/dev/null; then
-        if python3 -I -S - "${expected_identity}" "${actual_identity}" <<'PY_LOG_IDENTITY_COMPARE'
+        && python3 -I -S - "${expected_identity}" "${candidate_file}" "${LOG_MAX_BYTES}" <<'PY_LOG_IDENTITY_COMPARE'
+import os
+import stat
 import sys
 
+limit = int(sys.argv[3])
 try:
     with open(sys.argv[1], "rb") as expected_file:
-        expected_identity = expected_file.read()
-    with open(sys.argv[2], "rb") as actual_file:
-        actual_identity = actual_file.read()
+        expected = expected_file.read(limit)
+    if not 0 < len(expected) < limit:
+        raise SystemExit(1)
+    # Compare exactly the expected suffix on one regular file descriptor.
+    fd = os.open(sys.argv[2], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as candidate:
+        metadata = os.fstat(fd)
+        if not stat.S_ISREG(metadata.st_mode) or not len(expected) <= metadata.st_size <= limit:
+            raise SystemExit(1)
+        candidate.seek(-len(expected), os.SEEK_END)
+        actual = candidate.read(len(expected) + 1)
 except OSError:
     raise SystemExit(1) from None
-raise SystemExit(0 if expected_identity == actual_identity else 1)
+raise SystemExit(0 if expected == actual else 1)
 PY_LOG_IDENTITY_COMPARE
-        then
-            identities_match=true
-        fi
+    then
+        identities_match=true
     fi
-    rm -f -- "${actual_identity}" "${expected_identity}" || true
+    rm -f -- "${expected_identity}" || true
     [[ ${identities_match} == true ]]
 }
 
@@ -1809,8 +1822,7 @@ validate_retained_log_candidate() {
     (($# == 2)) || return 2
     local output_variable=$1
     local candidate_file=$2
-    local log_mode=''
-    local log_owner=''
+    local log_metadata=''
     local log_size=''
     local resolved_log=''
     local resolved_log_name=''
@@ -1821,10 +1833,10 @@ validate_retained_log_candidate() {
     validate_private_state_directory resolved_state || return 1
     [[ -s ${candidate_file} && -f ${candidate_file} &&
         ! -L ${candidate_file} && -r ${candidate_file} ]] || return 1
-    log_owner=$(stat -c '%u' -- "${candidate_file}" 2>/dev/null) || return 1
-    log_mode=$(stat -c '%a' -- "${candidate_file}" 2>/dev/null) || return 1
-    log_size=$(stat -c '%s' -- "${candidate_file}" 2>/dev/null) || return 1
-    [[ ${log_owner} == "${EUID}" && ${log_mode} == 600 ]] || return 1
+    # Read these fields from the same observation on each validation.
+    log_metadata=$(LC_ALL=C stat -c '%u:%a:%s' -- "${candidate_file}" 2>/dev/null) || return 1
+    log_size=${log_metadata##*:}
+    [[ ${log_metadata} == "${EUID}:600:${log_size}" ]] || return 1
     [[ ${log_size} =~ ^[0-9]{1,10}$ ]] || return 1
     ((10#${log_size} <= LOG_MAX_BYTES)) || return 1
 
@@ -2006,6 +2018,19 @@ retained_log_matches_pin() {
         ${candidate_file} -ef ${pinned_log} ]]
 }
 
+# Only for failed copies and filters before any staging file exists.
+# A pending signal sends us straight to EXIT. Cleanup may retry once
+# after confirming shutdown. Never infer a signal from a command status.
+discard_failed_log_snapshot() {
+    local warning=$1
+    shift
+    rm -f -- "$@" || true
+    gui_cleanup_warning "${warning}"
+    if [[ ${CLEANUP_DONE} == false && -n ${DEFERRED_SIGNAL_STATUS} ]]; then
+        LOG_RETENTION_ATTEMPTED=false
+    fi
+}
+
 retain_sanitized_log_impl() {
     local identity_snapshot=''
     local log_snapshot=''
@@ -2059,8 +2084,8 @@ retain_sanitized_log_impl() {
     retention_files+=("${identity_snapshot}")
     if ! tail -c "$((LOG_MAX_BYTES + 1))" -- "${LOG_FILE}" \
         >"${log_snapshot}" 2>/dev/null; then
-        rm -f -- "${retention_files[@]}" || true
-        gui_cleanup_warning 'unable to snapshot the diagnostic log.'
+        discard_failed_log_snapshot 'unable to snapshot the diagnostic log.' \
+            "${retention_files[@]}"
         return 0
     fi
     if ! snapshot_size=$(stat -c '%s' -- "${log_snapshot}" 2>/dev/null) \
@@ -2077,8 +2102,8 @@ retain_sanitized_log_impl() {
         # URL suffix can evade a matcher that starts at the URL scheme.
         if ! tail -c "${LOG_MAX_BYTES}" -- "${log_snapshot}" \
             | sed '1d' >"${truncated_snapshot}"; then
-            rm -f -- "${retention_files[@]}" || true
-            gui_cleanup_warning 'unable to bound the diagnostic snapshot.'
+            discard_failed_log_snapshot 'unable to bound the diagnostic snapshot.' \
+                "${retention_files[@]}"
             return 0
         fi
         sanitization_input=${truncated_snapshot}
@@ -2088,8 +2113,8 @@ retain_sanitized_log_impl() {
         -e 's#https?://[^[:space:]]+#[REDACTED_URL]#gI' \
         -e "s/${DIAGNOSTIC_SOURCE_PATTERN}/[REDACTED_SOURCE]/gI" \
         -- "${sanitization_input}" >"${sanitized_snapshot}"; then
-        rm -f -- "${retention_files[@]}" || true
-        gui_cleanup_warning 'unable to sanitize the diagnostic log.'
+        discard_failed_log_snapshot 'unable to sanitize the diagnostic log.' \
+            "${retention_files[@]}"
         return 0
     fi
     if [[ ! -s ${sanitized_snapshot} ]] \
@@ -2121,7 +2146,7 @@ retain_sanitized_log_impl() {
     if [[ ! -f ${retained_file} || -L ${retained_file} ]] \
         || ! retained_file_identity=$(stat -c '%d:%i' -- "${retained_file}" 2>/dev/null) \
         || [[ -z ${retained_file_identity} ]] \
-        || ! exec {pinned_fd}<"${retained_file}"; then
+        || ! { exec {pinned_fd}<"${retained_file}"; } 2>/dev/null; then
         rm -f -- "${retention_files[@]}" || true
         gui_cleanup_warning 'unable to identify the diagnostic staging file.'
         return 0
@@ -2215,7 +2240,7 @@ publish_retained_log() {
     # shellcheck disable=SC2310 # Refuse to write after a name change.
     if ! retained_log_matches_pin \
         "${retained_file}" "${pinned_log}" "${state_identity}" 0 \
-        || ! exec {retained_fd}>"${pinned_log}"; then
+        || ! { exec {retained_fd}>"${pinned_log}"; } 2>/dev/null; then
         gui_cleanup_warning 'unable to open the diagnostic staging file.'
         return 1
     fi
@@ -2550,7 +2575,8 @@ save_settings() {
     fi
     mkdir -p -- "${CONFIG_DIR}" || return 1
     [[ ! -L ${CONFIG_DIR} ]] || return 1
-    chmod 700 -- "${CONFIG_DIR}" 2>/dev/null || return 1
+    # On a directory, GNU chmod 700 alone can preserve inherited setgid.
+    chmod -- 00700 "${CONFIG_DIR}" 2>/dev/null || return 1
     canonical_config=$(realpath -e -- "${CONFIG_DIR}" 2>/dev/null) \
         || return 1
     [[ ${canonical_config} == "${CONFIG_DIR}" ]] || return 1
@@ -2565,14 +2591,14 @@ save_settings() {
     temporary_file=$(mktemp --tmpdir="${CONFIG_DIR}" gui.conf.XXXXXX) || return 1
     # Redirect diagnostics before opening the file. The caller reports
     # failure after signal registration, even with no reader on stderr.
-    if ! {
+    {
         printf 'output_dir=%s\n' "${output_dir}" \
             && printf 'profile=%s\n' "${profile}"
-    } 2>/dev/null >"${temporary_file}"; then
+    } 2>/dev/null >"${temporary_file}" || {
         rm -f -- "${temporary_file}" || true
         return 1
-    fi
-    if ! chmod 600 -- "${temporary_file}"; then
+    }
+    if ! chmod -- 600 "${temporary_file}"; then
         rm -f -- "${temporary_file}" || true
         return 1
     fi
@@ -2972,8 +2998,7 @@ wait_for_worker_pgid() {
                         # shellcheck disable=SC2310 # The published child must belong to this launch.
                         worker_pid_is_current false || return 3
                     fi
-                    WORKER_PGID=${candidate}
-                    WORKER_PGID_START_TIME=${candidate_start_time}
+                    WORKER_PGID=${candidate} WORKER_PGID_START_TIME=${candidate_start_time}
                     return 0
                 fi
             fi
@@ -3009,6 +3034,7 @@ wait_for_worker_pgid() {
 initialize_gui_environment() {
     local command_name
     local setsid_help
+    local setsid_status=2
     local version_output=''
     local version_value=''
 
@@ -3068,14 +3094,21 @@ initialize_gui_environment() {
         fi
     done
 
-    setsid_help=$(LC_ALL=C setsid --help 2>&1) || {
-        show_error 'Unable to inspect setsid capabilities.'
-        exit 127
-    }
-    if ! grep -Eq -- \
-        '^[[:space:]]*(-[^[:space:]]+,[[:space:]]+)?--wait([=[:space:]]|$)' \
-        <<<"${setsid_help}"; then
-        show_error 'This version of setsid does not support --wait.'
+    if setsid_help=$(LC_ALL=C setsid --help 2>&1); then
+        # A failed redirection is not grep's own no-match verdict.
+        setsid_status=0
+        {
+            LC_ALL=C grep -Eq -- \
+                '^[[:space:]]*(-[^[:space:]]+,[[:space:]]+)?--wait([=[:space:]]|$)' \
+                || setsid_status=$?
+        } <<<"${setsid_help}" || setsid_status=2
+    fi
+    if ((setsid_status != 0)); then
+        if ((setsid_status == 1)); then
+            show_error 'This version of setsid does not support --wait.'
+        else
+            show_error 'Unable to inspect setsid capabilities.'
+        fi
         exit 127
     fi
 
@@ -3111,10 +3144,6 @@ collect_download_request() {
     URL=''
     PROFILE=''
     OUTPUT_DIR=''
-
-    if [[ -z ${LAST_OUTPUT_DIR} || ! -d ${LAST_OUTPUT_DIR} ]]; then
-        LAST_OUTPUT_DIR=$(default_output_dir)
-    fi
 
     while true; do
         set +e
@@ -3167,6 +3196,11 @@ collect_download_request() {
                 ;;
         esac
     done
+
+    # Resolve the folder only once the user reaches this dialog.
+    if [[ -z ${LAST_OUTPUT_DIR} || ! -d ${LAST_OUTPUT_DIR} ]]; then
+        LAST_OUTPUT_DIR=$(default_output_dir)
+    fi
 
     while true; do
         set +e
@@ -3257,7 +3291,8 @@ Path: ${STATE_DIR}"
 Path: ${STATE_DIR}"
         exit 1
     fi
-    if ! chmod 700 -- "${STATE_DIR}" 2>/dev/null; then
+    # Clear inherited setgid before checking for exactly 0700.
+    if ! chmod -- 00700 "${STATE_DIR}" 2>/dev/null; then
         show_error "Unable to secure the application state directory.
 
 Path: ${STATE_DIR}"
@@ -3301,7 +3336,7 @@ Path: ${STATE_DIR}"
         show_error 'Unable to create the private progress pipe.'
         exit 1
     fi
-    if ! chmod 600 -- "${LOG_FILE}"; then
+    if ! chmod -- 600 "${LOG_FILE}"; then
         show_error 'Unable to secure the private live diagnostic log.'
         exit 1
     fi
@@ -3309,7 +3344,7 @@ Path: ${STATE_DIR}"
     PROGRESS_DIALOG_ERROR_FILE="${TEMP_DIR}/progress-dialog.stderr"
     if ! : >"${PROGRESS_MONITOR_ERROR_FILE}" \
         || ! : >"${PROGRESS_DIALOG_ERROR_FILE}" \
-        || ! chmod 600 -- \
+        || ! chmod -- 600 \
             "${PROGRESS_MONITOR_ERROR_FILE}" \
             "${PROGRESS_DIALOG_ERROR_FILE}"; then
         show_error 'Unable to create the private progress diagnostics.'
@@ -3327,7 +3362,7 @@ Path: ${STATE_DIR}"
         ARTE_SELECTION_FILE="${TEMP_DIR}/arte-selection.json"
     fi
     if ! printf '%s\n' "${URL}" >"${URL_FILE}" \
-        || ! chmod 600 -- "${URL_FILE}"; then
+        || ! chmod -- 600 "${URL_FILE}"; then
         show_error 'Unable to create the private URL transfer file.'
         exit 1
     fi
@@ -3458,6 +3493,16 @@ wait_for_arte_catalogue() {
         show_error_with_log 'Track analysis failed' 'The track analysis dialog failed.'
         exit 1
     elif [[ ${catalogue_ready} != true ]]; then
+        # A failed liveness probe alone cannot establish exit. Only collect
+        # after confirming quiescence of the worker and its group.
+        # shellcheck disable=SC2310 # The bounded check handles failures explicitly.
+        if [[ -n ${WORKER_PID} && -n ${WORKER_PGID} ]] \
+            && wait_for_worker_exit 1 \
+            && [[ ${WAITED_WORKER_STATUS} =~ ^[1-9][0-9]*$ ]]; then
+            show_error_with_log 'Track analysis failed' \
+                "The download process exited during track analysis with status ${WAITED_WORKER_STATUS}."
+            exit 1
+        fi
         show_error_with_log 'Track analysis failed' 'No track catalogue was produced. The programme may be unavailable; inspect the diagnostic log and retry.'
         exit 1
     fi
@@ -3765,7 +3810,7 @@ select_arte_tracks() {
                 checked=FALSE
                 if [[ "|${selected_subtitles}|" == *"|${id}|"* ]]; then
                     checked=TRUE
-                    if [[ ${id} == "${default_subtitle}" ]]; then
+                    if [[ ${subtitle_mode} != conflict && ${id} == "${default_subtitle}" ]]; then
                         label+=' (default)'
                     fi
                 fi
@@ -3791,7 +3836,8 @@ select_arte_tracks() {
         fi
         # Preserve all checked rows on conflict, including No subtitles. A
         # highlighted row is never a choice; only Zenity's checkbox IDs count.
-        default_subtitle=''
+        # Hide the default label during the retry. Keep the recommendation
+        # for update_arte_choice, which checks that the track is still selected.
         information='Subtitles: choose No subtitles OR subtitle tracks, not both. Uncheck one of these choices, then Continue.'
     done
     update_arte_choice "${state}" "${draft}" custom "${subtitle_mode}" \
@@ -3808,6 +3854,7 @@ start_download_worker() {
     local pgid_status
     local worker_start_time=''
     local worker_exit_status=''
+    local launched_pid='' published_pid='' record_size=''
 
     WORKER_ENGINE_SUPERVISION=true
     begin_signal_registration
@@ -3837,9 +3884,21 @@ start_download_worker() {
     pgid_status=$?
     set -e
     if ((pgid_status != 0)); then
+        launched_pid=${WORKER_PID}
         # shellcheck disable=SC2310
-        if ! stop_worker; then
+        if ! stop_worker "${pgid_status}"; then
             gui_cleanup_warning 'worker shutdown could not be confirmed after startup failed.'
+        elif ((pgid_status == 1)) && [[ ${WAITED_WORKER_STATUS} == 0 && ${ARTE_VIDEO} == false &&
+            -f ${PGID_FILE} && ! -L ${PGID_FILE} ]] \
+            && { IFS= read -r published_pid <"${PGID_FILE}"; } 2>/dev/null \
+            && [[ ${published_pid} == "${launched_pid}" ]] \
+            && record_size=$(LC_ALL=C stat -Lc '%s' -- "${PGID_FILE}" 2>/dev/null) \
+            && [[ ${record_size} == "$((${#launched_pid} + 1))" ]]; then
+            # A no-fork worker can finish while the GUI is descheduled.
+            # The exact marker corroborates this launch only after collection.
+            WORKER_STATUS=0
+            handle_worker_result
+            exit 0
         fi
         if ((pgid_status == 1)) \
             && [[ ${WAITED_WORKER_STATUS} =~ ^[0-9]+$ ]]; then
@@ -4049,14 +4108,11 @@ run_progress_dialog() {
     WORKER_STATUS=${worker_status}
 }
 
-# Resolve the final result and prove that it belongs to the selected directory.
-resolve_confirmed_final_path() {
-    (($# == 1)) || return 2
+# Preserve the final newline from realpath until the caller checks the path.
+read_confirmed_final_path() {
     local LC_ALL=C
-    local output_name=$1
     local candidate=''
     local result_path=''
-    local resolved=''
     local record_size=''
     local bytes=0
 
@@ -4082,7 +4138,20 @@ resolve_confirmed_final_path() {
     test "${bytes}" = "${record_size}" || return 1
 
     [[ -n ${candidate} && ! -L ${candidate} ]] || return 1
-    resolved=$(realpath -e -- "${candidate}" 2>/dev/null && printf '.') || return 1
+    realpath -e -- "${candidate}" 2>/dev/null && printf '.'
+}
+
+# Resolve the final result and prove that it belongs to the selected directory.
+resolve_confirmed_final_path() {
+    (($# == 1)) || return 2
+    local LC_ALL=C
+    local output_name=$1
+    local resolved=''
+
+    # Read the receipt inside the existing command substitution.
+    # A broken stderr pipe must not terminate the GUI before its dialog.
+    # shellcheck disable=SC2310 # The reader returns failures explicitly so the GUI can report them.
+    resolved=$(read_confirmed_final_path) || return 1
     [[ ${resolved} == /*$'\n.' ]] || return 1
     resolved=${resolved%$'\n.'}
     [[ ${resolved} != *$'\n'* && ${resolved} != *$'\r'* &&

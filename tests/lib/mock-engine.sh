@@ -2886,12 +2886,16 @@ for name, status in cases.items():
     if name in ('success', 'cleanup-refused'):
         assert (destination / 'Ring.tracks.mkv').read_bytes() == b'complete source Ring.mkv', name
         assert 'Download completed successfully.' in result.stdout, name
-        assert 'not a validated final result' not in result.stderr, name
+        assert 'preserving local media for inspection' not in result.stderr, name
+        assert 'Check the destination for a completed download.' not in result.stderr, name
+        warning = 'Warning: the validated MKV was published. Source component cleanup could not be confirmed.'
+        assert result.stderr.splitlines().count(warning) == int(name == 'cleanup-refused'), name
     else:
         assert not list(destination.iterdir()), (name, 'refused media was published')
         assert all('Download completed successfully.' not in stream for stream in (result.stdout, result.stderr)), name
         if name not in ('partial-cancel', 'stale-planning-status'):
             assert 'preserving local media for inspection' in result.stderr, name
+            assert 'Check the destination for a completed download.' in result.stderr, name
             assert 'will not be resumed or published automatically' in result.stderr, name
         else:
             assert 'preserving local media for inspection' not in result.stderr, name

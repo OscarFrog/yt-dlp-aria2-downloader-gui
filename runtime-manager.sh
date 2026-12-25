@@ -11,6 +11,9 @@
 # which makes behavior depend on the caller. Every fallible operation below is
 # checked explicitly instead; nounset and pipefail remain enabled.
 set -uo pipefail
+# Write to the private files just created by mktemp. Keep large probe
+# replies out of child environments even if the caller set allexport.
+set +aC
 # Match journal fields, link names and staging globs exactly even when
 # the caller exports interactive shell options.
 set +f
@@ -38,6 +41,11 @@ VALIDATED_DENO_PATH=''
 VALIDATED_YTDLP_IDENTITY=''
 VALIDATED_DENO_IDENTITY=''
 
+# Final recovery can revisit a failed activation after probing another
+# version. Allow local retries, but never fetch that version again in this run.
+YTDLP_FAILED_ACTIVATION_VERSION=''
+DENO_FAILED_ACTIVATION_VERSION=''
+
 # Track only this invocation's temporary inodes; no startup scan can prove that
 # another runtime probe or updater has stopped using an old-looking pathname.
 RUNTIME_CLEANUP_OWNER_BASHPID=${BASHPID}
@@ -55,12 +63,15 @@ request_runtime_shutdown() {
         RUNTIME_REQUESTED_EXIT_STATUS=${requested_status}
     fi
     [[ ${RUNTIME_TEMP_REGISTRATION_ACTIVE} == true ]] && return 0
+    # A second signal inside EXIT must not skip the three slots and unlock.
+    trap '' HUP INT TERM
     exit "${RUNTIME_REQUESTED_EXIT_STATUS}"
 }
 
 finish_runtime_temp_registration() {
     RUNTIME_TEMP_REGISTRATION_ACTIVE=false
     if [[ -n ${RUNTIME_REQUESTED_EXIT_STATUS} ]]; then
+        trap '' HUP INT TERM
         exit "${RUNTIME_REQUESTED_EXIT_STATUS}"
     fi
     return 0
@@ -78,15 +89,21 @@ register_runtime_temporary() {
 
     [[ -z ${RUNTIME_TEMP_PATHS[${slot}]:-} ]] || return 70
     case ${kind} in
-        directory) [[ -d ${path} && ! -L ${path} ]] || return 73 ;;
-        regular-file) [[ -f ${path} && ! -L ${path} ]] || return 73 ;;
+        directory) [[ -d ${path} && ! -L ${path} ]] ;;
+        regular-file) [[ -f ${path} && ! -L ${path} ]] ;;
         *) return 70 ;;
-    esac
-    exec {temporary_fd}<"${path}" || return 73
+    esac || {
+        warning 'preserving an unauthenticated runtime temporary path.'
+        return 73
+    }
+    exec {temporary_fd}<"${path}" || {
+        warning 'unable to open a runtime temporary path for registration.'
+        return 73
+    }
     fd_path="/proc/${BASHPID}/fd/${temporary_fd}"
-    opened_identity=$(LC_ALL=C stat -Lc '%d:%i' -- "${fd_path}" 2>/dev/null) || opened_identity=''
-    current_identity=$(LC_ALL=C stat -c '%d:%i' -- "${path}" 2>/dev/null) || current_identity=''
-    owner=$(LC_ALL=C stat -Lc '%u' -- "${fd_path}" 2>/dev/null) || owner=''
+    opened_identity=$(LC_ALL=C exec_runtime_temporary_tool stat -Lc '%d:%i' -- "${fd_path}" 2>/dev/null) || opened_identity=''
+    current_identity=$(LC_ALL=C exec_runtime_temporary_tool stat -c '%d:%i' -- "${path}" 2>/dev/null) || current_identity=''
+    owner=$(LC_ALL=C exec_runtime_temporary_tool stat -Lc '%u' -- "${fd_path}" 2>/dev/null) || owner=''
     if [[ ! ${opened_identity} =~ ^[0123456789]+:[0123456789]+$ ||
         ${opened_identity} != "${current_identity}" || ${owner} != "${EUID}" ||
         -L ${path} ]]; then
@@ -125,11 +142,28 @@ PY_RUNTIME_ABSENCE
     [[ ${inspection} == absent ]]
 }
 
+runtime_temporary_matches() {
+    local path=$1
+    local expected=$2
+    local current_identity=''
+
+    if ! current_identity=$(LC_ALL=C exec_runtime_temporary_tool stat -c '%d:%i' -- "${path}" 2>/dev/null) \
+        || [[ ! ${current_identity} =~ ^[0123456789]+:[0123456789]+$ ]]; then
+        warning 'unable to verify runtime temporary identity; preserving the entry.'
+        return 1
+    fi
+    if [[ -L ${path} || ${current_identity} != "${expected}" ]]; then
+        warning "preserving an identity-changed runtime temporary path: ${path}"
+        return 1
+    fi
+    return 0
+}
+
 remove_runtime_temporary() {
     local slot=$1
     local path=${RUNTIME_TEMP_PATHS[${slot}]:-}
     local temporary_fd=${RUNTIME_TEMP_FDS[${slot}]:-}
-    local current_identity=''
+    local removal_flags=-f
     local removal_status=0
 
     [[ -n ${path} ]] || return 0
@@ -137,28 +171,22 @@ remove_runtime_temporary() {
     # still names the temporary. Retire the descriptor and registration first.
     RUNTIME_TEMP_REGISTRATION_ACTIVE=true
     if [[ -e ${path} || -L ${path} ]]; then
-        current_identity=$(LC_ALL=C stat -c '%d:%i' -- "${path}" 2>/dev/null) || current_identity=''
-        if [[ -L ${path} ||
-            ${current_identity} != "${RUNTIME_TEMP_IDENTITIES[${slot}]}" ]]; then
-            warning "preserving an identity-changed runtime temporary path: ${path}"
+        if ! runtime_temporary_matches "${path}" "${RUNTIME_TEMP_IDENTITIES[${slot}]}"; then
             removal_status=1
         elif [[ ${slot} == gpg ]] \
             && ! run_timed 5 gpgconf --homedir "${path}" --kill gpg-agent \
                 >/dev/null 2>&1; then
             warning "preserving the temporary GnuPG home because agent shutdown failed: ${path}"
             removal_status=1
+        # Revalidate after external commands while the descriptor prevents
+        # inode reuse. A failed inspection never authorizes removal.
+        elif ! runtime_temporary_matches "${path}" "${RUNTIME_TEMP_IDENTITIES[${slot}]}"; then
+            removal_status=1
         else
-            # Agent shutdown is an external command: revalidate the pathname
-            # before removal while the held descriptor prevents inode reuse.
-            current_identity=$(LC_ALL=C stat -c '%d:%i' -- "${path}" 2>/dev/null) || current_identity=''
-            if [[ -L ${path} ||
-                ${current_identity} != "${RUNTIME_TEMP_IDENTITIES[${slot}]}" ]]; then
-                warning "preserving an identity-changed runtime temporary path: ${path}"
+            [[ ${RUNTIME_TEMP_KINDS[${slot}]} != directory ]] || removal_flags=-rf
+            if ! retire_runtime_path "${removal_flags}" -- "${path}"; then
+                warning 'unable to remove a runtime temporary path.'
                 removal_status=1
-            elif [[ ${RUNTIME_TEMP_KINDS[${slot}]} == directory ]]; then
-                rm -rf -- "${path}" || removal_status=1
-            else
-                rm -f -- "${path}" || removal_status=1
             fi
         fi
     elif ! runtime_entry_is_absent "${path}"; then
@@ -177,7 +205,8 @@ remove_runtime_temporary() {
 }
 
 cleanup_runtime_manager() {
-    local status=$?
+    # Keep the trap's deferral flag local, including for external cleanup tools.
+    local +x status=$? RUNTIME_TEMP_REGISTRATION_ACTIVE=true
 
     # Command substitutions inherit shell state, but cannot release the parent
     # manager's lock or remove its bootstrap files when their own probe exits.
@@ -185,8 +214,8 @@ cleanup_runtime_manager() {
     # A late request must not interrupt temporary retirement or lock release.
     trap '' HUP INT TERM
     trap - EXIT
-    # The saved status already includes any requested shutdown. Do not replay
-    # it between slots and skip the remaining cleanup or lock release.
+    # Keep the status that brought us here. A request received during
+    # handoff must not be replayed between slots or before unlock.
     local RUNTIME_REQUESTED_EXIT_STATUS=''
     remove_runtime_temporary staged || true
     remove_runtime_temporary gpg || true
@@ -240,16 +269,18 @@ warning() {
 validate_bounded_uint() {
     # Numeric/version protocols admit ASCII digits, not locale collation equivalents.
     local LC_ALL=C
-    local name=$1
+    local setting=$1
     local value=$2
     local minimum=$3
     local maximum=$4
     local output_variable=${5:-}
+    # Preserve the diagnostic label while naming the public setting to change.
+    local name=${output_variable:-${setting}}
     local normalized=''
     local numeric_value=0
 
     if [[ ! ${value} =~ ^0*([0-9]+)$ ]]; then
-        error "${name} must be an integer between ${minimum} and ${maximum}. [RUNTIME_SETTING] Correct or unset the corresponding runtime timeout setting before retrying."
+        error "${name} must be an integer between ${minimum} and ${maximum}. [RUNTIME_SETTING] Correct or unset ${setting} before retrying."
         return 1
     fi
     normalized=${BASH_REMATCH[1]}
@@ -257,13 +288,13 @@ validate_bounded_uint() {
     # All configured maxima are intentionally small. Bound digit length before
     # Bash arithmetic so a fixed-width integer overflow can never wrap into range.
     if ((${#normalized} > ${#maximum})); then
-        error "${name} must be an integer between ${minimum} and ${maximum}. [RUNTIME_SETTING] Correct or unset the corresponding runtime timeout setting before retrying."
+        error "${name} must be an integer between ${minimum} and ${maximum}. [RUNTIME_SETTING] Correct or unset ${setting} before retrying."
         return 1
     fi
 
     numeric_value=$((10#${normalized}))
     if ((numeric_value < minimum || numeric_value > maximum)); then
-        error "${name} must be an integer between ${minimum} and ${maximum}. [RUNTIME_SETTING] Correct or unset the corresponding runtime timeout setting before retrying."
+        error "${name} must be an integer between ${minimum} and ${maximum}. [RUNTIME_SETTING] Correct or unset ${setting} before retrying."
         return 1
     fi
 
@@ -285,10 +316,21 @@ validate_runtime_path_chain() {
     local mode_value=0
     local -a components=()
 
-    root_owner=$(LC_ALL=C stat -c '%u' -- / 2>/dev/null) || return 73
-    [[ ${root_owner} =~ ^[0123456789]{1,10}$ ]] || return 73
-    logical_path=$(realpath -ms -- "${path}" 2>/dev/null) || return 1
-    physical_path=$(realpath -m -- "${path}" 2>/dev/null) || return 1
+    if ! root_owner=$(LC_ALL=C stat -c '%u' -- / 2>/dev/null) \
+        || [[ ! ${root_owner} =~ ^[0123456789]{1,10}$ ]]; then
+        if [[ ${2:-required} != optional ]]; then
+            error 'unable to verify filesystem root ownership for the managed runtime.'
+        fi
+        return 73
+    fi
+    if ! logical_path=$(realpath -ms -- "${path}" 2>/dev/null) \
+        || ! physical_path=$(realpath -m -- "${path}" 2>/dev/null); then
+        # The optional registry already reports its own warning.
+        if [[ ${2:-required} != optional ]]; then
+            error 'unable to verify the managed-runtime directory path.'
+        fi
+        return 73
+    fi
     if [[ ${logical_path} != "${path}" || ${physical_path} != "${path}" ]]; then
         error "managed-runtime path is not canonical or crosses a symbolic link: ${path}"
         return 73
@@ -303,8 +345,13 @@ validate_runtime_path_chain() {
             error "managed-runtime path component is not a safe directory: ${current_path}"
             return 73
         fi
-        owner=$(LC_ALL=C stat -c '%u' -- "${current_path}" 2>/dev/null) || return 73
-        mode=$(LC_ALL=C stat -c '%a' -- "${current_path}" 2>/dev/null) || return 73
+        if ! owner=$(LC_ALL=C stat -c '%u' -- "${current_path}" 2>/dev/null) \
+            || ! mode=$(LC_ALL=C stat -c '%a' -- "${current_path}" 2>/dev/null); then
+            if [[ ${2:-required} != optional ]]; then
+                error 'unable to inspect managed-runtime directory ownership or permissions.'
+            fi
+            return 73
+        fi
         if [[ ${owner} != "${root_owner}" && ${owner} != "${EUID}" ]]; then
             error "managed-runtime path component has an unexpected owner: ${current_path}"
             return 73
@@ -329,22 +376,25 @@ canonicalize_runtime_data_home() {
     local output_variable=$2
     local physical_path=''
 
+    local description=${3:-XDG_DATA_HOME}
     # Keep any trailing LF introduced by a symlink until the safety check.
     if ! physical_path=$(realpath -m -- "${candidate}" 2>/dev/null && printf '.') \
         || [[ ${physical_path} != *$'\n.' ]]; then
-        error 'unable to resolve XDG_DATA_HOME.'
+        if [[ ${4:-required} != optional ]]; then
+            error "unable to resolve ${description}."
+        fi
         return 73
     fi
     physical_path=${physical_path%$'\n.'}
     if [[ ${physical_path} != /* || ${physical_path} == / ||
         ${physical_path} == *$'\n'* || ${physical_path} == *$'\r'* ]]; then
-        error 'XDG_DATA_HOME did not resolve to a safe absolute non-root path.'
+        error "${description} did not resolve to a safe absolute non-root path."
         return 73
     fi
     # Resolve links once, validate the resulting physical chain, and use that
     # immutable spelling for every later operation. A replaced input symlink
     # therefore cannot redirect managed state after this point.
-    validate_runtime_path_chain "${physical_path}" || return $?
+    validate_runtime_path_chain "${physical_path}" "${4:-required}" || return $?
     printf -v "${output_variable}" '%s' "${physical_path}" || return 70
     return 0
 }
@@ -373,11 +423,47 @@ ensure_private_directory() {
         error "managed-runtime directory is not owned by the current user: ${path}"
         return 73
     fi
-    if ! chmod 700 -- "${path}"; then
+    if ! chmod -- 00700 "${path}"; then
         error "unable to secure managed-runtime directory: ${path}"
         return 73
     fi
     return 0
+}
+
+# Defer shutdown only while this invocation owns a marker temporary. A
+# completed rename transfers the file to the package cleanup protocol.
+publish_runtime_marker() {
+    local destination=$1
+    local template=$2
+    local description=$3
+    local temporary=''
+    local published=false
+    shift 3
+
+    RUNTIME_TEMP_REGISTRATION_ACTIVE=true
+    if ! temporary=$(create_runtime_temporary --tmpdir="${destination%/*}" "${template}") \
+        || [[ -z ${temporary} ]]; then
+        warning "unable to create ${description}."
+    else
+        if [[ -n ${RUNTIME_REQUESTED_EXIT_STATUS} ]]; then
+            : # Discard the unpublished file before replaying the signal.
+        elif ! printf '%s\n' "$@" >"${temporary}"; then
+            warning "unable to write ${description}."
+        elif ! chmod -- 600 "${temporary}"; then
+            warning "unable to secure ${description}."
+        elif [[ -z ${RUNTIME_REQUESTED_EXIT_STATUS} ]]; then
+            if mv -Tf -- "${temporary}" "${destination}"; then
+                published=true
+            else
+                warning "unable to publish ${description}."
+            fi
+        fi
+        if [[ ${published} != true ]]; then
+            retire_runtime_path -f -- "${temporary}" || warning "unable to discard unpublished ${description}."
+        fi
+    fi
+    finish_runtime_temp_registration
+    [[ ${published} == true ]]
 }
 
 record_runtime_data_home() {
@@ -387,8 +473,6 @@ record_runtime_data_home() {
     local managed_data_root="${data_home}/${APP_ID}"
     local marker=''
     local sentinel="${managed_data_root}/${RUNTIME_OWNER_SENTINEL}"
-    local marker_temporary=''
-    local sentinel_temporary=''
 
     # The sentinel is a non-secret ownership proof used by RPM final-removal
     # cleanup. It makes a custom marker alone insufficient to authorize deletion.
@@ -397,42 +481,15 @@ record_runtime_data_home() {
         return 0
     fi
 
-    sentinel_temporary=$(
-        mktemp \
-            --tmpdir="${managed_data_root}" \
-            '.runtime-owner.XXXXXXXX'
-    ) || {
-        warning 'unable to create runtime ownership sentinel.'
-        return 0
-    }
-
-    if ! printf 'app=%s
-uid=%s
-home=%s
-data=%s
-' \
-        "${APP_ID}" "${EUID}" "${HOME%/}" "${data_home}" \
-        >"${sentinel_temporary}"; then
-        rm -f -- "${sentinel_temporary}" || true
-        warning 'unable to write runtime ownership sentinel.'
-        return 0
-    fi
-    if ! chmod 600 -- "${sentinel_temporary}"; then
-        rm -f -- "${sentinel_temporary}" || true
-        warning 'unable to secure runtime ownership sentinel.'
-        return 0
-    fi
-    if ! mv -Tf -- "${sentinel_temporary}" "${sentinel}"; then
-        rm -f -- "${sentinel_temporary}" || true
-        warning 'unable to publish runtime ownership sentinel.'
-        return 0
-    fi
+    publish_runtime_marker "${sentinel}" '.runtime-owner.XXXXXXXX' \
+        'runtime ownership sentinel' "app=${APP_ID}" "uid=${EUID}" \
+        "home=${HOME%/}" "data=${data_home}" || return 0
 
     # The standard registry is a separate path when XDG_DATA_HOME is custom.
     # Anchor an initially safe symlink spelling before creating any registry
     # state, just as for the managed runtime's own data root.
     if ! canonicalize_runtime_data_home \
-        "${HOME}/.local/share" registry_data_home; then
+        "${HOME}/.local/share" registry_data_home 'runtime-location registry parent' optional; then
         warning 'unsafe runtime-location registry parent; RPM final-erase cleanup may not discover a custom XDG_DATA_HOME.'
         return 0
     fi
@@ -442,37 +499,13 @@ data=%s
         warning 'unable to create runtime-location registry; RPM final-erase cleanup may not discover a custom XDG_DATA_HOME.'
         return 0
     fi
-    if ! validate_runtime_path_chain "${registry_root}"; then
+    if ! validate_runtime_path_chain "${registry_root}" optional; then
         warning 'runtime-location registry parent changed; preserving the unverified registry.'
         return 0
     fi
 
-    marker_temporary=$(
-        mktemp \
-            --tmpdir="${registry_root}" \
-            '.runtime-data-home.XXXXXXXX'
-    ) || {
-        warning 'unable to create runtime-location marker.'
-        return 0
-    }
-
-    if ! printf '%s
-' "${data_home}" >"${marker_temporary}"; then
-        rm -f -- "${marker_temporary}" || true
-        warning 'unable to write runtime-location marker.'
-        return 0
-    fi
-    if ! chmod 600 -- "${marker_temporary}"; then
-        rm -f -- "${marker_temporary}" || true
-        warning 'unable to secure runtime-location marker.'
-        return 0
-    fi
-    if ! mv -Tf -- "${marker_temporary}" "${marker}"; then
-        rm -f -- "${marker_temporary}" || true
-        warning 'unable to publish runtime-location marker.'
-        return 0
-    fi
-
+    publish_runtime_marker "${marker}" '.runtime-data-home.XXXXXXXX' \
+        'runtime-location marker' "${data_home}" || return 0
     return 0
 }
 
@@ -529,7 +562,7 @@ acquire_runtime_lock() {
         error 'the opened runtime update lock does not match its safe path.'
         return 73
     fi
-    if ! chmod 600 -- "${fd_path}"; then
+    if ! chmod -- 600 "${fd_path}"; then
         release_runtime_lock
         error 'unable to secure the runtime update lock.'
         return 73
@@ -539,7 +572,8 @@ acquire_runtime_lock() {
         error 'the runtime update lock changed while it was being secured.'
         return 73
     fi
-    if flock --exclusive --wait "${RUNTIME_LOCK_WAIT_SECONDS}" \
+    # flock relies on SIGALRM for its deadline. A launcher may have blocked it.
+    if env --default-signal=ALRM flock --exclusive --wait "${RUNTIME_LOCK_WAIT_SECONDS}" \
         --conflict-exit-code 75 "${LOCK_FD}"; then
         lock_status=0
     else
@@ -567,6 +601,39 @@ exec_runtime_child() {
 
 run_child() (
     exec_runtime_child "$@"
+)
+
+# Keep the owner responsive to shutdown while a short, single-process
+# operation finishes. No extra shell should wait with a copy of the lock.
+exec_runtime_temporary_tool() {
+    [[ ${BASHPID} != "${RUNTIME_CLEANUP_OWNER_BASHPID}" ]] || return 70
+    trap '' HUP INT TERM || return 1
+    exec_runtime_child python3 -I -S -B - "$@" <<'PY_RUNTIME_TEMPORARY'
+import os
+import signal
+import sys
+
+# The timer survives exec. A failed operation may already have taken
+# effect, so never retry or try to identify an unknown name by scanning.
+signal.signal(signal.SIGALRM, signal.SIG_DFL)
+signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
+signal.alarm(5)
+try:
+    os.execvp(sys.argv[1], sys.argv[1:])
+except OSError:
+    raise SystemExit(73) from None
+PY_RUNTIME_TEMPORARY
+}
+
+create_runtime_temporary() {
+    exec_runtime_temporary_tool mktemp "$@"
+}
+
+retire_runtime_path() (
+    # A recursive removal can still be making progress after five seconds.
+    # Do not impose an allocation deadline on an irreversible operation.
+    trap '' HUP INT TERM || return 1
+    exec_runtime_child rm "$@"
 )
 
 run_timed_in_dir() (
@@ -623,46 +690,67 @@ capture_bounded_timed_output_impl() {
     shift 3
 
     local capture_file=''
-    local captured_output=''
+    # An environment variable of the same name can still carry export.
+    local +x captured_output=''
     local capture_size=''
     local LC_ALL=C read_status=0
     local producer_status=0
     local limiter_status=0
     local -a pipeline_status=()
 
-    capture_file=$(run_child mktemp \
-        --tmpdir="${RUNTIME_ROOT}" '.runtime-probe.XXXXXXXX') || {
+    capture_file=$(create_runtime_temporary \
+        --tmpdir="${RUNTIME_ROOT}" '.runtime-probe.XXXXXXXX' 2>/dev/null) || {
         error "unable to create a private capture for ${probe_name}."
         return 73
     }
     if [[ -n ${RUNTIME_REQUESTED_EXIT_STATUS} ]]; then
         # A fresh supervisor would have missed the cancellation during allocation.
-        run_child rm -f -- "${capture_file}" \
+        retire_runtime_path -f -- "${capture_file}" 2>/dev/null \
             || error "unable to remove the private capture for ${probe_name}."
         return "${RUNTIME_REQUESTED_EXIT_STATUS}"
     fi
-    exec_timed "${seconds}" "$@" 2>&1 \
-        | exec_runtime_child head -c "$((RUNTIME_PROBE_MAX_BYTES + 1))" \
-            >"${capture_file}"
-    pipeline_status=("${PIPESTATUS[@]}")
+    # A writer outside the supervised session can keep the pipe open.
+    # Bound the reader itself without another waiting process. Linux keeps
+    # the timer across exec. Allow the producer its five-second stop grace.
+    # Bash can print the entire pipeline when the reader gets a signal.
+    # Keep that diagnostic private. Producer stderr still goes to the pipe.
+    {
+        exec_timed "${seconds}" "$@" 2>&1 \
+            | exec_runtime_child python3 -I -S -B -c '
+import os
+import signal
+import sys
+
+signal.signal(signal.SIGALRM, signal.SIG_DFL)
+signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
+signal.setitimer(signal.ITIMER_REAL, float(sys.argv[1]) + 6)
+os.execlp("head", "head", "-c", sys.argv[2])
+' "${seconds}" "$((RUNTIME_PROBE_MAX_BYTES + 1))" >"${capture_file}"
+        pipeline_status=("${PIPESTATUS[@]}")
+    } 2>/dev/null || pipeline_status=(70 70)
     producer_status=${pipeline_status[0]}
     limiter_status=${pipeline_status[1]}
 
     capture_size=$(run_child stat -c '%s' -- "${capture_file}" 2>/dev/null) || {
-        run_child rm -f -- "${capture_file}" || true
         error "unable to inspect the bounded output from ${probe_name}."
+        retire_runtime_path -f -- "${capture_file}" 2>/dev/null \
+            || error "unable to remove the private capture for ${probe_name}."
         return 70
     }
     if [[ ! ${capture_size} =~ ^[0-9]{1,7}$ ]]; then
-        run_child rm -f -- "${capture_file}" || true
         error "invalid bounded-output size from ${probe_name}."
+        retire_runtime_path -f -- "${capture_file}" 2>/dev/null \
+            || error "unable to remove the private capture for ${probe_name}."
         return 70
     fi
     # Read in bytes before any command substitution can join the two
     # sides of a NUL into a different version or option name.
-    IFS= read -r -d '' -n "$((RUNTIME_PROBE_MAX_BYTES + 1))" captured_output \
-        <"${capture_file}" || read_status=$?
-    run_child rm -f -- "${capture_file}" || {
+    # Opening the file can fail with status 1, just like EOF on an empty
+    # capture. Keep the redirection status separate from the read result.
+    {
+        IFS= read -r -d '' -n "$((RUNTIME_PROBE_MAX_BYTES + 1))" captured_output || read_status=$?
+    } 2>/dev/null <"${capture_file}" || read_status=70
+    retire_runtime_path -f -- "${capture_file}" 2>/dev/null || {
         error "unable to remove the private capture for ${probe_name}."
         return 70
     }
@@ -675,6 +763,12 @@ capture_bounded_timed_output_impl() {
             error "unable to read the bounded output from ${probe_name}."
             return 70
         fi
+        # The reader received SIGALRM (128 + 14) before EOF.
+        if ((limiter_status == 142)); then
+            error "timed out draining output from ${probe_name}."
+            ((producer_status == 0)) || return "${producer_status}"
+            return 124
+        fi
     fi
     # Preserve the bounded text interface, including removal of trailing LF.
     captured_output=$(printf '%s' "${captured_output:0:RUNTIME_PROBE_MAX_BYTES}") || return 70
@@ -684,12 +778,15 @@ capture_bounded_timed_output_impl() {
         error "${probe_name} exceeded the ${RUNTIME_PROBE_MAX_BYTES}-byte output limit."
         return 65
     fi
-    ((limiter_status == 0)) || return 70
+    if ((limiter_status != 0)); then
+        error "unable to capture bounded output from ${probe_name}."
+        return 70
+    fi
     return "${producer_status}"
 }
 
 print_probe_diagnostic() {
-    local diagnostic=$1
+    local +x diagnostic=$1
 
     [[ -n ${diagnostic} ]] || return 0
     if ((${#diagnostic} > RUNTIME_DIAGNOSTIC_MAX_CHARS)); then
@@ -701,7 +798,7 @@ print_probe_diagnostic() {
 
 run_ytdlp_probe() {
     local probe_dest=$1 candidate=$2
-    local probe_output=''
+    local +x probe_output=''
     local probe_status=0
     local write_status=0
     shift 2
@@ -742,7 +839,7 @@ component_path() {
         *) return 2 ;;
     esac
 
-    read_runtime_link "${root}" current current_target || return 1
+    read_runtime_link "${root}" current current_target "${2:-}" || return $?
     [[ -n ${current_target} ]] || return 1
     [[ -d ${root}/${current_target} && ! -L ${root}/${current_target} ]] \
         || return 1
@@ -769,12 +866,25 @@ read_runtime_link() {
     [[ -d ${root} && ! -L ${root} && -x ${root} ]] || return 1
     if [[ -L ${path} ]]; then
         # The sentinel preserves trailing newlines through command substitution.
-        target=$(readlink -n -- "${path}" && printf '.') || {
-            error "unable to read runtime link: ${path}"
-            return 1
-        }
+        # Before automatic rollback only, confirm a failed read once on
+        # the same link name. Never combine partial bytes across attempts.
+        if ! target=$(readlink -n -- "${path}" && printf '.'); then
+            if [[ ${4:-} != recover || ! -L ${path} ]] \
+                || ! target=$(readlink -n -- "${path}" && printf '.'); then
+                error "unable to read runtime link: ${path}"
+                # Only automatic recovery needs to distinguish an uncertain
+                # observation from a confirmed missing or damaged runtime.
+                [[ ${4:-} != recover ]] || return 3
+                return 1
+            fi
+        fi
         target=${target%.}
         runtime_target_is_safe "${target}" || {
+            # Keep a malformed target on one diagnostic line in every locale.
+            local LC_ALL=C
+            if [[ ${target} == *[[:cntrl:]]* ]]; then
+                target=${target@Q}
+            fi
             error "runtime link has an unsafe target: ${path} -> ${target}"
             return 1
         }
@@ -782,6 +892,8 @@ read_runtime_link() {
         error "runtime link path is not a symbolic link: ${path}"
         return 1
     elif ! runtime_entry_is_absent "${path}"; then
+        error "unable to inspect the ${name} runtime link."
+        [[ ${4:-} != recover ]] || return 3
         return 1
     fi
     printf -v "${output_variable}" '%s' "${target}" || return 1
@@ -883,7 +995,7 @@ write_activation_journal() {
         rm -f -- "${temporary}" || true
         return 1
     fi
-    chmod 600 -- "${temporary}" || {
+    chmod -- 600 "${temporary}" || {
         rm -f -- "${temporary}" || true
         return 1
     }
@@ -906,8 +1018,7 @@ recover_activation_transaction() {
     [[ -d ${root} && ! -L ${root} && -x ${root} ]] || return 1
     [[ -e ${journal} || -L ${journal} ]] || {
         runtime_entry_is_absent "${journal}" || return 1
-        rm -f -- "${root}"/.current.*.new "${root}"/.previous.*.new \
-            "${root}"/.rejected.*.new "${root}"/.activation-journal.*.new 2>/dev/null || true
+        cleanup_activation_temporaries "${root}"
         return 0
     }
     if [[ -L ${journal} || ! -f ${journal} ]]; then
@@ -953,9 +1064,12 @@ recover_activation_transaction() {
         error "incomplete runtime activation journal: ${journal}"
         return 1
     }
-    [[ -z ${old_target} ]] || runtime_target_is_safe "${old_target}" || return 1
-    [[ -z ${previous_before} ]] || runtime_target_is_safe "${previous_before}" || return 1
-    runtime_target_is_safe "${new_target}" || return 1
+    if { [[ -n ${old_target} ]] && ! runtime_target_is_safe "${old_target}"; } \
+        || { [[ -n ${previous_before} ]] && ! runtime_target_is_safe "${previous_before}"; } \
+        || ! runtime_target_is_safe "${new_target}"; then
+        error "invalid runtime activation journal: ${journal}"
+        return 1
+    fi
 
     read_runtime_link "${root}" current current_target || return 1
     if [[ ${current_target} == "${new_target}" ]]; then
@@ -968,9 +1082,16 @@ recover_activation_transaction() {
         return 1
     fi
 
-    rm -f -- "${journal}" "${root}"/.current.*.new "${root}"/.previous.*.new \
-        "${root}"/.rejected.*.new "${root}"/.activation-journal.*.new 2>/dev/null || return 1
+    rm -f -- "${journal}" || return 1
+    cleanup_activation_temporaries "${root}"
     return 0
+}
+
+cleanup_activation_temporaries() {
+    local root=$1
+    # Once the journal is gone, stale staging entries cannot invalidate replay.
+    rm -f -- "${root}"/.current.*.new "${root}"/.previous.*.new \
+        "${root}"/.rejected.*.new "${root}"/.activation-journal.*.new 2>/dev/null || true
 }
 
 recover_all_activation_transactions() {
@@ -980,8 +1101,11 @@ recover_all_activation_transactions() {
         -e ${DENO_ROOT}/.activation-journal || -L ${DENO_ROOT}/.activation-journal) ]]; then
         printf -v "$1" '%s' false || return 1
     fi
-    recover_activation_transaction "${YTDLP_ROOT}" || return 1
-    recover_activation_transaction "${DENO_ROOT}" || return 1
+    if ! recover_activation_transaction "${YTDLP_ROOT}" \
+        || ! recover_activation_transaction "${DENO_ROOT}"; then
+        error 'unable to recover an interrupted runtime activation.'
+        return 1
+    fi
     return 0
 }
 
@@ -995,11 +1119,12 @@ activate_version() {
     [[ -d ${root}/${version} && ! -L ${root}/${version} ]] || return 1
     recover_activation_transaction "${root}" || return 1
     read_runtime_link "${root}" current old_target || return 1
-    read_runtime_link "${root}" previous previous_before || return 1
 
+    # A repair of the active version leaves both pointers untouched.
     if [[ ${old_target} == "${version}" ]]; then
         return 0
     fi
+    read_runtime_link "${root}" previous previous_before || return 1
 
     write_activation_journal \
         "${root}" "${old_target}" "${previous_before}" "${version}" || return 1
@@ -1063,15 +1188,14 @@ version_is_older() {
 validate_ytdlp() {
     local LC_ALL=C
     local candidate=$1
-    local help=''
-    local impersonation=''
+    local +x help='' impersonation=''
     local client='[[:alpha:]][[:alnum:]_.-]*-[0-9][[:alnum:]_.-]*'
     local platform='(-|[[:alnum:]][[:alnum:]_.-]*)'
-    local option line
+    local +x option line
     local column=-1 help_bytes=0
     local help_status=0
     local -A available=()
-    local version_output='' identity=''
+    local +x version_output='' identity=''
 
     VALIDATED_YTDLP_VERSION=''
     VALIDATED_YTDLP_PATH=''
@@ -1220,8 +1344,7 @@ parse_deno_version() {
     local LC_ALL=C
     local candidate=$1
     local output_variable=$2
-    local output=''
-    local first_line=''
+    local +x output='' first_line=''
     local parsed_version=''
     local probe_status=0
 
@@ -1310,15 +1433,11 @@ validate_deno() {
     return 0
 }
 
-# A failed executable probe does not prove that installed bytes are damaged.
-# Compare against the authenticated, validated candidate before replacing a
-# version path that an earlier engine may still hold. Only status 1 permits
-# staging a replacement. A failed lookup must never count as absence.
-retain_identical_runtime_file() {
-    local candidate=$1
-    local installed=$2
+# Return 0 for an existing file to compare, 1 for a replaceable name,
+# and 2 for an unsupported or unobservable entry.
+inspect_installed_runtime_file() {
+    local installed=$1
     local inspection=''
-    local comparison_status=0
 
     # Inspect the final name without opening a FIFO or following a link.
     # Require an explicit verdict and a successful child before proceeding.
@@ -1344,7 +1463,7 @@ else:
 PY_RUNTIME_ENTRY
     ) || inspection=''
     case ${inspection} in
-        compare) ;;
+        compare) return 0 ;;
         replace) return 1 ;;
         unsupported)
             error 'refusing to replace an unsupported installed runtime entry.'
@@ -1355,8 +1474,20 @@ PY_RUNTIME_ENTRY
             return 2
             ;;
     esac
+}
+
+# A failed executable probe does not prove that installed bytes are damaged.
+# Compare against the authenticated, validated candidate before replacing a
+# version path that an earlier engine may still hold. Only status 1 permits
+# staging a replacement. A failed lookup must never count as absence.
+retain_identical_runtime_file() {
+    local candidate=$1
+    local installed=$2
+    local comparison_status=0
+
+    inspect_installed_runtime_file "${installed}" || return $?
     if cmp -s -- "${candidate}" "${installed}"; then
-        if ! chmod 0755 -- "${installed}"; then
+        if ! chmod -- 0755 "${installed}"; then
             error 'unable to restore installed runtime executable permissions.'
             return 2
         fi
@@ -1396,7 +1527,7 @@ install_ytdlp_candidate() {
         return 1
     fi
     mkdir -p -- "${version_dir}" || return 1
-    chmod 700 -- "${version_dir}" || return 1
+    chmod -- 00700 "${version_dir}" || return 1
     if retain_identical_runtime_file "${candidate}" "${version_dir}/${YTDLP_ASSET}"; then
         retention_status=0
     else
@@ -1427,7 +1558,10 @@ install_ytdlp_candidate() {
         error 'installed yt-dlp runtime does not match its immutable version directory.'
         return 1
     fi
-    activate_version "${YTDLP_ROOT}" "${version}"
+    activate_version "${YTDLP_ROOT}" "${version}" || {
+        YTDLP_FAILED_ACTIVATION_VERSION=${version}
+        return 1
+    }
 }
 
 install_deno_candidate() {
@@ -1451,7 +1585,7 @@ install_deno_candidate() {
         return 1
     fi
     mkdir -p -- "${version_dir}" || return 1
-    chmod 700 -- "${version_dir}" || return 1
+    chmod -- 00700 "${version_dir}" || return 1
     if retain_identical_runtime_file "${candidate}" "${version_dir}/deno"; then
         retention_status=0
     else
@@ -1482,9 +1616,14 @@ install_deno_candidate() {
         error 'installed Deno runtime does not match its immutable version directory.'
         return 1
     fi
-    activate_version "${DENO_ROOT}" "${version}"
+    activate_version "${DENO_ROOT}" "${version}" || {
+        DENO_FAILED_ACTIVATION_VERSION=${version}
+        return 1
+    }
 }
 
+# Both reuse helpers return 1 only when no installed candidate passes
+# admission. After validation, an activation failure (2) must stop bootstrap.
 reuse_installed_ytdlp_version() {
     local version=$1
     local candidate="${YTDLP_ROOT}/${version}/${YTDLP_ASSET}"
@@ -1493,7 +1632,7 @@ reuse_installed_ytdlp_version() {
         || return 1
     [[ -f ${candidate} && ! -L ${candidate} && -x ${candidate} ]] || return 1
     validate_installed_runtime yt-dlp "${candidate}" >/dev/null 2>&1 || return 1
-    activate_version "${YTDLP_ROOT}" "${version}"
+    activate_version "${YTDLP_ROOT}" "${version}" || return 2
 }
 
 reuse_installed_deno_version() {
@@ -1504,32 +1643,36 @@ reuse_installed_deno_version() {
         || return 1
     [[ -f ${candidate} && ! -L ${candidate} && -x ${candidate} ]] || return 1
     validate_installed_runtime deno "${candidate}" >/dev/null 2>&1 || return 1
-    activate_version "${DENO_ROOT}" "${version}"
+    activate_version "${DENO_ROOT}" "${version}" || return 2
 }
 
 latest_ytdlp_version() {
     local output_variable=$1
     local effective_url=''
-    local expected_prefix="https://github.com/${YTDLP_RELEASE_REPOSITORY}/releases/tag/"
+    local repository_url="https://github.com/${YTDLP_RELEASE_REPOSITORY}"
+    local expected_prefix="${repository_url}/releases/tag/"
     local resolved_version=''
 
     if ! effective_url=$(run_curl --silent --show-error \
         --output /dev/null --write-out '%{url_effective}' \
-        "https://github.com/${YTDLP_RELEASE_REPOSITORY}/releases/latest"); then
+        "${repository_url}/releases/latest"); then
         return 1
     fi
-    if [[ ${effective_url} != "${expected_prefix}"* ]]; then
+    if [[ ${effective_url} != "${repository_url}" && ${effective_url} != "${repository_url}"[/?#]* ]]; then
         error 'yt-dlp latest-release lookup escaped the expected GitHub repository.'
         return 1
     fi
     resolved_version=${effective_url#"${expected_prefix}"}
-    if [[ -z ${resolved_version} || ${resolved_version} == */* ||
+    if [[ ${effective_url} != "${expected_prefix}"* || -z ${resolved_version} || ${resolved_version} == */* ||
         ${resolved_version} == *\?* || ${resolved_version} == *\#* ]]; then
         error 'yt-dlp latest-release lookup returned an invalid tag URL.'
         return 1
     fi
     local LC_ALL=C
-    [[ ${resolved_version} =~ ${YTDLP_CHANNEL_VERSION_PATTERN} ]] || return 1
+    [[ ${resolved_version} =~ ${YTDLP_CHANNEL_VERSION_PATTERN} ]] || {
+        error "yt-dlp latest-release lookup returned an invalid ${YTDLP_CHANNEL} version tag."
+        return 1
+    }
     printf -v "${output_variable}" '%s' "${resolved_version}" || return 1
     return 0
 }
@@ -1537,20 +1680,21 @@ latest_ytdlp_version() {
 latest_deno_version() {
     local output_variable=$1
     local effective_url=''
-    local expected_prefix="https://github.com/${DENO_RELEASE_REPOSITORY}/releases/tag/v"
+    local repository_url="https://github.com/${DENO_RELEASE_REPOSITORY}"
+    local expected_prefix="${repository_url}/releases/tag/v"
     local resolved_version=''
 
     if ! effective_url=$(run_curl --silent --show-error \
         --output /dev/null --write-out '%{url_effective}' \
-        "https://github.com/${DENO_RELEASE_REPOSITORY}/releases/latest"); then
+        "${repository_url}/releases/latest"); then
         return 1
     fi
-    if [[ ${effective_url} != "${expected_prefix}"* ]]; then
+    if [[ ${effective_url} != "${repository_url}" && ${effective_url} != "${repository_url}"[/?#]* ]]; then
         error 'Deno latest-release lookup escaped the expected GitHub repository.'
         return 1
     fi
     resolved_version=${effective_url#"${expected_prefix}"}
-    if ! is_valid_deno_version "${resolved_version}"; then
+    if [[ ${effective_url} != "${expected_prefix}"* ]] || ! is_valid_deno_version "${resolved_version}"; then
         error 'Deno latest-release lookup returned an invalid stable tag URL.'
         return 1
     fi
@@ -1579,12 +1723,44 @@ cleanup_ytdlp_bootstrap_work() {
     return "${cleanup_status}"
 }
 
+# Avoid fetching assets that cannot be published now. Repeat every admission
+# check before changing names, including the last component of the path.
+check_runtime_download_paths() {
+    local root=$1
+    local version=$2
+    local component=$3
+    local destination="${root}/${version}"
+    local existing=''
+    local asset=deno
+    [[ ${component} != yt-dlp ]] || asset=${YTDLP_ASSET}
+
+    if [[ -L ${destination} || (-e ${destination} && ! -d ${destination}) ]]; then
+        error "unsafe ${component} version directory: ${destination}"
+        return 1
+    fi
+    if [[ -d ${destination} ]]; then
+        if inspect_installed_runtime_file "${destination}/${asset}"; then
+            # A regular file must be comparable before its mode can be restored.
+            if [[ ! -r ${destination}/${asset} ]]; then
+                error "cannot read the installed ${component} runtime for comparison. Preserving the installed file."
+                return 1
+            fi
+        else
+            (($? == 1)) || return 1
+        fi
+    fi
+    read_runtime_link "${root}" current existing || return 1
+    [[ ${existing} == "${version}" ]] && return 0
+    read_runtime_link "${root}" previous existing || return 1
+    return 0
+}
+
 bootstrap_ytdlp_version() {
     local version=$1
     local work=''
     local gpg_home=''
     local sums_line=''
-    local gpg_output=''
+    local +x gpg_output=''
     local base_url=''
 
     [[ ${version} =~ ${YTDLP_CHANNEL_VERSION_PATTERN} ]] || return 1
@@ -1592,10 +1768,15 @@ bootstrap_ytdlp_version() {
     # stable/nightly runtime must not replace bytes used by an existing engine.
     if reuse_installed_ytdlp_version "${version}"; then
         return 0
+    elif (($? != 1)) || [[ ${YTDLP_FAILED_ACTIVATION_VERSION} == "${version}" ]]; then
+        YTDLP_FAILED_ACTIVATION_VERSION=${version}
+        error "could not complete activation of installed yt-dlp ${version}."
+        return 1
     fi
+    check_runtime_download_paths "${YTDLP_ROOT}" "${version}" yt-dlp || return 1
     base_url="https://github.com/${YTDLP_RELEASE_REPOSITORY}/releases/download/${version}"
     RUNTIME_TEMP_REGISTRATION_ACTIVE=true
-    work=$(mktemp -d --tmpdir="${RUNTIME_ROOT}" '.yt-dlp-bootstrap.XXXXXXXX') || {
+    work=$(create_runtime_temporary -d --tmpdir="${RUNTIME_ROOT}" '.yt-dlp-bootstrap.XXXXXXXX') || {
         finish_runtime_temp_registration
         return 1
     }
@@ -1605,7 +1786,7 @@ bootstrap_ytdlp_version() {
     fi
     finish_runtime_temp_registration
     RUNTIME_TEMP_REGISTRATION_ACTIVE=true
-    gpg_home=$(mktemp -d --tmpdir=/tmp '.yt-dlp-gpg.XXXXXXXX') || {
+    gpg_home=$(create_runtime_temporary -d --tmpdir=/tmp '.yt-dlp-gpg.XXXXXXXX') || {
         finish_runtime_temp_registration
         remove_runtime_temporary work || true
         return 1
@@ -1616,7 +1797,7 @@ bootstrap_ytdlp_version() {
         return 1
     fi
     finish_runtime_temp_registration
-    if ! chmod 700 -- "${gpg_home}"; then
+    if ! chmod -- 700 "${gpg_home}"; then
         cleanup_ytdlp_bootstrap_work
         return 1
     fi
@@ -1628,18 +1809,22 @@ bootstrap_ytdlp_version() {
         return 1
     fi
 
-    if ! gpg_output=$(exec_timed "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" \
-        gpg --batch --homedir "${gpg_home}" --import "${YTDLP_PUBLIC_KEY}" 2>&1); then
+    if ! capture_bounded_timed_output gpg_output 'GnuPG key import' \
+        "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" \
+        gpg --batch --homedir "${gpg_home}" --import "${YTDLP_PUBLIC_KEY}"; then
         error 'yt-dlp bootstrap failed: unable to import the signing key.'
-        runtime_stderr "${gpg_output}"
+        print_probe_diagnostic "${gpg_output}"
         cleanup_ytdlp_bootstrap_work
         return 1
     fi
-    if ! gpg_output=$(exec_timed "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" \
+    # A rejected capture can leave its destination unchanged.
+    gpg_output=''
+    if ! capture_bounded_timed_output gpg_output 'GnuPG signature verification' \
+        "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" \
         gpg --batch --homedir "${gpg_home}" \
-        --verify "${work}/SHA2-256SUMS.sig" "${work}/SHA2-256SUMS" 2>&1); then
+        --verify "${work}/SHA2-256SUMS.sig" "${work}/SHA2-256SUMS"; then
         error 'yt-dlp bootstrap failed: SHA-256 manifest signature verification failed.'
-        runtime_stderr "${gpg_output}"
+        print_probe_diagnostic "${gpg_output}"
         cleanup_ytdlp_bootstrap_work
         return 1
     fi
@@ -1660,7 +1845,7 @@ bootstrap_ytdlp_version() {
         return 1
     fi
 
-    if ! chmod 0755 -- "${work}/${YTDLP_ASSET}"; then
+    if ! chmod -- 0755 "${work}/${YTDLP_ASSET}"; then
         cleanup_ytdlp_bootstrap_work
         return 1
     fi
@@ -1692,10 +1877,15 @@ bootstrap_deno_version() {
     is_valid_deno_version "${version}" || return 1
     if reuse_installed_deno_version "${version}"; then
         return 0
+    elif (($? != 1)) || [[ ${DENO_FAILED_ACTIVATION_VERSION} == "${version}" ]]; then
+        DENO_FAILED_ACTIVATION_VERSION=${version}
+        error "could not complete activation of installed Deno ${version}."
+        return 1
     fi
+    check_runtime_download_paths "${DENO_ROOT}" "${version}" Deno || return 1
     base_url="https://github.com/${DENO_RELEASE_REPOSITORY}/releases/download/v${version}"
     RUNTIME_TEMP_REGISTRATION_ACTIVE=true
-    work=$(mktemp -d --tmpdir="${RUNTIME_ROOT}" '.deno-bootstrap.XXXXXXXX') || {
+    work=$(create_runtime_temporary -d --tmpdir="${RUNTIME_ROOT}" '.deno-bootstrap.XXXXXXXX') || {
         finish_runtime_temp_registration
         return 1
     }
@@ -1723,7 +1913,7 @@ bootstrap_deno_version() {
     if ! run_timed_in_dir "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" "${work}" \
         sha256sum --check CHECKSUM >/dev/null \
         || ! run_timed_in_dir "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" "${work}" \
-            unzip -q -- "${DENO_ASSET}" deno; then
+            unzip -q -- "${DENO_ASSET}" deno </dev/null; then
         error 'Deno bootstrap failed: checksum verification or extraction failed.'
         remove_runtime_temporary work || true
         return 1
@@ -1733,7 +1923,7 @@ bootstrap_deno_version() {
         remove_runtime_temporary work || true
         return 1
     fi
-    chmod 0755 -- "${work}/deno" || {
+    chmod -- 0755 "${work}/deno" || {
         remove_runtime_temporary work || true
         return 1
     }
@@ -1755,15 +1945,25 @@ bootstrap_deno() {
     bootstrap_deno_version "${latest_version}"
 }
 
-# Status 0 means that the user rolled back from this exact release. Only an
-# explicit rollback records it. A newer release or another rollback replaces it.
+# Only a newer offer on the rejected channel can pass its rollback threshold.
+# A rollback can also leave a non-version name or a build from another channel.
 release_was_rejected() {
     local component=$1 root=$2 current_version=$3 latest_version=$4
     local rejected_version=''
 
     read_runtime_link "${root}" rejected rejected_version || return 2
-    [[ ${rejected_version} == "${latest_version}" ]] || return 1
-    warning "keeping ${component} ${current_version} because ${latest_version} was rolled back. Run rollback ${component} again to return to it."
+    [[ -n ${rejected_version} ]] || return 1
+    case ${component} in
+        yt-dlp) [[ ${rejected_version} =~ ${YTDLP_CHANNEL_VERSION_PATTERN} ]] || return 1 ;;
+        deno) is_valid_deno_version "${rejected_version}" || return 1 ;;
+        *) return 2 ;;
+    esac
+    if version_is_older "${rejected_version}" "${latest_version}"; then
+        return 1
+    elif (($? != 1)); then
+        return 2
+    fi
+    warning "keeping ${component} ${current_version}. Release ${latest_version} is not newer than the rollback threshold ${rejected_version}."
     return 0
 }
 
@@ -1898,6 +2098,7 @@ rollback_component() {
     local rejection=${2:-}
     local root=''
     local previous_target='' replaced_target=''
+    local reuse_status=0
 
     case ${component} in
         yt-dlp)
@@ -1916,7 +2117,8 @@ rollback_component() {
         error "no previous ${component} runtime is available."
         return 1
     }
-    read_runtime_link "${root}" previous previous_target || {
+    read_runtime_link "${root}" previous previous_target "${rejection:-recover}" || {
+        (($? != 3)) || return 3
         error "invalid previous ${component} runtime target."
         return 1
     }
@@ -1930,13 +2132,14 @@ rollback_component() {
         deno) reuse_installed_deno_version "${previous_target}" ;;
         *) return 2 ;;
     esac || {
-        error "unable to activate a verified previous ${component} runtime."
-        return 1
+        reuse_status=$?
+        error "could not complete ${component} rollback. Run 'runtime-manager.sh versions' before retrying."
+        return "${reuse_status}"
     }
     if [[ -n ${replaced_target} && ${replaced_target} != "${previous_target}" &&
         -d ${root}/${replaced_target} && ! -L ${root}/${replaced_target} ]] \
         && ! publish_runtime_link "${root}" rejected "${replaced_target}"; then
-        error "${component} ${previous_target} is active, but the rolled back version could not be recorded. The next update can install it again."
+        error "${component} ${previous_target} is active, but could not confirm the rollback record for ${replaced_target}. An update may install it again."
         return 1
     fi
     # Recovery can leave current and previous pointing to the same version.
@@ -1949,12 +2152,14 @@ recover_invalid_active_runtime() {
     local update_permission=${2:-}
     local active=''
 
-    if active=$(component_path "${component}"); then
+    if active=$(component_path "${component}" recover); then
         case ${component} in
             yt-dlp) validate_installed_runtime yt-dlp "${active}" && return 0 ;;
             deno) validate_installed_runtime deno "${active}" && return 0 ;;
             *) return 2 ;;
         esac
+    elif (($? == 3)); then
+        return 1
     fi
 
     # A probe can fail after initial admission. Revoke the caller's update
@@ -1965,6 +2170,10 @@ recover_invalid_active_runtime() {
     warning "the active ${component} runtime is invalid; attempting rollback."
     if rollback_component "${component}"; then
         return 0
+    elif (($? != 1)); then
+        # A previous link could not be read reliably, or a verified
+        # version may already be active. Leave recovery to the next lock.
+        return 1
     fi
 
     warning "no verified previous ${component} runtime is usable; installing a fresh verified runtime."
@@ -2249,10 +2458,7 @@ update_runtime() {
         'unable to acquire the runtime update lock safely.' || return $?
     [[ ${lock_acquired} == true ]] || return 0
 
-    recover_all_activation_transactions collect_allowed || {
-        error 'unable to recover an interrupted runtime activation.'
-        return 1
-    }
+    recover_all_activation_transactions collect_allowed || return 1
     # Recovery is local when a healthy previous exists. Do not immediately
     # replace that recovered component with an unrelated network update.
     recover_invalid_active_runtimes update_ytdlp_allowed update_deno_allowed || return 1
@@ -2262,10 +2468,10 @@ update_runtime() {
     fi
 
     if [[ ${update_ytdlp_allowed} == true ]] && ! update_ytdlp; then
-        warning 'yt-dlp update check failed; keeping the last verified runtime.'
+        warning 'yt-dlp update check failed. Rechecking the active runtime.'
     fi
     if [[ ${update_deno_allowed} == true ]] && ! update_deno; then
-        warning 'Deno update check failed; keeping the last verified runtime.'
+        warning 'Deno update check failed. Rechecking the active runtime.'
     fi
 
     recover_invalid_active_runtimes || return 1
@@ -2304,13 +2510,14 @@ rollback_runtime_locked() {
         return "${lock_status}"
     fi
     recover_all_activation_transactions || return 1
-    rollback_component "${component}" remember
+    rollback_component "${component}" remember || return 1
 }
 
 initialize_runtime_layout() {
     local output_variable=$1
     local data_home=''
     local canonical_data_home=''
+    local data_home_description='XDG_DATA_HOME'
 
     if [[ -z ${HOME:-} || ${HOME} != /* || ${HOME} == / ||
         ${HOME} == *$'\n'* || ${HOME} == *$'\r'* ]]; then
@@ -2318,12 +2525,13 @@ initialize_runtime_layout() {
         return 64
     fi
 
-    data_home=${XDG_DATA_HOME:-${HOME}/.local/share}
+    data_home=${XDG_DATA_HOME:-}
     if [[ ${data_home} != /* || ${data_home} == / ||
         ${data_home} == *$'\n'* || ${data_home} == *$'\r'* ]]; then
         data_home="${HOME}/.local/share"
+        data_home_description='the default data directory (~/.local/share)'
     fi
-    canonicalize_runtime_data_home "${data_home}" canonical_data_home || return $?
+    canonicalize_runtime_data_home "${data_home}" canonical_data_home "${data_home_description}" || return $?
     data_home=${canonical_data_home}
     readonly RUNTIME_ROOT="${data_home}/${APP_ID}/runtime"
     readonly YTDLP_ROOT="${RUNTIME_ROOT}/yt-dlp"
@@ -2356,15 +2564,15 @@ initialize_runtime_policy() {
     CURL_RETRY_MAX_TIME_SECONDS=${YTDLP_ARIA2_RUNTIME_RETRY_MAX_TIME_SECONDS:-300}
     RUNTIME_VALIDATE_TIMEOUT_SECONDS=${YTDLP_ARIA2_RUNTIME_VALIDATE_TIMEOUT_SECONDS:-30}
     # Keep untrusted values separate from the fixed validation bounds.
-    validate_bounded_uint RUNTIME_LOCK_WAIT_SECONDS "${RUNTIME_LOCK_WAIT_SECONDS}" \
+    validate_bounded_uint YTDLP_ARIA2_RUNTIME_LOCK_WAIT_SECONDS "${RUNTIME_LOCK_WAIT_SECONDS}" \
         1 300 RUNTIME_LOCK_WAIT_SECONDS || return 64
-    validate_bounded_uint CURL_CONNECT_TIMEOUT_SECONDS "${CURL_CONNECT_TIMEOUT_SECONDS}" \
+    validate_bounded_uint YTDLP_ARIA2_RUNTIME_CONNECT_TIMEOUT_SECONDS "${CURL_CONNECT_TIMEOUT_SECONDS}" \
         1 300 CURL_CONNECT_TIMEOUT_SECONDS || return 64
-    validate_bounded_uint CURL_MAX_TIME_SECONDS "${CURL_MAX_TIME_SECONDS}" \
+    validate_bounded_uint YTDLP_ARIA2_RUNTIME_MAX_TIME_SECONDS "${CURL_MAX_TIME_SECONDS}" \
         10 1800 CURL_MAX_TIME_SECONDS || return 64
-    validate_bounded_uint CURL_RETRY_MAX_TIME_SECONDS "${CURL_RETRY_MAX_TIME_SECONDS}" \
+    validate_bounded_uint YTDLP_ARIA2_RUNTIME_RETRY_MAX_TIME_SECONDS "${CURL_RETRY_MAX_TIME_SECONDS}" \
         10 3600 CURL_RETRY_MAX_TIME_SECONDS || return 64
-    validate_bounded_uint RUNTIME_VALIDATE_TIMEOUT_SECONDS "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" \
+    validate_bounded_uint YTDLP_ARIA2_RUNTIME_VALIDATE_TIMEOUT_SECONDS "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" \
         5 120 RUNTIME_VALIDATE_TIMEOUT_SECONDS || return 64
     readonly RUNTIME_LOCK_WAIT_SECONDS CURL_CONNECT_TIMEOUT_SECONDS
     readonly CURL_MAX_TIME_SECONDS CURL_RETRY_MAX_TIME_SECONDS
@@ -2419,7 +2627,7 @@ initialize_runtime_platform() {
     readonly DENO_ASSET='deno-x86_64-unknown-linux-gnu.zip'
 
     for command_name in \
-        bash chmod cmp curl flock gpg gpgconf grep head install ln mkdir mktemp mv readlink realpath rm \
+        bash chmod cmp curl env flock gpg gpgconf grep head install ln mkdir mktemp mv readlink realpath rm \
         python3 sha256sum stat uname unzip; do
         command -v "${command_name}" >/dev/null 2>&1 || {
             error "required runtime-manager command is absent: ${command_name}"
@@ -2545,7 +2753,8 @@ dispatch_runtime_command() {
 main() {
     local runtime_data_home=''
 
-    trap cleanup_runtime_manager EXIT
+    # Defer requests on function entry, before the first cleanup command.
+    trap 'RUNTIME_TEMP_REGISTRATION_ACTIVE=true cleanup_runtime_manager' EXIT
     trap 'request_runtime_shutdown 129' HUP
     trap 'request_runtime_shutdown 130' INT
     trap 'request_runtime_shutdown 143' TERM

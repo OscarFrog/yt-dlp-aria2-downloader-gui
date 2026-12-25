@@ -73,9 +73,9 @@ mock_trace_pre_env() {
 
 '''
 source = source.replace("request_shutdown() {\n", trace_function + "request_shutdown() {\n", 1)
+handler_entry = "request_shutdown() {\n    local signal_name=$1\n    local exit_status=$2\n\n"
 probes = (
-    ("    local exit_status=$2\n\n    if [[ ${SIGNAL_REGISTRATION_ACTIVE}",
-     "    local exit_status=$2\n\n    mock_trace_pre_env request-entry\n    if [[ ${SIGNAL_REGISTRATION_ACTIVE}", 1),
+    (handler_entry, handler_entry + "    mock_trace_pre_env request-entry\n", 1),
     (needle, needle + "            mock_trace_pre_env deferred-recorded\n", 1),
     ("    SIGNAL_REGISTRATION_ACTIVE=false\n",
      "    mock_trace_pre_env finish-entry\n    SIGNAL_REGISTRATION_ACTIVE=false\n", 1),

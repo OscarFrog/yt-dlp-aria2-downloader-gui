@@ -1057,6 +1057,57 @@ class ObservationFailureTests(unittest.TestCase):
         snapshot.assert_called_once_with()
         self.assertFalse(getattr(unrelated, '__notes__', []))
 
+    def test_hls_selected_process_stat_refusal_is_fatal_and_private(self):
+        """One selected leader can refuse the second observation after a successful census."""
+        module = ProcessTests.hls_witness_module()
+        client = module.observer
+        witness = object.__new__(module.CancellationWitness)
+        pid = 45321
+        row = dict(parent=1, start=91357, state='R', group=78, session=78)
+        witness.records = {(pid, row['start']): row}
+        coords = dict(phase='query', source='unknown', pid=pid, tid=pid, start=0, task_start=0)
+        for operation, number in (('identity', errno.EIO), ('limit', errno.EOVERFLOW),
+                                  ('stat_state', errno.EIO), ('stat_group', errno.EIO)):
+            wire = dict(errno=number, operation=operation, **coords)
+            public = dict(schema=3, complete=True, errno=number, operation=operation,
+                          phase='query', source='unknown')
+            for flag, stage in ((False, 'before-nominal-term-return'), (True, 'after-nominal-term-return'),
+                                (None, None)):
+                packet = json.dumps({'error': wire}) + '\n'
+                with self.subTest(stage=stage, op=operation), io.BytesIO() as sent, io.BytesIO(packet.encode()) as reply:
+                    channel = object.__new__(client._Connection)
+                    channel.lock = client.threading.Lock()
+                    channel.process = SimpleNamespace(stdin=sent, stdout=reply)
+                    with (mock.patch.object(client, '_utility', return_value=channel),
+                          mock.patch.object(client, 'snapshot', return_value={pid: row}) as census,
+                          mock.patch.object(module, 'direct_children', return_value=set()),
+                          mock.patch.object(client, 'threads_are_quiescent') as group):
+                        with self.assertRaises(client.ObservationError) as caught:
+                            witness.sample(capture_after_term=flag)
+                    census.assert_called_once_with()
+                    group.assert_not_called()
+                    self.assertEqual(sent.getvalue(), b'STAT 45321\n')
+                    self.assertEqual((caught.exception.origin, caught.exception.errno), ('native', number))
+                    expected = [{'hls_selected_stat': public}]
+                    if stage:
+                        expected.append({'hls_capture_loop': stage})
+                    self.assertEqual([json.loads(s) for s in getattr(caught.exception, '__notes__', ())], expected)
+
+        for change in ({'pid': pid + 1}, {'tid': pid + 1}, {'start': 91357}, {'task_start': 91357},
+                       {'phase': 'sample'}, {'source': 'marker'}, {'complete': False}, {'errno': errno.ESRCH},
+                       {'operation': 'snapshot_group_sentinel'}, {'operation': 'fdinfo'}, {'extra': 'private'}):
+            detail = dict(coords, schema=3, complete=True, errno=errno.EIO, operation='stat_group') | change
+            first = client.ObservationError(errno.EIO, detail, origin='native')
+            first.add_note('prior evidence')
+            with (self.subTest(change=change), mock.patch.object(client, 'snapshot', return_value={pid: row}),
+                  mock.patch.object(module, 'direct_children', return_value=set()),
+                  mock.patch.object(module, 'identity', side_effect=first) as lookup):
+                with self.assertRaises(client.ObservationError) as caught:
+                    witness.sample()
+                self.assertIs(caught.exception, first)
+                self.assertEqual(first.__notes__, ['prior evidence'])
+                lookup.assert_called_once_with(pid)
+
     def test_hls_quiescence_failure_after_snapshot_keeps_only_public_evidence(self):
         """A successful census does not explain a later failure to check a group."""
         module = ProcessTests.hls_witness_module()
@@ -6214,13 +6265,64 @@ sys.exit(status)
                 self.assertIs(type(result.exception.code), int)
                 self.assertEqual(result.exception.code, 0 if success else 1)
 
+    def test_gui_group_absence_rechecks_session_after_esrch(self):
+        # The original PGID can disappear while another group in the same
+        # session still owns a consumer. This fallback has no token witness.
+        filename = 'download-video-gui.sh'
+        source = (PROJECT / filename).read_text(encoding='utf-8')
+        marker = 'PY_GUI_GROUP_ABSENT'
+        opening = "<<'" + marker + "'\n"
+        self.assertEqual(source.count(opening), 1)
+        code = compile(source.split(opening, 1)[1].split('\n' + marker, 1)[0], filename, 'exec')
+        observer_dir, member = Path('/proc/102'), Path('/proc/103')
+        for case, error, status, scans in (
+                ('survivor', errno.ESRCH, 1, 1), ('late', errno.ESRCH, 1, 2),
+                ('empty', errno.ESRCH, 0, 2), ('unreadable', errno.ESRCH, 1, 2),
+                ('positive-empty', None, 1, 1), ('refused', errno.EPERM, 1, 0)):
+            with self.subTest(case=case):
+                visits, reads = [], []
+
+                def entries(directory):
+                    self.assertEqual(directory, Path('/proc'))
+                    visits.append(directory)
+                    present = case == 'survivor' or (case == 'late' and len(visits) == 2)
+                    return [observer_dir, member] if present else [observer_dir]
+
+                def read(path, **_kwargs):
+                    self.assertIn(path, (observer_dir / 'stat', member / 'stat'))
+                    reads.append(path)
+                    if case == 'unreadable' and len(visits) == 2:
+                        raise PermissionError(errno.EACCES, 'fixture read refused')
+                    row = 'S 1 103 101' if path.parent == member else 'R 1 102 102'
+                    return f'{path.parent.name} (fixture) {row}' + ' 0' * 15 + ' 14\n'
+
+                failure = OSError(error, 'fixture probe') if error is not None else None
+                with (mock.patch.object(sys, 'argv', [filename, '101']),
+                      mock.patch.object(os, 'kill', return_value=None, side_effect=failure) as probe,
+                      mock.patch.object(os, 'getpid', return_value=102),
+                      mock.patch.object(Path, 'iterdir', entries),
+                      mock.patch.object(Path, 'read_text', read),
+                      self.assertRaises(SystemExit) as result):
+                    exec(code, {})
+                probe.assert_called_once_with(-101, 0)
+                self.assertIs(type(result.exception.code), int)
+                self.assertEqual(result.exception.code, status)
+                self.assertEqual(len(visits), scans)
+                expected = [observer_dir / 'stat'] * scans
+                if case in ('survivor', 'late'):
+                    # Initial match followed by process_quiescent revalidating the leader.
+                    expected.extend([member / 'stat'] * 2)
+                self.assertEqual(reads, expected)
+
     def test_group_quiescence_rejects_fork_after_enumeration(self):
         program = '''import os, sys
 report, trigger, release = map(int, sys.argv[1:])
 if os.fork():
     os._exit(23)
 os.write(report, ("A " + str(os.getpid()) + "\\n").encode())
-os.read(trigger, 1)
+# EOF on a failed barrier must not start an unregistered child.
+if os.read(trigger, 1) != b'F':
+    os._exit(0)
 if os.fork():
     os._exit(0)
 os.write(report, ("B " + str(os.getpid()) + "\\n").encode())
@@ -6483,10 +6585,12 @@ os._exit(0)
         request.write_bytes(b'https://fixture.invalid/synthetic\n')
         request.chmod(0o600)
         entries = {
-            'download-video.sh': 'parse_arguments --url-file "$1"\nresolve_requested_url\n[[ $URL_HOST == fixture.invalid ]] || exit 87',
+            'download-video.sh': 'parse_arguments --url-file "$1"\nresolve_requested_url\nset +x\n[[ $URL_HOST == fixture.invalid ]] || exit 87',
             'download-video-gui.sh': '''
-run_zenity_capture() { ZENITY_STATUS=0; printf -v "$1" '%s' 'https://fixture.invalid/synthetic'; }
-select_url URL''',
+request_file=$1
+run_zenity_capture() { ZENITY_STATUS=0; IFS= read -r "$1" <"$request_file"; }
+select_url URL
+set +x''',
         }
         observe = r'''
 [[ $URL == https://fixture.invalid/synthetic ]] || exit 89
@@ -6502,14 +6606,57 @@ exec bash -c '[[ -z ${URL+x} && -z ${URL_HOST+x} ]]'
             for inherited, precondition in (
                 (exported, before),
                 (dict(SHELLOPTS='allexport'), '[[ $- == *a* ]]'),
+                (dict(SHELLOPTS='xtrace'), '[[ $- == *x* ]]'),
+                (dict(SHELLOPTS='allexport:xtrace'), '[[ $- == *a* && $- == *x* ]]'),
             ):
-                with self.subTest(entry=name, inherited=list(inherited)):
+                with self.subTest(entry=name, inherited=inherited.get('SHELLOPTS', 'export')):
                     script = precondition + ' || exit 88\n' + self.source_without_main(name) + '\n' + admit + observe
                     result = subprocess.run(['bash', '-s', '--', request], input=script.encode(),
                                             env=dict(PATH=os.defpath, HOME=str(self.root), **inherited),
                                             timeout=5, capture_output=True)
                     self.assertEqual(result.stdout, b'admitted\n')
                     self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertFalse(b'fixture.invalid' in result.stderr, 'request present in the shell trace')
+
+    def test_engine_normalizes_existing_record_under_inherited_noclobber(self):
+        media = self.root / 'media'
+        media.touch()
+        record = self.root / 'record'
+        record.write_text('./media\n', encoding='utf-8')
+        script = ('[[ $- == *C* ]] || exit 91\n' + self.source_without_main('download-video.sh')
+                  + '\nnormalize_path_record "$1" "$PWD"\n')
+        result = subprocess.run(['bash', '-s', '--', record], input=script, text=True, cwd=self.root,
+                                env=dict(PATH=os.defpath, HOME=str(self.root), SHELLOPTS='noclobber'),
+                                capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(record.read_bytes(), f'{media.resolve()}\n'.encode())
+
+    def test_sentinel_resets_noglob_from_bash_startup(self):
+        # The sentinel runs a fresh noninteractive shell after the engine
+        # reset its own options. Bound the broken case at the first literal
+        # procfs pattern instead of leaving an orphaned sentinel behind.
+        startup = self.root / 'startup'
+        startup.write_text(r'''
+set -fC
+GLOBIGNORE='*'
+sleep() {
+    if [[ ${inventory_self_seen-} == false && ${process_path-} == '/proc/[1-9]*/stat' ]]; then
+        exit 91
+    fi
+    command sleep "$@"
+}
+''', encoding='utf-8')
+        script = self.source_without_main('download-video.sh') + r'''
+OUTPUT_LOCK_ROOT=$PWD
+REUSE_CURRENT_SESSION=false
+trap cleanup EXIT
+export BASH_ENV=$PWD/startup
+run_supervised_command true
+exit "$DOWNLOAD_STATUS"
+'''
+        result = subprocess.run(['bash', '-s'], input=script.encode(), cwd=self.root,
+                                env=dict(PATH=os.defpath, HOME=str(self.root)), capture_output=True, timeout=10)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b'', b''))
 
     def test_procfs_inventory_survives_inherited_noglob(self):
         # Both the entry point and the separate sentinel shell must see self.
@@ -6518,14 +6665,15 @@ exec bash -c '[[ -z ${URL+x} && -z ${URL_HOST+x} ]]'
 done
 exit 92'''
         for name in ('download-video.sh', 'download-video-gui.sh'):
-            with self.subTest(entry=name):
-                entry = self.root / name
-                entry.write_text('[[ $- == *f* ]] || exit 91\n' + self.source_without_main(name)
-                                 + '\n(\n' + inventory + '\n) || exit 93\nexec bash -c "$1"\n',
-                                 encoding='utf-8')
-                result = subprocess.run(['bash', str(entry), inventory], timeout=5,
-                                        env=dict(os.environ, SHELLOPTS='noglob'), capture_output=True)
-                self.assertEqual(result.returncode, 0, result.stderr)
+            for setup in ("GLOBIGNORE='*'", "readonly GLOBIGNORE=''"):
+                with self.subTest(entry=name, setup=setup):
+                    entry = self.root / name
+                    entry.write_text(f"[[ $- == *f* ]] || exit 91\n{setup}\n" + self.source_without_main(name)
+                                     + '\n(\n' + inventory + '\n) || exit 93\nexec bash -c "$1"\n',
+                                     encoding='utf-8')
+                    result = subprocess.run(['bash', str(entry), inventory], timeout=5,
+                                            env=dict(os.environ, SHELLOPTS='noglob'), capture_output=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_bash_quiescence_rejects_fork_after_enumeration(self):
         producer = '''import os, sys
@@ -6536,7 +6684,9 @@ if os.fork():
     os._exit(23)
 (root / 'a').write_text(str(os.getpid()))
 os.write(report, (str(os.getpid()) + "\\n").encode())
-os.read(trigger, 1)
+# EOF on a failed barrier must not start an unregistered child.
+if os.read(trigger, 1) != b'F':
+    os._exit(0)
 if os.fork():
     os._exit(0)
 os.write(report, (str(os.getpid()) + "\\n").encode())
@@ -6546,19 +6696,31 @@ os._exit(0)
         wrapper = '''#!/bin/bash
 source "${ORACLE_ROOT}/definitions.sh"
 set +e
+ORACLE_FIRED=false
+ORACLE_LATE_PID=''
+oracle_participant() {
+    [[ $1 == /proc/"$BASHPID"/stat || $1 == /proc/"$ORACLE_FIRST_PID"/stat ||
+        ( -n $ORACLE_LATE_PID && $1 == /proc/"$ORACLE_LATE_PID"/stat ) ]]
+}
 mapfile() {
-    local oracle_path=${process_path:-${process_dir:-}/stat}
-    local oracle_ack=''
+    local oracle_path=${process_path:-}
+    [[ $ORACLE_MODE != gui ]] || oracle_path=${process_dir:-}/stat
     if [[ ${ORACLE_FIRED:-false} != true && $# == 5 && $1 == -d && -z $2 &&
         $3 == -n && $4 == 1 && $5 == process_stat &&
-        -f ${ORACLE_ROOT}/a && ${oracle_path} == /proc/"$(<"${ORACLE_ROOT}/a")"/stat ]]; then
+        ${oracle_path} == /proc/"$ORACLE_FIRST_PID"/stat ]]; then
         ORACLE_FIRED=true
         # The caller's glob has expanded. Delay the real stat read until A
         # has forked B and become an unreaped zombie; never fabricate fields.
         printf 'barrier %s %s\\n' "$BASHPID" "$oracle_initial_wait_pid" >&"$ORACLE_EVENTS_FD"
-        builtin read -r -u "$ORACLE_ACK_FD" oracle_ack
+        builtin read -r -u "$ORACLE_ACK_FD" ORACLE_LATE_PID || exit 93
+        [[ $ORACLE_LATE_PID =~ ^[1-9][0-9]*$ ]] || exit 93
     fi
-    builtin mapfile "$@"
+    builtin mapfile "$@" || return 1
+    if [[ ${observation:-} == [12] && -n $ORACLE_LATE_PID && ${oracle_path} == /proc/"$ORACLE_LATE_PID"/stat &&
+        ${5:-} == process_stat && ! -e $ORACLE_ROOT/observed ]]; then
+        [[ ${process_stat[0]-} == "$ORACLE_LATE_PID ("*$'\\n' ]] || exit 94
+        printf '%s' "$observation" >"$ORACLE_ROOT/observed" || exit 94
+    fi
 }
 if [[ $ORACLE_MODE == gui ]]; then
     WORKER_IDENTITY_TOKEN=bash-fork-oracle-token
@@ -6573,7 +6735,8 @@ command_pid=$!
 readonly oracle_initial_wait_pid=$command_pid
 command_status=0
 wait "$command_pid" || command_status=$?
-builtin read -r -u "$ORACLE_ACK_FD" oracle_begin
+builtin read -r -u "$ORACLE_ACK_FD" ORACLE_FIRST_PID || exit 93
+[[ $ORACLE_FIRST_PID == "$(<"$ORACLE_ROOT/a")" ]] || exit 93
 # Inject after the command status is collected. Observe the actual fallback
 # independently of the status and the inventory oracle.
 python3() {
@@ -6641,7 +6804,7 @@ esac
             raw = Path(f'/proc/{pid}/stat').read_bytes()
             return raw.rsplit(b') ', 1)[1].decode('ascii').split()
 
-        def check_completion(mode, code, *, second_inventory):
+        def check_completion(mode, code, *, second_inventory, token_veto=False):
             root = self.root / f'{mode}-{len(self.processes)}'
             root.mkdir()
             (root / 'producer.py').write_text(producer)
@@ -6676,7 +6839,7 @@ esac
                 orphan = reported_child(report_read)
                 # The departed leader can precede its child's readiness write.
                 # Begin enumeration only after the witness has published it.
-                os.write(ack_write, b'begin\n')
+                os.write(ack_write, f'{orphan}\n'.encode('ascii'))
                 barrier = re.fullmatch(rb'barrier %d ([1-9][0-9]*)\n' % process.pid, record(events_read))
                 if barrier is None:
                     self.fail('Bash barrier did not identify this shell and its original wait handle')
@@ -6686,7 +6849,7 @@ esac
                 while fields(orphan)[0] != 'Z':
                     self.assertLess(time.monotonic(), deadline, 'A did not become a zombie')
                     time.sleep(.005)
-                os.write(ack_write, b'read-stat\n')
+                os.write(ack_write, f'{late_child}\n'.encode('ascii'))
                 verdict = record(events_read)
                 zombie = fields(orphan)
                 witness = fields(late_child)
@@ -6707,8 +6870,15 @@ esac
                 # exits with the original command's status through its EXIT trap.
                 released = b'exit 23\n' if mode == 'sentinel' else b'verdict 0  \n'
                 self.assertTrue(verdict in (retained, released), 'Bash emitted an invalid completion record')
-                self.assertEqual(verdict == retained, second_inventory,
-                                 'Bash completion disagreed with the selected inventory count')
+                self.assertEqual(verdict == retained, second_inventory or token_veto,
+                                 'Bash completion disagreed with the expected retention decision')
+                if token_veto:
+                    self.assertEqual((root / 'token-pid').read_text(encoding='ascii'), str(late_child))
+                observed = root / 'observed'
+                if second_inventory:
+                    self.assertEqual(observed.read_bytes(), b'2', 'second inventory must read the live child')
+                else:
+                    self.assertFalse(os.path.lexists(observed), 'first inventory included a later fork')
                 # The sentinel must subsequently accept zombie-only presence,
                 # retain the original command status, and exclude itself.
                 close_fd(release_write)
@@ -6723,7 +6893,7 @@ esac
                 self.assertEqual(process.returncode, 23 if mode == 'sentinel' else 0)
                 self.assertTrue(record(events_read) == b'', 'Bash emitted data after its terminal record')
                 receipt = root / 'fallback'
-                if second_inventory:
+                if second_inventory or token_veto:
                     self.assertEqual((root / 'timer').read_bytes(), b'failed')
                     self.assertTrue(receipt.is_file(), 'polling pause failed without a timer fallback')
                     self.assertEqual(receipt.read_bytes(), b'fallback')
@@ -6746,13 +6916,108 @@ esac
                 start = code.index(name + '() {\n')
                 end = code.index('\n}\n', start) + 3
             predicate = code[start:end]
+            # Keep the actual glob and all reads of the pinned participants.
+            # An unrelated lookup refusal can otherwise mask the mutation.
+            if mode == 'gui':
+                loop = 'for process_dir in /proc/[0-9]*; do'
+                select_member = 'oracle_participant "$process_dir/stat" || continue'
+            else:
+                loop = 'for process_path in /proc/[1-9]*/stat; do'
+                select_member = 'oracle_participant "$process_path" || continue'
+            self.assertEqual(predicate.count(loop), 1)
+            predicate = predicate.replace(loop, loop + '\n' + select_member, 1)
+            original = code[:start] + predicate + code[end:]
             guard = 'for observation in 1 2; do'
             self.assertEqual(predicate.count(guard), 1)
             mutant = code[:start] + predicate.replace(guard, 'for observation in 1; do', 1) + code[end:]
             with self.subTest(target=mode, second_inventory=True):
-                check_completion(mode, code, second_inventory=True)
+                check_completion(mode, original, second_inventory=True)
+            if mode == 'gui':
+                # The single scan misses B. An independent token observation
+                # must still retain the session before any absence fallback.
+                marker = "if process_has_worker_group_identity \"${process_pid}\" ''; then"
+                self.assertEqual(mutant.count(marker), 1)
+                token_probe = mutant.replace(
+                    marker, marker + '\n            printf "%s" "$process_pid" >"$ORACLE_ROOT/token-pid"', 1)
+                token_probe += '\nworker_group_is_absent() { exit 91; }\n'
+                with self.subTest(target=mode, second_inventory=False, token_veto=True):
+                    check_completion(mode, token_probe, second_inventory=False, token_veto=True)
+                # Isolate the inventory oracle with an admitted leader, as in
+                # the private procfs model. No token lookup can mask this fault.
+                mutant += '\nworker_group_is_current() { return 0; }\n'
             with self.subTest(target=mode, second_inventory=False):
                 check_completion(mode, mutant, second_inventory=False)
+
+    def test_gui_late_token_vetoes_cleanup(self):
+        """A live token holder observed after two empty snapshots still owns resources."""
+        source = self.root / 'gui-functions.sh'
+        source.write_text(self.source_without_main('download-video-gui.sh'), encoding='utf-8')
+        script = r'''
+source "$1"
+WORKER_PID=31
+WORKER_PGID=31
+WORKER_PGID_START_TIME=14
+WORKER_IDENTITY_TOKEN=fixture
+worker_group_has_live_member() { return 1; }
+process_is_session_group_leader() { return 1; }
+worker_group_has_identity_token() { [[ $scenario == late ]]; }
+worker_group_is_absent() { [[ $scenario == gone ]]; }
+for scenario in late gone uncertain; do
+    current=0
+    worker_group_is_current || current=$?
+    present=0
+    worker_group_may_be_alive || present=$?
+    printf '%s %s %s\n' "$scenario" "$current" "$present"
+done
+'''
+        result = subprocess.run(
+            ['bash', '-c', script, 'bash', str(source)],
+            cwd=self.root, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, 'late 0 0\ngone 1 1\nuncertain 1 0\n')
+
+    def test_gui_publishes_worker_pgid_with_start_time(self):
+        """Observe the first command boundary after publication on all discovery routes."""
+        actor = self.source_without_main('download-video-gui.sh') + r'''
+WORKER_PID=$BASHPID WORKER_PID_START_TIME=777
+route=$1 expected=$WORKER_PID ticks=777 observed=false status=0
+[[ $route != *child ]] || expected=900013
+[[ $route != *stale ]] || ticks=888
+printf '%s\n' "$expected" >marker
+worker_pid_is_current() { [[ $1 == false ]]; }
+process_is_session_group_leader() {
+    [[ $1 == "$expected" && $3 == candidate_start_time ]] || return 1
+    printf -v "$3" '%s' "$ticks"
+}
+mapfile() {
+    [[ ${*: -1} == child_pids ]] || exit 92
+    [[ $route == recover-child ]] || return 1
+    child_pids=('900013 ')
+}
+observe() {
+    if [[ -n $WORKER_PGID || -n $WORKER_PGID_START_TIME ]]; then
+        trap - DEBUG
+        [[ $WORKER_PGID == "$expected" && $WORKER_PGID_START_TIME == 777 ]] || exit 91
+        observed=true
+    fi
+}
+set -T
+trap observe DEBUG
+case $route in
+    recover-*) recover_worker_pgid "$WORKER_PID" || status=$? ;;
+    file-*) wait_for_worker_pgid marker "$WORKER_PID" || status=$? ;;
+esac
+trap - DEBUG
+printf '%s %s\n' "$status" "$observed"
+'''
+        for via, refusal in (('recover', 1), ('file', 3)):
+            for kind in ('direct', 'child', 'stale'):
+                route = f'{via}-{kind}'
+                with self.subTest(route=route):
+                    result = subprocess.run(['bash', '-s', '--', route], cwd=self.root, input=actor.encode(),
+                                            timeout=5, capture_output=True)
+                    expected = f'{refusal} false\n'.encode() if kind == 'stale' else b'0 true\n'
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (0, expected, b''))
 
     def test_gui_signals_keep_authenticated_generation(self):
         # Change only the modeled /proc entry. Even a bad selection can reach
@@ -7109,11 +7374,12 @@ read() {
     elif [[ ${*: -1} == process_fields &&
         ${process_path:-${process_dir:-}/stat} == "$FIXTURE_ROOT/900000001/stat" ]]; then
         case $scenario in
-            member-ticks | bad-sid | padded-sid | double-zero-sid)
+            member-ticks | bad-sid | negative-sid | padded-sid | double-zero-sid)
                 [[ ${process_fields[3]} == "$fixture_session" && ${process_fields[0]} == Z ]] || exit 83
                 case $scenario in
                     member-ticks) [[ ${process_fields[19]} == 1_7 ]] || exit 84 ;;
                     bad-sid) process_fields[3]=1_7 ;;
+                    negative-sid) process_fields[3]=-1 ;;
                     padded-sid) process_fields[3]=0$fixture_session ;;
                     double-zero-sid) process_fields[3]=00 ;;
                 esac
@@ -7161,7 +7427,7 @@ printf '%s\n' "$status"
         for label, (probe, suffix, retained, released) in cases.items():
             self.assertEqual(probe.count('for observation in 1 2; do'), 1)
             faults = ('split', 'task-split', 'leader-split', 'short', 'member-ticks', 'task-ticks',
-                      'bad-sid', 'padded-sid', 'double-zero-sid', 'missing-tasks', 'lost-tasks')
+                      'bad-sid', 'negative-sid', 'padded-sid', 'double-zero-sid', 'missing-tasks', 'lost-tasks')
             foreign = ('foreign', 'foreign-zero', 'foreign-ticks', 'foreign-zero-ticks')
             lookups = ('open-loop', 'open-gone', 'read-loop', 'read-gone')
             for scenario in ('fork', 'one-pass', *foreign, 'zombie', 'empty-ifs', *faults, *lookups):
@@ -7476,7 +7742,8 @@ printf '%s\n' "$status"
         program = '''import os, sys, threading
 report, trigger, release = map(int, sys.argv[1:4])
 def fork_child():
-    os.read(trigger, 1)
+    if os.read(trigger, 1) != b'F':
+        return
     if os.fork() == 0:
         os.setsid()
         os.write(report, (str(os.getpid()) + "\\n").encode())
@@ -7762,6 +8029,127 @@ wait "$WORKER_PID"
         process.communicate(timeout=5)
         self.assertEqual(process.returncode, 0)
         self.assertFalse(self.sample_consumers()['live'])
+
+    def test_gui_rechecks_early_worker_before_collecting_status(self):
+        # Model an early exit and an incomplete session inventory. Leave
+        # stop_worker, the cleanup veto and the real Bash wait in place.
+        wrapper = self.root / 'early-status.sh'
+        wrapper.write_text('[[ $2 != noclobber || $- == *C* ]] || exit 90\n'
+                           + self.source_without_main('download-video-gui.sh') + r'''
+LOG_FILE=$1/log
+PGID_FILE=$1/pgid
+COMMAND=(true)
+case_name=$2
+checks=0
+setsid() { exit 73; }
+wait_for_worker_pgid() {
+    case $case_name in
+        2 | 3 | 4) return "$case_name" ;;
+    esac
+    return 1
+}
+worker_pid_is_current() { return 1; }
+process_is_running() { return 1; }
+worker_group_has_live_member() { return 1; }
+worker_group_is_current() { return 1; }
+worker_group_has_identity_token() { return 1; }
+worker_group_is_absent() {
+    [[ -n $WORKER_PID && $WORKER_PID == "$WORKER_PGID" ]] || exit 91
+    (( ++checks ))
+    [[ $case_name == clear || $case_name == noclobber || ( $case_name == transient && $checks == 2 ) ]]
+}
+signal_worker_tree() { exit 92; }
+wait() {
+    printf 'collect %s\n' "$checks"
+    builtin wait "$@"
+}
+gui_cleanup_warning() { printf 'retained %s\n' "$checks"; }
+show_error_with_log() { printf '%s\n' "$2"; }
+if [[ $case_name == cleanup ]]; then
+    wait_for_worker_exit() { printf 'cleanup %s\n' "$1"; return 1; }
+    stop_worker && exit 94
+    exit 0
+fi
+start_download_worker
+exit 93
+''', encoding='utf-8')
+        collected = 'The download process exited during startup with status 73.\n'
+        unknown = 'The download process group could not be confirmed during startup.\n'
+        for case, status, expected in (
+                ('clear', 73, 'collect 1\n' + collected),
+                ('noclobber', 73, 'collect 1\n' + collected),
+                ('transient', 73, 'collect 2\n' + collected),
+                ('2', 1, 'retained 1\n' + unknown),
+                ('3', 1, 'retained 1\n' + unknown),
+                ('4', 1, 'retained 1\n' + unknown),
+                ('cleanup', 0, 'cleanup 1\n'),
+                ('persistent', 1, 'retained 2\n' + unknown)):
+            with self.subTest(case=case):
+                # The GUI has already created its private log before launch.
+                (self.root / 'log').touch()
+                env = dict(os.environ, SHELLOPTS='noclobber') if case == 'noclobber' else None
+                result = subprocess.run(
+                    ['bash', str(wrapper), str(self.root), case], env=env,
+                    cwd=self.root, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, status, (result.stdout, result.stderr))
+                self.assertEqual(result.stdout, expected)
+
+    def test_gui_completion_before_group_confirmation(self):
+        # Fix the order without a delay. Model the startup verdict separately
+        # from collection, and leave the production result validator in place.
+        wrapper = self.root / 'early-gui.sh'
+        wrapper.write_text(self.source_without_main('download-video-gui.sh') + r'''
+OUTPUT_DIR=$1
+RESULT_FILE=$1/result
+LOG_FILE=$1/log
+PGID_FILE=$1/pgid
+COMMAND=(true)
+case_name=$2
+verdict=$3
+[[ $case_name != arte ]] || ARTE_VIDEO=true
+setsid() {
+    case $case_name in
+        absent) : ;;
+        other) printf '0\n' >"$PGID_FILE" ;;
+        extra) printf '%s\nextra\n' "$BASHPID" >"$PGID_FILE" ;;
+        *) printf '%s\n' "$BASHPID" >"$PGID_FILE" ;;
+    esac
+    printf '%s\n' "$OUTPUT_DIR/media" >"$RESULT_FILE" || exit 90
+    [[ $case_name != invalid ]] || printf '\0' >>"$RESULT_FILE" || exit 91
+    [[ $case_name != failed ]] || exit 7
+    exit 0
+}
+wait_for_worker_pgid() { return "$verdict"; }
+stop_worker() {
+    local child='' result=0
+    wait -p child "$WORKER_PID" || result=$?
+    [[ ${child:-} == "$WORKER_PID" ]] || exit 92
+    [[ $case_name == missing ]] || WAITED_WORKER_STATUS=$result
+    [[ $case_name != uncertain ]]
+}
+gui_cleanup_warning() { :; }
+show_success_dialog() { printf 'ok %s\n' "$1"; }
+show_error_with_log() { printf 'error %s\n' "$2"; }
+start_download_worker
+exit 93
+''', encoding='utf-8')
+        (self.root / 'media').write_bytes(b'media')
+        startup = b'error The download process exited during startup with status 0.\n'
+        unknown = b'error The download process group could not be confirmed during startup.\n'
+        for case, pgid, status, message in (
+            ('valid', 1, 0, f'ok {self.root}/media\n'.encode()),
+            ('invalid', 1, 1, b'error The downloader completed, but the final media file could not be '
+                              b'confirmed inside the selected destination folder.\n'),
+            ('failed', 1, 7, b'error The download process exited during startup with status 7.\n'),
+            ('missing', 1, 1, unknown), ('uncertain', 1, 1, startup), ('arte', 1, 1, startup),
+            ('absent', 1, 1, startup), ('other', 1, 1, startup), ('extra', 1, 1, startup),
+            ('timeout', 2, 1, unknown), ('identity', 3, 1, unknown), ('delay', 4, 1, unknown),
+        ):
+            with self.subTest(case=case):
+                (self.root / 'pgid').unlink(missing_ok=True)
+                process = self.launch(['bash', str(wrapper), str(self.root), case, str(pgid)])
+                output, errors = process.communicate(timeout=10)
+                self.assertEqual((process.returncode, output, errors), (status, message, b''))
 
     def test_gui_cancellation_follows_the_worker_into_its_session(self):
         # The first shutdown request can arrive while the launch child still
@@ -8785,6 +9173,288 @@ sys.exit(module.supervise([sys.executable, '-c', 'raise SystemExit(83)'],
         self.assertNotIn(row['state'], ('T', 't', 'Z', 'X'))
         self.assertFalse((self.root / 'term').exists())
 
+    def test_runtime_removal_has_no_allocation_alarm(self):
+        manager = self.root / 'manager.sh'
+        source = (PROJECT / 'runtime-manager.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        manager.write_text(source.removesuffix('main "$@"\n') + r'''
+export PATH="$1:$PATH"
+exec {LOCK_FD}>"$1/update.lock" || exit 81
+flock -x "$LOCK_FD" || exit 82
+register_runtime_temporary work "$1/work" directory || exit 83
+remove_runtime_temporary work || exit 84
+release_runtime_lock
+''', encoding='utf-8')
+        tool = self.root / 'rm'
+        tool.write_text(r'''#!/usr/bin/python3 -ISB
+from pathlib import Path
+import os
+import signal
+import sys
+
+root = Path(__file__).parent
+assert sys.argv[1:] == ["-rf", "--", str(root / "work")]
+assert all(signal.getsignal(s) == signal.SIG_IGN for s in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM))
+lock = (root / "update.lock").stat()
+assert not any(f.exists() and os.path.samestat(f.stat(), lock) for f in Path("/proc/self/fd").iterdir())
+# Check the inherited timer directly, without delaying every stress run.
+(root / "alarm").write_text(str(signal.alarm(0)))
+os.execv("/usr/bin/rm", ["rm", *sys.argv[1:]])
+''', encoding='utf-8')
+        tool.chmod(0o700)
+        work = self.root / 'work'
+        work.mkdir()
+        (work / 'result').touch()
+        p = self.launch(['bash', str(manager), str(self.root)])
+        out, err = p.communicate(timeout=6)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertEqual((out, err), (b'', b''))
+        self.assertEqual((self.root / 'alarm').read_bytes(), b'0')
+        self.assertFalse(os.path.lexists(work))
+
+    def test_runtime_temporary_group_retirement(self):
+        manager = self.root / 'manager.sh'
+        source = (PROJECT / 'runtime-manager.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        manager.write_text(source.removesuffix('main "$@"\n') + r'''
+export HOME=$1 TARGET=$2 PATH="${1%/*}:$PATH"
+initialize_runtime_layout() { return 0; }
+initialize_runtime_platform() { return 0; }
+prepare_runtime_storage() { return 0; }
+exec_timed() { printf 'ok\n'; }
+dispatch_runtime_command() {
+    if [[ $TARGET == probe ]]; then
+        RUNTIME_ROOT=$HOME
+        capture_bounded_timed_output reply fixture 5 true
+        exit 84
+    fi
+    RUNTIME_TEMP_REGISTRATION_ACTIVE=true
+    register_runtime_temporary work "$HOME/work" directory || { finish_runtime_temp_registration; exit 81; }
+    finish_runtime_temp_registration
+    remove_runtime_temporary work || exit 82
+    exit 83
+}
+main "$@"
+''', encoding='utf-8')
+        for step in ('stat', 'rm'):
+            tool = self.root / step
+            tool.write_text(r'''#!/usr/bin/env bash
+set -eu
+tool=${0##*/}
+if [[ $tool == stat && $TARGET != probe && $LC_ALL != C ]]; then exit 90; fi
+printf '%s\n' "$tool" >>"$HOME/calls"
+mapfile -t calls <"$HOME/calls"
+if [[ ${#calls[@]} == "$TARGET" || ($TARGET == probe && $tool == rm) ]]; then
+    printf '%s\n' "$BASHPID" >"$HOME/ready"
+    IFS= read -rt 5 answer <>"$HOME/gate"
+fi
+exec "/usr/bin/$tool" "$@"
+''', encoding='utf-8')
+            tool.chmod(0o700)
+        registration = ['stat'] * 5 + ['rm']
+        for index in [*range(1, len(registration) + 1), 'probe']:
+            with self.subTest(call=index), ExitStack() as stack:
+                root = self.root / str(index)
+                root.mkdir()
+                if index != 'probe':
+                    (root / 'work').mkdir()
+                os.mkfifo(root / 'gate')
+                gate = os.open(root / 'gate', os.O_RDWR | os.O_NONBLOCK)
+                stack.callback(os.close, gate)
+                p = self.launch(['bash', str(manager), str(root), str(index)])
+                try:
+                    pid = int(self.wait_file(f'{index}/ready', p))
+                    self.observer.claim(pid)
+                    if index == 'probe':
+                        capture, = root.glob('.runtime-probe.*')
+                        self.assertEqual(capture.read_bytes(), b'ok\n')
+                    for member in (p.pid, pid):
+                        self.assertEqual(os.getsid(member), p.pid)
+                        self.assertEqual(os.getpgid(member), p.pid)
+                    self.assertIsNone(p.poll())
+                    os.killpg(p.pid, signal.SIGTERM)
+                finally:
+                    os.write(gate, b'go\n')
+                out, err = p.communicate(timeout=6)
+                self.assertEqual(p.returncode, 143, err)
+                self.assertEqual((out, err), (b'', b''))
+                expected = ['stat', 'rm'] if index == 'probe' else registration
+                self.assertEqual((root / 'calls').read_text().splitlines(), expected)
+                self.assertEqual(list(root.glob('.runtime-probe.*')), [])
+                self.assertFalse(os.path.lexists(root / 'work'))
+                self.assertEqual(self.sample_consumers()['live'], {})
+
+    def test_runtime_marker_interruption(self):
+        manager = self.root / 'manager.sh'
+        source = (PROJECT / 'runtime-manager.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        manager.write_text(source.removesuffix('main "$@"\n') + r'''
+export HOME=$1 TARGET=$2 STEP=$3 PATH="${1%/*}:$PATH"
+initialize_runtime_layout() { return 0; }
+initialize_runtime_platform() { return 0; }
+prepare_runtime_storage() { record_runtime_data_home "$HOME/custom"; }
+dispatch_runtime_command() { exit 81; }
+main "$@"
+''', encoding='utf-8')
+        steps = ('mktemp', 'chmod', 'mv')
+        for step in steps:
+            tool = self.root / step
+            tool.write_text(r'''#!/usr/bin/env bash
+set -eu
+tool=${0##*/}
+if [[ $tool == "$STEP" && $* == *"$TARGET."* ]]; then
+    if [[ $tool == mktemp ]]; then path=$(/usr/bin/mktemp "$@"); fi
+    printf '%s\n' "$tool" >>"$HOME/interruptions"
+    IFS= read -rt 5 answer <>"$HOME/gate"
+    if [[ $tool == mktemp ]]; then
+        printf '%s\n' "$path"
+        exit 0
+    fi
+    exit 1
+fi
+exec "/usr/bin/$tool" "$@"
+''', encoding='utf-8')
+            tool.chmod(0o700)
+        for target in ('.runtime-owner', '.runtime-data-home'):
+            for step in steps:
+                with self.subTest(target=target, step=step), ExitStack() as stack:
+                    home = self.root / f'{target}-{step}'
+                    home.mkdir(mode=0o700)
+                    os.mkfifo(home / 'gate')
+                    gate = os.open(home / 'gate', os.O_RDWR | os.O_NONBLOCK)
+                    stack.callback(os.close, gate)
+                    p = self.launch(['bash', str(manager), str(home), target, step])
+                    try:
+                        self.assertEqual(self.wait_file(f'{home.name}/interruptions', p), step + '\n')
+                        self.assertEqual(len(list(home.rglob(target + '.*'))), 1)
+                        self.assertIsNone(p.poll())
+                        descriptor = os.pidfd_open(p.pid)
+                        stack.callback(os.close, descriptor)
+                        signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+                    finally:
+                        os.write(gate, b'go\n')
+                    out, err = p.communicate(timeout=6)
+                    self.assertEqual(p.returncode, 143, err)
+                    self.assertEqual(out, b'')
+                    self.assertEqual((home / 'interruptions').read_text(), step + '\n')
+                    files = sorted(x.name for x in home.rglob('*') if not x.is_dir() and x.name != 'gate')
+                    prior = ['.package-runtime-owner-v1'] if target == '.runtime-data-home' else []
+                    self.assertEqual(files, [*prior, 'interruptions'])
+
+    def test_runtime_group_term_during_temporary_allocation(self):
+        manager = self.root / 'manager.sh'
+        source = (PROJECT / 'runtime-manager.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        manager.write_text(source.removesuffix('main "$@"\n') + r'''
+export RUNTIME_ROOT=$1 TARGET=$2 PATH="${1%/*}:$PATH"
+YTDLP_ROOT=$1 DENO_ROOT=$1 YTDLP_ASSET=yt-dlp_linux
+initialize_runtime_layout() { return 0; }
+initialize_runtime_platform() { return 0; }
+prepare_runtime_storage() { return 0; }
+reuse_installed_ytdlp_version() { return 1; }
+reuse_installed_deno_version() { return 1; }
+run_timed() { [[ $2 == gpgconf ]]; }
+run_curl() { : >"$RUNTIME_ROOT/late"; return 1; }
+exec_timed() { : >"$RUNTIME_ROOT/late"; return 1; }
+dispatch_runtime_command() {
+    exec {LOCK_FD}>"$RUNTIME_ROOT/update.lock" || exit 81
+    flock -x "$LOCK_FD" || exit 82
+    case $TARGET in
+        .runtime-probe) capture_bounded_timed_output reply probe 5 true ;;
+        .deno-bootstrap) bootstrap_deno_version 2.8.0 ;;
+        *) bootstrap_ytdlp_version 2026.06.09 ;;
+    esac
+    exit 83
+}
+main "$@"
+''', encoding='utf-8')
+        allocator = self.root / 'mktemp'
+        allocator.write_text(r'''#!/usr/bin/env bash
+set -eu
+template=${!#}
+name=${template%.*}
+if [[ $name == .yt-dlp-gpg ]]; then
+    set -- -d --tmpdir="$RUNTIME_ROOT" "$template"
+fi
+path=$(/usr/bin/mktemp "$@")
+printf '%s\n' "$name" >>"$RUNTIME_ROOT/calls"
+if [[ $name == "$TARGET" ]]; then
+    # Hold the name back until the whole private group has received TERM.
+    printf '%s\n' "$BASHPID" >"$RUNTIME_ROOT/ready"
+    IFS= read -rt 5 answer <>"$RUNTIME_ROOT/gate"
+fi
+printf '%s\n' "$path"
+''', encoding='utf-8')
+        allocator.chmod(0o700)
+        for label in ('.runtime-probe', '.yt-dlp-bootstrap', '.yt-dlp-gpg', '.deno-bootstrap'):
+            with self.subTest(target=label), ExitStack() as stack:
+                root = self.root / label
+                root.mkdir()
+                os.mkfifo(root / 'gate')
+                gate = os.open(root / 'gate', os.O_RDWR | os.O_NONBLOCK)
+                stack.callback(os.close, gate)
+                p = self.launch(['bash', str(manager), str(root), label])
+                pid = int(self.wait_file(f'{label}/ready', p))
+                self.observer.claim(pid)
+                descriptor = os.pidfd_open(pid)
+                stack.callback(os.close, descriptor)
+                try:
+                    self.assertEqual(len(list(root.glob(label + '.*'))), 1)
+                    row = self.observer.stat(pid)
+                    self.assertIsNotNone(row)
+                    self.assertEqual(row['parent'], p.pid)
+                    lock = root / 'update.lock'
+                    self.assertFalse(any(f.samefile(lock) for f in Path(f'/proc/{pid}/fd').iterdir()))
+                    for member in (p.pid, pid):
+                        self.assertEqual(os.getsid(member), p.pid)
+                        self.assertEqual(os.getpgid(member), p.pid)
+                    self.assertIsNone(p.poll())
+                    os.killpg(p.pid, signal.SIGTERM)
+                finally:
+                    os.write(gate, b'go\n')
+                p.communicate(timeout=6)
+                self.assertEqual(p.returncode, 143)
+                self.assertTrue(self.timeout_pidfd_terminal(descriptor))
+                self.assertEqual(self.sample_consumers()['live'], {})
+                expected = ['.yt-dlp-bootstrap', label] if label == '.yt-dlp-gpg' else [label]
+                self.assertEqual((root / 'calls').read_text(encoding='ascii').splitlines(), expected)
+                self.assertEqual(sorted(x.name for x in root.iterdir()), ['calls', 'gate', 'ready', 'update.lock'])
+
+        # A non-cooperating allocator must still stop. No path is published,
+        # so the manager must never start the probe or retry the allocation.
+        root = self.root / 'stalled'
+        root.mkdir()
+        allocator.write_text(r'''#!/usr/bin/python3 -ISB
+import os
+from pathlib import Path
+import signal
+
+root = Path(os.environ["RUNTIME_ROOT"])
+with (root / "calls").open("a") as log:
+    print(os.getpid(), file=log)
+if signal.getsignal(signal.SIGTERM) != signal.SIG_IGN:
+    raise SystemExit(90)
+(root / "ready").write_text(str(os.getpid()))
+signal.pause()
+''', encoding='utf-8')
+        p = self.launch(['bash', str(manager), str(root), '.runtime-probe'])
+        pid = int(self.wait_file('stalled/ready', p))
+        self.observer.claim(pid)
+        with ExitStack() as stack:
+            descriptor = os.pidfd_open(pid)
+            stack.callback(os.close, descriptor)
+            for member in (p.pid, pid):
+                self.assertEqual(os.getsid(member), p.pid)
+                self.assertEqual(os.getpgid(member), p.pid)
+            self.assertIsNone(p.poll())
+            os.killpg(p.pid, signal.SIGTERM)
+            p.communicate(timeout=9)
+            self.assertEqual(p.returncode, 143)
+            self.assertTrue(self.timeout_pidfd_terminal(descriptor))
+            self.assertEqual(self.sample_consumers()['live'], {})
+        self.assertEqual((root / 'calls').read_text(encoding='ascii').splitlines(), [str(pid)])
+        self.assertEqual(sorted(x.name for x in root.iterdir()), ['calls', 'ready', 'update.lock'])
+
     def test_runtime_group_signal_waits_for_active_probe(self):
         import fcntl
 
@@ -8800,15 +9470,7 @@ dispatch_runtime_command() {
     SCRIPT_DIR=$1
     RUNTIME_ROOT=$2
     if [[ ${3:-} == allocation ]]; then
-        run_child() (
-            if [[ $1 == mktemp ]]; then
-                "$@" || exit 81
-                kill -TERM "$RUNTIME_CLEANUP_OWNER_BASHPID" || exit 82
-                : >"$RUNTIME_ROOT/injected"
-            else
-                exec_runtime_child "$@"
-            fi
-        )
+        export RUNTIME_ROOT RUNTIME_CLEANUP_OWNER_BASHPID PATH="$RUNTIME_ROOT:$PATH"
         exec_timed() { : >"$RUNTIME_ROOT/launched"; return 71; }
         capture_bounded_timed_output reply probe 12 true
         exit 83
@@ -8823,6 +9485,13 @@ main "$@"
 ''', encoding='utf-8')
         early = self.root / 'allocation'
         early.mkdir()
+        allocator = early / 'mktemp'
+        allocator.write_text(r'''#!/usr/bin/env bash
+/usr/bin/mktemp "$@" || exit 81
+kill -TERM "$RUNTIME_CLEANUP_OWNER_BASHPID" || exit 82
+: >"$RUNTIME_ROOT/injected"
+''', encoding='utf-8')
+        allocator.chmod(0o700)
         p = self.launch(['bash', str(manager), str(PROJECT), str(early), 'allocation'])
         p.communicate(timeout=5)
         self.assertEqual(p.returncode, 143)
@@ -8897,6 +9566,53 @@ while True:
                 self.assertEqual(list(root.glob('.runtime-probe.*')), [])
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 p.communicate(timeout=2)
+
+    def test_runtime_probe_bounds_output_held_outside_its_session(self):
+        import fcntl
+
+        source = self.root / 'runtime-functions.sh'
+        original = (PROJECT / 'runtime-manager.sh').read_text(encoding='utf-8')
+        self.assertTrue(original.endswith('main "$@"\n'))
+        source.write_text(original.removesuffix('main "$@"\n'), encoding='utf-8')
+        probe = self.root / 'probe.py'
+        probe.write_text('''import os, time
+from pathlib import Path
+root = Path(__file__).parent
+if os.fork():
+    print("plausible", flush=True)
+    raise SystemExit(0)
+os.setsid()
+pending = root / '.ready.tmp'
+pending.write_text(str(os.getpid()), encoding='ascii')
+pending.replace(root / 'ready')
+deadline = time.monotonic() + 20
+while not (root / 'release').exists() and time.monotonic() < deadline:
+    time.sleep(.02)
+''', encoding='utf-8')
+        script = r'''
+source "$1"
+SCRIPT_DIR=$2
+RUNTIME_ROOT=$3
+trap cleanup_runtime_manager EXIT
+exec {LOCK_FD}>"$3/update.lock" || exit 81
+flock -x "$LOCK_FD" || exit 82
+capture_bounded_timed_output captured fixture 1 python3 -I -B "$3/probe.py"
+exit "$?"
+'''
+        self.consumer_reports_pid = True
+        p = self.launch(['env', '--ignore-signal=ALRM', '--block-signal=ALRM',
+                         'bash', '-c', script, 'test', str(source), str(PROJECT), str(self.root)])
+        try:
+            writer = int(self.wait_file('ready', p, remember_ready=True))
+            self.assertEqual(os.getsid(writer), writer)
+            self.assertEqual(p.wait(timeout=12), 124)
+            self.assertEqual(p.communicate(timeout=2), (b'', b'Error: timed out draining output from fixture.\n'))
+            self.assertNotIn(self.observer.stat(writer)['state'], ('Z', 'X'))
+            with (self.root / 'update.lock').open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(list(self.root.glob('.runtime-probe.*')), [])
+        finally:
+            (self.root / 'release').touch()
 
     def test_runtime_probe_keeps_its_temporary_and_update_lock(self):
         child = self.child(slow=True, new_group=True)
@@ -8974,6 +9690,37 @@ exit "$?"
             os.close(descriptor)
         return pid
 
+    def test_engine_signal_on_cleanup_entry(self):
+        """The EXIT handler owns the original result even before masking signals."""
+        source = self.root / 'engine-functions.sh'
+        source.write_text(self.source_without_main('download-video.sh'), encoding='utf-8')
+        script = r'''
+source "$1"
+DOWNLOAD_PGID_FILE=record
+trap cleanup EXIT
+trap 'request_shutdown TERM 143' TERM
+# Interrupt cleanup just after it saves the result in its local status.
+unset -v status
+set -T
+trap 'if [[ ${FUNCNAME[0]-} == cleanup && -v status && ! -e fired ]]; then
+    : >fired
+    builtin kill -s TERM "$BASHPID"
+fi' DEBUG
+exit "$2"
+'''
+        for status in (0, 42):
+            with self.subTest(status=status):
+                work = self.root / f'cleanup-{status}'
+                work.mkdir()
+                record = work / 'record'
+                record.touch()
+                result = subprocess.run(
+                    ['bash', '-c', script, 'bash', str(source), str(status)],
+                    cwd=work, start_new_session=True, capture_output=True, timeout=15)
+                self.assertTrue((work / 'fired').is_file(), 'signal did not reach cleanup')
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertFalse(record.exists(), 'signal interrupted cleanup')
+
     def test_engine_registration_record_ownership(self):
         """Only successful allocations confer cleanup responsibility in either launch mode."""
         source = self.root / 'engine-functions.sh'
@@ -9041,6 +9788,55 @@ exit "$DOWNLOAD_STATUS"
                     else:
                         expected = {'trace', 'active'} if case == 'retry' else {'trace'}
                         self.assertEqual({entry.name for entry in work.iterdir()}, expected)
+
+    def test_engine_rechecks_sentinel_before_group_delivery(self):
+        """One transient identity refusal must not divert INT to the ignoring sentinel."""
+        source = self.root / 'engine-functions.sh'
+        source.write_text(self.source_without_main('download-video.sh'), encoding='utf-8')
+        script = r'''
+source "$1"
+REUSE_CURRENT_SESSION=false
+DOWNLOAD_WORKER_PID=31
+DOWNLOAD_WORKER_PGID=31
+DOWNLOAD_WORKER_START_TIME=14
+DOWNLOAD_WORKER_PGID_START_TIME=14
+DOWNLOAD_PGID_FILE=''
+attempts=0
+download_group_is_current() {
+    (( ++attempts > 1 )) && [[ $scenario != lost ]]
+}
+download_group_has_live_member() { return 0; }
+download_worker_is_current() { printf 'direct\n'; return 1; }
+signal_owned_process() {
+    printf 'send %s\n' "$*"
+    [[ $scenario != ambiguous ]]
+}
+signal_download_session_members() { printf 'members %s\n' "$*"; }
+scenario=$2
+if [[ $scenario == starting ]]; then DOWNLOAD_PGID_FILE=pending; fi
+if [[ $scenario == wrapper ]]; then DOWNLOAD_WORKER_PID=30; fi
+if [[ $scenario == generation ]]; then DOWNLOAD_WORKER_START_TIME=15; fi
+if [[ $scenario == force ]]; then
+    signal_download_worker KILL
+else
+    signal_download_worker INT
+fi
+printf 'checks %s\n' "$attempts"
+'''
+        for case, expected in (
+                ('transient', 'send 31 14 31 INT group\nmembers INT 31 0\nchecks 2\n'),
+                ('ambiguous', 'send 31 14 31 INT group\nmembers INT 31 1\nchecks 2\n'),
+                ('lost', 'direct\nchecks 2\n'),
+                ('starting', 'direct\nchecks 1\n'),
+                ('force', 'direct\nchecks 1\n'),
+                ('generation', 'direct\nchecks 1\n'),
+                ('wrapper', 'direct\nchecks 1\n')):
+            with self.subTest(case=case):
+                result = subprocess.run(
+                    ['bash', '-c', script, 'bash', str(source), case],
+                    cwd=self.root, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, expected)
 
     def test_engine_registration_pause_fallback(self):
         """A failed startup timer must neither exhaust the polls nor grant readiness."""

@@ -340,6 +340,10 @@ Aide de la commande installée par paquet :
 yt-dlp-aria2-downloader --help
 ```
 
+Séparez une option courte de sa valeur par un espace, comme dans `-m audio`.
+Une forme non reconnue comme `-maudio` est refusée avec le code 2.
+Le diagnostic omet la valeur accolée.
+
 Une URL positionnelle peut apparaître dans les arguments des processus. Utilisez
 la GUI ou `--url-file FILE` avec un fichier privé vous appartenant si nécessaire.
 Les URL contenant `utilisateur:motdepasse@hôte` sont refusées. Utilisez
@@ -445,11 +449,23 @@ Le téléchargement lent d’un runtime peut durer jusqu’à 30 minutes par fic
 mais s’arrête après 30 secondes sans réelle progression. Définissez
 `YTDLP_ARIA2_RUNTIME_MAX_TIME_SECONDS` entre 10 et 1800 pour accorder moins de temps.
 
+Lors de l’installation de yt-dlp, le gestionnaire contrôle la sortie de
+GnuPG à l’import de la clé et à la vérification de la signature.
+L’installation s’arrête si une commande échoue, si sa sortie dépasse
+262 144 octets ou contient un octet nul, ou si le lecteur attend encore
+six secondes après le délai de validation.
+
 Depuis un dossier ZIP/Git, téléchargez et préparez explicitement les runtimes manquants avec :
 
 ```bash
 ./runtime-manager.sh ensure
 ```
+
+Si la récupération automatique ne parvient pas à lire un lien de version,
+elle fait un second essai tant que le lien existe. Si la lecture échoue
+encore, vérifiez l’accès au répertoire des programmes et lancez
+`./runtime-manager.sh versions` avant de réessayer. Une nouvelle version
+peut déjà être active.
 
 Après un redémarrage du système, `ensure` ou `update` peut supprimer d’anciennes
 versions de yt-dlp et Deno sur les stockages locaux pris en charge. Les deux
@@ -465,9 +481,25 @@ Si une version précédente vérifiée est disponible, réactivez celle du compo
 ./runtime-manager.sh rollback deno
 ```
 
-Les mises à jour conservent la version choisie jusqu’à la parution d’une version
-plus récente que celle que vous avez quittée. Relancez la même commande pour
-revenir à la version quittée.
+Après un retour réussi, les mises à jour du canal quitté ignorent les versions
+antérieures ou égales à celle que vous avez quittée. Vous pouvez changer de
+canal yt-dlp. Si vous revenez au canal initial tant que cette limite s’applique,
+la version de l’autre canal peut rester active jusqu’à la publication d’une
+version plus récente sur le canal sélectionné.
+Si la validation de la version active échoue, même en cas
+de dépassement du délai d’une sonde, la récupération automatique peut
+rétablir la version quittée. Si un autre processus maintient la sortie de
+la sonde ouverte, le lecteur cesse d’attendre six secondes après le délai
+prévu pour la sonde et la vérification échoue.
+Relancer la commande sélectionne la version précédente vérifiée,
+qui peut avoir changé depuis une mise à jour. En cas d’erreur, vérifiez la
+version active avec `./runtime-manager.sh versions` avant de réessayer.
+La bascule a peut-être déjà eu lieu.
+
+Si l’activation d’une version vérifiée échoue, le gestionnaire peut réessayer
+avec le fichier local. Il ne téléchargera plus cette même version au cours
+de la commande. Si la récupération échoue, relancez `./runtime-manager.sh ensure`.
+Une nouvelle commande peut télécharger un runtime absent ou invalide.
 
 </details>
 

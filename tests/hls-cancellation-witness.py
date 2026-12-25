@@ -51,6 +51,24 @@ def note_capture_stage(first, capture_after_term):
             pass
 
 
+def note_selected_stat(first, pid):
+    """Report a refused leader STAT without publishing the process coordinates."""
+    if first.origin != 'native' or first.detail is None:
+        return
+    try:
+        detail = observer.copy_identity_diagnostic(first.detail)
+        if (detail['complete'] and detail['errno'] == first.errno
+                and (detail['phase'], detail['source']) == ('query', 'unknown')
+                and (detail['pid'], detail['tid'], detail['start'], detail['task_start']) == (pid, pid, 0, 0)
+                and (detail['operation'] in ('group_open', 'stat', 'close', 'limit', 'identity')
+                     or detail['operation'].startswith('stat_'))):
+            public = {key: detail[key] for key in ('schema', 'complete', 'errno', 'operation', 'phase', 'source')}
+            first.add_note(json.dumps({'hls_selected_stat': public}, sort_keys=True, separators=(',', ':')))
+    except BaseException:
+        # Keep the observation error even if formatting the diagnostic fails.
+        pass
+
+
 def direct_children():
     children = set()
     for task in Path('/proc/self/task').iterdir():
@@ -240,7 +258,12 @@ class CancellationWitness:
         for pid in selected:
             row = rows[pid]
             self.remember(pid, row)
-            current = identity(pid)
+            try:
+                current = identity(pid)
+            except observer.ObservationError as first:
+                note_selected_stat(first, pid)
+                note_capture_stage(first, capture_after_term)
+                raise
             if current is None:
                 continue
             if current['start'] != row['start']:

@@ -321,11 +321,23 @@ claiming post-return immutability.
    cannot confirm shutdown, the GUI preserves its private session and reports
    the uncertainty; the admitted engine retains its reservation descriptors.
    A lost leader or unreadable descendant token revokes signaling authority,
-   not the observation-only cleanup veto. An unauthenticated numeric group is
-   retained until ESRCH proves absence or two complete, matching inventories
-   and revalidated identities establish zombie-only presence. Neither proof
-   grants authority to send a real signal to an unauthenticated group.
+   not the observation-only cleanup veto. The GUI checks both the group and
+   the session in two complete, matching inventories. ESRCH for the original
+   group allows empty inventories. Any remaining members must be revalidated
+   as zombies. Neither observation grants permission to signal the group.
 7. Require a successful worker and a private record naming a valid final path.
+   A no-fork worker may finish before the GUI observes its group. If startup
+   reports an early exit and the tree appears inactive, the GUI can repeat
+   the complete observation once before giving up on the child's status.
+   A second inconclusive check still prevents collection. Only the
+   early-exit verdict with confirmed shutdown, collected status zero and an
+   exact published launch PID may go directly to normal result validation.
+   This grants no signaling authority. Videos awaiting a track selection
+   still require that choice before completion.
+   If the analysis dialog closes successfully without a catalogue, report
+   a nonzero engine status only after confirmed shutdown and collection.
+   An uncertain observation or a zero exit without a catalogue keeps the
+   missing-catalogue diagnostic. The GUI returns 1 for either failure.
    A late Cancel may also accept a collected status of 143 after confirmed
    shutdown and path resolution. A readable record never turns a missing
    status or a technical failure into success. Completion actions require
@@ -369,6 +381,10 @@ shutdown remains unconfirmed, cleanup preserves the session and live log, so
 later producer writes remain accessible by the same path. Only confirmed
 shutdown permits normal session removal; the snapshot is not automatically
 refreshed and does not claim to contain later writes.
+If a snapshot copy, window trim or redaction fails with a deferred GUI
+signal, confirmed shutdown permits one fresh attempt during cleanup.
+This applies only before staging begins. No retry follows a possible
+publication. A failure during cleanup preserves the original exit status.
 The GUI opens the track analysis FIFO for reading and writing before
 launching Zenity. The child opens its input before closing the inherited
 writer. A ready catalogue can therefore finish before the reader runs,
@@ -956,9 +972,16 @@ consumer, changed inventory or uncertain observation vetoes cleanup.
 The autonomous engine keeps an authenticated session-leader sentinel alive
 until every live same-session descendant has exited. If that leader disappears
 unexpectedly, its numeric PGID remains a cleanup veto, never renewed signaling
-authority. Observed live PGID/SID members prevent quiescence; when the leader
-cannot be authenticated and the process-table snapshot finds no live member,
-ESRCH from a signal-zero probe proves absence. A successful signal-zero probe
+authority. The engine can repeat a refused identity observation once for
+the registered no-fork sentinel before attempting a graceful group signal.
+This check never retries a delivery attempt.
+
+Observed live PGID/SID members prevent quiescence. After a negative inventory,
+the GUI treats a newly confirmed token holder as evidence of a live consumer.
+If the leader cannot be authenticated, ESRCH for the original group allows
+empty inventories only after two scans for both group and session members.
+A descendant in a different group may still hold resources. The engine’s
+separate group probe retains its existing ESRCH rule. A successful signal-zero probe
 can also describe an already stopped, unreaped zombie group. In that case the
 engine/GUI require two complete inventories with the same matching PGID/SID
 members and start identities, followed by membership and zombie-state
@@ -1007,7 +1030,10 @@ ownership information. An empty pathname, missing identity and open FD are not
 interchangeable states. Registration defers catchable signals until the
 identity/descriptor binding is complete; failed authentication grants no
 deletion authority. An unconfirmed worker stop vetoes resource cleanup before
-individual inode checks even begin. The EXIT handler sends its warnings
+individual inode checks even begin. Once the engine starts its EXIT handler,
+a new HUP, INT or TERM leaves the original status intact. The signal handler
+checks its immediate caller until cleanup masks these signals.
+The EXIT handler sends its warnings
 through a separate writer so a failed write or a broken diagnostic pipe
 cannot interrupt the wait, checkpoint or cleanup, or replace the saved status.
 
@@ -1899,7 +1925,11 @@ existing inode. Repair may atomically replace a damaged copy whose bytes differ
 from the verified candidate. At the final executable name, a verified install
 may also replace a link or FIFO by rename or fill a confirmed absence. Inspect
 that name without following links. Other non-regular entries and lookup errors
-block repair. An engine can retain an attested path across several activations
+block repair. If local reuse fails and comparison would require reading
+an unreadable regular file, stop before fetching assets. A valid execute-only
+binary can still be reused. For a readable copy, compare the verified bytes
+before restoring its executable mode.
+An engine can retain an attested path across several activations
 in one boot. Activation never removes an older version.
 
 Under the update lock, `ensure` and `update` mark validated active versions
@@ -1984,11 +2014,18 @@ An ordinary file at `previous` blocks replay and leaves the journal intact.
 When shell tests cannot find an activation link or the journal, recovery
 requires an explicit `ENOENT` result from a successful `lstat` probe before
 treating the name as absent. A lookup error stops recovery before cleanup.
+After restoring the links, recovery must remove the journal before it can
+report success. Once the journal is absent, cleanup of leftover staging
+entries is best effort. A directory matching a temporary name survives
+cleanup and cannot block recovery of the other component.
 
 The selected XDG data root is resolved once to a canonical physical path before
 use. Preserve a final newline in a symlink target until the line-safe path
 check rejects it. The optional registry uses the same resolution rule.
-Failure to split the path into components stops admission with status 73.
+During chain validation, failure of either realpath check or the component
+split stops required storage admission with status 73. A failed realpath check
+on the optional registry leaves the managed runtime usable and emits the
+registry warning once.
 Every existing component of that resolved path must be searchable by the caller,
 owned by root or the current user, and protected against replacement by other
 users. Link reads and recovery require a searchable component directory before
@@ -1996,9 +2033,14 @@ interpreting an absent link or journal. Later operations
 never follow the original XDG spelling again. Lock acquisition
 revalidates that the opened descriptor and the named mode-`0600` lock are the
 same inode before and after `flock`, and distinguishes ordinary contention from
-an operational locking failure. Runtime probe output is bounded before it is
-captured in the shell. The reader rejects NUL and incomplete data before
-interpreting versions or options. Invalid-version diagnostics use the same truncation
+an operational locking failure. The manager disables inherited `noclobber`
+and `allexport` so it can write its private temporary files and avoid
+exporting large shell values. Probe buffers also drop inherited export
+attributes on local declaration. Runtime probe output is bounded before
+it is captured in the shell. The reader rejects NUL and incomplete data before
+interpreting versions or options. An empty GnuPG reply is valid only if
+the capture opened successfully and the read reached EOF. Invalid-version
+diagnostics use the same truncation
 limit as other probe failures. Environment timeout values are validated as whole
 decimal strings against fixed bounds after local path resolution and before
 platform probes, lock acquisition or transfer.
@@ -2013,18 +2055,56 @@ preserves the verified active runtime. Explicit rollback and yt-dlp channel chan
 reports the channel of the validated active version. A different configured
 update channel takes effect when the corresponding build is activated.
 
-One invocation validates an unchanged runtime once. The manager records the
-device, inode, mode, owner, link count, size and timestamps before the first
-probe. Later admissions in the same process reuse the result only for the same
-path and identity. A changed file loses its update permission and undergoes
-every probe again, with local recovery if they fail.
+Before automatic rollback, a failed readlink on the active or previous
+link gets one fresh read if the name is still a link. Discard partial
+output from the first attempt. If no read succeeds, internal status 3
+stops that recovery with status 1 before another activation or bootstrap.
+A missing active name or a failed executable probe can still trigger
+ordinary recovery. Explicit rollback keeps its single read.
 
-An explicit `rollback` publishes a `rejected` link that names the version the
-user left. While that exact version is the latest release, `update` keeps the
-active one. A newer release or another rollback ends the exclusion. Automatic
-recovery never writes this link, so a damaged version stays eligible for
-repair. An unreadable link fails that component's update check. If the link
-cannot be published, rollback returns 1 with the previous version active.
+Before requesting assets, inspect the current link and reject a version
+directory or an installed entry that already prevents installation.
+Inspect previous before a switch. Repairing the active version in place
+leaves both links untouched and can proceed with an unusable previous
+entry. Activation must still replay any journal before comparing targets.
+An inconclusive absence probe stops automatic recovery with a diagnostic.
+Use the same file type inspection as the replacement decision. This check
+cannot reserve a name. Keep the validation at installation and activation.
+
+Both installed-version reuse helpers return 0 after successful activation,
+1 when no local candidate passes admission and 2 when activation fails
+after admission. Only 1 can permit a download. For each component the
+manager remembers the exact version whose activation failed during
+bootstrap, including activation after a fresh install. A later recovery
+in that invocation can still select a valid previous version, check the
+latest release and retry local activation. If that same version now fails
+admission, bootstrap stops before requesting files. An offer of a different
+version or a new invocation can still repair a missing or invalid runtime.
+Automatic rollback propagates the distinction so a failed activation stops
+recovery before a release lookup. An explicit rollback reports either failure
+as status 1. An optional update can still succeed after revalidating the
+active pair. A subsequent locked invocation replays any remaining journal.
+
+The manager caches one validation per component. It records the device,
+inode, mode, owner, link count, size and timestamps before the first probe.
+It reuses the result only for the same path and identity. Probing another
+candidate clears that entry, so returning to the original path can require
+a new probe even if the file is unchanged. A changed file loses its update
+permission and undergoes every probe again, with local recovery if they fail.
+
+After activating a different previous version, an explicit `rollback` records
+the version it left in `rejected` if its directory is still available.
+On that channel, `update` skips offers numerically equal to or older than
+the recorded version. A newer offer can proceed without clearing the link.
+A different yt-dlp channel or a readable non-version name supplies no threshold.
+An unreadable link or indeterminate comparison fails that component's update
+check. Automatic recovery never writes the record.
+
+The activation journal covers `previous` and `current`. A failure can occur
+after either link has changed. Publication of `rejected` follows activation,
+outside the journal. If publication reports failure, rollback returns 1 with
+the previous version active. The status alone cannot establish the contents
+of `rejected`. A later rollback follows `previous`, which can change on update.
 
 Runtime downloads stop after 30 seconds below 1 KiB/s. A slow transfer that
 keeps progressing has up to `YTDLP_ARIA2_RUNTIME_MAX_TIME_SECONDS` per attempt
@@ -2051,18 +2131,59 @@ bounded probe has finished removing its capture. The manager invokes the
 probe directly and receives text by variable name. Each pipeline stage
 closes its inherited lock descriptor and replaces itself with the timed
 supervisor or the byte limiter. The manager disables Bash `lastpipe` so
-both stages have separate processes. The same replacement runs inside
-GnuPG command substitutions. Ordinary timed commands use `run_timed` or
+both stages have separate processes. A writer that leaves the supervised
+session can still hold the pipe open after the producer exits. The reader
+resets and unblocks SIGALRM, arms its own real-time timer and replaces
+itself with `head`. Linux preserves this timer across exec. The reader gets
+the probe timeout plus six seconds for the producer's five-second shutdown
+grace and final output. On expiry the manager rejects the incomplete capture
+and preserves a nonzero producer status, otherwise reporting 124. It sends
+no signal to the detached writer. GnuPG key import and signature verification
+use this same bounded capture. Each must succeed with a complete text
+capture before installation can proceed. A rejected capture can leave its
+destination unchanged, so the manager clears the previous diagnostic before
+verification. Ordinary timed commands use `run_timed` or
 `run_timed_in_dir` to create the process that executes the helper.
-The original manager retains the lock. If cancellation was recorded during
+The original manager retains the lock. For each probe file, bootstrap
+directory, temporary GnuPG home and package marker, the allocator ignores
+HUP, INT and TERM so a group cancellation cannot discard the new name
+between creation and handoff. The manager still records shutdown requests.
+The child arms a five-second alarm before replacing itself with mktemp.
+Temporary registration and retirement use the same signal handling and
+per-command timer for the identity checks with stat.
+Neither interpreter startup nor uninterruptible I/O is bounded by the alarm.
+Removal with rm ignores group cancellation without an alarm. The manager
+waits for the foreground removal and can wait indefinitely if it stalls.
+A failed removal can be partial. It is reported and never retried.
+For private probe captures, the manager reports allocation and removal
+failures by probe name and suppresses raw tool diagnostics containing
+the temporary path.
+An allocation failure can occur after creation. If no authenticated name
+is available, the manager neither retries nor scans for a possible residue.
+The optional package records are written before locking. The manager
+defers shutdown separately for each file through publication or disposal.
+It preserves a published ownership sentinel if the registry update fails
+or is interrupted. These two renames are independent.
+The registry points to one data root. A later successful publication
+replaces that pointer. It does not retain a history of earlier custom
+locations or authorize searching for them during package removal.
+If cancellation was recorded during
 capture allocation, it removes the capture and skips the probe. For an
 active probe it defers exit through capture disposal and preserves the
-first requested status. Bash waits for the foreground command
+first status recorded by its signal handlers. Bash waits for the foreground command
 or capture pipeline to finish before handling a pending signal; the timed
 helper does not finish while its private-session consumers are alive. EXIT
 cleanup is guarded by the original manager's BASHPID, so a command substitution
 or probe subshell cannot remove its bootstrap files or release its lock.
+The capture removal command ignores group cancellation, including after
+a failed size inspection. It closes the inherited update lock before exec.
 The owning manager removes authenticated temporaries before releasing the lock.
+When acting on a shutdown request it ignores further HUP, INT and TERM
+before entering EXIT, including when replaying a deferred request.
+On ordinary exit, the EXIT trap defers requests for the duration of the
+cleanup call, including function entry. The first local command saves
+the status and keeps the flag out of child environments. A signal can
+still precede the trap assignment.
 Once retirement starts, it defers HUP, INT and TERM through the removal
 decision, descriptor close and deregistration. EXIT processes only remaining
 slots, so a signal during a failed agent shutdown cannot trigger a second

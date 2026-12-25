@@ -137,12 +137,7 @@ sanitize_percent() {
     local integer_part
 
     value=${2:-}
-    value=${value#"${value%%[![:space:]]*}"}
-    value=${value%"${value##*[![:space:]]}"}
-    value=${value%%%}
-    value=${value#"${value%%[![:space:]]*}"}
-    value=${value%"${value##*[![:space:]]}"}
-    if [[ ${value} =~ ^([0-9]{1,3})([.][0-9]{1,6})?$ ]]; then
+    if [[ ${value} =~ ^[[:space:]]*([0-9]{1,3})([.][0-9]{1,6})?[[:space:]]*(%[[:space:]]*)?$ ]]; then
         integer_part=${BASH_REMATCH[1]}
         value=$((10#${integer_part}))
         if ((value > 100)); then
@@ -920,15 +915,19 @@ process_line() {
     local -a fields=()
 
     [[ -n ${line} ]] || return 0
-    [[ ${line} != "${last_line}" ]] || return 0
-    last_line=${line}
+    # A repeated completion could otherwise claim the next fallback slot.
+    # Restore the previous display without applying the same event twice.
+    if [[ ${line} == "${last_line}" ]]; then
+        message=${message_before_warning:-${message}}
+        message_before_warning=''
+        return 0
+    fi
 
     case ${line} in
         'YTDLP_PREPARE|subtitles')
             if [[ ${phase} == analyzing ]]; then
                 message='Preparing and verifying the selected subtitles...'
             fi
-            return 0
             ;;
         'YTDLP_STORAGE|local-disk')
             # Keep storage diagnostics in the log without changing the display.
@@ -974,14 +973,22 @@ process_line() {
             handle_ffmpeg_duration "${fields[@]:0:2}"
             ;;
         out_time_us=*)
+            local previous_time=${ffmpeg_out_time_us}
             handle_ffmpeg_progress "${line#out_time_us=}"
+            # Preserve the last accepted event across invalid or stale times.
+            ((ffmpeg_out_time_us > previous_time)) || return 0
+            message=${message_before_warning:-${message}}
             ;;
         \[#*)
             handle_aria_progress "${line}"
             ;;
         *)
+            # Unrelated tool diagnostics do not separate progress events.
+            return 0
             ;;
     esac
+    last_line=${line}
+    message_before_warning=''
 }
 
 # Preserve the record delimiter so a newline cannot select a sibling path.
@@ -1001,23 +1008,32 @@ result_file_confirms_output() {
     local final_path=''
     local resolved_path=''
     local record_size=''
+    local result_fd='' read_status=0
     local bytes=0
 
     # Bash read discards NUL. Count the bytes and actual LF delimiters so
     # a shortened record cannot silently name a different existing file.
     [[ -f ${RESULT_FILE} && -s ${RESULT_FILE} ]] || return 1
     record_size=$(LC_ALL=C stat -Lc '%s' -- "${RESULT_FILE}" 2>/dev/null) || return 1
-    # A loop's status loses the final read error, even with errexit.
+    # Silence only the open. A broken stderr pipe must not trigger the
+    # progress reader's PIPE trap, but later read diagnostics must survive.
+    if ! { command exec {result_fd}<"${RESULT_FILE}"; } 2>/dev/null; then
+        monitor_stderr 'Error: unable to open the download result.'
+        return 1
+    fi
+    # Retain the terminal read status across descriptor cleanup.
     while :; do
         IFS= read -r candidate || {
-            (($? == 1)) || return 1
+            read_status=$?
             break
         }
         bytes=$((bytes + ${#candidate} + 1))
         if [[ -n ${candidate} ]]; then
             final_path=${candidate}
         fi
-    done <"${RESULT_FILE}" || return 1
+    done <&"${result_fd}" || read_status=2
+    command exec {result_fd}<&- || return 1
+    ((read_status == 1)) || return 1
     if [[ -n ${candidate} ]]; then
         bytes=$((bytes + ${#candidate}))
         final_path=${candidate}
@@ -1082,21 +1098,17 @@ consume_log_data() {
     # complete >1 MiB string is unnecessarily expensive. pending_data therefore
     # contains only a bounded unterminated prefix.
     while [[ -n ${chunk} ]]; do
-        if [[ ${discarding_record} == true ]]; then
-            if [[ ${chunk} != *$'\n'* ]]; then
-                return 0
-            fi
-            chunk=${chunk#*$'\n'}
-            discarding_record=false
-            continue
-        fi
-
         if [[ ${chunk} == *$'\n'* ]]; then
             prefix=${chunk%%$'\n'*}
-            chunk=${chunk#*$'\n'}
+            chunk=${chunk:${#prefix}+1}
+            if [[ ${discarding_record} == true ]]; then
+                discarding_record=false
+                continue
+            fi
 
             if ((${#pending_data} + ${#prefix} > MAX_PENDING_CHARS)); then
                 pending_data=''
+                message_before_warning=${message_before_warning:-${message}}
                 message='Progress information contained an oversized record; the download continues...'
                 continue
             fi
@@ -1107,9 +1119,13 @@ consume_log_data() {
             continue
         fi
 
+        if [[ ${discarding_record} == true ]]; then
+            return 0
+        fi
         if ((${#pending_data} + ${#chunk} > MAX_PENDING_CHARS)); then
             pending_data=''
             discarding_record=true
+            message_before_warning=${message_before_warning:-${message}}
             message='Progress information contained an oversized record; the download continues...'
             return 0
         fi
@@ -1205,6 +1221,7 @@ initialize_progress_state() {
     display_percent=0
     message='Analyzing the webpage...'
     phase='analyzing'
+    message_before_warning=''
     ffmpeg_duration_us=0
     ffmpeg_out_time_us=0
     last_line=''
@@ -1223,7 +1240,9 @@ open_progress_log() {
     # lost. Carriage-return console updates are normalized in memory.
     # Keep FD 3 in this shell. Suppress only Bash's redirection diagnostic,
     # which would otherwise reach the same failed stderr before ours.
-    if ! { exec 3<"${LOG_FILE}"; } 2>/dev/null; then
+    # In POSIX mode a special builtin can exit the shell on redirection
+    # failure. Keep the descriptor on success and the explicit status on error.
+    if ! { command exec 3<"${LOG_FILE}"; } 2>/dev/null; then
         monitor_stderr "Error: unable to open progress log: ${LOG_FILE}"
         return 66
     fi
@@ -1233,8 +1252,7 @@ open_progress_log() {
 # if the worker is still writing. Completion depends on its separate receipt.
 discard_damaged_progress_record() {
     pending_data=''
-    # A repeated valid event must be able to replace the error message.
-    last_line=''
+    message_before_warning=${message_before_warning:-${message}}
     discarding_record=true
     message='Progress information is unavailable; the download continues...'
 }
@@ -1318,8 +1336,10 @@ monitor_worker_progress() {
 report_progress_completion() {
     # The atomic result file is necessary but not sufficient: confirm that its
     # final path names an actual regular file before presenting 100 percent.
+    # A read diagnostic sent to a broken stderr pipe must not run the
+    # parent's progress-reader PIPE trap before the final status is emitted.
     # shellcheck disable=SC2310 # Predicate failure is the expected incomplete case.
-    if result_file_confirms_output; then
+    if (result_file_confirms_output); then
         phase='verifying'
         message='Verifying the final media file...'
         emit_progress "${VERIFY_PERCENT}" "${message}"

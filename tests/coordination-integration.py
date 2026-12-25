@@ -244,6 +244,53 @@ exit 7
                     events = f'delivering {late}\nreturned\n'.encode('ascii') + retired
                     self.assertEqual((result.returncode, result.stdout, result.stderr), (7, events, b''))
 
+    def test_setsid_search_error_is_not_a_missing_option(self):
+        """A search failure after finding --wait must not blame the setsid build."""
+        actor = r'''
+fault=$1
+setsid() {
+    [[ $# == 1 && $1 == --help && $LC_ALL == C ]] || exit 81
+    if [[ $fault == missing ]]; then
+        printf '%s\n' '  -x, --extra   mentions --wait only in a description'
+    else
+        printf '%s\n' '  -w, --wait    wait for the command'
+    fi
+}
+grep() {
+    if [[ $fault == missing ]]; then command grep "$@"; return; fi
+    command grep "$@" || exit 82
+    return 2
+}
+if [[ $2 == gui ]]; then
+    zenity() { exit 83; }
+    initialize_zenity_command() { :; }
+    resolve_script_dir() { printf -v "$1" '%s' "$PWD"; }
+    python3() { [[ $4 == --check-capabilities ]] || exit 84; }
+    resolve_runtime_tmpdir() { printf -v "$1" '%s' "$PWD"; }
+    initialize_gui_paths() { :; }
+    run_zenity_capture() { [[ $2 == --error ]] || exit 85; ZENITY_STATUS=1; }
+    initialize_gui_environment
+else
+    check_setsid_capabilities
+fi
+exit 86
+'''
+        for name, role, status in (('download-video.sh', 'engine', 1), ('download-video-gui.sh', 'gui', 127)):
+            source = (PROJECT / name).read_text(encoding='utf-8')
+            self.assertTrue(source.endswith('main "$@"\n'))
+            script = source.removesuffix('main "$@"\n') + actor
+            for fault, message in (('missing', 'this version of setsid does not support --wait.'),
+                                   ('search', 'unable to inspect setsid capabilities.')):
+                with self.subTest(role=role, fault=fault), tempfile.TemporaryDirectory() as work:
+                    for helper in ('private-process-signals.sh', 'private-process-supervisor.py'):
+                        (Path(work) / helper).touch()
+                    result = subprocess.run(['bash', '-s', '--', fault, role], input=script.encode(),
+                                            cwd=work, capture_output=True, timeout=5)
+                    if role == 'gui':
+                        message = message[0].upper() + message[1:]
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (status, b'', f'Error: {message}\n'.encode()))
+
     def test_engine_protocol_tokens_ignore_inherited_case_matching(self):
         """A valid receipt must reach identity checks even in a case-folding parent."""
         engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
@@ -659,6 +706,46 @@ exit "$code"
                     self.assertEqual(result.stderr, b'')
                     self.assertFalse(list(root.glob('zenity-capture.*')))
 
+    def test_initial_folder_is_resolved_only_when_requested(self):
+        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+stop=$1
+LAST_OUTPUT_DIR=''
+[[ $stop != previous ]] || LAST_OUTPUT_DIR=$PWD
+exec 3>&1
+xdg-user-dir() {
+    [[ $1 == DOWNLOAD ]] || exit 81
+    printf 'lookup\n' >&3
+    printf '%s\n' "$PWD"
+}
+select_url() {
+    printf 'url\n'
+    [[ $stop != url ]] || return 1
+    printf -v "$1" '%s' https://example.invalid/test
+}
+select_profile() {
+    printf 'profile\n'
+    [[ $stop != profile ]] || return 1
+    printf -v "$1" '%s' audio
+}
+select_output_dir() {
+    [[ $2 == "$PWD" ]] || exit 82
+    printf 'folder\n'
+    return 1
+}
+save_settings() { exit 83; }
+collect_download_request
+exit 84
+'''
+        for stop, expected in (('url', b'url\n'), ('profile', b'url\nprofile\n'),
+                               ('folder', b'url\nprofile\nlookup\nfolder\n'),
+                               ('previous', b'url\nprofile\nfolder\n')):
+            with self.subTest(stop=stop), tempfile.TemporaryDirectory() as work:
+                result = subprocess.run(['bash', '-s', '--', stop], input=actor.encode(),
+                                        cwd=work, capture_output=True, timeout=5)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, expected, b''))
+
     def test_initial_folder_requires_a_successful_single_path(self):
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))
@@ -701,6 +788,120 @@ printf 'result %s\n' "$selected"
                     self.assertEqual(result.stdout, calls + b'result ' + expected + b'\n')
                     self.assertEqual(result.stderr, b'')
 
+    def test_legacy_staging_report_restores_glob_options(self):
+        source = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+OUTPUT_DIR=$PWD
+before=$BASHOPTS
+report_abandoned_private_aria2_staging
+[[ $BASHOPTS == "$before" ]] || exit 91
+printf 'done\n'
+'''
+        for options in ('', 'nullglob', 'failglob', 'failglob:nullglob'):
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as work:
+                previous = Path(work) / '.yt-dlp-aria2.aBCd1234'
+                warning = b'Warning: preserving legacy staging for manual inspection: .yt-dlp-aria2.aBCd1234\n'
+                for existing in (False, True):
+                    if existing:
+                        previous.mkdir()
+                        inode = previous.stat().st_ino
+                    result = subprocess.run(['bash', '-s'], input=actor.encode(), cwd=work, timeout=5,
+                                            env=dict(PATH=os.defpath, HOME=work, BASHOPTS=options),
+                                            capture_output=True)
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (0, b'done\n', warning if existing else b''))
+                    if existing:
+                        self.assertEqual(previous.stat().st_ino, inode)
+
+    def test_retention_open_errors_preserve_exit_with_no_stderr_reader(self):
+        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+STATE_DIR=$PWD/state
+TEMP_DIR=$STATE_DIR/session
+LOG_FILE=$TEMP_DIR/live.log
+fault=$1
+mktemp() {
+    local made
+    made=$(command mktemp "$@") || exit 81
+    case "$fault:${made##*/}" in
+        identity:log-identity.*) chmod 400 -- "$made" && printf 'identity\n' >observed || exit 82 ;;
+        pin:.download-*.log.part) chmod 000 -- "$made" && printf 'pin\n' >observed || exit 83 ;;
+        write:.download-*.log.part) printf '%s\n' "$made" >pin || exit 84 ;;
+    esac
+    printf '%s\n' "$made"
+}
+stat() {
+    if [[ $fault == write && $1 == -Lc && $2 == '%u:%a:%h:%s' &&
+        ${FUNCNAME[2]-} == publish_retained_log && ! -e observed ]]; then
+        local target
+        target=$(<pin)
+        [[ -f $target && ! -L $target && $target == "$STATE_DIR"/.download-*.log.part &&
+            $target -ef ${!#} ]] || exit 85
+        command stat "$@" || exit 86
+        # Refuse the reopen after the last successful mode check.
+        chmod 400 -- "$target" || exit 87
+        printf 'write\n' >observed
+        return 0
+    fi
+    command stat "$@"
+}
+trap cleanup EXIT
+exit 130
+'''
+        # Root can open the mode-000 and mode-0400 fixtures.
+        faults = ('normal',) if os.geteuid() == 0 else ('normal', 'identity', 'pin', 'write')
+        for fault in faults:
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                state = root / 'state'
+                state.mkdir(mode=0o700)
+                session = state / 'session'
+                session.mkdir(mode=0o700)
+                (session / 'live.log').write_bytes(b'Synthetic fixture\n')
+                reader, writer = os.pipe()
+                os.close(reader)
+                with os.fdopen(writer, 'wb') as sink:
+                    result = subprocess.run(['bash', '-s', '--', fault], input=actor.encode(), cwd=root,
+                                            stdout=subprocess.PIPE, stderr=sink, timeout=10)
+                if fault != 'normal':
+                    self.assertEqual((root / 'observed').read_bytes(), f'{fault}\n'.encode())
+                self.assertEqual((result.returncode, result.stdout), (130, b''))
+                self.assertNotIn(session, state.iterdir())
+                self.assertEqual(len(list(state.glob('download-*.log'))), int(fault == 'normal'))
+
+    def test_gui_directories_clear_inherited_setgid(self):
+        """Keep exact private modes when the parent enables group inheritance."""
+        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+CONFIG_DIR="$PWD/parent/config" CONFIG_FILE="$PWD/parent/config/gui.conf"
+STATE_DIR="$PWD/parent/state" RUNTIME_TMPDIR="$PWD/runtime"
+PROFILE=audio OUTPUT_DIR=$PWD DOWNLOAD_SCRIPT=unused URL=https://example.invalid/fixture
+show_error() { printf '%s\n' "$1" >&2; }
+if [[ $1 == config ]]; then
+    save_settings "$PWD" audio
+    [[ -s $CONFIG_FILE ]] || exit 81
+else
+    prepare_gui_session
+    [[ -f $LOG_FILE && -p $PROGRESS_PIPE && -s $URL_FILE ]] || exit 82
+fi
+printf 'ready\n'
+'''
+        for kind in ('config', 'state'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as work:
+                root = Path(work).resolve()
+                parent = root / 'parent'
+                parent.mkdir(mode=0o700)
+                parent.chmod(0o2700)
+                (root / 'runtime').mkdir(mode=0o700)
+                result = subprocess.run(['bash', '-s', '--', kind], input=actor.encode(),
+                                        cwd=root, capture_output=True, timeout=5)
+                self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o2700)
+                self.assertEqual(stat.S_IMODE((parent / kind).stat().st_mode), 0o700)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b'ready\n', b''))
+
     def test_settings_publication_requires_both_writes(self):
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))
@@ -710,6 +911,7 @@ CONFIG_FILE="$CONFIG_DIR/gui.conf"
 refuse=$1
 exec 3>&1
 if [[ $refuse == open ]]; then
+    mv() { exit 86; }
     mktemp() {
         command mktemp -d "$@" || exit 85
         builtin printf 'refused open\n' >&3
@@ -735,7 +937,7 @@ set -e
 builtin printf 'returned %s\n' "$status"
 exit "$status"
 '''
-        for field in ('folder', 'profile', 'open', 'none'):
+        for field in ('folder', 'profile', 'open', 'none', 'posix', 'posix-neighbor'):
             with self.subTest(field=field), tempfile.TemporaryDirectory(prefix='gui preferences % ') as work:
                 root = Path(work).resolve()
                 config = root / 'config'
@@ -743,6 +945,13 @@ exit "$status"
                 saved = config / 'gui.conf'
                 saved.write_bytes(b'profile=video\n')
                 original = saved.lstat()
+                env = os.environ.copy()
+                neighbor = root / '--'
+                if field.startswith('posix'):
+                    env['POSIXLY_CORRECT'] = '1'
+                if field == 'posix-neighbor':
+                    neighbor.touch(mode=0o400)
+                    neighbor.chmod(0o400)
                 with ExitStack() as stack:
                     sink = subprocess.PIPE
                     if field == 'open':
@@ -750,14 +959,19 @@ exit "$status"
                         stack.callback(os.close, sink)
                         os.close(reader)
                     result = subprocess.run(['bash', '-s', '--', field], input=actor.encode(), cwd=root,
-                                            stdout=subprocess.PIPE, stderr=sink, timeout=5)
+                                            env=env, stdout=subprocess.PIPE, stderr=sink, timeout=5)
+                if field == 'posix-neighbor':
+                    self.assertEqual(stat.S_IMODE(neighbor.lstat().st_mode), 0o400)
+                elif field == 'posix':
+                    self.assertFalse(os.path.lexists(neighbor))
                 if field == 'open':
                     blocked, = config.glob('gui.conf.??????')
                     self.assertTrue(blocked.is_dir())
+                    self.assertEqual(stat.S_IMODE(blocked.stat().st_mode), 0o700)
                     self.assertEqual(set(config.iterdir()), {saved, blocked})
                 else:
                     self.assertEqual(list(config.iterdir()), [saved])
-                if field == 'none':
+                if field in ('none', 'posix', 'posix-neighbor'):
                     self.assertEqual((result.returncode, result.stdout), (0, b'returned 0\n'))
                     self.assertEqual(saved.read_bytes(), b'output_dir=' + os.fsencode(root) + b'\nprofile=audio\n')
                     self.assertEqual(stat.S_IMODE(saved.lstat().st_mode), 0o600)
@@ -1429,6 +1643,16 @@ read() {
                         if case.startswith('fault-'):
                             expected = (*expected[:2], b'receipt fault\n' + expected[2])
                         self.assertEqual((result.returncode, result.stdout, result.stderr), expected)
+                        if script == 'download-video-gui.sh' and case.startswith('fault-'):
+                            # A receipt diagnostic may lose its reader. The GUI
+                            # still owns the error dialog and must survive it.
+                            reader, writer = os.pipe()
+                            opened.callback(os.close, writer)
+                            os.close(reader)
+                            result = subprocess.run(['bash', *options, '-s'], input=actor, cwd=root,
+                                                    env=dict(os.environ, LC_ALL='C'),
+                                                    stdout=subprocess.PIPE, stderr=writer, timeout=5)
+                            self.assertEqual((result.returncode, result.stdout), expected[:2])
                         for link, target in links.items():
                             self.assertEqual(os.readlink(link), target)
                         normalized = valid and script == 'download-video.sh'
@@ -2399,6 +2623,74 @@ exit 42
                         self.assertEqual(media.read_bytes(), b'preserve')
                         self.assertEqual(marker.read_bytes(), b'yt-dlp-aria2-private-staging-v1\n')
 
+    def test_runtime_attestation_cleanup_rechecks_identity(self):
+        """A failed removal must not authorize EXIT to remove a replacement."""
+        source = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = r'''source ./engine
+project=$1
+fault=$2
+YTDLP_ARIA2_SKIP_RUNTIME_UPDATE=0
+YTDLP_ARIA2_MANAGED_RUNTIME_UPDATE=0
+is_supported_download_platform() { return 0; }
+require_engine_command() { :; }
+realpath() { [[ $3 == ./engine ]] || exit 81; printf '%s/download-video.sh\n' "$project"; }
+python3() { [[ $4 == --check-capabilities ]] || exit 82; }
+resolve_lock_root() { printf -v "$1" '%s' "$PWD"; }
+run_supervised_command() {
+    [[ $2 == prepare && $3 == require && /proc/$BASHPID/fd/1 -ef $RUNTIME_ATTESTATION_TMP ]] || exit 83
+    printf '%s\n' runtime-contract=1 "yt-dlp-path=$PWD/yt-dlp/2026.06.09/yt-dlp_linux" \
+        yt-dlp-version=2026.06.09 "deno-path=$PWD/deno/2.3.0/deno" deno-version=2.3.0
+    DOWNLOAD_STATUS=0
+}
+stat() {
+    if [[ $fault == stat-once && $MANAGED_RUNTIME_ATTESTED == true && $# == 4 &&
+        $1 == -c && $2 == '%d:%i' && $3 == -- && $4 == "$PWD"/.runtime-attestation.???????? &&
+        ! -e attempted ]]; then
+        printf '%s\n' "$4" >attempted
+        return 17
+    fi
+    command stat "$@"
+}
+rm() {
+    [[ $# == 3 && $1 == -f && $2 == -- && $3 == "$PWD"/.runtime-attestation.???????? ]] || exit 84
+    if [[ ! -e attempted ]]; then
+        printf '%s\n' "$3" >attempted
+        if [[ $fault == replace ]]; then
+            mv -- "$3" held || exit 85
+            mv -- replacement "$3" || exit 86
+        fi
+        return 17
+    fi
+    command rm "$@"
+}
+trap cleanup EXIT
+initialize_runtime_dependencies
+exit 87
+'''
+        for fault in ('retry', 'replace', 'stat-once'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as work:
+                root = Path(work).resolve()
+                (root / 'engine').write_text(source.removesuffix('main "$@"\n'), encoding='utf-8')
+                other = root / 'replacement'
+                other.write_bytes(b'preserve')
+                original = other.stat()
+                result = subprocess.run(['bash', '-c', actor, 'fixture', str(PROJECT), fault], cwd=root,
+                                        stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 1 if fault == 'stat-once' else 17, result.stderr)
+                receipt = Path((root / 'attempted').read_text().removesuffix('\n'))
+                self.assertEqual(receipt.parent, root)
+                if fault == 'stat-once':
+                    self.assertEqual(result.stdout, b'')
+                    self.assertEqual(result.stderr, b'Error: unable to confirm initial removal of the private runtime attestation.\n')
+                if fault != 'replace':
+                    self.assertFalse(os.path.lexists(receipt))
+                else:
+                    self.assertTrue(receipt.is_file(), result.stderr)
+                    self.assertTrue(os.path.samestat(original, receipt.lstat()))
+                    self.assertEqual(receipt.read_bytes(), b'preserve')
+                    self.assertIn(b'unable to confirm removal of the private runtime attestation', result.stderr)
+
     def test_capture_open_failure_precedes_worker_admission(self):
         source = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))
@@ -2510,6 +2802,24 @@ exit 86
                             self.assertTrue(receipt.samefile(media))
                         else:
                             self.assertEqual(receipt.readlink(), root / 'missing')
+
+    def test_unknown_option_does_not_repeat_an_attached_value(self):
+        """A missing space after a short option must not turn its value into a diagnostic."""
+        for argument, expected in (
+                ('-xFixtureValue42', b'unknown option: -x'),
+                ('-oFixtureValue42', b'unknown option: -o'),
+                ('-x=FixtureValue42', b'unknown option: -x'),
+                ('--unknown=FixtureValue42', b'unknown option: --unknown'),
+                ('-x/FixtureValue42', b'unknown option'),
+                ('-x', b'unknown option: -x'),
+                ('--unknown', b'unknown option: --unknown')):
+            with self.subTest(argument=argument):
+                result = subprocess.run([str(PROJECT / 'download-video.sh'), argument],
+                                        stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
+                                        check=False)
+                self.assertEqual((result.returncode, result.stdout), (2, b''))
+                self.assertNotIn(b'FixtureValue42', result.stderr)
+                self.assertEqual(result.stderr.splitlines()[0], b'Error: ' + expected)
 
     def test_primary_status_survives_diagnostic_write_failure(self):
         # Load the entry points without main. No download, update, graphical
@@ -2637,6 +2947,31 @@ initialize_progress_state() {
     printf 'log moved\n'
 }
 main admitted 1 result video ."""
+        posix_vanished_log = 'set -o posix\n' + vanished_log
+        vanished_result = r"""printf 'log\n' >progress
+printf '%s\n' "$PWD/foreign" >receipt
+process_is_running() { return 1; }
+stat() {
+    [[ $# == 4 && $1 == -Lc && $2 == %s && $3 == -- && $4 == receipt ]] || exit 81
+    command stat "$@" && mv -- receipt moved-result
+}
+main progress 1 receipt video .
+exit 0"""
+        failed_result = r"""printf 'log\n' >progress
+printf '%s\n' "$PWD/foreign" >receipt
+process_is_running() { return 1; }
+read() {
+    local status=0
+    builtin read "$@" || status=$?
+    if [[ $status == 1 && /dev/stdin -ef $PWD/receipt ]]; then
+        printf 'read reached\n' >read-marker
+        printf 'receipt fault\n' >&2 || exit 84
+        return 74
+    fi
+    return "$status"
+}
+main progress 1 receipt video .
+exit 0"""
         staging_platform = r"""grep() {
     [[ $# == 3 && $1 == -Eqx && $2 == 'ID=(fedora|"fedora")' && $3 == /etc/os-release ]] || exit 81
     printf 'platform probe\n'
@@ -2673,6 +3008,9 @@ require_install_tree_commands"""
             ('progress-monitor.sh', 'main missing 1 result video .', 66,
              b'Error: progress log is missing or unreadable: missing\n'),
             ('progress-monitor.sh', vanished_log, 66, b'Error: unable to open progress log: admitted\n'),
+            ('progress-monitor.sh', posix_vanished_log, 66, b'Error: unable to open progress log: admitted\n'),
+            ('progress-monitor.sh', vanished_result, 0, b'Error: unable to open the download result.\n'),
+            ('progress-monitor.sh', failed_result, 0, b'receipt fault\n'),
             ('download-video.sh', plan, 39, b'Download failed during format planning with exit code 39.\n'),
             ('download-video.sh', 'DOWNLOAD_STATUS=143\nfinalize_download', 143, b'Download failed with exit code 143.\n'),
             ('download-video.sh', 'MACHINE_PROGRESS=false\nvalidate_hls_duration_parity 4000000 3000000 foreign', 65,
@@ -2740,11 +3078,26 @@ require_install_tree_commands"""
                             actor += 'exec 2>&-\n'
                         result = run_actor(root, actor + code + '\nexit 91', stderr=target)
                         markers = b'ready\n'
-                        if code == vanished_log:
+                        if code in (vanished_log, posix_vanished_log):
                             markers += b'log moved\n'
                             self.assertEqual((Path(root) / 'vanished').read_bytes(), b'log\n')
                             self.assertFalse(os.path.lexists(Path(root) / 'admitted'))
                             (Path(root) / 'vanished').unlink()
+                        elif code in (vanished_result, failed_result):
+                            markers += (b'1\n# Analyzing the webpage...\n'
+                                        b'1\n# Download ended before the final file was confirmed.\n')
+                            receipt = Path(root) / 'receipt'
+                            if code == vanished_result:
+                                moved = Path(root) / 'moved-result'
+                                self.assertEqual(moved.read_bytes(), os.fsencode(f'{foreign}\n'))
+                                self.assertFalse(os.path.lexists(receipt))
+                                moved.unlink()
+                            else:
+                                marker = Path(root) / 'read-marker'
+                                self.assertEqual(marker.read_bytes(), b'read reached\n')
+                                self.assertEqual(receipt.read_bytes(), os.fsencode(f'{foreign}\n'))
+                                marker.unlink()
+                                receipt.unlink()
                         elif code in (dialog, diagnostic):
                             markers += b'dialog failed\n'
                         elif code == settings:
@@ -2842,6 +3195,98 @@ exit 91
 
 
 class WorkspaceCleanupTests(unittest.TestCase):
+    def test_publication_interruption_keeps_cleanup_warning(self):
+        """A warning raised by EXIT must survive cancellation inside receipt creation."""
+        engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+        self.assertTrue(engine.endswith('main "$@"\n'))
+        actor = r'''
+MODE=video
+MACHINE_PROGRESS=false
+MEDIA_WORKSPACE=$PWD/work
+PRIVATE_ARIA2_METADATA=$PWD/meta
+PRIVATE_ARIA2_HELPER=fixture
+PATH_RECORD_FD_PATH=record
+get_path_identity MEDIA_WORKSPACE_IDENTITY "$MEDIA_WORKSPACE" directory || exit 81
+trap cleanup EXIT
+validate_final_media_file() { return 0; }
+python3() {
+    [[ $4 == cleanup-workspace ]] || exit 83
+    [[ $6 != "$MEDIA_WORKSPACE" ]]
+}
+get_path_identity() {
+    if [[ $1 == created_identity && $2 == "$PRIVATE_ARIA2_METADATA/published-path" ]]; then
+        [[ -f $2 ]] || exit 82
+        request_shutdown TERM 143
+    fi
+    printf -v "$1" '%s' "$(stat -c '%d:%i' -- "$2")"
+}
+run_supervised_command() { exit 84; }
+validate_and_publish_result
+exit 85
+'''
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            (root / 'work').mkdir()
+            (root / 'meta').mkdir()
+            media = root / 'work/clip.mkv'
+            media.write_bytes(b'local')
+            (root / 'record').write_bytes(os.fsencode(media) + b'\n')
+            script = engine.removesuffix('main "$@"\n') + actor
+            result = subprocess.run(['bash', '-s'], input=script.encode(), cwd=root,
+                                    capture_output=True, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (143, b''), result.stderr)
+            # The interrupted creation leaves the publication receipt unauthenticated.
+            expected = (b'Warning: preserving ambiguous private aria2 authentication metadata: meta\n'
+                        b'Warning: local media workspace cleanup was incomplete: ' + os.fsencode(media.parent) + b'\n')
+            self.assertEqual(result.stderr, expected)
+            self.assertEqual(media.read_bytes(), b'local')
+
+    def test_remux_duration_interruption_keeps_cleanup_warning(self):
+        """Suppress tool diagnostics without redirecting the engine's EXIT trap."""
+        engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+        self.assertTrue(engine.endswith('main "$@"\n'))
+        actor = r'''
+PATH_RECORD_FD_PATH=record
+PRIVATE_ARIA2_METADATA=$PWD
+PROCESS_SUPERVISOR=fixture
+MACHINE_PROGRESS=false
+trap cleanup EXIT
+stop_download_worker() { return 1; }
+run_supervised_command() {
+    DOWNLOAD_STATUS=0
+    if [[ $1 == ffmpeg ]]; then
+        [[ $stage == final && ${!#} == "$HLS_REMUX_TMP" ]] || exit 81
+        printf 'remux' >"$HLS_REMUX_TMP"
+        return 0
+    fi
+    [[ $1 == python3 && ${10} == ffprobe ]] || exit 82
+    printf 'external diagnostic\n' >&2
+    if [[ ${!#} == "$PWD/clip.ts" && $stage == final ]]; then
+        printf '1.000000\n'
+        return 0
+    fi
+    [[ $stage == source && ${!#} == "$PWD/clip.ts" ||
+        $stage == final && -n $HLS_REMUX_TMP && ${!#} == "$HLS_REMUX_TMP" ]] || exit 83
+    DOWNLOAD_WORKER_PID=fixture
+    REQUESTED_EXIT_STATUS=143
+}
+remux_hls_result
+exit 84
+'''
+        for stage in ('source', 'final'):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as work:
+                root = Path(work).resolve()
+                (root / 'clip.ts').write_bytes(b'source')
+                (root / 'record').write_bytes(os.fsencode(root / 'clip.ts') + b'\n')
+                script = engine.removesuffix('main "$@"\n') + f'stage={stage}\n' + actor
+                result = subprocess.run(['bash', '-s'], input=script.encode(), cwd=root,
+                                        capture_output=True, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (143, b''), result.stderr)
+                self.assertEqual(result.stderr, b'Warning: command shutdown could not be confirmed; '
+                                                b'preserving active temporary files.\n')
+                self.assertEqual((root / 'clip.ts').read_bytes(), b'source')
+                self.assertFalse((root / 'clip.mkv').exists())
+
     def test_publication_fallback_rechecks_parent_after_link_refusal(self):
         """Neither fallback may move a file on stale directory evidence."""
         engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
@@ -4052,6 +4497,9 @@ printf '%s\n' "$YTDLP_BATCH_FILE_TMP"
 inject_second_signal() {
     if [[ $BASH_COMMAND == remove_owned_url_batch && $SIGNAL_REGISTRATION_ACTIVE == true ]]; then
         trap - DEBUG
+        if [[ $CASE == deferred ]]; then
+            request_shutdown INT 130
+        fi
         request_shutdown TERM 143
         printf 'TERM during removal %s %s\n' "$REGISTRATION_ESCALATION_REQUESTED" "${DEFERRED_SIGNAL_STATUS:-none}"
     fi
@@ -4063,7 +4511,11 @@ run_supervised_ytdlp() {
             $4 == --output && $5 == "$3" && $6 == --load-info-json &&
             $7 == "$PRIVATE_ARIA2_METADATA/transfer-plan.json" ]] || exit 93
     fi
-    if [[ $CASE == cancel-* ]]; then
+    if [[ $CASE == deferred ]]; then
+        DOWNLOAD_STATUS=0
+        set -T
+        trap inject_second_signal DEBUG
+    elif [[ $CASE == cancel-* ]]; then
         signal_download_worker() { printf 'worker %s\n' "$1"; }
         DOWNLOAD_WORKER_PID=$BASHPID
         request_shutdown HUP 129
@@ -4087,7 +4539,7 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
         }
         invalid_templates = ('first-relative', 'first-truncated', 'last-empty',
                              'last-split', 'last-nul', 'last-failure', 'last-nul-failure')
-        for case in ('failed', 'cleanup', 'normal', 'replaced', 'transfer', 'cancel', *replacements,
+        for case in ('failed', 'cleanup', 'normal', 'replaced', 'transfer', 'cancel', 'deferred', *replacements,
                      'cancel-owned', 'cancel-replaced', 'arte-truncated', 'arte-read', *invalid_templates):
             replace, payload = replacements.get(case, ('', b''))
             transfer = {'transfer': 23, 'cancel': 143}.get(case, 0)
@@ -4134,6 +4586,10 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
                             self.assertEqual(lines[1:], [b'refused'])
                             self.assertEqual(result.returncode, 65)
                             self.assertIn(b'track selection could not be verified', result.stderr)
+                        elif case == 'deferred':
+                            self.assertEqual(lines[1:], [b'returned', b'TERM during removal true 130'])
+                            self.assertEqual(result.stderr.splitlines().count(
+                                b'Error: unable to remove the private yt-dlp URL batch file.'), 1)
                         elif interrupted:
                             self.assertEqual(lines[1:3], [b'returned', b'worker HUP'])
                             self.assertEqual(result.returncode, 129)
@@ -4170,7 +4626,8 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
                         self.assertEqual(result.returncode, 65 if case == 'arte-refused' else 42)
                         self.assertIn(b'preserving', result.stderr)
                     else:
-                        self.assertEqual(result.returncode, 129 if interrupted else transfer or 13)
+                        expected = 130 if case == 'deferred' else 129 if interrupted else transfer or 13
+                        self.assertEqual(result.returncode, expected)
                         if transfer:
                             self.assertIn(f'Download failed with exit code {transfer}.'.encode(), result.stderr)
                         self.assertIn(b'unable to remove the private yt-dlp URL batch file.', result.stderr)
@@ -4279,23 +4736,31 @@ mapfile() {
     if [[ $# != 2 || $1 != -t ]]; then exit 90; fi
     if [[ $COORDINATION_READ_CASE == prefix ]]; then
         builtin mapfile -n 1 "$@" || exit 91
+    elif [[ $COORDINATION_READ_CASE == missing-end ]]; then
+        builtin mapfile -n 2 "$@" || exit 91
     else
         builtin mapfile "$@" || exit 92
     fi
     printf 'read %s\n' "${RESOURCE_LOCK_ROOTS[0]}" >&2 || exit 93
+    if [[ $COORDINATION_READ_CASE == absent ]]; then
+        RESOURCE_LOCK_ROOTS[1]="$COORDINATION_FIXTURE/absent"
+    fi
     [[ $COORDINATION_READ_CASE != error ]] || return 1
 }
 acquire_output_lock "$PWD/output/$COORDINATION_READ_CASE"
 printf '%s\0' "${RESOURCE_LOCK_ROOTS[@]}" -- "$RESOURCE_LOCK_ROOT" "${RESOURCE_REGISTRY_OPTIONS[@]}"
 '''
-        for case in ('alias', 'error', 'prefix', 'healthy'):
+        for case in ('alias', 'error', 'prefix', 'missing-end', 'absent', 'healthy'):
             with self.subTest(case=case):
                 (self.output / case).mkdir()
                 before = [set(path.glob('*.lock')) for path in self.registries]
                 env = dict(self.env, COORDINATION_READ_CASE=case)
                 result = subprocess.run(['bash', '-c', actor], cwd=self.root, env=env,
                                         capture_output=True, timeout=10)
-                self.assertEqual(result.stderr, b'read ' + os.fsencode(self.registries[0]) + b'\n')
+                expected_stderr = b'read ' + os.fsencode(self.registries[0]) + b'\n'
+                if case not in ('healthy', 'alias'):
+                    expected_stderr += b'Error: unable to authenticate every historical coordination directory; refusing admission.\n'
+                self.assertEqual(result.stderr, expected_stderr)
                 roots = self.registries[:1] if case == 'alias' else self.registries
                 self.assertTrue(all(path.is_dir() for path in roots))
                 locks = [len(set(path.glob('*.lock')) - old)
@@ -5153,6 +5618,14 @@ stat() {
     command stat "$@"
 }
 sed() {
+    if [[ $fault == interrupt-filter* && $1 == -E ]]; then
+        printf 'filter\n' >&3
+        if [[ $CLEANUP_DONE == false ]]; then
+            kill -TERM "$BASHPID"
+            return 74
+        fi
+        if [[ $fault == interrupt-filter-twice ]]; then return 74; fi
+    fi
     if [[ $fault == trim && ${!#} == "$TEMP_DIR"/session-diagnostic.* ]]; then
         printf 'trim\n' >&3
         return 74
@@ -5161,6 +5634,13 @@ sed() {
 }
 tail() {
     local path=$4
+    if [[ $fault == interrupt-copy && $path == "$LOG_FILE" ]]; then
+        printf 'copy\n' >&3
+        if [[ $CLEANUP_DONE == false ]]; then
+            kill -TERM "$BASHPID"
+            return 74
+        fi
+    fi
     if [[ $path == "$STATE_DIR/input" && $fault == late ]]; then
         # The producer crosses the limit after the caller inspected input.
         printf '%065536d\nKEPT\n' 0 >>"$path" || exit 93
@@ -5169,12 +5649,15 @@ tail() {
         printf 'read\n' >&3
         return 74
     fi
+    if [[ $fault == nul && $path == "$TEMP_DIR"/log-identity.* ]]; then
+        # Keep the byte count but replace the last LF of the footer.
+        command head -c -1 -- "$path" || exit 94
+        printf '\0' || exit 95
+        printf 'nul\n' >&3
+        return 0
+    fi
     command tail "$@" || exit 82
     case $fault:$path in
-        grown:"$STATE_DIR"/download-*.log)
-            printf 'late bytes\n' >>"$path" || exit 91
-            printf 'grown\n' >&3
-            return 0 ;;
         extra:"$TEMP_DIR"/log-final-payload.*)
             printf 'unexpected bytes\n' || exit 90
             printf 'extra\n' >&3
@@ -5188,9 +5671,24 @@ tail() {
                 return 0
             fi
             path=$1 ;;
-        publish:"$STATE_DIR"/.download-*.log.part | final*:"$STATE_DIR"/download-*.log) ;;
         *) return 0 ;;
     esac
+    replace_observed_log "$path"
+}
+python3() {
+    # Swap only after the actual footer comparison, before revalidation.
+    command python3 "$@" || return 1
+    [[ $# == 6 && $4 == "$TEMP_DIR"/log-identity-expected.* ]] || return 0
+    case $fault:$5 in
+        grown:"$STATE_DIR"/download-*.log)
+            printf 'late bytes\n' >>"$5" || exit 91
+            printf 'grown\n' >&3 ;;
+        publish:"$STATE_DIR"/.download-*.log.part | final*:"$STATE_DIR"/download-*.log)
+            replace_observed_log "$5" ;;
+    esac
+}
+replace_observed_log() {
+    local path=$1
     command mv -- "$path" "$STATE_DIR/displaced" || exit 85
     command mv -- "$STATE_DIR/foreign" "$path" || exit 86
     printf '%s' "$path" >"$STATE_DIR/swapped" || exit 87
@@ -5209,6 +5707,10 @@ case $fault in
         rc=0
         printf '\170\150\141\155\163\164\145\162' || rc=$?
         [[ $rc == 23 ]] || exit 92 ;;
+    interrupt-*)
+        trap 'handle_gui_signal 143' TERM
+        retain_sanitized_log
+        exit 96 ;;
     append | copy | bound | late | measure | malformed | oversize | trim | exact)
         append_session_diagnostic "$STATE_DIR/input" 'Monitor diagnostic:'
         printf 'dialog\n'
@@ -5231,15 +5733,19 @@ exit 7
             'final': b'the published diagnostic log failed final validation.',
             'final-failure': b'the published diagnostic log failed final validation.',
         }
-        sizes = {'prefix': 'open', 'extra': 'assembled', 'grown': 'final'}
+        sizes = {'prefix': 'open', 'extra': 'assembled', 'nul': 'assembled', 'grown': 'final'}
         bounds = ('measure', 'malformed', 'oversize', 'trim')
-        for fault in ('normal', 'pattern', 'append', 'copy', 'bound', 'late', 'exact', *bounds, *sizes, *warnings):
+        interrupted = ('interrupt-copy', 'interrupt-filter', 'interrupt-filter-twice')
+        for fault in ('normal', 'pattern', 'append', 'copy', 'bound', 'late', 'exact',
+                      *bounds, *sizes, *warnings, *interrupted):
             with self.subTest(fault=fault):
                 state = self.root / fault
                 session = state / 'session'
                 state.mkdir(mode=0o700)
                 session.mkdir(mode=0o700)
                 (session / 'live.log').write_bytes(b'diagnostic\n')
+                if fault in interrupted:
+                    (session / 'live.log').write_bytes(b'diagnostic https://example.invalid/private\n')
                 if fault == 'pattern':
                     (session / 'url.txt').write_bytes(b'private fixture\n')
                     (session / 'live.log').write_bytes(b'diagnostic \170\150\141\155\163\164\145\162\n')
@@ -5253,6 +5759,23 @@ exit 7
                     cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
                     capture_output=True, timeout=10, check=False,
                 )
+                if fault in interrupted:
+                    copy = fault == 'interrupt-copy'
+                    twice = fault == 'interrupt-filter-twice'
+                    self.assertEqual(result.returncode, 143, result.stderr)
+                    self.assertEqual(result.stdout, (b'copy\n' if copy else b'filter\n') * 2)
+                    stage = b'snapshot' if copy else b'sanitize'
+                    warning = b'Warning: unable to ' + stage + b' the diagnostic log.\n'
+                    self.assertEqual(result.stderr, warning * (2 if twice else 1))
+                    self.assertNotIn(session, state.iterdir())
+                    self.assertFalse(list(state.glob('.download-*.log.part')))
+                    logs = list(state.glob('download-*.log'))
+                    self.assertEqual(len(logs), 0 if twice else 1)
+                    if logs:
+                        data = logs[0].read_bytes()
+                        self.assertTrue(data.startswith(b'diagnostic [REDACTED_URL]\n'))
+                        self.assertNotIn(b'example.invalid', data)
+                    continue
                 if fault in ('normal', 'pattern'):
                     self.assertEqual(result.returncode, 7, result.stderr)
                     self.assertEqual((result.stdout, result.stderr), (b'', b''))

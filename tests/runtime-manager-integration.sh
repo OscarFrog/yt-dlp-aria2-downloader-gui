@@ -284,6 +284,70 @@ data=${DATA_HOME}" 'registry ownership records differ' 'cannot read registry own
     assert_mock_logs_stayed_empty "${curl_reference}" 'registry validation invoked the network' "${CURL_LOG}"
 }
 
+check_runtime_realpath_failure() {
+    local label=$1 target=$2 option=$3 warning=${4:-}
+    local work="${TEST_ROOT}/realpath" status=0
+    local receipt="${work}/${label}.hit" diagnostic="${work}/${label}.stderr"
+    local -a probe=(
+        "${runtime_env[@]}" HOME="${work}/home" PATH="${work}/bin:${MOCK_BIN}:${PATH}"
+        MOCK_REALPATH_TARGET="${target}" MOCK_REALPATH_OPTION="${option}"
+        MOCK_REALPATH_RECEIPT="${receipt}" "${RUNTIME_MANAGER}"
+    )
+
+    if [[ -z ${warning} ]]; then
+        "${probe[@]}" path deno >>"${work}/refused" 2>"${diagnostic}" || status=$?
+        assert_mock_receipt "${receipt}" "${option}" "${label} realpath refusal"
+        assert_equals 73 "${status}" "${label} storage validation"
+        assert_mock_receipt "${diagnostic}" 'Error: unable to verify the managed-runtime directory path.' \
+            "${label} storage diagnostic"
+    else
+        "${probe[@]}" prepare require >"${work}/${label}.stdout" 2>"${diagnostic}" || status=$?
+        assert_mock_receipt "${receipt}" "${option}" "${label} realpath refusal"
+        assert_equals 0 "${status}" "${label} offline preparation"
+        assert_runtime_attestation "${work}/${label}.stdout" "${label} offline preparation"
+        assert_mock_receipt "${diagnostic}" "${warning}" "${label} registry warning"
+    fi
+}
+
+test_runtime_realpath_failures() {
+    local work="${TEST_ROOT}/realpath" quiet=''
+    local parent="${work}/home/.local/share"
+    local registry="${parent}/yt-dlp-aria2-downloader"
+    local marker="${registry}/.package-runtime-data-home-v1"
+
+    mkdir -p -- "${parent}" "${work}/bin"
+    cat >"${work}/bin/realpath" <<'EOF_REALPATH'
+#!/usr/bin/env bash
+set -euo pipefail
+: "${MOCK_REALPATH_OPTION:?}" "${MOCK_REALPATH_TARGET:?}" "${MOCK_REALPATH_RECEIPT:?}"
+if [[ $# == 3 && $1 == "${MOCK_REALPATH_OPTION}" && $2 == -- && $3 == "${MOCK_REALPATH_TARGET}" ]]; then
+    # Exercise both a failure without stdout and a failed producer with valid stdout.
+    if [[ $1 == -m ]]; then
+        /usr/bin/realpath "$@"
+    fi
+    printf '%s\n' "$1" >>"${MOCK_REALPATH_RECEIPT}"
+    printf 'private path: %s\n' "$3" >&2
+    exit 68
+fi
+exec /usr/bin/realpath "$@"
+EOF_REALPATH
+    chmod 0755 -- "${work}/bin/realpath"
+    : >"${CURL_LOG}"
+    : >"${work}/refused"
+    quiet=$(capture_empty_mock_logs "${CURL_LOG}" "${work}/refused")
+    check_runtime_realpath_failure xdg "${DATA_HOME}" -ms
+    check_runtime_realpath_failure runtime "${runtime_root}" -m
+    check_runtime_realpath_failure resolution "${parent}" -m \
+        'Warning: unsafe runtime-location registry parent; RPM final-erase cleanup may not discover a custom XDG_DATA_HOME.'
+    check_runtime_realpath_failure parent "${parent}" -ms \
+        'Warning: unsafe runtime-location registry parent; RPM final-erase cleanup may not discover a custom XDG_DATA_HOME.'
+    [[ ! -e ${registry} && ! -L ${registry} ]] || fail 'unverified parent received a registry directory'
+    check_runtime_realpath_failure registry "${registry}" -m \
+        'Warning: runtime-location registry parent changed; preserving the unverified registry.'
+    [[ ! -e ${marker} && ! -L ${marker} ]] || fail 'unverified registry received runtime metadata'
+    assert_mock_logs_stayed_empty "${quiet}" 'unexpected request or refused path output' "${CURL_LOG}" "${work}/refused"
+}
+
 test_runtime_signal_cleanup() {
     # Real signals exercise the manager while a bounded foreground writer owns
     # its files. DEBUG injection covers the smaller allocation/identity window.
@@ -320,7 +384,7 @@ YTDLP_ASSET='yt-dlp_linux'
 DENO_ASSET='deno-x86_64-unknown-linux-gnu.zip'
 YTDLP_CHANNEL_VERSION_PATTERN='^[0-9]{4}\.[0-9]{2}\.[0-9]{2}$'
 YTDLP_RELEASE_REPOSITORY='yt-dlp/yt-dlp'
-mkdir -m 0700 -- "${RUNTIME_ROOT}"
+mkdir -m 0700 -- "${RUNTIME_ROOT}" "${YTDLP_ROOT}" "${DENO_ROOT}"
 trap cleanup_runtime_manager EXIT
 trap 'request_runtime_shutdown 129' HUP
 trap 'request_runtime_shutdown 130' INT
@@ -574,6 +638,279 @@ exit "$status"
         if code and not os.path.samestat(original, (case / 'saved' / 'work').lstat()):
             raise AssertionError('temporary lookup error changed the registered directory')
 
+    shutdown_handoff = r'''source "$1" || exit 78
+record_status() { return "$1"; }
+on_exit() {
+    # Inject a different signal before the first cleanup command. Restore
+    # the original exit status exactly as the production EXIT trap sees it.
+    [[ $BASHPID == "$RUNTIME_CLEANUP_OWNER_BASHPID" ]] || exit 79
+    printf 'handoff %s\n' "$1"
+    builtin kill -s HUP -- "$BASHPID" || exit 80
+    record_status "$1"
+    cleanup_runtime_manager
+}
+remove_runtime_temporary() { printf '%s\n' "$1"; }
+release_runtime_lock() { printf 'unlock\n'; }
+trap 'on_exit "$?"' EXIT
+trap 'request_runtime_shutdown 143' TERM
+trap 'request_runtime_shutdown 129' HUP
+RUNTIME_TEMP_REGISTRATION_ACTIVE=$2
+builtin kill -s TERM -- "$BASHPID" || exit 81
+finish_runtime_temp_registration
+exit 82
+'''
+    for deferred in ('true', 'false'):
+        result = subprocess.run(['bash', '-c', shutdown_handoff, 'bash', str(source), deferred],
+                                cwd=partial_case, capture_output=True, timeout=5)
+        if (result.returncode, result.stdout, result.stderr) != (143, b'handoff 143\nstaged\ngpg\nwork\nunlock\n', b''):
+            raise AssertionError(('shutdown handoff', deferred, result.returncode, result.stdout, result.stderr))
+
+    # A first shutdown request after saving an ordinary EXIT status must
+    # not skip any slot. Inject just before the ownership test.
+    entry = root / 'exit-interruption.sh'
+    guard = '    [[ ${BASHPID} == "${RUNTIME_CLEANUP_OWNER_BASHPID}" ]] || return 0'
+    fixture = source.read_text()
+    if fixture.count(guard) != 1:
+        raise AssertionError('missing or ambiguous owner guard')
+    entry.write_text(fixture.replace(guard, r'''
+    printf 'entered\n'
+    builtin kill -s HUP -- "$BASHPID" || exit 80
+''' + guard))
+    ordinary_exit = r'''source "$1" || exit 78
+remove_runtime_temporary() {
+    printf '%s\n' "$1"
+    finish_runtime_temp_registration
+}
+release_runtime_lock() { printf 'unlock\n'; }
+trap cleanup_runtime_manager EXIT
+trap 'request_runtime_shutdown 129' HUP
+exit "$2"
+'''
+    for status in (0, 42):
+        result = subprocess.run(['bash', '-c', ordinary_exit, 'bash', str(entry), str(status)],
+                                cwd=partial_case, capture_output=True, timeout=5)
+        if (result.returncode, result.stdout, result.stderr) != (status, b'entered\nstaged\ngpg\nwork\nunlock\n', b''):
+            raise AssertionError(('ordinary exit', status, result.returncode, result.stdout, result.stderr))
+
+    # Use main's EXIT trap and deliver HUP before the first local.
+    early_exit = r'''source "$1" || exit 78
+initialize_runtime_layout() { return 0; }
+initialize_runtime_policy() { return 0; }
+initialize_runtime_platform() { return 0; }
+prepare_runtime_storage() { return 0; }
+interrupt_entry() {
+    [[ ${FUNCNAME[1]:-} == cleanup_runtime_manager ]] || return 0
+    trap - DEBUG
+    printf 'entered\n'
+    builtin kill -s HUP -- "$BASHPID" || exit 80
+}
+dispatch_runtime_command() {
+    set -T
+    trap interrupt_entry DEBUG
+    exit "$1"
+}
+remove_runtime_temporary() {
+    bash -c '[[ ! -v RUNTIME_TEMP_REGISTRATION_ACTIVE ]]' || exit 81
+    printf '%s\n' "$1"
+}
+release_runtime_lock() { printf 'unlock\n'; }
+main "$2"
+'''
+    for status in (0, 42):
+        result = subprocess.run(['bash', '-c', early_exit, 'bash', str(source), str(status)],
+                                cwd=partial_case, capture_output=True, timeout=5)
+        if (result.returncode, result.stdout, result.stderr) != (status, b'entered\nstaged\ngpg\nwork\nunlock\n', b''):
+            raise AssertionError(('early exit', status, result.returncode, result.stdout, result.stderr))
+
+    diagnostic_probe = r'''source "$1" || exit 78
+case $2 in
+    registry)
+        export HOME="$PWD"
+        record_runtime_data_home "$HOME/custom"
+        ;;
+    path-*)
+        fault=$2
+        stat() {
+            case "$fault:$2:$4" in
+                path-empty:%u:/)
+                    printf 'refused\n' >>hit
+                    return 0
+                    ;;
+                path-root:%u:/|path-owner:%u:"$PWD/work"|path-mode:%a:"$PWD/work"|path-optional:%a:"$PWD/work")
+                    # Plausible output must not hide a failure or expose raw stderr.
+                    command stat "$@" || exit 90
+                    printf 'refused\n' >>hit
+                    printf 'private stat diagnostic\n' >&2
+                    return 91
+                    ;;
+            esac
+            command stat "$@"
+        }
+        requirement=required
+        [[ $fault != path-optional ]] || requirement=optional
+        validate_runtime_path_chain "$PWD/work" "$requirement"
+        ;;
+    ensure|rollback)
+        YTDLP_ROOT="$PWD"
+        DENO_ROOT="$PWD"
+        acquire_runtime_lock_or_use_active() { printf -v "$1" true; }
+        acquire_runtime_lock() { return 0; }
+        run_child() { printf 'refused\n' >hit; return 91; }
+        ensure_runtime() { exit 94; }
+        rollback_component() { exit 95; }
+        if [[ $2 == ensure ]]; then ensure_runtime_locked; else rollback_runtime_locked deno; fi
+        ;;
+    type)
+        register_runtime_temporary staged "$PWD/link" regular-file
+        ;;
+    *)
+        register_runtime_temporary work "$PWD/work" directory || exit 79
+        export PATH="$PWD:$PATH"
+        status=0
+        remove_runtime_temporary work || status=$?
+        remove_runtime_temporary work || exit 80
+        exit "$status"
+        ;;
+esac
+'''
+    recovery_error = 'Error: unable to recover an interrupted runtime activation.\n'
+    root_error = 'Error: unable to verify filesystem root ownership for the managed runtime.\n'
+    component_error = 'Error: unable to inspect managed-runtime directory ownership or permissions.\n'
+    for fault, status, message in (
+            ('path-root', 73, root_error), ('path-empty', 73, root_error),
+            ('path-owner', 73, component_error), ('path-mode', 73, component_error),
+            ('path-optional', 73, ''),
+            ('registry', 0, 'Error: runtime-location registry parent did not resolve to a safe absolute non-root path.\n'
+                            'Warning: unsafe runtime-location registry parent; RPM final-erase cleanup may not discover a custom XDG_DATA_HOME.\n'),
+            ('ensure', 1, recovery_error), ('rollback', 1, recovery_error),
+            ('type', 73, 'Warning: preserving an unauthenticated runtime temporary path.\n'),
+            ('stat', 1, 'Warning: unable to verify runtime temporary identity; preserving the entry.\n'),
+            ('rm', 1, 'Warning: unable to remove a runtime temporary path.\n')):
+        case = partial_case / ('diagnostic-' + fault)
+        case.mkdir(mode=0o700)
+        work = case / 'work'
+        work.mkdir()
+        original = work.lstat()
+        (case / 'link').symlink_to('work')
+        (case / '.local').mkdir()
+        (case / '.local/share').symlink_to('unsafe\n')
+        if fault in ('stat', 'rm'):
+            tool = case / fault
+            tool.write_text('#!/usr/bin/env bash\nprintf "refused\\n" >>hit\nexit 91\n')
+            tool.chmod(0o700)
+        result = subprocess.run(['bash', '-c', diagnostic_probe, 'bash', str(source), fault],
+                                cwd=case, capture_output=True, text=True, timeout=5)
+        must_refuse = fault.startswith('path-') or fault in ('ensure', 'rollback', 'stat', 'rm')
+        if must_refuse and (case / 'hit').read_bytes() != b'refused\n':
+            raise AssertionError(('expected exactly one refusal', fault))
+        if (result.returncode, result.stdout, result.stderr) != (status, '', message):
+            raise AssertionError(('runtime diagnostic', fault, result.returncode, result.stderr))
+        if not os.path.samestat(original, work.lstat()) or os.readlink(case / 'link') != 'work':
+            raise AssertionError(('runtime diagnostic changed the entry', fault))
+
+    capture_probe = r'''source "$1" || exit 78
+RUNTIME_ROOT="$PWD"
+exec_timed() { printf 'ok'; }
+capture_bounded_timed_output reply witness 2 true
+'''
+    for tool, status, message in (
+            ('mktemp', 73, 'unable to create a private capture for witness.'),
+            ('rm', 70, 'unable to remove the private capture for witness.')):
+        case = partial_case / ('capture-' + tool)
+        case.mkdir(mode=0o700)
+        shim = case / tool
+        shim.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "${!#}" >hit\nprintf "%s\\n" "${!#}" >&2\nexit 91\n')
+        shim.chmod(0o700)
+        result = subprocess.run(['bash', '-c', 'export PATH="$PWD:$PATH"\n' + capture_probe, 'bash', str(source)],
+                                cwd=case, capture_output=True, timeout=5)
+        if not (case / 'hit').read_bytes().split(b'/')[-1].startswith(b'.runtime-probe.'):
+            raise AssertionError(('capture fault not reached', tool))
+        if (result.returncode, result.stdout, result.stderr) != (status, b'', f'Error: {message}\n'.encode()):
+            raise AssertionError(('private capture diagnostic', tool, result.returncode))
+
+    # A failed read of the active link must not roll back a healthy update.
+    recovery_probe = r'''source "$1" || exit 78
+YTDLP_ROOT="$PWD"
+YTDLP_ASSET=asset
+failures=$2
+readlink() {
+    if [[ ! -e attempted || $failures == 2 ]]; then
+        : >attempted
+        printf 'partial'
+        return 1
+    fi
+    command readlink "$@"
+}
+validate_installed_runtime() { [[ $2 == "$PWD/new/asset" ]]; }
+reuse_installed_ytdlp_version() { exit 91; }
+bootstrap_ytdlp() { exit 92; }
+recover_invalid_active_runtime yt-dlp
+'''
+    for link, count, status in (('current', 1, 0), ('current', 2, 1), ('previous', 2, 1)):
+        case = partial_case / f'read-{link}-{count}'
+        (case / 'new').mkdir(parents=True)
+        asset = case / 'new/asset'
+        asset.touch(mode=0o700)
+        (case / link).symlink_to('new')
+        result = subprocess.run(['bash', '-c', recovery_probe, 'bash', str(source), str(count)],
+                                cwd=case, capture_output=True, timeout=5)
+        if not (case / 'attempted').is_file() or result.returncode != status or result.stdout:
+            raise AssertionError(('automatic recovery after a failed link read', link, count, result.returncode))
+        if result.stderr.count(b'unable to read runtime link:') != status:
+            raise AssertionError(('runtime link diagnostic', link, count))
+
+    preflight = r'''source "$1" || exit 78
+DENO_ROOT="$PWD"
+RUNTIME_ROOT="$PWD"
+reuse_installed_deno_version() { return 1; }
+create_runtime_temporary() { : >started; return 93; }
+bootstrap_deno_version 2.8.0
+'''
+    for leaf, diagnostic in (('previous', b'not a symbolic link'), ('2.8.0/deno', b'unsupported installed')):
+        case = partial_case / ('blocked-' + Path(leaf).name)
+        (case / leaf).mkdir(parents=True)
+        result = subprocess.run(['bash', '-c', preflight, 'bash', str(source)], cwd=case,
+                                capture_output=True, timeout=5)
+        if result.returncode != 1 or diagnostic not in result.stderr or (case / 'started').exists():
+            raise AssertionError(('unusable runtime destination', leaf, result.returncode))
+
+    repair = r'''source "$1" || exit 78
+check_runtime_download_paths "$PWD" 2.8.0 Deno || exit 81
+activate_version "$PWD" 2.8.0 || exit 82
+'''
+    case = partial_case / 'same-version'
+    (case / '2.8.0').mkdir(parents=True)
+    (case / 'current').symlink_to('2.8.0')
+    (case / 'previous').symlink_to('../unusable')
+    original_links = [(case / name).lstat() for name in ('current', 'previous')]
+    result = subprocess.run(['bash', '-c', repair, 'bash', str(source)], cwd=case, capture_output=True, timeout=5)
+    if result.returncode or result.stdout or result.stderr or (case / '.activation-journal').exists():
+        raise AssertionError(('same-version repair', result.returncode, result.stderr))
+    for name, old_link in zip(('current', 'previous'), original_links, strict=True):
+        if not os.path.samestat(old_link, (case / name).lstat()):
+            raise AssertionError(('repair replaced a runtime link', name))
+
+    unavailable = r'''source "$1" || exit 78
+DENO_ROOT="$PWD"
+runtime_entry_is_absent() { return 1; }
+reuse_installed_deno_version() { exit 91; }
+bootstrap_deno() { exit 92; }
+if [[ $2 == rollback ]]; then
+    rollback_component deno remember
+else
+    recover_invalid_active_runtime deno
+fi
+'''
+    case = partial_case / 'unknown-current'
+    case.mkdir()
+    (case / 'previous').symlink_to('2.8.0')
+    for action in ('rollback', 'recover'):
+        result = subprocess.run(['bash', '-c', unavailable, 'bash', str(source), action],
+                                cwd=case, capture_output=True, timeout=5)
+        if (result.returncode, result.stdout, result.stderr) != (
+                1, b'', b'Error: unable to inspect the current runtime link.\n'):
+            raise AssertionError(('inconclusive link inspection', action, result.returncode, result.stderr))
+
     def check_runtime_lookup(parent, expected_errno):
         for leaf in ('child', 'current', 'previous', '.activation-journal'):
             try:
@@ -694,7 +1031,7 @@ recover_activation_transaction "$2"
 [[ $? == 1 ]] || exit 85
 '''
         result = subprocess.run(['bash', '-c', reserved, 'bash', source, tight], capture_output=True, timeout=5)
-        if result.returncode or result.stdout or result.stderr:
+        if result.returncode or result.stdout or result.stderr != b'Error: unable to inspect the current runtime link.\n':
             raise AssertionError(('uninspectable runtime entry', result.returncode, result.stderr))
         for name, receipt in saved.items():
             if not os.path.samestat(receipt, os.stat(name, dir_fd=descriptor, follow_symlinks=False)):
@@ -855,7 +1192,7 @@ assert_runtime_attestation() {
 }
 
 test_runtime_admission() {
-    local no_chmod="${TEST_ROOT}/no-chmod" no_timeout="${TEST_ROOT}/no-timeout"
+    local missing='' no_timeout="${TEST_ROOT}/no-timeout"
     local empty_home="${TEST_ROOT}/admission-home"
     local refused="${TEST_ROOT}/refused.stdout" diagnostic="${TEST_ROOT}/admission.stderr"
     local attestation="${TEST_ROOT}/admission.stdout"
@@ -874,9 +1211,9 @@ test_runtime_admission() {
 
     # Restrict only the manager's PATH. The test driver still uses timeout
     # to bound the independent path lookup under a held lock.
-    mkdir -- "${no_chmod}" "${no_timeout}" "${empty_home}"
+    mkdir -- "${TEST_ROOT}/no-chmod" "${TEST_ROOT}/no-env" "${no_timeout}" "${empty_home}"
     for command_name in \
-        bash chmod cmp curl flock gpg gpgconf grep head install ln mkdir mktemp mv readlink realpath rm \
+        bash chmod cmp curl env flock gpg gpgconf grep head install ln mkdir mktemp mv readlink realpath rm \
         python3 rpm sha256sum stat timeout uname unzip; do
         if [[ ${command_name} == curl ]]; then
             command_path="${MOCK_BIN}/curl"
@@ -885,9 +1222,11 @@ test_runtime_admission() {
         fi
         [[ ${command_path} == /* && -f ${command_path} && -x ${command_path} ]] \
             || test_error "Invalid command fixture for ${command_name}."
-        if [[ ${command_name} != chmod ]]; then
-            ln -s -- "${command_path}" "${no_chmod}/${command_name}"
-        fi
+        for missing in chmod env; do
+            if [[ ${command_name} != "${missing}" ]]; then
+                ln -s -- "${command_path}" "${TEST_ROOT}/no-${missing}/${command_name}"
+            fi
+        done
         if [[ ${command_name} != timeout ]]; then
             ln -s -- "${command_path}" "${no_timeout}/${command_name}"
         fi
@@ -896,14 +1235,17 @@ test_runtime_admission() {
     : >"${PROBE_LOG}"
     : >"${refused}"
     quiet=$(capture_empty_mock_logs "${CURL_LOG}" "${PROBE_LOG}" "${refused}")
-    "${isolated[@]}" PATH="${no_chmod}" HOME="${empty_home}" XDG_DATA_HOME="${empty_home}/data" \
-        "${RUNTIME_MANAGER}" require >>"${refused}" 2>"${diagnostic}" || status=$?
-    assert_equals 127 "${status}" 'missing chmod must fail before storage setup'
-    assert_mock_receipt "${diagnostic}" 'Error: required runtime-manager command is absent: chmod' \
-        'missing chmod diagnostic'
-    [[ ! -e ${empty_home}/data && ! -L ${empty_home}/data &&
-        ! -e ${empty_home}/.local && ! -L ${empty_home}/.local ]] \
-        || fail 'missing chmod allowed runtime storage or registry creation'
+    for missing in chmod env; do
+        status=0
+        "${isolated[@]}" PATH="${TEST_ROOT}/no-${missing}" HOME="${empty_home}" XDG_DATA_HOME="${empty_home}/data" \
+            "${RUNTIME_MANAGER}" require >>"${refused}" 2>"${diagnostic}" || status=$?
+        assert_equals 127 "${status}" "missing ${missing} must fail before storage setup"
+        assert_mock_receipt "${diagnostic}" "Error: required runtime-manager command is absent: ${missing}" \
+            "missing ${missing} diagnostic"
+        [[ ! -e ${empty_home}/data && ! -L ${empty_home}/data &&
+            ! -e ${empty_home}/.local && ! -L ${empty_home}/.local ]] \
+            || fail "missing ${missing} allowed runtime storage or registry creation"
+    done
 
     status=0
     "${isolated[@]}" PATH="${no_timeout}" HOME="${empty_home}" XDG_DATA_HOME="${empty_home}/data" \
@@ -1223,6 +1565,7 @@ main() {
 
     prepare_runtime_manager_fixture
     test_runtime_registry_path_safety
+    test_runtime_realpath_failures
     test_runtime_signal_cleanup
     test_runtime_admission
     test_runtime_paths_and_locking
