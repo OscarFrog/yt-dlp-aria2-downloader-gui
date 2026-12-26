@@ -978,10 +978,10 @@ This check never retries a delivery attempt.
 
 Observed live PGID/SID members prevent quiescence. After a negative inventory,
 the GUI treats a newly confirmed token holder as evidence of a live consumer.
-If the leader cannot be authenticated, ESRCH for the original group allows
-empty inventories only after two scans for both group and session members.
-A descendant in a different group may still hold resources. The engine’s
-separate group probe retains its existing ESRCH rule. A successful signal-zero probe
+When the leader cannot be authenticated, the engine and GUI check both group
+and session members in two complete inventories. Only ESRCH for the original
+group permits two empty inventories. A descendant in a different group may
+still hold resources in the same session. A successful signal-zero probe
 can also describe an already stopped, unreaped zombie group. In that case the
 engine/GUI require two complete inventories with the same matching PGID/SID
 members and start identities, followed by membership and zombie-state

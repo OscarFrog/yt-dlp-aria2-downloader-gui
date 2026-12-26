@@ -6266,11 +6266,15 @@ sys.exit(status)
                 self.assertEqual(result.exception.code, 0 if success else 1)
 
     def test_gui_group_absence_rechecks_session_after_esrch(self):
+        self.check_group_absence_after_esrch('download-video-gui.sh', 'PY_GUI_GROUP_ABSENT')
+
+    def test_engine_group_absence_rechecks_session_after_esrch(self):
+        self.check_group_absence_after_esrch('download-video.sh', 'PY_GROUP_ABSENT')
+
+    def check_group_absence_after_esrch(self, filename, marker):
         # The original PGID can disappear while another group in the same
-        # session still owns a consumer. This fallback has no token witness.
-        filename = 'download-video-gui.sh'
+        # session still owns a consumer. This fallback has no authenticated leader.
         source = (PROJECT / filename).read_text(encoding='utf-8')
-        marker = 'PY_GUI_GROUP_ABSENT'
         opening = "<<'" + marker + "'\n"
         self.assertEqual(source.count(opening), 1)
         code = compile(source.split(opening, 1)[1].split('\n' + marker, 1)[0], filename, 'exec')

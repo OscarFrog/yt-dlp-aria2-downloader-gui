@@ -1458,7 +1458,7 @@ download_group_has_live_member() {
 download_group_is_absent() {
     [[ ${DOWNLOAD_WORKER_PGID} =~ ^[1-9][0-9]*$ ]] || return 1
 
-    # After losing the leader, require ESRCH or stable zombie-only inventories.
+    # ESRCH allows empty inventories but does not prove session exit.
     # EPERM or incomplete observation preserves state. Signal zero grants no
     # authority to send a real signal to this possibly recycled group.
     python3 -I -B - "${DOWNLOAD_WORKER_PGID}" <<'PY_GROUP_ABSENT'
@@ -1513,10 +1513,12 @@ def group_member(fields, number):
 
 
 number = int(sys.argv[1])
+# A missing process group can still have live members in other groups of this session.
+group_missing = False
 try:
     os.kill(-number, 0)
 except ProcessLookupError:
-    sys.exit(0)
+    group_missing = True
 except OSError:
     sys.exit(1)
 # An orphaned zombie still makes kill(0) succeed, but owns no live descriptor
@@ -1533,7 +1535,7 @@ try:
             if not process_quiescent(path.parent.name, fields[19]):
                 sys.exit(1)
             zombies.append((path, fields[19]))
-    if not zombies:
+    if not zombies and not group_missing:
         sys.exit(1)
     # A member can fork after the first /proc enumeration and then become a
     # zombie. A second complete inventory must match before witnesses grant

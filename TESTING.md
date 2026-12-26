@@ -2002,9 +2002,12 @@ process as a Linux child subreaper through an isolated Python `prctl`/`exec`
 bootstrap. The PID and signal topology stay unchanged, and Bash harvests
 terminated orphan descendants instead of depending on the host or container's
 PID 1. This does not terminate live descendants or relax engine quiescence:
-after losing its leader, the engine still requires ESRCH or two complete matching
-zombie-only inventories with identity revalidation before releasing tracked
-resources. Runner integration includes a
+after losing its leader, the engine requires two matching inventories of group
+and session members, with identity revalidation for zombie witnesses. Exercise
+both the engine and GUI after ESRCH. Require two complete scans for an empty
+session and veto cleanup on a live member in another group, even on the second
+scan alone, or a read failure. A positive probe with no witness must still
+veto cleanup. Runner integration includes a
 non-reaping outer parent, a no-bootstrap negative control, and live-child,
 identity and exit-status checks for this fixture lifecycle.
 
