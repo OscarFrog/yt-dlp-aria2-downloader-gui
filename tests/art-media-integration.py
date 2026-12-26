@@ -314,6 +314,36 @@ class SubtitleReferenceTests(unittest.TestCase):
         self.write_reference([])
         self.assertEqual(MEDIA.read_subtitle_reference(self.path, self.expected)["tracks"], [])
 
+    def test_subtitle_keys_are_distinct_text_before_probe_and_reference_reads(self) -> None:
+        self.write_reference(self.two_subtitle_tracks())
+        MEDIA.checked_expected(self.expected)
+        original = json.loads(self.path.read_bytes())
+        self.assertEqual(MEDIA.read_subtitle_reference(self.path, self.expected), original)
+        absent = object()
+        reason = "Selection contains an invalid or repeated subtitle identifier"
+        for pair in ((absent, absent), (None, None), ("fr", None), (1, 0), (True, False),
+                     ("fr", "fr"), ("fr", []), ("fr", "bad/id"), ("fr", "en\n"), ("fr", "e" * 97)):
+            expected = copy.deepcopy(self.expected)
+            reference = copy.deepcopy(original)
+            for track, entry, key in zip(expected["subtitles"], reference["tracks"], pair, strict=True):
+                if key is absent:
+                    del track["id"], entry["id"]
+                else:
+                    track["id"] = entry["id"] = key
+            self.path.write_text(json.dumps(reference), encoding="utf-8")
+            with (self.subTest(pair=pair, stage="probe"),
+                  mock.patch.object(MEDIA, "run_probe", side_effect=AssertionError("unexpected probe")) as probe):
+                with self.assertRaises(MEDIA.MediaError) as caught:
+                    MEDIA.probe_media(self.path, expected, reference=self.path)
+                self.assertEqual(str(caught.exception), reason)
+                probe.assert_not_called()
+            with (self.subTest(pair=pair, stage="reader"),
+                  mock.patch.object(MEDIA, "private_media_stream", wraps=MEDIA.private_media_stream) as opened):
+                with self.assertRaises(MEDIA.MediaError) as caught:
+                    MEDIA.read_subtitle_reference(self.path, expected)
+                self.assertEqual(str(caught.exception), reason)
+                opened.assert_not_called()
+
     def test_reference_requires_present_matching_digests_before_reading_any_srt(self) -> None:
         self.write_reference(self.two_subtitle_tracks())
         original = json.loads(self.path.read_bytes())
@@ -536,7 +566,7 @@ class SubtitleReferenceTests(unittest.TestCase):
         second_path.chmod(0o600)
         second = dict(self.entry, id="en", source_identity="d" * 64, path=str(second_path))
         self.expected["subtitles"].append(dict(self.expected["subtitles"][0], id="en", language="en",
-                                               source_identity="d" * 64))
+                                               default=False, source_identity="d" * 64))
         return [self.entry, second]
 
     def test_non_object_tracks_are_refused_before_reading_subtitles(self) -> None:

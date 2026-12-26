@@ -1710,6 +1710,8 @@ endpoints, use the controlled writer even after a successful probe. Check
 the prepared SRT with a local FFmpeg stream copy before any audio or video
 transfer. Its demuxer can silently drop a repeated packet even with a
 successful exit. The independent final MKV check still compares every cue.
+The probe and the reference reader require distinct subtitle IDs in the
+catalogue key format before using them as file names or cue-map keys.
 Before opening any prepared SRT, the reference reader checks the selection,
 plan and all subtitle source digests against the corresponding expected
 values. Each must be present as 64 lowercase hexadecimal digits. Remux and

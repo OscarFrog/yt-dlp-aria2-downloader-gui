@@ -169,6 +169,16 @@ def version_one(document: dict) -> bool:
     return type(version) is int and version == 1
 
 
+def check_subtitle_identifiers(tracks: list) -> None:
+    """Reject ambiguous output keys before probing or opening subtitle references."""
+    seen: set[str] = set()
+    for track in tracks:
+        key = track.get("id") if isinstance(track, dict) else None
+        if not isinstance(key, str) or not track_validator().KEY_RE.fullmatch(key) or key in seen:
+            raise MediaError("Selection contains an invalid or repeated subtitle identifier")
+        seen.add(key)
+
+
 def checked_expected(expected: dict) -> None:
     if not version_one(expected) or expected.get("policy") != track_validator().POLICY:
         raise MediaError("Selection policy changed; select the tracks again")
@@ -199,6 +209,7 @@ def checked_expected(expected: dict) -> None:
             if kind == "subtitle" and (type(track.get("forced")) is not bool
                                        or track["forced"] != (role == "forced")):
                 raise MediaError("Forced subtitle disposition is invalid")
+    check_subtitle_identifiers(subtitles)
     if sum(track["default"] for track in audio) != 1:
         raise MediaError("Selection requires exactly one default audio")
     if sum(track["default"] for track in subtitles) > 1:
@@ -218,6 +229,7 @@ def track_validator():
     except (ImportError, OSError, SyntaxError, ValueError) as exc:
         raise MediaError("Provenance validator is unavailable") from exc
     if (not isinstance(getattr(module, "POLICY", None), str) or not module.POLICY
+            or not isinstance(getattr(module, "KEY_RE", None), re.Pattern)
             or not isinstance(getattr(module, "LANGUAGE_TAG", None), re.Pattern)):
         raise MediaError("Provenance validator is unavailable")
     return module
@@ -283,6 +295,7 @@ def read_subtitle_reference(path: Path | None, expected: dict) -> dict:
         if expected["subtitles"]:
             raise MediaError("Selected subtitles have no independent source reference")
         return {"tracks": []}
+    check_subtitle_identifiers(expected["subtitles"])
     reference = read_private_json(path)
     tracks = reference.get("tracks")
     if (not version_one(reference)

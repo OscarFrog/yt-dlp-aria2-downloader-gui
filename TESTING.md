@@ -3690,6 +3690,9 @@ first ID is valid. Keep the successful two-track handoff as a control.
 For media validation, distinguish missing or unavailable stream origins from
 invalid ones at duration, packet probing and final comparison. Exercise flags
 and packet presence with Boolean and fractional impostors as well as integers.
+Reject missing, non-text, malformed or repeated expected subtitle IDs before
+the first probe and before the independent reference reader opens a file.
+Use the catalogue key grammar and only one default in the valid pair.
 Start from a valid two-track reference. Omit or corrupt the same selection,
 plan or subtitle source digest on both sides. Also vary just one side.
 Refuse every invalid binding before opening even the first SRT, including
