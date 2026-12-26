@@ -461,6 +461,31 @@ class SubtitleReferenceTests(unittest.TestCase):
                 else:
                     self.assertEqual(MEDIA.run_media_tool("ffprobe", [], timeout=seconds), b"xyz")
 
+    def test_extraction_workspace_follows_launch_ownership(self) -> None:
+        self.write_reference([self.entry])
+        media = self.root / "source.mkv"
+        media.write_bytes(b"synthetic")
+        streams = [{"index": 0, "codec_type": "video"},
+                   {"index": 1, "codec_type": "audio"},
+                   {"index": 2, "codec_type": "subtitle", "codec_name": "subrip"}]
+        for fault, error, retain in ((KeyboardInterrupt(), KeyboardInterrupt, True),
+                                     (subprocess.SubprocessError("preexec_fn"), MEDIA.MediaError, False)):
+            with (self.subTest(fault=type(fault).__name__),
+                  fixture_probe(media, (None, None, {"streams": streams}),
+                                (2, r"%\+#0*1", {"packets": [{"size": 1}]})),
+                  mock.patch.object(MEDIA, "stream_evidence", return_value={}),
+                  mock.patch.object(MEDIA.subprocess, "Popen", side_effect=fault) as spawn):
+                with self.assertRaises(error) as failure:
+                    MEDIA.probe_media(media, self.expected, reference=self.path)
+                self.assertIs(failure.exception if retain else failure.exception.__cause__, fault)
+                spawn.assert_called_once()
+                command = spawn.call_args.args[0]
+                self.assertEqual(command[0], "ffmpeg")
+                output = Path(command[-1])
+                self.assertEqual(output.parent.parent, self.root)
+                self.assertEqual(output.parent.exists(), retain)
+                self.assertEqual(output.is_file(), retain)
+
     def test_subtitle_extraction_preserves_primary_when_workspace_cleanup_fails(self) -> None:
         self.write_reference([self.entry])
         source = self.root / "fixture.mkv"
