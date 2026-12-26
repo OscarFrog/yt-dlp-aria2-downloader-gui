@@ -38,7 +38,7 @@ from typing import NotRequired, TypedDict
 
 
 POLICY = "ordinary-tracks-v2"
-CATALOGUE_POLICY = "track-local-accessibility-v9"
+CATALOGUE_POLICY = "track-local-accessibility-v10"
 MAX_JSON = 16 * 1024 * 1024
 MAX_MANIFEST = 2 * 1024 * 1024
 MAX_SUBTITLE = 8 * 1024 * 1024
@@ -602,6 +602,12 @@ def label_role(value: str, kind: str, field: str, lang: str = "") -> str | None:
     return None
 
 
+def positive_track_flag(value: object) -> bool:
+    """Read an affirmative metadata flag without treating other non-empty values as true."""
+    return (value is True or (type(value) in (int, float) and value == 1)
+            or (isinstance(value, str) and value.strip().casefold() in ("true", "yes", "on", "1")))
+
+
 def accessibility_role(evidence: dict, kind: str) -> str | None:
     """A positive on one rendition overrides default, original and forced hints."""
     def inspect(value, field, depth, lang=""):
@@ -623,8 +629,7 @@ def accessibility_role(evidence: dict, kind: str) -> str | None:
             for key, child in value.items():
                 tag = field_key(key)
                 if tag in FIELD_FLAGS:
-                    if child is True or (type(child) is int and child == 1) or (
-                            isinstance(child, str) and child.strip().casefold() in ("true", "yes", "on", "1")):
+                    if positive_track_flag(child):
                         return FIELD_FLAGS[tag]
                     continue
                 if tag in ("value", "id", "code", "text") and field in (
@@ -665,7 +670,7 @@ def role_of(evidence: dict, kind: str) -> tuple[str, bool]:
     if kind == "subtitle":
         # Transcribed dialogue alone is common on ordinary translations.
         forced = (hls.get("FORCED") == "YES" or "tv.arte.subtitle.mandatory" in characteristics
-                  or evidence.get("forced") is True or bool(roles & {"forced", "forced subtitle"}))
+                  or positive_track_flag(evidence.get("forced")) or bool(roles & {"forced", "forced subtitle"}))
         return ("forced" if forced else "full"), False
     name = " ".join(str(item) for item in (hls.get("NAME", ""), evidence.get("name", ""), own.get("name", "")))
     original = bool(re.search(r"tv\.arte\.audio\.version\.vo(?:[fa]|eu)?(?:-|,|$)", characteristics)
@@ -942,9 +947,9 @@ def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict
                 if url != request_url(master) and not source.get("fragments"):
                     representation = None
             identity = (url, canonical_digest(source["http_headers"]), representation)
-            if kind == "subtitle":
-                if not rendition and raw_key.casefold().endswith(("-forced", "_forced")):
-                    evidence.setdefault("forced", True)
+            if (kind == "subtitle" and not rendition and evidence.get("forced") is None
+                    and raw_key.casefold().endswith(("-forced", "_forced"))):
+                evidence["forced"] = True
             role, original = role_of(evidence, kind)
             if role in EXCLUDED_ROLES:
                 rejected.setdefault(identity, role)

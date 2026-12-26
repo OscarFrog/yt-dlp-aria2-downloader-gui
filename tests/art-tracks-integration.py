@@ -488,6 +488,39 @@ class CatalogueTests(unittest.TestCase):
         catalogue = self.catalogue()
         self.assertEqual({item["role"] for item in catalogue["subtitles"] if item["language"] == "fr"}, {"full", "forced"})
 
+    def test_forced_metadata_without_an_hls_rendition(self):
+        source = {"url": BASE + "translation.vtt", "ext": "vtt", "protocol": "https"}
+        self.resources[MASTER] = b"\n".join(line for line in self.resources[MASTER].split(b"\n")
+                                             if b"TYPE=SUBTITLES" not in line)
+        for key, flag, role in (("fr-forced", None, "forced"), ("fr_forced", 1, "forced"),
+                                ("fr", 1.0, "forced"), ("fr", "true", "forced"),
+                                ("fr-forced", False, "full"), ("fr", "false", "full")):
+            with self.subTest(key=key, flag=flag):
+                self.plan["subtitles"] = {key: [dict(source, forced=flag)]}
+                catalogue = self.catalogue()
+                self.assertEqual([row["role"] for row in catalogue["subtitles"]], [role])
+                selection = ARTE.choose(catalogue)
+                self.assertEqual(selection["subtitles"], ["fr"] if role == "full" else [])
+                selected, expected, _options = self.apply(catalogue, selection)
+                ARTE.validate_plan_provenance(selected, expected)
+        self.plan["subtitles"] = {"fr-forced": [dict(source, forced=None)],
+                                  "fr": [dict(source, url=BASE + "full.vtt")]}
+        self.assertEqual(ARTE.choose(self.catalogue())["subtitles"], ["fr"])
+
+    def test_numeric_accessibility_flags_exclude_only_the_marked_resources(self):
+        original = next(row for row in self.plan["formats"] if row.get("language") == "ja")
+        translation = self.plan["subtitles"]["fr"][0]
+        for flag, exclude in ((0.0, False), (0.5, False), (1, True), (1.0, True)):
+            with self.subTest(flag=flag):
+                original["isAudioDescription"] = flag
+                translation["metadata"] = {"hearing_impaired": flag}
+                catalogue = self.catalogue()
+                self.assertEqual({row["id"] for row in catalogue["audio"]},
+                                 {"fr", "de"} if exclude else {"ja", "fr", "de"})
+                ordinary = {"fr-forced", "de", "de-forced"}
+                self.assertEqual({row["id"] for row in catalogue["subtitles"]},
+                                 ordinary if exclude else ordinary | {"fr"})
+
     def test_missing_audio_fails_without_fallback(self):
         with self.assertRaisesRegex(ARTE.ArteError, "unavailable or excluded"):
             ARTE.choose(self.catalogue(), "custom", ["en"], ["fr"])
@@ -870,7 +903,8 @@ class CatalogueTests(unittest.TestCase):
         selected, expected, _options = self.apply(catalogue, selection)
         for previous in (None, "track-local-accessibility-v3", "track-local-accessibility-v4",
                          "track-local-accessibility-v5", "track-local-accessibility-v6",
-                         "track-local-accessibility-v7", "track-local-accessibility-v8"):
+                         "track-local-accessibility-v7", "track-local-accessibility-v8",
+                         "track-local-accessibility-v9"):
             with self.subTest(previous=previous):
                 for record in (catalogue["_private"], selected["arte_selection"]):
                     if previous is None:
@@ -1837,7 +1871,7 @@ class CatalogueTests(unittest.TestCase):
         ARTE.check_audio_replay(selected, replay)
         for previous in ("track-local-accessibility-v4", "track-local-accessibility-v5",
                          "track-local-accessibility-v6", "track-local-accessibility-v7",
-                         "track-local-accessibility-v8"):
+                         "track-local-accessibility-v8", "track-local-accessibility-v9"):
             with self.subTest(previous=previous):
                 outdated, old_replay = copy.deepcopy((selected, replay))
                 # Both views agree. Only the admission policy is obsolete.

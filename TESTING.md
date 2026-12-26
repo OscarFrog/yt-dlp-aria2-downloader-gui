@@ -3793,7 +3793,11 @@ headers before fetching, including an upper-case scheme. A different query
 still requires its own request. Exercise both orders of unknown and known
 keys for one request, including repeated DASH representations. Keep separate
 representations, quarantine conflicting primary languages and reject an
-excluded alias in either order. Reject private v5 through v8 catalogues and replays.
+excluded alias in either order. Reject private v5 through v9 catalogues and replays.
+For subtitles without an HLS rendition, exercise a forced suffix with a
+missing, null or explicitly false flag. Check that the forced rendition
+cannot displace the ordinary French translation. Exercise the numeric
+flags 1 and 1.0 in both subtitle and audio accessibility metadata.
 Reject the preceding private catalogue policy at apply and during video and
 audio-only replay, including otherwise consistent saved metadata.
 Reject empty audio and subtitle labels before selection. Pass Unicode
