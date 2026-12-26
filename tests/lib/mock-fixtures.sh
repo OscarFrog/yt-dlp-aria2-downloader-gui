@@ -1931,7 +1931,7 @@ set -euo pipefail
 declare -g MOCK_OUTPUT_DIR MOCK_LATE_CANCEL_RECEIPT MOCK_CANCEL_DIALOG_RECEIPT
 
 wait_for_mock_worker_start() {
-    local attempt=0
+    local attempt=0 attempts=100
     local worker_start_marker=${MOCK_STARTED_MARKER:-}
 
     [[ ${MOCK_ZENITY_WAIT_FOR_WORKER_START:-0} == 1 ]] || return 0
@@ -1940,7 +1940,13 @@ wait_for_mock_worker_start() {
             'MOCK_ZENITY_WAIT_FOR_WORKER_START requires MOCK_STARTED_MARKER.' >&2
         exit 64
     fi
-    for ((attempt = 0; attempt < 100; attempt++)); do
+    # Late cancellation waits for the entire download and validation.
+    # Keep the outer GUI timeout and all other waits unchanged.
+    if [[ ${MOCK_BLOCK_AFTER_RESULT_PUBLICATION:-0} == 1 &&
+        ${worker_start_marker} == "${MOCK_RESULT_PUBLICATION_MARKER:-}" ]]; then
+        attempts=200
+    fi
+    for ((attempt = 0; attempt < attempts; attempt++)); do
         [[ -f ${worker_start_marker} ]] && return 0
         sleep 0.1
     done

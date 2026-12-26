@@ -4498,6 +4498,10 @@ with a collected worker status and an independently readable result. Verify
 that errors 13 and 73 survive, a missing status cannot prove success, and 143
 requires a confirmed result. Without a result, a canceled nonzero exit
 remains a cancellation and an unconfirmed zero exit must fail.
+In the mock Cancel race after publication, wait for the real result link
+before closing the dialog. Only this marker spans download and validation
+and gets up to 200 polls at 100 ms. Keep 100 polls for startup, the
+30-second default GUI timeout, and all receipt and cleanup checks.
 A case-changed reply must not restart the GUI or
 open a log even under inherited case-insensitive matching. Only an empty
 reply with status zero can request the folder viewer.
