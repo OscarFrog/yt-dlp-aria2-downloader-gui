@@ -86,7 +86,8 @@ sanitize_integer() {
 }
 
 parse_aria_size() {
-    local value=${1:-}
+    local size_output=$1
+    local value=${2:-}
     local whole
     local fraction
     local unit
@@ -94,8 +95,9 @@ parse_aria_size() {
     local bytes
     local fractional_bytes
 
+    # Both callers supply local variable names, never values from the log.
+    printf -v "${size_output}" '%d' 0
     if [[ ! ${value} =~ ^([0-9]{1,16})([.]([0-9]{1,3}))?(B|KiB|Ki|MiB|Mi|GiB|Gi|TiB|Ti)?$ ]]; then
-        printf '0'
         return 0
     fi
 
@@ -108,14 +110,10 @@ parse_aria_size() {
         Mi | MiB) multiplier=1048576 ;;
         Gi | GiB) multiplier=1073741824 ;;
         Ti | TiB) multiplier=1099511627776 ;;
-        *)
-            printf '0'
-            return 0
-            ;;
+        *) return 0 ;;
     esac
 
     if ((whole > MAX_SAFE_COUNTER / multiplier)); then
-        printf '0'
         return 0
     fi
     bytes=$((whole * multiplier))
@@ -128,7 +126,7 @@ parse_aria_size() {
     else
         bytes=$((bytes + fractional_bytes))
     fi
-    printf '%d' "${bytes}"
+    printf -v "${size_output}" '%d' "${bytes}"
 }
 
 sanitize_percent() {
@@ -813,8 +811,8 @@ handle_aria_progress() {
         downloaded_text=${BASH_REMATCH[1]}
         total_text=${BASH_REMATCH[2]}
         percent=$((10#${BASH_REMATCH[3]}))
-        downloaded=$(parse_aria_size "${downloaded_text}")
-        total=$(parse_aria_size "${total_text}")
+        parse_aria_size downloaded "${downloaded_text}"
+        parse_aria_size total "${total_text}"
     elif [[ ${line} =~ \(([0-9]{1,3})%\) ]]; then
         percent=$((10#${BASH_REMATCH[1]}))
     fi
