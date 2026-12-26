@@ -11,12 +11,12 @@ set -euo pipefail
 # when the caller exports monitor or noglob through SHELLOPTS.
 # Reopen our private log even with inherited noclobber.
 # An inherited export attribute survives assignment, even after set +a.
-# Keep the newly entered request local to this shell.
+# Keep the request and dialog diagnostics local to this shell.
 # Turn off shell tracing before reading the private request.
 set +amfCx
 # An active ignore list can hide even our own procfs entry.
 [[ -z ${GLOBIGNORE-} ]] || unset GLOBIGNORE
-export -n URL
+export -n URL ZENITY_ERROR
 umask 077
 
 readonly APP_NAME='yt-dlp aria2 downloader'
@@ -598,6 +598,9 @@ read_zenity_output() {
 # the parent belongs to the dialog for its entire lifetime.
 exec_zenity() {
     ((BASH_SUBSHELL > 0)) || return 70
+    # Responses use Zenity's default statuses, even when an override is empty.
+    export -n ZENITY_OK ZENITY_CANCEL ZENITY_ESC ZENITY_ERROR ZENITY_TIMEOUT ZENITY_EXTRA \
+        DIALOG_OK DIALOG_CANCEL DIALOG_ESC DIALOG_ERROR DIALOG_TIMEOUT DIALOG_EXTRA || exit 70
     exec "${ZENITY_COMMAND[@]}" "$@"
 }
 

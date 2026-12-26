@@ -3542,6 +3542,11 @@ class LocaleProtocolTests(unittest.TestCase):
                       'LC_NUMERIC', 'LC_COLLATE', 'LC_TIME', 'LC_MONETARY')
         probe = 'for category in ' + ' '.join(categories) + '; do\n'
         probe += '    printf "%s\\0" "${!category-}"\ndone\n'
+        overrides = tuple(f'{prefix}_{response}' for prefix in ('ZENITY', 'DIALOG')
+                          for response in ('OK', 'CANCEL', 'ESC', 'ERROR', 'TIMEOUT', 'EXTRA'))
+        # Even an empty override can change a dialog's return code.
+        probe += 'for response in ' + ' '.join(overrides) + '; do\n'
+        probe += '    printf "%s\\0" "${!response-unset}"\ndone\n'
         self.assertEqual(source.count('\nmain "$@"'), 1)
         source = source.rsplit('\nmain "$@"', 1)[0]
         with tempfile.TemporaryDirectory(prefix='zenity-locale-callsite-') as temporary:
@@ -3580,6 +3585,7 @@ class LocaleProtocolTests(unittest.TestCase):
                                LC_ALL='C', LC_CTYPE='C', LANG='fr_FR.utf8', LANGUAGE='fr_FR:fr',
                                LC_MESSAGES='fr_FR.utf8', LC_NUMERIC='fr_FR.utf8',
                                LC_COLLATE='fr_FR.utf8', LC_TIME='fr_FR.utf8', LC_MONETARY='fr_FR.utf8')
+            environment.update(dict.fromkeys(overrides, '0'))
             # Actual main and startup run until script resolution, where the
             # fixture enters the real launch function without a media session.
             # Registered children are waited, and only fixture-owned files exist.
@@ -3603,6 +3609,8 @@ finish_signal_registration() {
 }
 bash() { return 0; }
 run_fixture() {
+    # Later diagnostics must also stay private when other programs run.
+    [[ ${ZENITY_ERROR@a} != *x* ]] || exit 92
     RUNTIME_TMPDIR=${LOCALE_TEST_ROOT}
     PROGRESS_PIPE=${LOCALE_TEST_ROOT}/input
     PROGRESS_DIALOG_ERROR_FILE=${LOCALE_TEST_ROOT}/dialog-error
@@ -3636,10 +3644,14 @@ resolve_script_dir() {
             registered = (root / 'registered.pid').read_bytes()
             self.assertRegex(registered, rb'\A[1-9][0-9]*\n\Z')
             self.assertEqual(registered, (root / 'child.pid').read_bytes())
+            # The GUI reuses ZENITY_ERROR for the current dialog's diagnostic.
             parent = [environment[name].encode('utf-8') for name in categories]
+            parent.extend(b'' if name == 'ZENITY_ERROR' else b'0' for name in overrides)
             self.assertEqual((root / 'parent-before.env').read_bytes().split(b'\0')[:-1], parent)
             self.assertEqual((root / 'parent-after.env').read_bytes().split(b'\0')[:-1], parent)
-            child = dict(zip(categories, (root / 'child.env').read_bytes().split(b'\0')[:-1]))
+            child_values = (root / 'child.env').read_bytes().split(b'\0')[:-1]
+            self.assertEqual(child_values[len(categories):], [b'unset'] * len(overrides))
+            child = dict(zip(categories, child_values[:len(categories)], strict=True))
             self.assertEqual(child['LC_ALL'], b'', 'Zenity launch bypassed the UTF-8 boundary')
             self.assertEqual(child['LC_CTYPE'], b'C.UTF-8', 'Zenity launch bypassed the UTF-8 boundary')
             self.assertEqual(child['LANG'], b'fr_FR.utf8')
