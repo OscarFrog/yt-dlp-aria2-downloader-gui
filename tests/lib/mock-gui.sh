@@ -2711,9 +2711,27 @@ wait_for_arte_catalogue
               b'with status 65.\0')
     missing = (b'with-log\0Track analysis failed\0No track catalogue was produced. '
                b'The programme may be unavailable; inspect the diagnostic log and retry.\0')
+    # Keep the real worker and dialog. Veto only the first one or two
+    # group observations during analysis, leaving EXIT unmodified.
+    group = 'worker_group_may_be_alive() {\n'
+    baseline = functions.read_text(encoding='utf-8')
+    if baseline.count(group) != 1:
+        raise AssertionError('worker group observation changed')
+    probe = r"""
+    if [[ ${FUNCNAME[2]-} == wait_for_arte_catalogue && ${FUNCNAME[1]-} == wait_for_worker_exit ]]; then
+        printf 'probe\n' >> "$TEMP_DIR/analysis-probes"
+        if ((remaining_vetoes > 0)); then
+            remaining_vetoes=$((remaining_vetoes - 1))
+            return 0
+        fi
+    fi
+"""
+    observed = root / 'observed-functions.sh'
+    observed.write_text(baseline.replace(group, group + probe), encoding='utf-8')
     for name, config, expected, progress in (
         ('ready', {}, 0, b'0\n100\n'), ('cancel', {'cancel': 'analysis'}, 130, b'cancel\n'),
         ('missing', {}, 1, b'0\n'), ('empty', {}, 1, b'0\n'),
+        ('missing-retry', {}, 1, b'0\n'), ('missing-uncertain', {}, 1, b'0\n'),
     ):
         case = root / ('analysis-' + name)
         case.mkdir(mode=0o700)
@@ -2721,23 +2739,32 @@ wait_for_arte_catalogue
         (case / 'case.json').write_text(json.dumps(config))
         environment = os.environ.copy()
         environment.update(PATH=str(binary) + os.pathsep + environment['PATH'], ARTE_GUI_CASE=str(case))
-        result = subprocess.run(['bash', '-c', analysis_fixture, 'bash', str(functions), str(case), str(project), str(engine), name],
+        vetoes = {'missing-retry': 1, 'missing-uncertain': 2}.get(name, 0)
+        engine_mode = 'missing' if vetoes else name
+        fixture = f'remaining_vetoes={vetoes}\n' + analysis_fixture if vetoes else analysis_fixture
+        result = subprocess.run(['bash', '-c', fixture, 'bash', str(observed if vetoes else functions),
+                                 str(case), str(project), str(engine), engine_mode],
                                 env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 timeout=15, check=False)
         if result.returncode != expected:
             raise AssertionError(f'analysis-{name}: expected {expected}, got {result.returncode}')
-        if result.stdout != {'missing': exited, 'empty': missing}.get(name, b''):
-            raise AssertionError(f'analysis-{name}: unexpected diagnostic path')
         session = case / 'session'
+        if vetoes and (session / 'analysis-probes').read_bytes() != b'probe\nprobe\n':
+            raise AssertionError(f'analysis-{name}: expected two bounded observations')
+        diagnostic = {'missing': exited, 'missing-retry': exited, 'empty': missing,
+                      'missing-uncertain': missing}.get(name, b'')
+        if result.stdout != diagnostic:
+            kind = 'missing catalogue' if result.stdout == missing else 'engine exit' if result.stdout == exited else 'other'
+            raise AssertionError(f'analysis-{name}: unexpected diagnostic path ({kind})')
         if (case / 'analysis-progress').read_bytes() != progress:
             raise AssertionError(f'analysis-{name}: unexpected dialog events')
         # Both absent-catalogue engines return naturally. Reap looping workers after TERM.
-        worker_status = {'missing': 65, 'empty': 0}.get(name, 143)
+        worker_status = {'missing': 65, 'empty': 0}.get(engine_mode, 143)
         cleanup = f'{expected} 0 0 {worker_status}\n'.encode('ascii')
         if (session / 'analysis-cleanup').read_bytes() != cleanup:
             raise AssertionError(f'analysis-{name}: unconfirmed cleanup or missing worker status')
-        if name in ('missing', 'empty') and (not (session / 'catalogue.refused').is_file()
-                                             or os.path.lexists(session / 'catalogue.json')):
+        if engine_mode in ('missing', 'empty') and (not (session / 'catalogue.refused').is_file()
+                                                    or os.path.lexists(session / 'catalogue.json')):
             raise AssertionError('analysis-missing: engine refusal was not observed')
         if name == 'ready' and (session / 'catalogue.json').read_bytes() != b'{}':
             raise AssertionError('analysis-ready: engine did not publish the catalogue')

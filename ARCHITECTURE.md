@@ -336,7 +336,8 @@ claiming post-return immutability.
    still require that choice before completion.
    If the analysis dialog closes successfully without a catalogue, report
    a nonzero engine status only after confirmed shutdown and collection.
-   An uncertain observation or a zero exit without a catalogue keeps the
+   Repeat an inconclusive observation once. If shutdown is still uncertain
+   or the engine exited successfully without a catalogue, keep the
    missing-catalogue diagnostic. The GUI returns 1 for either failure.
    A late Cancel may also accept a collected status of 143 after confirmed
    shutdown and path resolution. A readable record never turns a missing

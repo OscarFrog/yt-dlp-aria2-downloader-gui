@@ -3728,6 +3728,10 @@ child is registered, even if stderr is a pipe without readers.
 After successful dialog completion without a catalogue, distinguish a
 confirmed engine failure (65) from a zero exit without output. Preserve GUI
 status 1 in both cases. Show the engine status only after collecting it.
+Veto the first group observation and require the second to recover status
+65. With both observations inconclusive, require the missing-catalogue
+diagnostic and leave collection to EXIT. Verify the final worker status,
+the progress events and the absence of a published catalogue in both cases.
 For a stalled analysis dialog, require the specific
 error, retain the dialog PID through EXIT and avoid a replacement window.
 Fail each polling pause independently with a live child. Check the channel
