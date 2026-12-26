@@ -1261,7 +1261,10 @@ drain_progress_log() {
     while true; do
         chunk=''
         read_status=0
+        # A diagnostic on stderr cannot tell us whether the progress reader left.
+        trap '' PIPE
         IFS= read -r -N 65536 chunk <&3 || read_status=$?
+        trap 'exit 0' PIPE
         if ((read_status != 0 && read_status != 1)); then
             discard_damaged_progress_record
             return 0
@@ -1284,7 +1287,9 @@ monitor_worker_progress() {
     while true; do
         chunk=''
         read_status=0
+        trap '' PIPE
         IFS= read -r -N 65536 chunk <&3 || read_status=$?
+        trap 'exit 0' PIPE
         # A regular file reports status 1 at its current EOF. That is expected
         # while the worker is still appending; poll at a bounded rate rather than
         # spinning. Any other read failure is surfaced but does not abort the

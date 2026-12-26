@@ -947,6 +947,7 @@ EOF_OVERSIZED
     sed '$d' "${MONITOR}" >"${probe}"
     cat >>"${probe}" <<'EOF_FINAL_DRAIN'
 scenario=$1
+diagnostic=${3:-none}
 prefix='YTDLP_POSTPROCESS|started|FFmpeg'
 stage=prefix
 exec 4>&1
@@ -972,6 +973,9 @@ read() {
         if [[ ${FUNCNAME[*]} == *drain_progress_log* ]]; then route=drain; fi
         if [[ ${scenario} == drain ]]; then chunk=''; fi
         if [[ ${scenario} != complete ]]; then status=74; fi
+        if [[ ${diagnostic} == write ]]; then
+            printf '%s\n' 'fixture read error' >&2 || :
+        fi
         printf '%s %s\n' "${route}" "${status}" >&4 || exit 84
         return "${status}"
     fi
@@ -1013,6 +1017,28 @@ EOF_FINAL_DRAIN
                 "failed ${scenario} read reports unavailable progress"
         fi
     done
+    # Close only the diagnostic reader. Progress output is still writable.
+    python3 -I -B - "${probe}" "${TEST_ROOT}" <<'PY_READ_DIAGNOSTIC'
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+probe, directory = sys.argv[1:]
+capture = Path(directory) / "drain-capture"
+for route in ("active", "drain"):
+    command = ["bash", probe, route, directory, "write"]
+    control = subprocess.run(command, capture_output=True, timeout=5, check=True)
+    assert control.stdout == f"{route} 74\n".encode() and control.stderr == b"fixture read error\n"
+    expected = capture.read_bytes()
+    assert b"# Progress information is unavailable; the download continues...\n" in expected
+    assert expected.endswith(b"# Download ended before the final file was confirmed.\n")
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, "wb") as broken:
+        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=broken, timeout=5, check=True)
+    assert result.stdout == control.stdout and capture.read_bytes() == expected, route
+PY_READ_DIAGNOSTIC
 }
 
 test_monitor_planning_progress() {
