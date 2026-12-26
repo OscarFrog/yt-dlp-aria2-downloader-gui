@@ -1586,7 +1586,12 @@ Storage failure at those boundaries returns 73. A refused or incomplete
 reply remains a validation error (65). A failed move never releases a
 previous choice.
 The version 2 JSON selection records automatic versus explicit intent,
-catalogue identity, selected IDs and defaults; final GUI subtitle choices are
+catalogue identity, selected IDs and defaults. Before display, summary or
+application, the complete inventory must reproduce the requested modes,
+track IDs, defaults and notices. Explicit choices retain their order.
+Replay validates the bound request and the effective selection against
+the retained tracks and merged aliases. This partial inventory cannot
+reconstruct the initial proposals. Final GUI subtitle choices are
 always explicit custom or none. A new URL starts a new selection. Reliable track-local
 original-language evidence takes precedence over French dubbing. When it is
 absent or ambiguous, the fallback prefers ordinary French, an explicit source

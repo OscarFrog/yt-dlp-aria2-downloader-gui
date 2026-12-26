@@ -1253,12 +1253,27 @@ def choose(catalogue: dict, preset: str | None = None, audios=None, subtitles=No
     result = {"version": 2, "catalogue_id": catalogue["id"], "audio_mode": audio_mode, "subtitle_mode": subtitle_mode,
               "audio": audios, "subtitles": subtitles, "default_audio": default_audio,
               "default_subtitle": default_subtitle, "messages": messages}
-    validate_selection(catalogue, result)
+    _validate_selection_fields(catalogue, result)
     return result
 
 
 def validate_selection(catalogue: dict, selection: dict) -> None:
+    """Check a new request against the complete catalogue used to make it."""
     validate_catalogue(catalogue)
+    _validate_selection_fields(catalogue, selection)
+    expected = choose(
+        catalogue, audio_mode=selection["audio_mode"], subtitle_mode=selection["subtitle_mode"],
+        audios=selection["audio"] if selection["audio_mode"] == "custom" else None,
+        subtitles=selection["subtitles"] if selection["subtitle_mode"] == "custom" else None,
+        default_audio=selection["default_audio"] if selection["audio_mode"] != "auto" else None,
+        default_subtitle=selection["default_subtitle"] if selection["subtitle_mode"] != "auto" else None,
+    )
+    if expected != selection:
+        raise ArteError("Track choices or messages disagree with the selection modes; select again")
+
+
+def _validate_selection_fields(catalogue: dict, selection: dict) -> None:
+    """Check fields and membership in an already validated inventory."""
     if set(selection) != {"version", "catalogue_id", "audio_mode", "subtitle_mode", "audio", "subtitles", "default_audio", "default_subtitle", "messages"} or not has_schema_version(selection, 2):
         raise ArteError("Selection schema is invalid or obsolete; select the tracks again")
     if selection["audio_mode"] not in ("auto", "all", "custom") or selection["subtitle_mode"] not in ("auto", "none", "all", "custom"):
@@ -1554,8 +1569,11 @@ def validate_plan_provenance(plan: dict, expected: dict) -> None:
         identities[kind] = [item.get("source_identity") for item in targets]
     if binding.get("sources") != identities:
         raise ArteError("Source identity binding differs from the expected tracks")
-    validate_selection(projection, requested)
-    validate_selection(projection, selection)
+    # Replay retains the chosen tracks and merged aliases, not the original
+    # inventory. Recomputing automatic choices here could change a confirmed plan.
+    validate_catalogue(projection)
+    _validate_selection_fields(projection, requested)
+    _validate_selection_fields(projection, selection)
     selected = selected_root(plan)
     formats = selected.get("requested_formats")
     if not isinstance(formats, list) or len(formats) != len(expected["audio"]) + 1:

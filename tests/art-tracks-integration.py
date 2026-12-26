@@ -463,6 +463,23 @@ class CatalogueTests(unittest.TestCase):
         with self.assertRaisesRegex(ARTE.ArteError, "disabled subtitles"):
             ARTE.validate_selection(catalogue, choice)
 
+    def test_inconsistent_intent_stops_before_subtitle_resolution(self):
+        catalogue = self.catalogue()
+        initial = ARTE.choose(catalogue)
+        for changes in (
+            {"audio_mode": "all"},
+            {"subtitle_mode": "all"},
+            {"audio": ["ja", "de"]},
+            {"audio": ["de"], "default_audio": "de"},
+            {"subtitles": ["fr-forced"], "default_subtitle": "fr-forced"},
+            {"messages": ["original_audio_unknown"]},
+        ):
+            with self.subTest(changes=changes):
+                fetch = FakeFetch(self.resources)
+                with self.assertRaisesRegex(ARTE.ArteError, "selection modes"):
+                    ARTE.apply_selection(self.plan, catalogue, dict(initial, **changes), fetch=fetch)
+                self.assertEqual(fetch.calls, [])
+
     def test_ring_all_exact_admissible_inventory(self):
         catalogue = self.catalogue()
         selection = ARTE.choose(catalogue, "all")
@@ -864,7 +881,11 @@ class CatalogueTests(unittest.TestCase):
 
     def test_alias_proof_and_original_intent_are_bound(self):
         catalogue = self.coherent_alias_catalogue()
-        selected, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
+        request = ARTE.choose(catalogue, "all")
+        selected, expected, _options = self.apply(catalogue, request)
+        self.assertEqual(len(request["subtitles"]), 5)
+        self.assertEqual(len(expected["subtitles"]), 4)
+        ARTE.validate_plan_provenance(selected, expected)
         selected["_arte_sources"]["subtitle_aliases"][0]["content_identity"] = "0" * 64
         expected["plan_digest"] = ARTE.canonical_digest(selected)
         with self.assertRaisesRegex(ARTE.ArteError, "identity proof changed"):
@@ -2120,6 +2141,10 @@ select_arte_tracks
             "fractional-version": (public, json.dumps(dict(selection, version=2.0))),
             "extra-field": (public, json.dumps(dict(selection, obsolete=True))),
             "unknown-message": (public, json.dumps(dict(selection, messages=["private-sentinel"]))),
+            "misleading-message": (public, json.dumps(dict(selection, messages=[notice]))),
+            "partial-all-audio": (public, json.dumps(dict(selection, audio_mode="all"))),
+            "forced-automatic": (public, json.dumps(dict(selection, subtitles=["fr-forced"],
+                                                        default_subtitle="fr-forced"))),
             "repeated-message": (public, json.dumps(dict(selection, messages=[notice, notice]))),
             "disabled-with-tracks": (public, json.dumps(dict(selection, subtitle_mode="none"))),
             "duplicate-mode": (public, '{"subtitle_mode":"none",' + initial[1:]),
