@@ -92,7 +92,7 @@ def fixture_probe(path: Path, *replies: tuple[int | None, str | None, dict]) -> 
     """Supply each synthetic response for its declared query and require all expected reads."""
     pending = list(replies)
 
-    def answer(arguments: list[str]) -> dict:
+    def answer(arguments: list[str], *, timeout: int = 15) -> dict:
         if not pending:
             raise AssertionError("Unexpected additional FFprobe fixture request")
         index, interval, payload = pending[0]
@@ -106,6 +106,10 @@ def fixture_probe(path: Path, *replies: tuple[int | None, str | None, dict]) -> 
             valid_window = len(windows) == 1 and re.fullmatch(interval, windows[0]) is not None
         if not valid_window:
             raise AssertionError("FFprobe fixture received a different time window")
+        first_packet = windows and re.fullmatch(r"%\+#0*1", windows[0])
+        expected_timeout = min(1800, 60 + path.stat().st_size // (4 * 1024 * 1024)) if first_packet else 15
+        if timeout != expected_timeout:
+            raise AssertionError("FFprobe fixture received a different deadline")
         section = "stream" if index is None else "packet"
         check_fixture_probe_fields(options, section, payload[section + "s"])
         pending.pop(0)
@@ -335,6 +339,39 @@ class SubtitleReferenceTests(unittest.TestCase):
             with self.assertRaisesRegex(MEDIA.MediaError, failure) as result:
                 MEDIA.read_subtitle_reference(self.path, self.expected)
             self.assertIsNone(result.exception.__cause__)
+
+    def test_sparse_subtitle_packet_probe_uses_the_bounded_scan_deadline(self) -> None:
+        self.write_reference([self.entry])
+        media = self.root / "fixture.mkv"
+        media.write_bytes(b"synthetic")
+        payload = Path(self.entry["path"]).read_bytes()
+        streams = probe_fixture()["streams"]
+        streams[2]["codec_name"] = "subrip"
+        metadata = mock.Mock(wraps=media)
+        metadata.lstat.return_value = mock.Mock(st_mode=media.stat().st_mode, st_dev=1, st_ino=2, st_mtime_ns=3)
+        for size_mib, seconds in ((1, 60), (1149, 347), (8192, 1800)):
+            metadata.lstat.return_value.st_size = size_mib * 1024 * 1024
+            deadlines = []
+
+            def tool(binary, arguments, *, timeout=15, **options):
+                deadlines.append((binary, timeout))
+                if binary == "ffmpeg":
+                    options["watched_outputs"][0].write_bytes(payload)
+                    return b""
+                if "-show_streams" in arguments:
+                    return json.dumps({"streams": streams}).encode()
+                self.assertRegex(arguments[arguments.index("-read_intervals") + 1], r"^%\+#0*1\Z")
+                self.assertEqual(arguments[arguments.index("-select_streams") + 1], "2")
+                return b'{"packets":[{"size":"10"}]}'
+
+            with self.subTest(size_mib=size_mib), mock.patch.object(MEDIA, "stream_evidence", return_value={}), \
+                    mock.patch.object(MEDIA, "run_media_tool", side_effect=tool):
+                result = MEDIA.probe_media(metadata, self.expected, reference=self.path)
+                self.assertEqual(deadlines, [("ffprobe", 15), ("ffprobe", seconds), ("ffmpeg", seconds)])
+                count = result["packet_evidence"]["2"]["count"]
+                self.assertIs(type(count), int)
+                self.assertEqual(count, 1)
+                self.assertEqual(result["subtitle_cues"]["fr"], self.entry["cues"])
 
     def test_subtitle_extraction_preserves_primary_when_workspace_cleanup_fails(self) -> None:
         self.write_reference([self.entry])
@@ -1539,7 +1576,7 @@ class MediaValidationTests(unittest.TestCase):
                 with mock.patch.object(MEDIA, "run_media_tool", return_value=duplicated) as tool:
                     with self.subTest(origin="probe", key=key), self.assertRaisesRegex(MEDIA.MediaError, "duplicate JSON"):
                         MEDIA.run_probe(arguments)
-                    tool.assert_called_once_with("ffprobe", [*arguments, "-of", "json"])
+                    tool.assert_called_once_with("ffprobe", [*arguments, "-of", "json"], timeout=15)
             alias = root / "alias.json"
             alias.symlink_to(data)
             with self.assertRaises(OSError) as caught:

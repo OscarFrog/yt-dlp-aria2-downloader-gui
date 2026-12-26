@@ -1762,8 +1762,12 @@ explicit values must be objects. Parser loading errors and failure to set
 the extraction child's file size limit stop validation before publication.
 One FFmpeg pass extracts every selected
 subtitle, with per-file and aggregate output limits and a size-dependent
-60–1800-second deadline. FFprobe output and time are bounded, with per-stream
-15-second probes under an overall supervised deadline. Once probing ends,
+60–1800-second deadline. Finding even the first packet of a sparse subtitle
+track can require reading the entire container. Each such FFprobe call has
+the same size-dependent deadline as extraction. Stream metadata and
+audio/video packet probes retain their 15-second limits. FFprobe output
+remains bounded. The engine supervises the complete probe phase with a
+2400-second deadline and a two-second shutdown grace period. Once probing ends,
 the helper closes its selector and output pipe and attempts to collect its
 direct child. If the first bounded wait fails, it can signal the still-owned
 child again and wait once more. Together these waits may request up to six

@@ -441,8 +441,9 @@ def run_media_tool(executable: str, arguments: list[str], *, limit: int = MAX_PR
     return bytes(data)
 
 
-def run_probe(arguments: list[str]) -> dict:
-    value = json.loads(run_media_tool("ffprobe", [*arguments, "-of", "json"]), object_pairs_hook=media_object)
+def run_probe(arguments: list[str], *, timeout: int = 15) -> dict:
+    payload = run_media_tool("ffprobe", [*arguments, "-of", "json"], timeout=timeout)
+    value = json.loads(payload, object_pairs_hook=media_object)
     if not isinstance(value, dict):
         raise MediaError("Media probe returned an invalid object")
     return value
@@ -782,11 +783,14 @@ def probe_media(path: Path, expected: dict, *, source: bool = False, reference: 
     result["packet_evidence"] = {}
     for stream, selected in zip([*video, *audio], [expected["video"], *expected["audio"]]):
         result["packet_evidence"][str(stream["index"])] = stream_evidence(path, stream, selected, video_duration)
+    # Even the first packet of a sparse subtitle track can require reading
+    # the entire container. Use the same bounded budget as extraction.
+    subtitle_timeout = min(1800, 60 + metadata.st_size // (4 * 1024 * 1024))
     for stream in subtitles:
         packets = run_probe([
             "-select_streams", str(stream["index"]), "-read_intervals", "%+#1",
             "-show_packets", "-show_entries", "packet=pts_time,size", str(path),
-        ]).get("packets", [])
+        ], timeout=subtitle_timeout).get("packets", [])
         present = any(packet_bytes(packet) > 0 for packet in packets)
         result["packet_evidence"][str(stream["index"])] = {"count": int(present)}
     if not source:
@@ -801,7 +805,6 @@ def probe_media(path: Path, expected: dict, *, source: bool = False, reference: 
             # Read a feature-length container once for all subtitles. The input
             # size budgets a conservative local scan without a short-clip-only
             # deadline; output files remain bounded by the kernel and parser.
-            extraction_timeout = min(1800, max(60, 60 + metadata.st_size // (4 * 1024 * 1024)))
             # Only explicit cleanup may retire these paths. A finalizer must
             # not unlink a live extractor's outputs after both waits failed.
             owners: list[subprocess.Popen[bytes] | None] = []
@@ -821,7 +824,7 @@ def probe_media(path: Path, expected: dict, *, source: bool = False, reference: 
                     descriptor = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                     os.close(descriptor)
                     arguments.extend(["-map", f"0:s:{index}", "-c:s", "copy", "-f", "srt", str(output)])
-                run_media_tool("ffmpeg", arguments, timeout=extraction_timeout, output_file_limit=MAX_SUBTITLE_BYTES,
+                run_media_tool("ffmpeg", arguments, timeout=subtitle_timeout, output_file_limit=MAX_SUBTITLE_BYTES,
                                watched_outputs=outputs, output_owners=owners)
                 total = 0
                 for output, track in zip(outputs, prepared["tracks"]):
