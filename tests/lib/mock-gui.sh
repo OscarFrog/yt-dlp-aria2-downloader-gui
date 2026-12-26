@@ -2228,7 +2228,10 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
                 verify_handoff(case_id, draft, exit_code)
             lines = [diagnostic]
         elif exit_code == 65:
-            if case_id == 'empty-audio':
+            if case_id == 'rows-full':
+                lines = ['Error: invalid track catalogue or selection; analyze the programme again.',
+                         'The track catalogue is invalid. Analyze the programme again.']
+            elif case_id == 'empty-audio':
                 lines = ['Select at least one audio track.']
             elif case_id.startswith(('invalid-public-', 'excluded-audio-')) or case_id == 'obsolete-policy':
                 if case_id == 'obsolete-policy':
@@ -2271,7 +2274,9 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
         case.mkdir(mode=0o700)
         session = case / 'session'
         session.mkdir(mode=0o700)
-        if name == 'draft-move':
+        if name == 'rows-full':
+            (session / 'arte-rows').symlink_to('/dev/full')
+        elif name == 'draft-move':
             (session / 'arte-selection-confirmation.json').mkdir(mode=0o700)
         elif name == 'log-open':
             (session / 'live.log').mkdir(mode=0o700)
@@ -2299,7 +2304,7 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
             stderr=subprocess.PIPE, timeout=20, check=False)
         if result.returncode != expected:
             raise AssertionError(f'{name}: expected {expected}, got {result.returncode}')
-        if expected == 73 and result.stdout:
+        if (expected == 73 or name == 'rows-full') and result.stdout:
             raise AssertionError(name + ': unexpected output on storage failure')
         confirmed = session / ('second-selection.json' if second_data is not None else 'selection.json')
         verify_handoff(name, confirmed, expected)
@@ -2327,6 +2332,7 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
             assert selected['audio_mode'] == 'custom' and selected['subtitle_mode'] in ('none', 'custom'), name
         return selected, dialogs, states
 
+    run('rows-full', {}, 65, count=0)
     run('draft-move', {}, 73, count=0)
     run('log-open', {}, 73, count=0)
     selected, dialogs, states = run('initial-vo-french', {}, 0)
@@ -2380,6 +2386,16 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
             assert all('(default)' not in label for checked, label in checks.values()), name
         else:
             assert checks['fr'][0] and '(default)' in checks['fr'][1], name
+
+    # Two originals and two full French translations require separate notices.
+    ambiguous = copy.deepcopy(catalogue)
+    ambiguous['audio'] = [dict(track, original=True) for track in catalogue['audio'] if track['id'] != 'fr']
+    ambiguous['subtitles'] = [dict(catalogue['subtitles'][0], id=key) for key in ('fr', 'fr-two')]
+    selected, dialogs, states = run('ambiguous-recommendations', {}, 0, ambiguous)
+    assert states[0]['selection']['messages'] == ['original_audio_ambiguous', 'french_full_ambiguous']
+    assert states[1]['selection']['messages'] == ['french_full_ambiguous']
+    assert checklist(dialogs[1])[none_id][0] and selected['subtitles'] == []
+    assert selected['subtitle_mode'] == 'none' and selected['default_subtitle'] is None
 
     prior_default = copy.deepcopy(unknown)
     prior_default['audio'] = [x for x in prior_default['audio'] if x['language'] != 'fr']

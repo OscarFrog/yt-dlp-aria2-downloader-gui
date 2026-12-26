@@ -3510,7 +3510,8 @@ wait_for_arte_catalogue() {
 
 # Export only bounded labels and verified choices, never extraction data.
 arte_gui_catalogue() {
-    python3 -I -B - "${SCRIPT_DIR}/private-art-tracks.py" "${ARTE_CATALOG_FILE}" "$@" <<'PY_ARTE_GUI'
+    # Report a failed response write once, without retrying a buffered flush at exit.
+    python3 -I -B -u - "${SCRIPT_DIR}/private-art-tracks.py" "${ARTE_CATALOG_FILE}" "$@" <<'PY_ARTE_GUI'
 import importlib.util
 import os
 import stat

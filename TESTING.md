@@ -3834,6 +3834,11 @@ selection must leave no handoff entry, even a dangling symbolic link.
 Block the initial draft move and the log open separately. Require the full
 fixture path in the filesystem diagnostic, status 73, empty stdout and no checklist.
 Only the failed move may leave a valid recommendation in the draft.
+Send the initial rows to `/dev/full` and require status 65, empty stdout,
+only the two fixed diagnostics, no dialog and no handoff. With two marked
+originals and two full French translations, check both notices before
+audio confirmation and only the translation notice afterwards. The dialog
+must offer No subtitles as the initial choice.
 Public-document
 assertions in `test-static.sh` check the equivalent generic English/French
 guidance without restricting technical fixtures or historical release records.
