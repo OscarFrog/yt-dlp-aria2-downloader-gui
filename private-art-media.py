@@ -10,7 +10,7 @@ This module is deliberately non-executable and is invoked with python3.
 from __future__ import annotations
 
 import argparse
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import deque
 from contextlib import contextmanager, redirect_stderr, suppress
 from decimal import Decimal, InvalidOperation
@@ -1031,16 +1031,26 @@ def pair_initial_packet_clocks(old, new, allowance):
     low = max(old[0][0], new[0][0]) + allowance
     high = min(old[-1][0], new[-1][0]) - allowance
 
-    def ordered_pairs(left, right, width, *, inner=False):
+    def ordered_pairs(left, right, width, *, inner=False, anchors=()):
         # The earliest eligible point leaves the largest remaining suffix.
         position = 0
         pairs = []
         for index, (pts, _) in enumerate(left):
             if inner and not low < pts < high:
                 continue
-            while position < len(right) and right[position][0] < pts - width:
+            lower, upper = pts - width, pts + width
+            if anchors:
+                # A non-exact pair may touch an exact timestamp but cannot
+                # straddle it. Both endpoints still move monotonically.
+                first = bisect_left(anchors, pts)
+                last = bisect_right(anchors, pts)
+                if first:
+                    lower = max(lower, anchors[first - 1])
+                if last < len(anchors):
+                    upper = min(upper, anchors[last])
+            while position < len(right) and right[position][0] < lower:
                 position += 1
-            if position < len(right) and right[position][0] <= pts + width:
+            if position < len(right) and right[position][0] <= upper:
                 pairs.append((index, position))
                 position += 1
             elif inner:
@@ -1063,14 +1073,14 @@ def pair_initial_packet_clocks(old, new, allowance):
                 target = displaced
         return partners.items()
 
-    def window(left, right):
-        maximum = ordered_pairs(left, right, allowance)
+    def window(left, right, anchors=()):
+        maximum = ordered_pairs(left, right, allowance, anchors=anchors)
         if len(maximum) == len(left) == len(right):
             return maximum
-        source_required = ordered_pairs(left, right, allowance, inner=True)
+        source_required = ordered_pairs(left, right, allowance, inner=True, anchors=anchors)
         if source_required is None:
             raise MediaError("Source packet timestamps have no complete corresponding window")
-        output_required = ordered_pairs(right, left, allowance, inner=True)
+        output_required = ordered_pairs(right, left, allowance, inner=True, anchors=anchors)
         if output_required is None:
             raise MediaError("Presentation timestamps changed within the initial packet window")
         with_output = cover(maximum, ((i, j) for j, i in output_required))
@@ -1086,24 +1096,32 @@ def pair_initial_packet_clocks(old, new, allowance):
         if len(selected) == len(old) == len(new):
             return zip(old, new)
         exact = ordered_pairs(old, new, Decimal(0))
-        anchored = []
-        first = second = 0
-        for i, j in [*exact, (len(old), len(new))]:
-            try:
-                gap = window(old[first:i], new[second:j])
-            except MediaError:
-                break
-            anchored.extend((a + first, b + second) for a, b in gap)
-            if i < len(old):
-                anchored.append((i, j))
-            first, second = i + 1, j + 1
-        else:
-            if len(anchored) == len(selected):
-                # Every exact occurrence fits, alongside a maximum number of
-                # distinct pairs and every interior timestamp.
-                return ((old[i], new[j]) for i, j in anchored)
+        if not exact:
+            return ((old[i], new[j]) for i, j in selected)
 
-        # The exact anchors compete with a required or maximal correspondence.
+        # Reserve the common multiplicity at each PTS, not a particular
+        # occurrence. Equal timestamps can supply neighbours on either side.
+        anchors = [old[i][0] for i, _ in exact]
+        left = {i for i, _ in exact}
+        right = {j for _, j in exact}
+        rows = [i for i in range(len(old)) if i not in left]
+        cols = [j for j in range(len(new)) if j not in right]
+        try:
+            extra = window([old[i] for i in rows], [new[j] for j in cols], anchors)
+        except MediaError:
+            pass
+        else:
+            if len(exact) + len(extra) == len(selected):
+                left.update(rows[i] for i, _ in extra)
+                right.update(cols[j] for _, j in extra)
+                # Reinsert common packets in presentation order, keeping the
+                # original order of the decode clocks for tied timestamps.
+                selected = list(zip(sorted(left), sorted(right)))
+                if set(exact).issubset(selected):
+                    return ((old[i], new[j]) for i, j in selected)
+
+        # Moving an exact match to another occurrence also needs the
+        # ambiguity check, even if the common multiplicities all fit.
         # A neighbouring PTS must not certify a known DTS that another nearby
         # presentation timestamp could contradict. Track the range of known decode clocks in
         # the moving one-tick PTS window; each index enters and leaves once.
@@ -1148,6 +1166,24 @@ def pair_initial_packet_clocks(old, new, allowance):
     if not result:
         raise MediaError("Source packet timestamps have no complete corresponding window")
     return result
+
+
+def check_initial_window_end(before, after, old, new, allowance) -> None:
+    """A lost suffix must not shrink the entire region required to match."""
+    limit = min(old[0][0], new[0][0]) + 5 - 2 * allowance
+    if abs(old[-1][0] - new[-1][0]) <= allowance:
+        return
+    shorter = min(old[-1][0], new[-1][0])
+    longer = before if old[-1][0] > new[-1][0] else after
+    # The five-second FFprobe read can stop on the first packet at its
+    # boundary. Inspect validated PTS in read order: reordered video may
+    # still contain lower timestamps after that packet in the other read.
+    for packet in longer["head_timestamps"]:
+        pts = Decimal(str(packet["pts"]))
+        if pts > shorter + allowance:
+            if pts < limit:
+                raise MediaError("The initial packet window ends early")
+            break
 
 
 def compare_clocks(streams: list[dict], evidence: dict, originals: list[dict], source_evidence: dict) -> None:
@@ -1200,6 +1236,7 @@ def compare_clocks(streams: list[dict], evidence: dict, originals: list[dict], s
         if (any(dts is not None for _, dts in old)
                 and any(dts is not None for _, dts in new) and dts_comparisons == 0):
             raise MediaError("Known decode timestamps could not be compared")
+        check_initial_window_end(before, after, old, new, allowance)
 
 
 def aac_partial_terminal_frame(original: dict, current: dict, before: dict, after: dict, allowance: Decimal) -> bool:

@@ -1812,7 +1812,14 @@ the engine's private metadata directory until normal supervised retirement
 is safe. A refused pre-exec resource limit and collected exits allow immediate
 workspace cleanup. A/V comparisons use
 the source/output time bases (at most one millisecond) and match B-frame DTS
-by corresponding PTS; absent initial MKV DTS is not an invented clock shift.
+by corresponding PTS. For tied PTS, keep the decode clocks in their original
+order. A shifted packet can precede an exact match at the same timestamp.
+Absent initial MKV DTS supplies no comparison. If a read ends more than
+one tick earlier than its peer, the first packet beyond its last PTS and
+the tick allowance must reach the five-second read boundary within two
+ticks for start and end rounding. Check this in read order to allow
+reordered frames after that boundary. These samples do not establish
+continuity in the unobserved middle of a file.
 An omitted DTS or FFprobe's `N/A` represents an unavailable decode clock.
 Reject any other malformed DTS. Each retained single-stream input must
 report index zero before packet selection. Cleanup requires matching

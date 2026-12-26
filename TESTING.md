@@ -3982,11 +3982,19 @@ fixed-length interval after an inexact seek is not a comparable media endpoint.
 The five-second initial A/V windows pair individual packet occurrences in
 presentation order, including repeated PTS. Every packet strictly inside
 the shared window beyond one tick of either edge needs a distinct peer.
-Edge packets may differ between reads. Among maximum-cardinality pairings
+Edge packets may differ between reads. Keep one or three packets of the
+initial five-second read and remove the rest through the cutoff. Require
+a refusal in both directions even when the last packet of the file stays
+intact. Accept an extra packet within two ticks of the cutoff, including
+a reordered video packet following that boundary in the longer read.
+Among maximum-cardinality pairings
 covering both interiors, the comparison preserves all exact PTS matches
-when jointly possible. If conflicting exact matches prevent that choice,
-an ambiguous known DTS within the same one-tick neighbourhood fails the
-qualification. A wider PTS gap separates independent groups of candidates.
+when jointly possible. For a repeated PTS, reserve the number of common
+occurrences. A shifted neighbour may need the first occurrence and an
+exact match the second. Exercise both directions with a single comparable
+DTS and with an altered DTS. If an exact match needs a different occurrence
+or conflicting exact matches prevent that choice, an ambiguous known DTS
+within the same one-tick neighbourhood fails the qualification. A wider PTS gap separates independent groups of candidates.
 An absent initial DTS supplies no comparison. If both windows report DTS,
 at least one pair must have two known decode timestamps.
 Clock tolerances remain unchanged; altered clocks and truncated media must

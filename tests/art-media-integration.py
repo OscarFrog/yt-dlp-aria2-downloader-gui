@@ -1492,6 +1492,62 @@ class MediaValidationTests(unittest.TestCase):
                         MEDIA.compare_clocks([stream], evidence(final), [stream], evidence(original))
 
 
+    def test_exact_pts_with_a_surplus_on_either_edge(self) -> None:
+        # An exact match can use the second occurrence. Choosing the first
+        # would strand the preceding, shifted packet on the other side.
+        stream = {"index": 0, "codec_name": "h264", "time_base": "1/1000"}
+
+        def evidence(rows):
+            return {"0": {"first_pts_time": rows[0][0], "end": "9", "tail_complete": True,
+                          "terminal_packet": {"pts": "9", "dts": "9"},
+                          "head_timestamps": [{"pts": p, "dts": d} for p, d in rows]}}
+
+        short = [("0.001", "0"), ("0.001", "0")]
+        long = [("0", "-0.001"), ("0", "0"), ("0.001", "0")]
+        missing = [("0", None), ("0", None), ("0.001", "0")]
+        for left, right in ((short, long), (long, short), (short, missing), (missing, short)):
+            for changed in (False, True):
+                with self.subTest(first=left, changed=changed):
+                    before, after = evidence(left), evidence(right)
+                    if changed:
+                        after["0"]["head_timestamps"][-1]["dts"] = "-0.003"
+                        with self.assertRaisesRegex(MEDIA.MediaError, "Packet decode timestamps"):
+                            MEDIA.compare_clocks([stream], after, [stream], before)
+                    else:
+                        MEDIA.compare_clocks([stream], after, [stream], before)
+
+        # Both 0 ms packets are eligible for the shifted pair. Choosing the
+        # first would hide the conflicting second decode timestamp.
+        conflict = [("0", "-0.003"), ("0", "-0.001"), ("0.001", "0")]
+        tied = [("0.001", "-0.003"), ("0.001", "0")]
+        for left, right in ((conflict, tied), (tied, conflict)):
+            with self.subTest(first=left), self.assertRaisesRegex(MEDIA.MediaError, "cannot be attributed"):
+                MEDIA.compare_clocks([stream], evidence(right), [stream], evidence(left))
+
+    def test_shorter_initial_packet_read_cannot_hide_a_lost_suffix(self) -> None:
+        stream = {"index": 0, "codec_name": "aac", "codec_type": "audio", "time_base": "1/1000"}
+
+        def evidence(points):
+            return {"0": {"first_pts_time": points[0], "end": "20", "tail_complete": True,
+                          "terminal_packet": {"pts": "19.98", "dts": "19.98"},
+                          "head_timestamps": [{"pts": p, "dts": p} for p in points]}}
+
+        for shorter, longer, valid in (
+                (["0"], ["0", "2", "4"], False),
+                (["0", "0.02", "0.04"], ["0", "0.02", "0.04", "0.06", "4.999"], False),
+                (["1", "3"], ["1", "3", "5.997"], False),
+                (["1", "3"], ["1", "3", "5.998"], True),
+                (["0", "4.98"], ["0", "4.98", "4.999"], True),
+                (["0", "4.9"], ["0", "4.9", "4.999", "4.95"], True),
+                (["0", "2.5"], ["0", "2.5", "2.501"], True)):
+            for before, after in ((shorter, longer), (longer, shorter)):
+                with self.subTest(before=before, after=after):
+                    if valid:
+                        MEDIA.compare_clocks([stream], evidence(after), [stream], evidence(before))
+                    else:
+                        with self.assertRaisesRegex(MEDIA.MediaError, "initial packet window ends early"):
+                            MEDIA.compare_clocks([stream], evidence(after), [stream], evidence(before))
+
     def test_saved_packet_window_rejects_invalid_pts_and_present_dts(self) -> None:
         stream = {"index": 0, "codec_name": "aac", "time_base": "1/1000"}
         good = {"0": {"first_pts_time": "5", "end": "9", "tail_complete": True,
