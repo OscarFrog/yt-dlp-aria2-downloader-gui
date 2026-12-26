@@ -714,7 +714,8 @@ def subtitle_language_issue(entry: Mapping[str, object]) -> str | None:
             if normalized != "und":
                 languages.add(normalized)
     characteristics = str(hls.get("CHARACTERISTICS", ""))
-    for declared in re.findall(r"(?:^|,)tv\.arte\.subtitle\.version\.[a-z]+-([a-z]{3})(?=,|$)", characteristics, re.I):
+    # Ignore ASCII spaces at comma-separated field edges, never inside a version identifier.
+    for declared in re.findall(r"(?:^|,) *tv\.arte\.subtitle\.version\.[a-z]+-([a-z]{3}) *(?=,|$)", characteristics, re.I):
         if declared.lower() in LANG_CODES:
             languages.add(language(declared))
     return "conflicting_language" if len(languages) != 1 else None

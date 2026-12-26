@@ -616,6 +616,34 @@ class CatalogueTests(unittest.TestCase):
         _plan, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
         self.assertEqual(len(expected["subtitles"]), 4)
 
+    def test_subtitle_language_characteristic_edges(self):
+        ordinary = b"public.accessibility.transcribes-spoken-dialog"
+        french = b"tv.arte.subtitle.version.vo-fra"
+        german = b"tv.arte.subtitle.version.vo-all"
+        marker = french + b"," + ordinary
+        cases = (
+            (ordinary + b", " + german, []),
+            (german + b" ," + ordinary, []),
+            (b"  " + german + b"  ", []),
+            (ordinary + b", " + french, ["fr"]),
+            (b"x" + german, ["fr"]),
+            (german + b"x", ["fr"]),
+            (b"tv.arte.subtitle.version.vo -all", ["fr"]),
+        )
+        for value, expected in cases:
+            with self.subTest(value=value):
+                plan, resources = raw_fixture()
+                self.assertEqual(resources[MASTER].count(marker), 1)
+                resources[MASTER] = resources[MASTER].replace(marker, value)
+                fetch = FakeFetch(resources)
+                catalogue = ARTE.build_catalogue(plan, fetch)
+                choice = ARTE.choose(ARTE.public_catalogue(catalogue))
+                selected, target, _ = ARTE.apply_selection(plan, catalogue, choice, fetch=fetch)
+                ARTE.validate_plan_provenance(selected, target)
+                self.assertEqual(choice["subtitles"], expected)
+                self.assertEqual([row["id"] for row in target["subtitles"]], expected)
+                self.assertEqual(BASE + "film_st_VO-FRA_id.m3u8" in fetch.calls, bool(expected))
+
     def test_alias_requires_content_proof(self):
         self.resources[OTHER + "text.vtt"] = b"WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nDifferent Japanese text\n"
         catalogue = self.coherent_alias_catalogue()
