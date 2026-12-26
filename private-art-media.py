@@ -539,7 +539,8 @@ def content_streams(probe: dict) -> tuple[list[dict], list[dict], list[dict]]:
         disposition = stream.get("disposition", {})
         if not isinstance(disposition, dict):
             raise MediaError("Output contains an invalid disposition")
-        if not isinstance(kind, str) or kind not in categories or disposition.get("attached_pic", 0):
+        attached = disposition.get("attached_pic", 0)
+        if not isinstance(kind, str) or kind not in categories or type(attached) is not int or attached != 0:
             raise MediaError("Output contains an unexpected stream or attachment")
         if kind in ("audio", "subtitle"):
             check_stream_role(stream, kind)

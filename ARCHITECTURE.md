@@ -1762,9 +1762,11 @@ Before publication, validation checks the frozen plan's provenance and the
 remuxed file's exact tracks, metadata and dispositions. Each copied audio
 or video stream must match a non-placeholder source codec name. Two missing or
 placeholder values cannot establish identity. Default flags and
-audio/subtitle forced flags must match the expected integer bits. The
-single-packet subtitle probe records presence as an integer bit. Boolean
-and floating-point JSON values cannot stand in for these integers.
+audio/subtitle forced flags must match the expected integer bits. In the
+multitrack inventory, an optional attached-picture flag must be integer
+zero when present. The single-packet subtitle probe records presence as an
+integer bit. Boolean and floating-point JSON values cannot stand in for
+these integers.
 An absent or `N/A` stream start means zero. A supplied start must be a
 valid finite offset, including legitimate negative values. Every video/audio
 stream must have a coherent own duration and actual packets reaching its

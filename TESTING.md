@@ -3777,6 +3777,9 @@ a valid representation. Check their order, independent nested values and
 the combined 32-descriptor limit. Empty sets ignore unused descriptors.
 In the multitrack inventory, reject non-text codec types with the same
 diagnostic as unknown streams. Exercise video, audio and subtitle positions.
+Allow an omitted attached-picture flag or integer zero in this inventory.
+Reject false, a floating-point zero, null and empty collections as well as
+nonzero flags. Keep the ordinary publication summary's separate requirements.
 Reject arrays and objects in expected audio and subtitle roles with the
 same diagnostic as an unknown role. Require status 65 and no remux arguments.
 A late audio partial replacement must invalidate resume authority. Check
