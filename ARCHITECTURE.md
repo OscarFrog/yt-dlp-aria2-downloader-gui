@@ -1766,7 +1766,9 @@ audio/subtitle forced flags must match the expected integer bits. In the
 multitrack inventory, an optional attached-picture flag must be integer
 zero when present. The single-packet subtitle probe records presence as an
 integer bit. Boolean and floating-point JSON values cannot stand in for
-these integers.
+these integers. Every probe used for validation, including a retained
+component inventory and a pre-remux baseline, must map each stream index
+to exactly one packet evidence object. Reject missing or additional entries.
 An absent or `N/A` stream start means zero. A supplied start must be a
 valid finite offset, including legitimate negative values. Every video/audio
 stream must have a coherent own duration and actual packets reaching its

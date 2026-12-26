@@ -767,6 +767,20 @@ class MediaValidationTests(unittest.TestCase):
         self.expected = expected_fixture()
         self.probe = probe_fixture()
 
+    def remove_fixture_subtitle(self, probe: dict) -> None:
+        removed = probe["streams"].pop()
+        self.assertEqual(removed["codec_type"], "subtitle")
+        del probe["packet_evidence"][str(removed["index"])], probe["subtitle_cues"]
+
+    @staticmethod
+    def add_fixture_clocks(*probes: dict) -> None:
+        for probe in probes:
+            for index in (0, 1):
+                probe["streams"][index].update(time_base="1/1000", codec_name=("h264", "aac")[index])
+                probe["packet_evidence"][str(index)].update(
+                    first_pts_time="0", terminal_packet={"pts": "19.98", "dts": "19.98"},
+                    head_timestamps=[{"pts": "0", "dts": "0"}])
+
     def test_complete_selected_streams_accept_long_subtitle_container(self) -> None:
         MEDIA.validate_media(self.probe, self.expected, {})
         for field in ("format", "format tags", "video tags"):
@@ -783,8 +797,7 @@ class MediaValidationTests(unittest.TestCase):
                     with self.assertRaisesRegex(MEDIA.MediaError, f"^Output retains unexpected {category} metadata$"):
                         MEDIA.validate_media(probe, self.expected, {})
         self.expected["subtitles"] = []
-        self.probe["streams"].pop()
-        del self.probe["packet_evidence"]["2"], self.probe["subtitle_cues"]
+        self.remove_fixture_subtitle(self.probe)
         MEDIA.validate_media(self.probe, self.expected, {})
         for value in (None, False, []):
             with self.subTest(empty_cues=value):
@@ -928,10 +941,39 @@ class MediaValidationTests(unittest.TestCase):
     def test_each_audio_tail_is_required(self) -> None:
         self.expected["audio"].append(dict(self.expected["audio"][0], id="fr", default=False, language="fr"))
         self.probe["streams"].insert(2, {"index": 3, "codec_type": "audio", "tags": {"language": "fra"}})
-        self.probe["streams"].pop()
+        self.remove_fixture_subtitle(self.probe)
         self.probe["packet_evidence"]["3"] = dict(self.probe["packet_evidence"]["1"], end="2")
         with self.assertRaisesRegex(MEDIA.MediaError, "packets end"):
             MEDIA.validate_media(self.probe, self.expected, {}, source=True)
+
+    def test_packet_inventory_matches_every_stream_before_comparing_clocks(self) -> None:
+        source = copy.deepcopy(self.probe)
+        self.remove_fixture_subtitle(source)
+        self.add_fixture_clocks(source, self.probe)
+        MEDIA.validate_media(self.probe, self.expected, {}, baseline=source)
+        for phase in ("output", "source", "baseline", "components"):
+            original = self.probe if phase == "output" else source
+            for index in original["packet_evidence"]:
+                for fault in ("missing", "extra", "renamed", None, [], False, "text"):
+                    probe = copy.deepcopy(original)
+                    evidence = probe["packet_evidence"]
+                    if fault == "missing":
+                        del evidence[index]
+                    elif fault == "extra":
+                        evidence["9"] = evidence[index]
+                    elif fault == "renamed":
+                        evidence["9"] = evidence.pop(index)
+                    else:
+                        evidence[index] = fault
+                    with (self.subTest(phase=phase, index=index, fault=fault),
+                          self.assertRaisesRegex(MEDIA.MediaError, "^Packet evidence does not match the stream inventory$")):
+                        if phase == "components":
+                            with mock.patch.object(MEDIA, "validate_component_records", return_value=[]):
+                                MEDIA.validate_media(self.probe, self.expected, {}, components=probe)
+                        elif phase == "baseline":
+                            MEDIA.validate_media(self.probe, self.expected, {}, baseline=probe)
+                        else:
+                            MEDIA.validate_media(probe, self.expected, {}, source=phase == "source")
 
     def test_video_truncation_is_not_masked_by_subtitle_duration(self) -> None:
         self.probe["packet_evidence"]["0"]["end"] = "2"
@@ -1040,7 +1082,7 @@ class MediaValidationTests(unittest.TestCase):
                     self.assertEqual(str(caught.exception), reason)
 
     def test_source_disposition_can_be_absent_but_must_be_an_object_if_present(self) -> None:
-        self.probe["streams"].pop()
+        self.remove_fixture_subtitle(self.probe)
         video = self.probe["streams"][0]
         del video["disposition"]
         MEDIA.validate_media(self.probe, self.expected, {}, source=True)
@@ -1050,7 +1092,7 @@ class MediaValidationTests(unittest.TestCase):
                 MEDIA.validate_media(self.probe, self.expected, {}, source=True)
 
     def test_source_language_mismatch_cannot_be_relabelled(self) -> None:
-        self.probe["streams"].pop()
+        self.remove_fixture_subtitle(self.probe)
         audio = self.probe["streams"][1]
         for tags in ({}, {"language": "und"}, {"LANGUAGE": "jpn"}, {"Language": "ja-JP"}):
             with self.subTest(accepted=tags):
@@ -1065,12 +1107,7 @@ class MediaValidationTests(unittest.TestCase):
                 audio["tags"] = tags
                 MEDIA.validate_media(self.probe, self.expected, {}, source=True)
         final = probe_fixture()
-        for probe in (self.probe, final):
-            for index in (0, 1):
-                probe["streams"][index].update(time_base="1/1000", codec_name=("h264", "aac")[index])
-                probe["packet_evidence"][str(index)].update(
-                    first_pts_time="0", terminal_packet={"pts": "19.98", "dts": "19.98"},
-                    head_timestamps=[{"pts": "0", "dts": "0"}])
+        self.add_fixture_clocks(self.probe, final)
         audio["tags"] = {"LANGUAGE": "jpn"}
         MEDIA.validate_media(final, self.expected, {}, baseline=self.probe)
         audio["tags"] = {"LANGUAGE": "deu"}

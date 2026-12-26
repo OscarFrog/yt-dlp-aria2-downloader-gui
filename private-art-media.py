@@ -874,6 +874,16 @@ def probe_media(path: Path, expected: dict, *, source: bool = False, reference: 
     return result
 
 
+def checked_packet_evidence(probe: dict) -> dict:
+    """Match one object to every distinct index already verified by check_counts."""
+    evidence = probe.get("packet_evidence")
+    streams = probe["streams"]
+    if (not isinstance(evidence, dict) or len(evidence) != len(streams)
+            or any(not isinstance(evidence.get(str(stream["index"])), dict) for stream in streams)):
+        raise MediaError("Packet evidence does not match the stream inventory")
+    return evidence
+
+
 def valid_output_tags(tags: object, allowed: set[str]) -> bool:
     """FFprobe tags are text. Case variants must not hide a second value."""
     if not isinstance(tags, dict) or len(tags) > len(allowed):
@@ -894,18 +904,16 @@ def validate_media(probe: dict, expected: dict, plan: dict, *, source: bool = Fa
                    components: dict | None = None) -> None:
     validate_provenance(plan, expected)
     video, audio, subtitles = check_counts(probe, expected, source=source)
-    evidence = probe.get("packet_evidence")
-    if not isinstance(evidence, dict):
-        raise MediaError("Output has no per-stream packet evidence")
+    evidence = checked_packet_evidence(probe)
     if components is not None:
         validate_component_records(components, expected, plan)
         original_video, original_audio, _ = check_counts(components, expected, source=True)
-        compare_clocks([*video, *audio], evidence, [*original_video, *original_audio], components["packet_evidence"])
-    video_duration = decimal_value(evidence.get(str(video[0]["index"]), {}).get("duration"), positive=True)
+        compare_clocks([*video, *audio], evidence, [*original_video, *original_audio], checked_packet_evidence(components))
+    video_duration = decimal_value(evidence[str(video[0]["index"])].get("duration"), positive=True)
     if video_duration is None:
         raise MediaError("Output has no usable video duration")
     for stream, selected in zip([*video, *audio], [expected["video"], *expected["audio"]]):
-        packet = evidence.get(str(stream["index"]), {})
+        packet = evidence[str(stream["index"])]
         if packet.get("tail_complete") is not True:
             raise MediaError("Stream has no complete end-of-stream packet evidence")
         actual = decimal_value(packet.get("duration"), positive=True)
@@ -931,7 +939,7 @@ def validate_media(probe: dict, expected: dict, plan: dict, *, source: bool = Fa
                 tags = checked_track_tags(stream, track["language"], source=False)
                 if kind == "subtitle":
                     # The single-packet probe stores int(present), not an arbitrary count.
-                    count = evidence.get(str(stream["index"]), {}).get("count", 0)
+                    count = evidence[str(stream["index"])].get("count", 0)
                     if type(count) is not int or count not in (0, 1):
                         raise MediaError("Selected subtitle packet evidence is invalid")
                     if count == 0:
@@ -953,8 +961,7 @@ def validate_media(probe: dict, expected: dict, plan: dict, *, source: bool = Fa
                 raise MediaError("Final subtitle cues differ in count, text or exact millisecond timing")
         if baseline is not None:
             source_video, source_audio, _ = check_counts(baseline, expected, source=True)
-            source_evidence = baseline.get("packet_evidence") or {}
-            compare_clocks([*video, *audio], evidence, [*source_video, *source_audio], source_evidence)
+            compare_clocks([*video, *audio], evidence, [*source_video, *source_audio], checked_packet_evidence(baseline))
         video_default = video[0].get("disposition", {}).get("default", 0)
         if type(video_default) is not int or video_default != 1:
             raise MediaError("Output video default disposition is invalid")

@@ -3687,6 +3687,10 @@ python3 -B tests/art-media-integration.py --real-tools
 
 Require the GUI to refuse a truncated audio or subtitle choice even if the
 first ID is valid. Keep the successful two-track handoff as a control.
+For the output, the source, the pre-remux baseline and the retained
+components, remove, add or rename a packet evidence key, then try non-object
+entries for each stream. Require an inventory refusal before comparing those
+clocks. Keep evidence in sync when removing a stream from a test fixture.
 For media validation, distinguish missing or unavailable stream origins from
 invalid ones at duration, packet probing and final comparison. Exercise flags
 and packet presence with Boolean and fractional impostors as well as integers.
