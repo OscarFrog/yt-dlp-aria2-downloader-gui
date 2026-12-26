@@ -951,6 +951,26 @@ class MediaValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(MEDIA.MediaError, "language differs"):
             MEDIA.validate_media(final, self.expected, {}, baseline=self.probe)
 
+    def test_track_role_containers_receive_the_standard_refusal(self) -> None:
+        reason = "Selection contains an excluded or unknown track role; select the tracks again"
+        for kind in ("audio", "subtitles"):
+            for role in (["main"], {"private-sentinel": "full"}):
+                expected = expected_fixture()
+                expected[kind][0]["role"] = role
+                with self.subTest(kind=kind, role=role, level="helper"):
+                    with self.assertRaises(MEDIA.MediaError) as caught:
+                        MEDIA.checked_expected(expected)
+                    self.assertEqual(str(caught.exception), reason)
+                with self.subTest(kind=kind, role=role, level="command"), tempfile.TemporaryDirectory() as directory:
+                    plan, tracks = Path(directory) / "plan.json", Path(directory) / "tracks.json"
+                    write_json(plan, {})
+                    write_json(tracks, expected)
+                    result = subprocess.run([sys.executable, "-IB", PROJECT / "private-art-media.py",
+                                             "remux-arguments", "--expected", tracks, "--plan", plan],
+                                            capture_output=True, timeout=10)
+                    self.assertEqual((result.returncode, result.stdout), (65, b""))
+                    self.assertEqual(result.stderr, f"Error [MEDIA_VALIDATION]: {reason}.\n".encode())
+
     def test_excluded_role_and_hearing_disposition_are_rejected(self) -> None:
         self.expected["audio"][0]["role"] = "hearing_impaired"
         with self.assertRaisesRegex(MEDIA.MediaError, "excluded"):

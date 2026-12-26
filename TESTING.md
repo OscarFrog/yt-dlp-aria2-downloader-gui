@@ -3766,8 +3766,10 @@ Synthetic DASH descriptors test representation attribution and refusal of
 ambiguous identities. Read shared descriptors once per adaptation set with
 a valid representation. Check their order, independent nested values and
 the combined 32-descriptor limit. Empty sets ignore unused descriptors.
-A late audio partial replacement must invalidate resume
-authority. Check stream titles and dispositions on audio-only output as well.
+Reject arrays and objects in expected audio and subtitle roles with the
+same diagnostic as an unknown role. Require status 65 and no remux arguments.
+A late audio partial replacement must invalidate resume authority. Check
+stream titles and dispositions on audio-only output as well.
 Use the real helper for an empty subtitle choice. Inject missing, truncated,
 NUL-bearing and extra records at the engine boundary. Require status 65
 before progress or workspace creation even with case folding enabled. Keep

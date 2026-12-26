@@ -191,12 +191,13 @@ def checked_expected(expected: dict) -> None:
             if type(track.get("default")) is not bool:
                 raise MediaError("Default disposition is invalid")
             allowed_roles = {"main"} if kind == "audio" else {"full", "forced"}
-            if track.get("role") not in allowed_roles or excluded_track(track, kind):
+            role = track.get("role")
+            if not isinstance(role, str) or role not in allowed_roles or excluded_track(track, kind):
                 raise MediaError("Selection contains an excluded or unknown track role; select the tracks again")
             if kind == "audio" and track.get("forced", False) is not False:
                 raise MediaError("Forced audio disposition is invalid")
             if kind == "subtitle" and (type(track.get("forced")) is not bool
-                                       or track["forced"] != (track["role"] == "forced")):
+                                       or track["forced"] != (role == "forced")):
                 raise MediaError("Forced subtitle disposition is invalid")
     if sum(track["default"] for track in audio) != 1:
         raise MediaError("Selection requires exactly one default audio")
