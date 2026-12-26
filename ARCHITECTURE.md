@@ -1855,9 +1855,14 @@ terminal frame, even when their bytes match. A tie at an earlier timestamp
 does not affect a later unique maximum. Ordinary clock checks still apply.
 The nominal-duration representation is accepted only with matching sample rates, terminal packet bytes and
 PTS/DTS, a proven original partial frame, and endpoint metadata consistent with
-either that original endpoint or the same frame's nominal endpoint. The
-timestamp tolerance is unchanged; altered timestamps, a missing terminal
-packet or inconsistent endpoint metadata still fail. This does not assert that
+the original endpoint or the same frame's nominal endpoint. On the MKV
+millisecond grid a partial frame lasting at most half a tick can also
+produce a declared end that includes one frame of codec delay. Require
+matching positive `initial_padding` sample counts from both probes and
+a delay within one tick of the measured nominal duration. Never infer
+the delay from the first PTS. The AAC timestamp tolerance is unchanged.
+Altered timestamps, a missing terminal packet or inconsistent endpoint
+metadata still fail. This does not assert that
 every player trims MP4 padding identically when playing MKV.
 This is packet-tail
 qualification, not complete media decoding. No remote URL or extraction

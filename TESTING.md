@@ -4014,6 +4014,11 @@ Tie the maximum PTS on either side, with identical and distinct packet
 contents in both orders. Refuse the partial AAC exception in each case.
 Retain ordinary clock comparisons and allow a later unique maximum to
 supersede an earlier tie.
+For a two-sample terminal AAC frame, check the last packet hash and
+count on a real copy. Exercise a duration tag including the measured codec
+delay. Reject unequal, malformed or oversized delay counts and a declared
+endpoint derived only from a negative first PTS. A shifted timeline must
+not change the measured codec delay.
 For preserved packet ends, a duration tag may also describe the full observed
 packet span, including negative AAC priming timestamps. That value is derived
 from the actual packets, never a fixed offset or a larger clock tolerance.

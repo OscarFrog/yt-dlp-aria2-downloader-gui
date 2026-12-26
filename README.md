@@ -258,6 +258,7 @@ distinguished. Availability depends on the programme, territory and rights.
 The MKV contains exactly the chosen tracks, without re-encoding video or audio.
 When assembling the selected tracks, the downloader compares packet timestamps with the source.
 For fractional frame rates, it also checks the last video packet before accepting a small rounding difference in the end time.
+For a very short final AAC frame, it can also verify the encoder delay reported by both files.
 Conflicting decode times that prevent a reliable match stop publication of the MKV.
 Duplicate language tags or a reported language that conflicts with the selection also stop publication.
 Final track and container tags must contain text and have unique names, even when capitalization differs.

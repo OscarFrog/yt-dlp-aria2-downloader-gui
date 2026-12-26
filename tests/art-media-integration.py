@@ -419,6 +419,7 @@ class SubtitleReferenceTests(unittest.TestCase):
                 if "-show_streams" in arguments:
                     fields = arguments[arguments.index("-show_entries") + 1].split(":")
                     self.assertEqual("chapter=id" in fields, not source)
+                    self.assertIn("initial_padding", fields[0].removeprefix("stream=").split(","))
                     deadlines.append(("streams", timeout))
                     return json.dumps({"streams": streams[:2] if source else streams}).encode()
                 index = arguments[arguments.index("-select_streams") + 1]
@@ -1720,6 +1721,35 @@ class MediaValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(MEDIA.MediaError, "presentation timestamps"):
             MEDIA.compare_clocks([video], {"0": good_video}, [video], {"0": uncertain_video})
 
+    def test_aac_short_last_frame_can_include_matching_codec_padding(self) -> None:
+        source = {"index": 0, "codec_type": "audio", "codec_name": "aac", "sample_rate": "48000",
+                  "initial_padding": 1024, "time_base": "1/48000"}
+        output = dict(source, time_base="1/1000")
+        before = {"first_pts_time": "-0.021333", "tail_complete": True,
+                  "head_timestamps": [{"pts": "-0.021333", "dts": "-0.021333"}],
+                  "end": "2.005375", "declared_end": "2.005375", "duration_packet_count": 95,
+                  "nominal_packet_duration": "0.021333", "terminal_packet": {
+                      "pts": "2.005333", "dts": "2.005333", "duration": "0.000042",
+                      "size": 4, "data_hash": "SHA256:" + "f" * 64}}
+        after = copy.deepcopy(before)
+        after.update(first_pts_time="-0.021", end="2.026", declared_end="2.047",
+                     nominal_packet_duration="0.021", head_timestamps=[{"pts": "-0.021", "dts": "-0.021"}])
+        after["terminal_packet"].update(pts="2.005", dts="2.005", duration="0.021")
+        for start in (None, "-0.513", "0.979"):
+            with self.subTest(start=start):
+                left, right = copy.deepcopy(before), copy.deepcopy(after)
+                if start is not None:
+                    for side in (left, right):
+                        side.update(first_pts_time=start, head_timestamps=[{"pts": start, "dts": start}])
+                MEDIA.compare_clocks([output], {"0": right}, [source], {"0": left})
+        for padding in (None, 0, 1023, 43200, True, 1024.0, "N/A"):
+            with self.subTest(padding=padding), self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
+                MEDIA.compare_clocks([dict(output, initial_padding=padding)], {"0": after}, [source], {"0": before})
+        for padding, end in ((1024, "2.050"), (43200, "2.926"), (0, "2.047")):
+            with self.subTest(padding=padding, end=end), self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
+                MEDIA.compare_clocks([dict(output, initial_padding=padding)], {"0": dict(after, declared_end=end)},
+                                     [dict(source, initial_padding=padding)], {"0": before})
+
     def test_aac_partial_terminal_frame_requires_identity_and_bounded_duration(self) -> None:
         original = {"index": 0, "codec_type": "audio", "codec_name": "aac", "sample_rate": "44100", "time_base": "1/44100"}
         current = dict(original, time_base="1/1000")
@@ -1840,8 +1870,8 @@ class MediaValidationTests(unittest.TestCase):
             self.assertFalse(aac_declared_end_matches_packets(before, dict(after, declared_end=declared_end), timestamps, allowance))
         self.assertFalse(aac_declared_end_matches_packets(before, after, [], allowance))
         self.assertFalse(aac_declared_end_matches_packets(before, after, [MEDIA.Decimal("0"), timestamps[1]], allowance))
-        # The nominal-frame exception permits only its original or new end;
-        # a changed packet end cannot borrow the preserved-frame span rule.
+        # Without measured codec padding a changed packet end cannot
+        # borrow the preserved-frame span rule.
         normalized = dict(after, end="1.021", declared_end="1.044")
         self.assertFalse(aac_declared_end_matches_packets(before, normalized, timestamps, allowance))
         for declared_end in ("1", "1.021"):
@@ -3002,6 +3032,27 @@ if REAL_TOOLS:
                     for key in ("size", "data_hash"):
                         self.assertEqual(before["terminal_packet"][key], after["terminal_packet"][key])
                     MEDIA.compare_clocks([current], {"0": after}, [original], {"0": before})
+
+        def test_aac_final_two_samples_survive_a_copy_remux(self) -> None:
+            source = self.root / "last-two.m4a"
+            final = self.root / "last-two.mkv"
+            command(["ffmpeg", "-v", "error", "-nostdin", "-f", "s16le", "-ar", "48000", "-ac", "1",
+                     "-i", "pipe:0", "-c:a", "aac", "-b:a", "64k", "-movie_timescale", "48000", str(source)],
+                    input=bytes(2 * (94 * 1024 + 2)))
+            command(["ffmpeg", "-v", "error", "-nostdin", "-copyts", "-i", str(source), "-map", "0",
+                     "-c", "copy", "-avoid_negative_ts", "disabled", "-map_metadata", "-1", str(final)])
+
+            def read(path):
+                probe = command(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(path)])
+                stream, = json.loads(probe.stdout)["streams"]
+                return stream, MEDIA.stream_evidence(path, stream, {"duration": 2}, Decimal(2))
+
+            original, before = read(source)
+            current, after = read(final)
+            self.assertLess(Decimal(before["terminal_packet"]["duration"]), Decimal("0.0005"))
+            self.assertEqual(before["count"], after["count"])
+            self.assertEqual(before["terminal_packet"]["data_hash"], after["terminal_packet"]["data_hash"])
+            MEDIA.compare_clocks([current], {"0": after}, [original], {"0": before})
 
         def test_partial_terminal_aac_frame_survives_two_copy_remuxes(self) -> None:
             source = self.root / "partial-frame.m4a"

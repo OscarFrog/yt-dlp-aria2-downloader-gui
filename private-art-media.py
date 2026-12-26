@@ -742,7 +742,8 @@ def probe_components(plan: dict, expected: dict) -> dict:
             raise MediaError("Retained source component is missing or unsafe")
         identity = file_identity(metadata)
         probe = run_probe(["-show_streams", "-show_entries",
-                           "stream=index,codec_type,codec_name,start_time,duration,time_base,sample_rate:stream_tags:stream_disposition", str(path)])
+                           "stream=index,codec_type,codec_name,start_time,duration,time_base,sample_rate,initial_padding:"
+                           "stream_tags:stream_disposition", str(path)])
         streams = probe.get("streams")
         kind = "video" if index == 0 else "audio"
         # The unfiltered component probe must report a single stream at
@@ -820,7 +821,7 @@ def probe_media(path: Path, expected: dict, *, source: bool = False, reference: 
     if not stat.S_ISREG(metadata.st_mode) or metadata.st_size <= 0:
         raise MediaError("Output must be a nonempty regular media file")
     identity = [metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns]
-    fields = ("stream=index,codec_type,codec_name,start_time,duration,time_base,sample_rate:"
+    fields = ("stream=index,codec_type,codec_name,start_time,duration,time_base,sample_rate,initial_padding:"
               "stream_tags:stream_disposition:format=start_time,duration:format_tags")
     if not source:
         # The final remux drops all chapters. Only ask for their IDs in the same bounded probe.
@@ -1310,6 +1311,15 @@ def aac_partial_terminal_frame(original: dict, current: dict, before: dict, afte
     if (type(before.get("duration_packet_count")) is not int or before["duration_packet_count"] < 3
             or type(after.get("duration_packet_count")) is not int or after["duration_packet_count"] < 3):
         return False
+    # For a sub-tick final frame the muxer can include one frame of
+    # codec delay in DURATION. An initial PTS is not evidence of padding.
+    samples = probe_count(current.get("initial_padding"))
+    declared = (old_declared, new_end)
+    if (samples and samples == probe_count(original.get("initial_padding"))
+            and old_duration <= allowance / 2 and current.get("time_base") == "1/1000"):
+        padding = Decimal(samples) / frequency
+        if abs(padding - nominal) <= allowance:
+            declared = (*declared, new_end + padding)
     return (
         old_duration < nominal - allowance
         and abs(old_pts - new_pts) <= allowance
@@ -1321,7 +1331,7 @@ def aac_partial_terminal_frame(original: dict, current: dict, before: dict, afte
         and abs(old_declared - old_end) <= allowance
         and old_declared >= new_pts - allowance
         and old_declared <= new_end + allowance
-        and (abs(new_declared - old_declared) <= allowance or abs(new_declared - new_end) <= allowance)
+        and any(abs(new_declared - endpoint) <= allowance for endpoint in declared)
     )
 
 

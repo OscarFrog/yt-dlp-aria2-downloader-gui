@@ -270,6 +270,7 @@ La disponibilité dépend du programme, du territoire et des droits.
 Le MKV contient exactement les pistes choisies, sans réencodage vidéo ou audio.
 Lors de l’assemblage des pistes sélectionnées, le téléchargeur compare les horodatages des paquets à ceux de la source.
 Pour les cadences fractionnaires, il vérifie aussi le dernier paquet vidéo avant d’accepter un léger écart d’arrondi à la fin.
+Si la dernière trame AAC est très courte, il peut aussi vérifier le délai d’encodage indiqué par les deux fichiers.
 Si des temps de décodage contradictoires empêchent une correspondance fiable, il interrompt la publication du MKV.
 Une balise de langue en double ou une langue signalée en désaccord avec la sélection interrompt aussi la publication.
 Les balises des pistes et du conteneur final doivent contenir du texte et avoir des noms distincts, même si les majuscules diffèrent.
