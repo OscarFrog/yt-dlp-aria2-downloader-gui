@@ -672,7 +672,7 @@ native replay, including live titles that yt-dlp would otherwise timestamp again
 For selected tracks and audio-only plans, the resource writer keeps the
 compact UTF-8 representation used at selection. The 16 MiB input limit
 still applies to each document, including the complete replay.
-For ARTE, compare the complete replay with the resource writer's projection
+Compare the complete replay with the resource writer's projection
 using the canonical JSON digest. Sort object keys for the comparison and
 preserve array order and JSON value types. This keeps Boolean metadata
 distinct from numbers even when Python would compare them equal.
@@ -1668,12 +1668,13 @@ SRT readers consume runs of blank separator lines together after normalizing
 line endings. A separator starts with an empty line. A space-only line
 inside a cue belongs to its text. A timing line following a cue ID takes
 precedence over a metadata keyword in that ID. A missing cue ID stays absent
-across HLS fragments. Original settings remain in the private reference. Standard UTF-8 SRT deliberately drops
-positioning; active CSS, regions, ruby/karaoke or an unsupported clock change
-cause a controlled refusal. Check STYLE definitions and class use across
-all raw fragments of the same track, even when the merged VTT has lost a
-later definition. Only proven repetitions across neighbouring raw
-HLS fragments are deduplicated. Compare both endpoints on the common 90 kHz
+across HLS fragments. Original settings remain in the private reference.
+Standard UTF-8 SRT deliberately drops positioning. Active CSS, regions,
+ruby/karaoke or an unsupported clock change cause a controlled refusal.
+Check STYLE definitions and class use across all raw fragments of the same
+track, even when the merged VTT has lost a later definition.
+Only proven repetitions across neighbouring raw HLS fragments are
+deduplicated. Compare both endpoints on the common 90 kHz
 clock before rounding to SubRip milliseconds. Timestamps are mapped once.
 The native merged VTT is compared with this independent reference rather
 than trusted as a cue-count oracle. When a nonfinal fragment with cues lacks
