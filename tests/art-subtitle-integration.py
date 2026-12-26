@@ -435,6 +435,51 @@ class ParserTests(unittest.TestCase):
         with self.assertRaisesRegex(SUBS.SubtitleError, "lacks an explicit"):
             SUBS.normalize_fragments([first, first], [False, True])
 
+    def test_unmapped_empty_fragment_has_no_clock_or_boundary_repeat(self):
+        empty = SUBS.parse_webvtt("WEBVTT\n\n")
+        mapped = SUBS.parse_webvtt(mapped_vtt("00:00:00.000", 900000, "00:00:01.000", "00:00:02.000"))
+        for flags in ([False] * 4, [False, True, False, False], [False, False, True, True]):
+            with self.subTest(flags=flags):
+                cues, timeline = SUBS.normalize_fragments([mapped, empty, empty, mapped], flags)
+                self.assertEqual([cue["start_ms"] for cue in cues], [11000, 11000])
+                self.assertEqual(timeline["discontinuities"], sum(flags))
+                self.assertEqual(timeline["fragments"], 4)
+                self.assertEqual(timeline["first_offset_ticks"], 900000)
+        cues, timeline = SUBS.normalize_fragments([empty, mapped, empty])
+        self.assertEqual([cue["start_ms"] for cue in cues], [11000])
+        self.assertEqual(timeline["first_offset_ticks"], 900000)
+        cues, timeline = SUBS.normalize_fragments([empty])
+        self.assertEqual(cues, [])
+        self.assertEqual(timeline["first_offset_ticks"], 0)
+
+    def test_empty_fragment_cannot_hide_a_discontinuity_or_reset(self):
+        empty = SUBS.parse_webvtt("WEBVTT\n\n")
+        mapped = SUBS.parse_webvtt(mapped_vtt("00:00:00.000", 900000, "00:00:01.000", "00:00:02.000"))
+        unmapped = SUBS.parse_webvtt(VTT)
+        for flags in ([False, True, False], [False, False, True]):
+            with self.assertRaisesRegex(SUBS.SubtitleError, "lacks an explicit"):
+                SUBS.normalize_fragments([unmapped, empty, mapped], flags)
+        earlier = SUBS.parse_webvtt(mapped_vtt("00:00:00.000", 450000, "00:00:01.000", "00:00:02.000"))
+        with self.assertRaisesRegex(SUBS.SubtitleError, "clock resets"):
+            SUBS.normalize_fragments([mapped, empty, earlier])
+
+    def test_reversed_wrap_and_half_cycle_are_ambiguous(self):
+        def at(ticks):
+            return SUBS.parse_webvtt(mapped_vtt("00:00:00.000", ticks, "00:00:01.000", "00:00:02.000"))
+
+        wrap = 1 << 33
+        for start, end in [(45000, wrap - 45000), (0, wrap // 2), (wrap // 2, 0)]:
+            with self.subTest(start=start, end=end), self.assertRaisesRegex(SUBS.SubtitleError, "clock"):
+                SUBS.normalize_fragments([at(start), at(end)])
+        self.assertEqual(len(SUBS.normalize_fragments([at(0), at(wrap // 2 - 1)])[0]), 2)
+        before = at(wrap - 45000)
+        empty = SUBS.parse_webvtt("WEBVTT\n\n")
+        cues, timeline = SUBS.normalize_fragments([before, empty, at(45000)])
+        self.assertEqual(timeline["wrap_ticks"], wrap)
+        self.assertEqual(cues[1]["start_ms"] - cues[0]["start_ms"], 1000)
+        with self.assertRaisesRegex(SUBS.SubtitleError, "clock"):
+            SUBS.normalize_fragments([before, SUBS.parse_webvtt(VTT)])
+
     def test_proven_33_bit_wrap(self):
         wrap_ticks = 1 << 33
         first = SUBS.parse_webvtt(mapped_vtt("00:00:00.000", wrap_ticks - 90000, "00:00:00.000", "00:00:00.500", "before"))

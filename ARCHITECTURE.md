@@ -1676,8 +1676,11 @@ clock before rounding to SubRip milliseconds. Timestamps are mapped once.
 The native merged VTT is compared with this independent reference rather
 than trusted as a cue-count oracle. No rounded EXTINF accumulation or
 first-cue rebasing occurs. SubRip millisecond quantization rounds mapped ticks
-to the nearest millisecond. Ambiguous clock resets without a shared anchor
-are refused.
+to the nearest millisecond. Empty segments without a timestamp map interrupt
+cue deduplication but supply no clock sample. Carry any discontinuity forward
+to the next sample. Accept a 33-bit rollover only between explicit maps.
+A backward step or a forward step of at least half a cycle is ambiguous and
+stops conversion.
 
 One small conversion fixture probes the installed FFmpeg before any track
 conversion. It checks STYLE and REGION blocks, a cue ID starting with NOTE,

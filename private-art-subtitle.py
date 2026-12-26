@@ -294,17 +294,28 @@ def normalize_fragments(fragments: list[dict], discontinuities=None) -> tuple[li
     if len(discontinuities) != len(fragments):
         raise SubtitleError("Subtitle discontinuity inventory is inconsistent")
     result, previous_keys, previous_mpegts, wrap, first_offset = [], Counter(), None, 0, None
-    for index, fragment in enumerate(fragments):
+    previous_mapped = pending_discontinuity = False
+    for fragment, discontinuity in zip(fragments, discontinuities, strict=True):
+        pending_discontinuity = pending_discontinuity or discontinuity
+        mapped = fragment["timestamp_map"] is not None
+        if not mapped and not fragment["cues"]:
+            # An empty segment breaks adjacency, but supplies no clock sample.
+            previous_keys.clear()
+            continue
         mapping = fragment["timestamp_map"] or {"local_ms": 0, "mpegts": 0}
         mpegts = mapping["mpegts"]
-        if previous_mpegts is not None and mpegts < previous_mpegts:
-            if previous_mpegts - mpegts > MPEGTS_WRAP // 2:
+        if previous_mpegts is not None:
+            # Only a short forward step on the 33-bit clock is unambiguous.
+            # A large apparent advance can be a small backward step across zero.
+            delta = mpegts - previous_mpegts
+            if delta < -(MPEGTS_WRAP // 2) and mapped and previous_mapped:
                 wrap += MPEGTS_WRAP
-            else:
-                raise SubtitleError("Subtitle clock resets without a common anchor; this discontinuity is unsupported")
-        if discontinuities[index] and index and (fragment["timestamp_map"] is None or fragments[index - 1]["timestamp_map"] is None):
-            raise SubtitleError("Subtitle discontinuity lacks an explicit shared timestamp map")
-        previous_mpegts = mpegts
+            elif delta < 0 or delta >= MPEGTS_WRAP // 2:
+                raise SubtitleError("Subtitle clock resets or jumps without a common anchor; this discontinuity is unsupported")
+            if pending_discontinuity and not (mapped and previous_mapped):
+                raise SubtitleError("Subtitle discontinuity lacks an explicit shared timestamp map")
+        previous_mpegts, previous_mapped = mpegts, mapped
+        pending_discontinuity = False
         offset = mpegts + wrap - mapping["local_ms"] * 90
         if first_offset is None:
             first_offset = offset
@@ -325,7 +336,7 @@ def normalize_fragments(fragments: list[dict], discontinuities=None) -> tuple[li
         previous_keys = current_keys
         if len(result) > MAX_CUES:
             raise SubtitleError("Subtitle assembled cue count exceeds the limit")
-    return result, {"clock": "mpegts-90000", "first_offset_ticks": first_offset,
+    return result, {"clock": "mpegts-90000", "first_offset_ticks": first_offset or 0,
                     "wrap_ticks": wrap, "fragments": len(fragments),
                     "mapping_applied": "raw-fragment-once", "discontinuities": sum(bool(item) for item in discontinuities)}
 

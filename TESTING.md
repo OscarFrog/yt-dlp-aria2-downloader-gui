@@ -3868,7 +3868,10 @@ Keep space-only lines inside cue text and refuse ambiguous adjacent timings
 before publishing a partial subtitle.
 Fragment repetition, nonzero X-TIMESTAMP-MAP,
 single-application mapping and unsupported discontinuity refusal are explicit
-regressions. Source counts are never obtained through the demuxer under test.
+regressions. Test both directions across zero on the 33-bit clock, the
+ambiguous half-cycle boundary, and unmapped empty fragments between
+repeated cues, including discontinuities and missing anchors.
+Source counts are never obtained through the demuxer under test.
 The standard-mode normalization compares display text with WebVTT entities
 decoded once, literal SRT ampersands preserved, line endings normalized to LF
 and useful markup interpreted; it preserves
