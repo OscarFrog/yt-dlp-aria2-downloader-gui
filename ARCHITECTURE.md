@@ -672,6 +672,10 @@ native replay, including live titles that yt-dlp would otherwise timestamp again
 For selected tracks and audio-only plans, the resource writer keeps the
 compact UTF-8 representation used at selection. The 16 MiB input limit
 still applies to each document, including the complete replay.
+For ARTE, compare the complete replay with the resource writer's projection
+using the canonical JSON digest. Sort object keys for the comparison and
+preserve array order and JSON value types. This keeps Boolean metadata
+distinct from numbers even when Python would compare them equal.
 
 Normal cleanup checkpoints passive owned media only after consumers stop and
 closes reservation descriptors only after cleanup. It never calls `LOCK_UN`:

@@ -3772,6 +3772,10 @@ Generic `transcribes-spoken-dialog` does not exclude a full translation.
 Check inherited, overridden and explicitly unknown download durations
 against component-specific seconds. Replaying a missing, Boolean or changed
 duration must fail for video and every audio, even when the plan is unchanged.
+Use one-second components to exercise true and 1.0 in place of integer 1
+at the root, in the chosen formats and in the replay inventory. Check the
+audio-only replay as well. Reject numeric zero in place of a false live flag
+and a changed live flag on the root or its selected download.
 Accept the inclusive media clock boundary of 9,000,000,000 seconds. Reject
 both integer and fractional excess at selection and on a retained source
 with a recomputed plan digest, before any measured-duration fallback.

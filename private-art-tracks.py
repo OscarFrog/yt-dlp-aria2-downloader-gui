@@ -1637,6 +1637,12 @@ def check_replay(plan: dict, replay: dict, expected: dict) -> None:
     for key in ("subtitles", "requested_subtitles", "automatic_captions", "arte_selection", "_arte_sources"):
         if executed.get(key) != original.get(key) or replay.get(key) != plan.get(key):
             raise ArteError("Native replay subtitle or selection provenance changed")
+    # Match the resource writer's complete projection. Python equality
+    # alone conflates JSON booleans, integers and floating-point values.
+    projected = {key: value for key, value in plan.items() if key not in forbidden}
+    projected["formats"] = clean_formats
+    if canonical_digest(replay) != canonical_digest(projected):
+        raise ArteError("Native replay differs from the selected plan")
 
 
 def audio_plan(plan: dict, fetch=None) -> dict:
@@ -1689,7 +1695,7 @@ def check_audio_replay(plan: dict, replay: dict) -> None:
             or not isinstance(binding, dict) or binding.get("policy") != POLICY
             or not isinstance(binding.get("evidence"), dict)
             or binding.get("catalogue_policy") != CATALOGUE_POLICY or selected_root(plan) != cleaned
-            or replay != {**cleaned, "formats": [cleaned], "requested_downloads": [{}]}
+            or canonical_digest(replay) != canonical_digest({**cleaned, "formats": [cleaned], "requested_downloads": [{}]})
             or cleaned.get("vcodec") != "none" or cleaned.get("requested_formats") is not None
             or binding.get("source_identity") != source_identity(formats[0], binding["evidence"])
             or any(cleaned.get(k) != v for k, v in formats[0].items() if k not in ("webpage_url", "original_url"))):

@@ -2362,6 +2362,51 @@ select_arte_tracks
         with self.assertRaisesRegex(ARTE.ArteError, "inventory differs"):
             ARTE.check_replay(plan, replay, expected)
 
+    def test_native_replay_preserves_json_types(self):
+        self.plan.update(duration=1, is_live=False)
+        for row in self.plan["formats"]:
+            row.update(duration=1, is_live=False)
+        catalogue = self.catalogue()
+        video, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
+        audio = ARTE.audio_plan(self.plan, self.fetch)
+        for mode, plan in (("video", video), ("audio", audio)):
+            replay = {k: v for k, v in plan.items() if k not in ("webpage_url", "original_url")}
+            root = ARTE.selected_root(plan)
+            replay["formats"] = [{k: v for k, v in row.items() if k not in ("webpage_url", "original_url")}
+                                 for row in root.get("requested_formats", [root])]
+            replay = json.loads(json.dumps(replay))
+            if mode == "video":
+                ARTE.check_replay(plan, replay, expected)
+                paths = [("requested_formats", 0), ("formats", 0), ("requested_downloads", 0, "requested_formats", 0),
+                         ("_arte_sources", "video", "source"), ()]
+            else:
+                ARTE.check_audio_replay(plan, replay)
+                paths = [(), ("formats", 0)]
+            for path in paths:
+                for key, replacement in (("duration", True), ("duration", 1.0), ("is_live", 0)):
+                    with self.subTest(mode=mode, path=path, key=key, replacement=replacement):
+                        changed = copy.deepcopy(replay)
+                        target = changed
+                        for part in path:
+                            target = target[part]
+                        self.assertIs(type(target[key]), int if key == "duration" else bool)
+                        self.assertEqual(target[key], replacement)
+                        target[key] = replacement
+                        if mode == "video":
+                            with self.assertRaisesRegex(ARTE.ArteError, "Native replay"):
+                                ARTE.check_replay(plan, changed, expected)
+                        else:
+                            with self.assertRaisesRegex(ARTE.ArteError, "Audio replay"):
+                                ARTE.check_audio_replay(plan, changed)
+            if mode == "video":
+                for path in ((), ("requested_downloads", 0)):
+                    with self.subTest(live_flag=path):
+                        changed = copy.deepcopy(replay)
+                        target = changed if not path else changed["requested_downloads"][0]
+                        target["is_live"] = True
+                        with self.assertRaisesRegex(ARTE.ArteError, "Native replay"):
+                            ARTE.check_replay(plan, changed, expected)
+
     def test_resource_replay_preserves_bounded_unicode(self):
         # Exercise the actual resource writer with a scaled byte budget.
         # A compact selection fits. Escaping every supplementary character
