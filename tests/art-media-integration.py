@@ -1513,6 +1513,28 @@ class MediaValidationTests(unittest.TestCase):
                 with self.subTest(source=source, result=result), self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
                     MEDIA.compare_clocks([current], right, [original], left)
 
+    def test_packet_sections_are_optional_arrays_in_both_windows(self) -> None:
+        packet = {"pts_time": "1", "dts_time": "1", "size": "40"}
+        valid = json.dumps({"packets": [packet]}).encode()
+        stream = {"index": 7, "duration": "1"}
+
+        def observe():
+            return MEDIA.stream_evidence(Path("fixture"), stream, {}, Decimal("1"))
+
+        for value in (None, 1, False, "", {}, {"size": "40"}):
+            malformed = json.dumps({"packets": value}).encode()
+            for window, replies in (("tail", [malformed, valid]), ("head", [valid, malformed])):
+                with (self.subTest(value=value, window=window),
+                      mock.patch.object(MEDIA, "run_media_tool", side_effect=replies) as tool):
+                    with self.assertRaisesRegex(MEDIA.MediaError, "^Media probe returned an invalid packet array$"):
+                        observe()
+                    self.assertEqual(tool.call_count, 1 if window == "tail" else 2)
+        for empty in (b"{}", b'{"packets":[]}'):
+            with self.subTest(empty=empty), mock.patch.object(MEDIA, "run_media_tool", side_effect=[empty, valid]):
+                evidence = observe()
+                self.assertEqual(evidence["count"], 0)
+                self.assertIsNone(evidence["terminal_packet"])
+
     def test_packet_clock_evidence_requires_whole_bytes(self) -> None:
         valid = {"pts_time": "1", "dts_time": "1", "size": "40"}
         empty = dict(valid, pts_time="0", size="0")

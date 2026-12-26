@@ -465,6 +465,8 @@ def run_probe(arguments: list[str], *, timeout: int = 15) -> dict:
     value = json.loads(payload, object_pairs_hook=media_object)
     if not isinstance(value, dict):
         raise MediaError("Media probe returned an invalid object")
+    if "packets" in value and not isinstance(value["packets"], list):
+        raise MediaError("Media probe returned an invalid packet array")
     return value
 
 

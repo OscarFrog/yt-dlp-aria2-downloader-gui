@@ -3990,6 +3990,9 @@ packet span, including negative AAC priming timestamps. That value is derived
 from the actual packets, never a fixed offset or a larger clock tolerance.
 Missing terminal packets, changed clocks, packet identities or inconsistent duration
 metadata must fail; real copy mutations also exercise truncation.
+Reject a present non-array `packets` field at the probe boundary, even
+for an empty object or string. In both packet windows distinguish a malformed
+section from an omitted or empty array, which supplies no packet evidence.
 Exercise malformed decode times in both packet windows and the explicit
 unavailable value. Reject invalid single-stream indices before selecting
 packets. Check component helper import failures and require exact integers
