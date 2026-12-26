@@ -3935,6 +3935,12 @@ are independent of optional network observations on the live provider; they do n
 qualify a complete real programme, geographic availability, or the graphical
 appearance of native Zenity dialogs.
 
+Check the full order and deadlines of filtered probes for a multiplexed
+baseline and final MKV. At 1, 1149 and 8192 MiB, require 60, 347 and 1800
+seconds respectively for audio tails, sparse subtitle packets and extraction.
+Keep metadata, initial packets, video tails and isolated components at 15
+seconds. Verify that steady output cannot extend the overall tool deadline.
+
 With a nine-second video and 8.5 seconds of measured audio, feed the
 packet probe's evidence into the validator. Require a tail threshold of
 eight seconds when the requested audio duration is missing and 7.5 seconds

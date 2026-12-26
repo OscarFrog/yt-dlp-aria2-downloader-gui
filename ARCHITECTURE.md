@@ -1774,9 +1774,12 @@ One FFmpeg pass extracts every selected
 subtitle, with per-file and aggregate output limits and a size-dependent
 60–1800-second deadline. Finding even the first packet of a sparse subtitle
 track can require reading the entire container. Each such FFprobe call has
-the same size-dependent deadline as extraction. Stream metadata and
-audio/video packet probes retain their 15-second limits. FFprobe output
-remains bounded. The engine supervises the complete probe phase with a
+the same size-dependent deadline as extraction. A filtered audio tail
+probe can also read the entire multiplexed container when audio lacks a
+seek index. It uses this deadline on both the pre-remux baseline and the
+final MKV. Stream metadata, initial packets, video tails and isolated
+source components retain their 15-second limits. FFprobe output remains
+bounded. The engine supervises the complete probe phase with a
 2400-second deadline and a two-second shutdown grace period. Once probing ends,
 the helper closes its selector and output pipe and attempts to collect its
 direct child. If the first bounded wait fails, it can signal the still-owned

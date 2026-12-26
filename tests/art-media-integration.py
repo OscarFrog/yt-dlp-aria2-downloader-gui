@@ -340,7 +340,7 @@ class SubtitleReferenceTests(unittest.TestCase):
                 MEDIA.read_subtitle_reference(self.path, self.expected)
             self.assertIsNone(result.exception.__cause__)
 
-    def test_sparse_subtitle_packet_probe_uses_the_bounded_scan_deadline(self) -> None:
+    def test_multiplexed_audio_tail_and_sparse_subtitle_deadlines(self) -> None:
         self.write_reference([self.entry])
         media = self.root / "fixture.mkv"
         media.write_bytes(b"synthetic")
@@ -349,29 +349,61 @@ class SubtitleReferenceTests(unittest.TestCase):
         streams[2]["codec_name"] = "subrip"
         metadata = mock.Mock(wraps=media)
         metadata.lstat.return_value = mock.Mock(st_mode=media.stat().st_mode, st_dev=1, st_ino=2, st_mtime_ns=3)
-        for size_mib, seconds in ((1, 60), (1149, 347), (8192, 1800)):
+        packet = {"pts_time": "19.9", "dts_time": "19.9", "duration_time": "0.1", "size": "10"}
+        for source, size_mib, seconds in ((False, 1, 60), (False, 1149, 347), (False, 8192, 1800), (True, 1149, 347)):
             metadata.lstat.return_value.st_size = size_mib * 1024 * 1024
             deadlines = []
 
             def tool(binary, arguments, *, timeout=15, **options):
-                deadlines.append((binary, timeout))
                 if binary == "ffmpeg":
+                    deadlines.append(("extract", timeout))
                     options["watched_outputs"][0].write_bytes(payload)
                     return b""
+                self.assertEqual(binary, "ffprobe")
                 if "-show_streams" in arguments:
-                    return json.dumps({"streams": streams}).encode()
-                self.assertRegex(arguments[arguments.index("-read_intervals") + 1], r"^%\+#0*1\Z")
-                self.assertEqual(arguments[arguments.index("-select_streams") + 1], "2")
-                return b'{"packets":[{"size":"10"}]}'
+                    deadlines.append(("streams", timeout))
+                    return json.dumps({"streams": streams[:2] if source else streams}).encode()
+                index = arguments[arguments.index("-select_streams") + 1]
+                interval = arguments[arguments.index("-read_intervals") + 1]
+                if index == "2":
+                    self.assertRegex(interval, r"^%\+#0*1\Z")
+                    deadlines.append(("subtitle", timeout))
+                else:
+                    deadlines.append((index, "head" if interval.startswith("%+") else "tail", timeout))
+                return json.dumps({"packets": [packet]}).encode()
 
-            with self.subTest(size_mib=size_mib), mock.patch.object(MEDIA, "stream_evidence", return_value={}), \
-                    mock.patch.object(MEDIA, "run_media_tool", side_effect=tool):
-                result = MEDIA.probe_media(metadata, self.expected, reference=self.path)
-                self.assertEqual(deadlines, [("ffprobe", 15), ("ffprobe", seconds), ("ffmpeg", seconds)])
-                count = result["packet_evidence"]["2"]["count"]
-                self.assertIs(type(count), int)
-                self.assertEqual(count, 1)
-                self.assertEqual(result["subtitle_cues"]["fr"], self.entry["cues"])
+            with self.subTest(source=source, size_mib=size_mib), mock.patch.object(MEDIA, "run_media_tool", side_effect=tool):
+                result = MEDIA.probe_media(metadata, self.expected, source=source, reference=None if source else self.path)
+                expected = [("streams", 15), ("0", "tail", 15), ("0", "head", 15),
+                            ("1", "tail", seconds), ("1", "head", 15)]
+                if not source:
+                    expected.extend([("subtitle", seconds), ("extract", seconds)])
+                    count = result["packet_evidence"]["2"]["count"]
+                    self.assertIs(type(count), int)
+                    self.assertEqual(count, 1)
+                    self.assertEqual(result["subtitle_cues"]["fr"], self.entry["cues"])
+                self.assertEqual(deadlines, expected)
+
+    def test_media_tool_output_does_not_restart_the_deadline(self) -> None:
+        for seconds in (1, 15):
+            child = mock.Mock(returncode=0)
+            child.wait.return_value = 0
+            selector = mock.Mock()
+            chunks = [b"x", b"y", b"z", b""]
+            selector.get_map.side_effect = lambda: bool(chunks)
+            selector.select.return_value = [(mock.Mock(fd=7), MEDIA.selectors.EVENT_READ)]
+            # Every response arrives in less than a second. Only the total exceeds one second.
+            with (self.subTest(seconds=seconds), mock.patch.object(MEDIA, "time") as clock,
+                  mock.patch.object(MEDIA.subprocess, "Popen", return_value=child),
+                  mock.patch.object(MEDIA.selectors, "DefaultSelector", return_value=selector),
+                  mock.patch.object(MEDIA, "os") as system):
+                clock.monotonic.side_effect = lambda: (4 - len(chunks)) * 0.4
+                system.read.side_effect = lambda fd, size: chunks.pop(0)
+                if seconds == 1:
+                    with self.assertRaisesRegex(MEDIA.MediaError, r"^Media probe timed out\Z"):
+                        MEDIA.run_media_tool("ffprobe", [], timeout=seconds)
+                else:
+                    self.assertEqual(MEDIA.run_media_tool("ffprobe", [], timeout=seconds), b"xyz")
 
     def test_subtitle_extraction_preserves_primary_when_workspace_cleanup_fails(self) -> None:
         self.write_reference([self.entry])
