@@ -3995,6 +3995,12 @@ exact match the second. Exercise both directions with a single comparable
 DTS and with an altered DTS. If an exact match needs a different occurrence
 or conflicting exact matches prevent that choice, an ambiguous known DTS
 within the same one-tick neighbourhood fails the qualification. A wider PTS gap separates independent groups of candidates.
+Remux H.264 with B-frames at 24000/1001 and 60000/1001 fps. Compare
+independent packet endpoints and preserve the last frame. Exercise a
+rounded PTS and a truncated duration on the same unique video packet.
+Reject a changed payload, missing decode clock, tie, inconsistent declared
+end, off-grid value or a two-millisecond shift. Keep the ordinary tick
+bound for all other video cases.
 An absent initial DTS supplies no comparison. If both windows report DTS,
 at least one pair must have two known decode timestamps.
 Clock tolerances remain unchanged; altered clocks and truncated media must

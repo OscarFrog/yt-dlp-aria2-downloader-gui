@@ -1219,6 +1219,8 @@ def compare_clocks(streams: list[dict], evidence: dict, originals: list[dict], s
             if left is None or right is None:
                 raise MediaError(f"Output {kind} {boundary} timestamp is unavailable")
             if abs(left - right) > allowance:
+                if key == "end" and rounded_video_end(previous, stream, before, after):
+                    continue
                 if key == "end" and aac_partial_terminal_frame(previous, stream, before, after, allowance):
                     continue
                 delta = abs(left - right) * 1000
@@ -1239,6 +1241,44 @@ def compare_clocks(streams: list[dict], evidence: dict, originals: list[dict], s
         check_initial_window_end(before, after, old, new, allowance)
 
 
+def same_terminal_payload(old: dict, new: dict) -> bool:
+    """Require a unique last PTS and matching nonempty packet identity."""
+    if old.get("tied_pts", False) is not False or new.get("tied_pts", False) is not False:
+        return False
+    digest = old.get("data_hash")
+    size = probe_count(old.get("size"))
+    return (isinstance(digest, str) and re.fullmatch(r"SHA256:[0-9a-fA-F]{64}", digest) is not None
+            and digest == new.get("data_hash") and bool(size) and size == probe_count(new.get("size")))
+
+
+def rounded_video_end(original: dict, current: dict, before: dict, after: dict) -> bool:
+    """Recognize the combined rounding of the PTS and duration of one copied video packet."""
+    if (original.get("codec_type") != "video" or current.get("codec_type") != "video"
+            or current.get("time_base") != "1/1000"):
+        return False
+    old, new = before["terminal_packet"], after["terminal_packet"]
+    if not same_terminal_payload(old, new) or old.get("dts") is None or new.get("dts") is None:
+        return False
+    # compare_clocks already verified both decode clocks and terminal PTS.
+    old_pts, new_pts = decimal_value(old.get("pts")), decimal_value(new.get("pts"))
+    old_duration = decimal_value(old.get("duration"), positive=True)
+    new_duration = decimal_value(new.get("duration"), positive=True)
+    old_end, new_end = decimal_value(before.get("end")), decimal_value(after.get("end"))
+    old_declared = decimal_value(before.get("declared_end"))
+    new_declared = decimal_value(after.get("declared_end"))
+    if (old_pts is None or new_pts is None or old_duration is None or new_duration is None
+            or old_end is None or new_end is None or old_declared is None or new_declared is None):
+        return False
+    tick = Decimal("0.001")
+    return (
+        new_pts % tick == 0 and 0 < old_pts - new_pts <= tick / 2
+        and new_duration % tick == 0 and 0 < old_duration - new_duration < tick
+        and old_end == old_pts + old_duration and new_end == new_pts + new_duration
+        and abs(old_declared - old_end) <= tick and abs(new_declared - new_end) <= tick
+        and abs(old_declared - new_declared) <= tick
+    )
+
+
 def aac_partial_terminal_frame(original: dict, current: dict, before: dict, after: dict, allowance: Decimal) -> bool:
     """Recognize an unchanged AAC frame whose final MP4 duration was partial.
 
@@ -1253,13 +1293,7 @@ def aac_partial_terminal_frame(original: dict, current: dict, before: dict, afte
         return False
     old = before.get("terminal_packet") or {}
     new = after.get("terminal_packet") or {}
-    if old.get("tied_pts", False) is not False or new.get("tied_pts", False) is not False:
-        return False
-    digest = old.get("data_hash")
-    size = probe_count(old.get("size"))
-    if (not isinstance(digest, str) or not digest.startswith("SHA256:") or len(digest) != 71
-            or any(character not in "0123456789abcdefABCDEF" for character in digest[7:])
-            or digest != new.get("data_hash") or not size or size != probe_count(new.get("size"))):
+    if not same_terminal_payload(old, new):
         return False
     old_duration = decimal_value(old.get("duration"), positive=True)
     new_duration = decimal_value(new.get("duration"), positive=True)
@@ -1303,7 +1337,7 @@ def clock_tolerance(current: dict, original: dict) -> Decimal:
             raise MediaError("Stream time base is too coarse for millisecond verification")
         ticks.append(numerator / denominator)
     # Endpoint calculation can quantize PTS and packet duration separately.
-    # One tick of the coarser clock bounds their combined rounding error.
+    # Separate evidence is required for a combined change beyond this bound.
     return max(ticks)
 
 

@@ -1820,6 +1820,12 @@ the tick allowance must reach the five-second read boundary within two
 ticks for start and end rounding. Check this in read order to allow
 reordered frames after that boundary. These samples do not establish
 continuity in the unobserved middle of a file.
+For a video end beyond the usual tick, verify that the same unique last
+packet has the same size and SHA-256, with known and matching decode clocks.
+A millisecond output grid can round its PTS down by at most half a tick and
+truncate its duration by less than one tick. Their sum must give the measured
+end on each side. Both declared ends must still agree within one tick and
+each must agree with its own measured end within one tick.
 An omitted DTS or FFprobe's `N/A` represents an unavailable decode clock.
 Reject any other malformed DTS. Each retained single-stream input must
 report index zero before packet selection. Cleanup requires matching

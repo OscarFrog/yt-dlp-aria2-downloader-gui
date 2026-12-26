@@ -1591,6 +1591,41 @@ class MediaValidationTests(unittest.TestCase):
                     with self.assertRaisesRegex(MEDIA.MediaError, "terminal packet decode timestamp"):
                         MEDIA.compare_clocks([stream], samples[0], [stream], samples[1])
 
+    def test_fractional_video_end_needs_the_same_packet_and_exact_tick_rounding(self) -> None:
+        source = {"index": 0, "codec_type": "video", "codec_name": "h264", "time_base": "1/24000"}
+        output = dict(source, time_base="1/1000")
+        before = {"first_pts_time": "0", "head_timestamps": [{"pts": "0", "dts": "0"}],
+                  "tail_complete": True, "end": "2.711041", "declared_end": "2.711042",
+                  "terminal_packet": {"pts": "2.669333", "dts": "2.544208", "duration": "0.041708",
+                                      "size": "591", "data_hash": "SHA256:" + "b" * 64}}
+        after = copy.deepcopy(before)
+        after.update(end="2.710000", declared_end="2.711000")
+        after["terminal_packet"].update(pts="2.669000", dts="2.544000", duration="0.041000")
+        with self.subTest(case="rounded PTS and truncated duration"):
+            MEDIA.compare_clocks([output], {"0": after}, [source], {"0": before})
+        for side in (0, 1):
+            for field, value in (("tied_pts", True), ("size", 7), ("data_hash", "SHA256:" + "c" * 64),
+                                 ("duration", None), ("dts", None)):
+                with self.subTest(side=side, field=field):
+                    old, new = copy.deepcopy(before), copy.deepcopy(after)
+                    (old, new)[side]["terminal_packet"][field] = value
+                    with self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
+                        MEDIA.compare_clocks([output], {"0": new}, [source], {"0": old})
+        for field, value in (("end", "2.709041"), ("declared_end", "2.714"), ("declared_end", None)):
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
+                MEDIA.compare_clocks([output], {"0": dict(after, **{field: value})}, [source], {"0": before})
+        for pts, duration in (("2.6688", "0.041"), ("2.669", "0.0407"), ("2.669", "0.04099"),
+                              ("2.66898", "0.041")):
+            new = copy.deepcopy(after)
+            new["terminal_packet"].update(pts=pts, duration=duration)
+            new["end"] = str(Decimal(pts) + Decimal(duration))
+            with self.subTest(pts=pts, duration=duration), self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
+                MEDIA.compare_clocks([output], {"0": new}, [source], {"0": before})
+        for kind in ("audio", "video"):
+            stream = dict(output, codec_type=kind, time_base="1/2000" if kind == "video" else "1/1000")
+            with self.subTest(kind=kind), self.assertRaises(MEDIA.MediaError):
+                MEDIA.compare_clocks([stream], {"0": after}, [dict(source, codec_type=kind)], {"0": before})
+
     def test_incomplete_tail_observation_cannot_prove_eof(self) -> None:
         self.probe["packet_evidence"]["0"]["tail_complete"] = False
         with self.assertRaisesRegex(MEDIA.MediaError, "end-of-stream"):
@@ -2947,6 +2982,26 @@ if REAL_TOOLS:
             self.assertEqual(MEDIA.Decimal(after["target"]), MEDIA.Decimal("301"))
             self.assertEqual(MEDIA.Decimal(after["tail_seek"]), MEDIA.Decimal("296"))
             MEDIA.compare_clocks([current], {str(current["index"]): after}, [original], {str(original["index"]): before})
+
+        def test_fractional_frame_rates_survive_a_copy_remux(self) -> None:
+            for rate, frames, seconds in (("24000/1001", 65, 3), ("60000/1001", 63, 1)):
+                with self.subTest(rate=rate):
+                    source = self.root / f"fractional-{frames}.mp4"
+                    final = source.with_suffix(".mkv")
+                    command(["ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i",
+                             f"testsrc2=size=128x72:rate={rate}", "-frames:v", str(frames), "-an",
+                             "-c:v", "libx264", "-threads", "1", "-bf", "2", str(source)])
+                    command(["ffmpeg", "-v", "error", "-nostdin", "-copyts", "-i", str(source),
+                             "-map", "0", "-c", "copy", "-avoid_negative_ts", "disabled", str(final)])
+                    original, before = self.video_observation(source, seconds)
+                    current, after = self.video_observation(final, seconds)
+                    self.assertEqual(MEDIA.Decimal(before["end"]), self.full_video_end(source))
+                    self.assertEqual(MEDIA.Decimal(after["end"]), self.full_video_end(final))
+                    self.assertEqual(before["count"], frames)
+                    self.assertEqual(after["count"], frames)
+                    for key in ("size", "data_hash"):
+                        self.assertEqual(before["terminal_packet"][key], after["terminal_packet"][key])
+                    MEDIA.compare_clocks([current], {"0": after}, [original], {"0": before})
 
         def test_partial_terminal_aac_frame_survives_two_copy_remuxes(self) -> None:
             source = self.root / "partial-frame.m4a"
