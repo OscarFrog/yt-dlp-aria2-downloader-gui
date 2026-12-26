@@ -5484,9 +5484,10 @@ Keep separate verdicts for synthetic cases, real tools, the actual Fedora 45
 Workstation graphical session and live providers. No category substitutes for
 another. Follow the [controlled Zenity procedure](#controlled-real-zenity-qualification)
 and keep the full graphical journey on one candidate in one campaign.
-Include authorized YouTube and ARTE examples when available. Record unavailable
-media, permissions or providers as gaps. Keep URLs, credentials and private
-destinations out of shared evidence.
+Use authorized examples for each provider in the private campaign plan,
+including the authenticated video profile and a multilingual catalogue.
+Record unavailable media, permissions or providers as gaps. Keep URLs,
+credentials and private destinations out of shared evidence.
 
 Exercise URL entry, analysis, video and audio choices, resolutions, formats,
 audio tracks, subtitles, destination, progress, cancellation and errors.
