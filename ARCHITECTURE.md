@@ -1781,6 +1781,12 @@ integer milliseconds. Optional metadata and cue maps may be absent, but
 explicit values must be objects. Final stream and container tags must have
 text values and unique names irrespective of case. This also applies to
 permitted metadata such as the encoder and the duration.
+The bounded final metadata probe also requests chapter IDs. The remux
+drops chapters, video titles and video language tags. Only the selected
+default and forced dispositions may be active. Input tracks may carry
+metadata that the remux removes. Compare and write the validated primary
+language using ISO 639-2 terminology codes when an ISO 639-1 or
+bibliographic equivalent exists. Other primary codes stay literal.
 Parser loading errors and failure to set
 the extraction child's file size limit stop validation before publication.
 One FFmpeg pass extracts every selected

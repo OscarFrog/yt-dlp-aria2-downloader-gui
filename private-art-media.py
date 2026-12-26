@@ -41,19 +41,43 @@ MAX_STREAMS = 48
 # FFprobe 9.0 leaves part of an open-ended interval uninitialized and can then
 # return no packet. This last representable second always reads to the end.
 PROBE_INTERVAL_END = 9223372036854
+# ISO 639-1 and bibliographic ISO 639-2 codes to the three-letter
+# terminology codes used for comparison and remux (iso-codes 4.20.1).
 LANGUAGES = {
-    "ja": "jpn", "jpn": "jpn", "fr": "fra", "fra": "fra", "fre": "fra",
-    "de": "deu", "deu": "deu", "ger": "deu", "en": "eng", "eng": "eng",
-    "es": "spa", "spa": "spa", "it": "ita", "ita": "ita", "pl": "pol",
-    "pol": "pol", "pt": "por", "por": "por", "nl": "nld", "nld": "nld",
-    "dut": "nld", "ru": "rus", "rus": "rus", "zh": "zho", "zho": "zho",
-    "chi": "zho", "ar": "ara", "ara": "ara", "ko": "kor", "kor": "kor",
-    "tr": "tur", "tur": "tur", "uk": "ukr", "ukr": "ukr", "sv": "swe",
-    "swe": "swe", "da": "dan", "dan": "dan", "no": "nor", "nor": "nor",
-    "fi": "fin", "fin": "fin", "el": "ell", "ell": "ell", "gre": "ell",
-    "cs": "ces", "ces": "ces", "cze": "ces", "hu": "hun", "hun": "hun",
-    "ro": "ron", "ron": "ron", "rum": "ron", "he": "heb", "heb": "heb",
-    "hi": "hin", "hin": "hin", "fa": "fas", "fas": "fas", "per": "fas",
+    "aa": "aar", "ab": "abk", "ae": "ave", "af": "afr", "ak": "aka", "alb": "sqi",
+    "am": "amh", "an": "arg", "ar": "ara", "arm": "hye", "as": "asm", "av": "ava",
+    "ay": "aym", "az": "aze", "ba": "bak", "baq": "eus", "be": "bel", "bg": "bul",
+    "bi": "bis", "bm": "bam", "bn": "ben", "bo": "bod", "br": "bre", "bs": "bos",
+    "bur": "mya", "ca": "cat", "ce": "che", "ch": "cha", "chi": "zho", "co": "cos",
+    "cr": "cre", "cs": "ces", "cu": "chu", "cv": "chv", "cy": "cym", "cze": "ces",
+    "da": "dan", "de": "deu", "dut": "nld", "dv": "div", "dz": "dzo", "ee": "ewe",
+    "el": "ell", "en": "eng", "eo": "epo", "es": "spa", "et": "est", "eu": "eus",
+    "fa": "fas", "ff": "ful", "fi": "fin", "fj": "fij", "fo": "fao", "fr": "fra",
+    "fre": "fra", "fy": "fry", "ga": "gle", "gd": "gla", "geo": "kat", "ger": "deu",
+    "gl": "glg", "gn": "grn", "gre": "ell", "gu": "guj", "gv": "glv", "ha": "hau",
+    "he": "heb", "hi": "hin", "ho": "hmo", "hr": "hrv", "ht": "hat", "hu": "hun",
+    "hy": "hye", "hz": "her", "ia": "ina", "ice": "isl", "id": "ind", "ie": "ile",
+    "ig": "ibo", "ii": "iii", "ik": "ipk", "io": "ido", "is": "isl", "it": "ita",
+    "iu": "iku", "ja": "jpn", "jv": "jav", "ka": "kat", "kg": "kon", "ki": "kik",
+    "kj": "kua", "kk": "kaz", "kl": "kal", "km": "khm", "kn": "kan", "ko": "kor",
+    "kr": "kau", "ks": "kas", "ku": "kur", "kv": "kom", "kw": "cor", "ky": "kir",
+    "la": "lat", "lb": "ltz", "lg": "lug", "li": "lim", "ln": "lin", "lo": "lao",
+    "lt": "lit", "lu": "lub", "lv": "lav", "mac": "mkd", "mao": "mri", "may": "msa",
+    "mg": "mlg", "mh": "mah", "mi": "mri", "mk": "mkd", "ml": "mal", "mn": "mon",
+    "mr": "mar", "ms": "msa", "mt": "mlt", "my": "mya", "na": "nau", "nb": "nob",
+    "nd": "nde", "ne": "nep", "ng": "ndo", "nl": "nld", "nn": "nno", "no": "nor",
+    "nr": "nbl", "nv": "nav", "ny": "nya", "oc": "oci", "oj": "oji", "om": "orm",
+    "or": "ori", "os": "oss", "pa": "pan", "per": "fas", "pi": "pli", "pl": "pol",
+    "ps": "pus", "pt": "por", "qu": "que", "rm": "roh", "rn": "run", "ro": "ron",
+    "ru": "rus", "rum": "ron", "rw": "kin", "sa": "san", "sc": "srd", "sd": "snd",
+    "se": "sme", "sg": "sag", "si": "sin", "sk": "slk", "sl": "slv", "slo": "slk",
+    "sm": "smo", "sn": "sna", "so": "som", "sq": "sqi", "sr": "srp", "ss": "ssw",
+    "st": "sot", "su": "sun", "sv": "swe", "sw": "swa", "ta": "tam", "te": "tel",
+    "tg": "tgk", "th": "tha", "ti": "tir", "tib": "bod", "tk": "tuk", "tl": "tgl",
+    "tn": "tsn", "to": "ton", "tr": "tur", "ts": "tso", "tt": "tat", "tw": "twi",
+    "ty": "tah", "ug": "uig", "uk": "ukr", "ur": "urd", "uz": "uzb", "ve": "ven",
+    "vi": "vie", "vo": "vol", "wa": "wln", "wel": "cym", "wo": "wol", "xh": "xho",
+    "yi": "yid", "yo": "yor", "za": "zha", "zh": "zho", "zu": "zul",
 }
 
 
@@ -796,11 +820,12 @@ def probe_media(path: Path, expected: dict, *, source: bool = False, reference: 
     if not stat.S_ISREG(metadata.st_mode) or metadata.st_size <= 0:
         raise MediaError("Output must be a nonempty regular media file")
     identity = [metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns]
-    result = run_probe([
-        "-show_streams", "-show_format", "-show_entries",
-        "stream=index,codec_type,codec_name,start_time,duration,time_base,sample_rate:stream_tags:stream_disposition:"
-        "format=start_time,duration:format_tags", str(path),
-    ])
+    fields = ("stream=index,codec_type,codec_name,start_time,duration,time_base,sample_rate:"
+              "stream_tags:stream_disposition:format=start_time,duration:format_tags")
+    if not source:
+        # The final remux drops all chapters. Only ask for their IDs in the same bounded probe.
+        fields += ":chapter=id"
+    result = run_probe(["-show_streams", "-show_format", "-show_entries", fields, str(path)])
     video, audio, subtitles = check_counts(result, expected, source=source)
     video_duration = duration_from_stream(video[0])
     if video_duration is None:
@@ -969,9 +994,20 @@ def validate_media(probe: dict, expected: dict, plan: dict, *, source: bool = Fa
         format_tags = container.get("tags", {}) if isinstance(container, dict) else None
         if not valid_output_tags(format_tags, {"encoder"}):
             raise MediaError("Output retains unexpected extraction metadata")
+        if probe.get("chapters", []) != []:
+            raise MediaError("Output retains chapters or has an invalid chapter inventory")
         for stream in [*video, *audio, *subtitles]:
-            if not valid_output_tags(stream.get("tags", {}), {"language", "title", "duration", "encoder"}):
+            allowed = {"duration", "encoder"}
+            if stream["codec_type"] != "video":
+                allowed.update(("language", "title"))
+            if not valid_output_tags(stream.get("tags", {}), allowed):
                 raise MediaError("Output retains unexpected stream metadata")
+            # Default and non-video forced bits were matched against the selection above.
+            for flag, value in stream.get("disposition", {}).items():
+                if flag == "default" or (flag == "forced" and stream["codec_type"] != "video"):
+                    continue
+                if type(value) is not int or value != 0:
+                    raise MediaError("Output retains an unexpected stream disposition")
 
 
 def initial_packet_clocks(evidence: dict) -> list[tuple[Decimal, Decimal | None]]:

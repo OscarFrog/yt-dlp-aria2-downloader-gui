@@ -260,6 +260,8 @@ When assembling the selected tracks, the downloader compares packet timestamps w
 Conflicting decode times that prevent a reliable match stop publication of the MKV.
 Duplicate language tags or a reported language that conflicts with the selection also stop publication.
 Final track and container tags must contain text and have unique names, even when capitalization differs.
+Equivalent ISO language codes such as `bg` and `bul` identify the same language.
+The final MKV must have no chapters, video title, video language tag or extra track flags.
 For audio selected as **Undetermined language**, the MKV may omit the language tag. The track title and default disposition are still verified.
 If a selected subtitle needs private HTTP headers, choose another subtitle or **No subtitles**. The native downloader cannot guarantee that a redirect stays within the permitted origin. Resume a selection saved under the previous catalogue policy by analysing the programme again and confirming your tracks.
 

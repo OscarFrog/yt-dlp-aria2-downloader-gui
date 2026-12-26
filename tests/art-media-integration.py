@@ -417,6 +417,8 @@ class SubtitleReferenceTests(unittest.TestCase):
                     return b""
                 self.assertEqual(binary, "ffprobe")
                 if "-show_streams" in arguments:
+                    fields = arguments[arguments.index("-show_entries") + 1].split(":")
+                    self.assertEqual("chapter=id" in fields, not source)
                     deadlines.append(("streams", timeout))
                     return json.dumps({"streams": streams[:2] if source else streams}).encode()
                 index = arguments[arguments.index("-select_streams") + 1]
@@ -822,6 +824,54 @@ class MediaValidationTests(unittest.TestCase):
                 with self.subTest(index=index, variant=variant):
                     with self.assertRaisesRegex(MEDIA.MediaError, f"^Output retains unexpected {category} metadata$"):
                         MEDIA.validate_media(probe, self.expected, {})
+
+    def test_primary_language_aliases_match_selected_tracks_and_remux(self) -> None:
+        for selected, reported, primary in (
+                ("bg-BG", "bul", "bul"), ("sk", "slo", "slk"), ("SLK", "sk-SK", "slk"),
+                ("hr", "hrv", "hrv"), ("et", "est", "est"), ("ca", "cat", "cat"),
+                ("sr-Latn", "srp", "srp"), ("vi", "vie", "vie"), ("cym", "wel", "cym"),
+                ("ast", "ast", "ast"), ("qaa", "qaa", "qaa")):
+            with self.subTest(selected=selected, reported=reported):
+                for kind, index in (("audio", 1), ("subtitles", 2)):
+                    self.expected[kind][0]["language"] = TRACKS.language(selected)
+                    self.probe["streams"][index]["tags"]["language"] = reported
+                source = copy.deepcopy(self.probe)
+                self.remove_fixture_subtitle(source)
+                MEDIA.validate_media(source, self.expected, {}, source=True)
+                MEDIA.validate_media(self.probe, self.expected, {})
+                arguments = MEDIA.remux_arguments(self.expected, {})
+                self.assertEqual(arguments.count(f"language={primary}"), 2)
+                self.probe["streams"][1]["tags"]["language"] = "fra"
+                with self.assertRaisesRegex(MEDIA.MediaError, "language differs"):
+                    MEDIA.validate_media(self.probe, self.expected, {})
+
+    def test_final_inventory_matches_remux_metadata_and_dispositions(self) -> None:
+        self.probe["chapters"] = []
+        self.probe["streams"][0]["tags"] = {"DURATION": "00:00:20.000", "ENCODER": "Lavc"}
+        for stream in self.probe["streams"]:
+            stream["disposition"]["comment"] = 0
+        MEDIA.validate_media(self.probe, self.expected, {})
+        for key in ("title", "LANGUAGE"):
+            probe = copy.deepcopy(self.probe)
+            probe["streams"][0]["tags"] = {key: "eng"}
+            with self.subTest(key=key), self.assertRaisesRegex(MEDIA.MediaError, "unexpected stream metadata"):
+                MEDIA.validate_media(probe, self.expected, {})
+        for index, key in ((0, "forced"), (0, "comment"), (1, "original"), (2, "comment")):
+            for value in (1, False, 0.0, None):
+                probe = copy.deepcopy(self.probe)
+                probe["streams"][index]["disposition"][key] = value
+                with (self.subTest(index=index, key=key, value=value),
+                      self.assertRaisesRegex(MEDIA.MediaError, "unexpected stream disposition")):
+                    MEDIA.validate_media(probe, self.expected, {})
+        for chapters in ([{"id": 1}], None, {}, False):
+            with self.subTest(chapters=chapters), self.assertRaisesRegex(MEDIA.MediaError, "chapters"):
+                MEDIA.validate_media(dict(self.probe, chapters=chapters), self.expected, {})
+        # Source streams can carry metadata that the remux explicitly removes.
+        self.remove_fixture_subtitle(self.probe)
+        self.probe["chapters"] = [{"id": 1}]
+        self.probe["streams"][0]["tags"]["title"] = "Source"
+        self.probe["streams"][1]["disposition"]["original"] = 1
+        MEDIA.validate_media(self.probe, self.expected, {}, source=True)
 
     def test_identified_languages_validate_the_complete_tag_before_normalization(self) -> None:
         for kind, index in (("audio", 1), ("subtitles", 2)):
