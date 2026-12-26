@@ -64,6 +64,18 @@ test-process credential exclusions. A `prompt` sends the specific action to
 the configured reviewer. A denial remains binding. Never dump configuration,
 historical rules or session logs without redaction. [Codex Auto-review](https://learn.chatgpt.com/docs/sandboxing/auto-review)
 
+After a change of client, machine, project root or instructions, verify
+discovery in a fresh session. Where supported, run `codex debug prompt-input`
+locally and check the complete guidance and skill entries in memory. Compare
+with a parent-directory launch. Do not retain or transmit the rendered prompt.
+Check expected review and refusal cases with `codex execpolicy check`, then
+confirm actual sandbox and reviewer settings separately. Inspect the active
+pre-push hook on each checkout. Never extend trust to repair discovery.
+For Claude Code, confirm the `CLAUDE.md` import of `AGENTS.md` with
+[the instructions view](https://code.claude.com/docs/en/memory) when available.
+A desktop chat or file attachment alone does not demonstrate agent startup.
+Follow the explicit file routes if automatic discovery is unavailable.
+
 Choose focused tests from this table; `tests/run-all.sh --list` and
 `tests/mock-integration.sh --list-groups` are the authoritative accepted names.
 Paths in the first two columns are entry points: follow their actual callers
@@ -119,6 +131,78 @@ Expected result and acceptance criteria: ...
 Task-specific constraints: ... (or none)
 Delivery: standing delegation, or a narrower limit such as local-only or stop at PR.
 ```
+
+### Incremental review and handoff
+
+For a review, keep one private checkpoint per objective outside the worktree.
+Use the existing register, not a second list of calls. On another machine,
+transfer the required records privately and verify their identities again.
+
+| Field | Record or link |
+| --- | --- |
+| Scope | Objective, acceptance criteria, delivery limit, branch, full commit and tree, local edits |
+| Work | Implementer, independent reviewer, completed and active groups, dependencies, pending IDs and next action for each owner |
+| Decisions | Assumptions, open risks, defects, disputed claims, counterexamples and their resolution |
+| Evidence | Trusted receipts, first failure, environment, commands, actual results, skips and missing proof |
+
+Before resuming, compare both checkouts with the checkpoint. Reconcile edits
+without overwriting work. Send only the changed scope, source identity,
+evidence references and specific questions. Keep proposed, delivered,
+acknowledged and independently verified results distinct. For a disagreement,
+record both hypotheses and run the smallest discriminating case. Each batch
+has one writer per file and one collector per expensive check. Use a separate
+checkout for incompatible candidates. Keep functional fixes, refactoring
+and performance experiments independently reviewable.
+
+1. **Select.** [Query the register](#query-a-local-contract-register) once for
+   affected files. For Bash, Python and Rust contract changes,
+   [scan changed files and relevant callers](#incremental-source-review).
+   On a fresh checkout scan before ranking. For all direct sources verify
+   [the selection](#resume-a-full-source-selection) first. Carry the exact
+   argument array, source and collector identities, per-function dependencies
+   and open boundaries. For the same selection across branches supply the
+   previous detailed scan and independently recorded digest. If unavailable
+   or a parser is missing, identify the affected sites and review them directly.
+2. **Compare.** Start a refresh with [one comparison](#compare-detailed-scans)
+   of verified receipts. Combine `--expect-changed` for known paths,
+   `--pair-sources`, directory counts and [recorded dependencies](#check-recorded-declaration-dependencies).
+   Check both sides, declaration ranges, possible importers and the builder's
+   site lookups even when counts agree. Reuse a digest only for immutable
+   bytes in this pass. Reopen and rehash at the next boundary.
+3. **Locate.** For repeated queries use the [private index](#look-up-functions-and-calls).
+   Batch names, caller IDs and note IDs. For frequent Bash calls separate
+   guards and status consumers with `lookup --bash-groups`.
+   [Reconcile IDs](#reconcile-indexed-ids) in one batch against the original
+   scan and supplied ledgers by label, role and multiplicity. Check homonyms,
+   dynamic calls, exits, unowned records and embedded code separately. An empty
+   hit cannot exclude a caller. For an absent or stale index use complete
+   records, record the gap and rebuild before relying on indexed results.
+4. **Prioritize and review.** Start with [queue counts](#prioritize-pending-call-sites),
+   then fetch selected IDs. In bounded batches prioritize shared functions
+   with many open callers and failures affecting test verdicts. Break ties by
+   branch complexity and ownership of processes, streams or sensitive data.
+   Use [Radon](#python-complexity) when available. Keep unmeasured units and
+   auxiliary records visible. Scores grant no credit. Resolve each spelling.
+   [Group equivalent calls](#group-equivalent-calls) by contract and path,
+   linking common proof to each site's operands, result handling and exceptions.
+   Recheck callers, inputs, dependencies and error paths before reuse.
+5. **Account.** Use `site_partition` against an independent selection and
+   [`site_progress`](#report-call-progress) at every update. Reconcile changed
+   scopes by ID, including every caller of renamed functions and every outgoing
+   call in changed bodies. Include embedded owners and top-level calls in
+   per-function exports. Check each row's IDs and both source totals.
+   Keep body review, target, binding, behavior, priority, continuity, closure
+   and observed execution distinct. Keep unresolved mappings open.
+
+Use [one verification pass](#one-verification-pass-per-evidence-set) for FULL
+reports, declarations and Bash calls. Pair named declarations only under
+matched lexical owners. Never reassign ambiguous names or reused coordinates.
+Match owners, operands and local guards even for equal-width edits. Use
+[measured concurrency](#fast-feedback-timing-and-concurrency) and `plan_checks`
+only for independent checks with comparable timings. Serialize shared fixtures,
+leave capacity for observers and signals and prefer bounded readiness checks
+to sleeps. Measure repeated I/O, conversions and external calls before changes.
+Compare failure paths, locale, privacy, cancellation and cleanup as well as speed.
 
 ### Root cause and recovery
 
@@ -5395,6 +5479,20 @@ that removes the JSON date guard. The test clock does not change the host clock
 or provide a production override.
 
 ## Real-world checks on Fedora 45
+
+Keep separate verdicts for synthetic cases, real tools, the actual Fedora 45
+Workstation graphical session and live providers. No category substitutes for
+another. Follow the [controlled Zenity procedure](#controlled-real-zenity-qualification)
+and keep the full graphical journey on one candidate in one campaign.
+Include authorized YouTube and ARTE examples when available. Record unavailable
+media, permissions or providers as gaps. Keep URLs, credentials and private
+destinations out of shared evidence.
+
+Exercise URL entry, analysis, video and audio choices, resolutions, formats,
+audio tracks, subtitles, destination, progress, cancellation and errors.
+Verify persistence, inspect and open the saved files. Include sequential and
+simultaneous transfers and a new successful request after cancellation and
+after an error. Record each expected and observed outcome separately.
 
 After the automated suite passes, perform lawful manual tests:
 

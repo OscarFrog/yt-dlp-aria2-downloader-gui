@@ -27,13 +27,10 @@ and any documented narrow exception.
 
 ## Validate
 
-Run the narrowest useful regression while developing. Before delivery, run:
-
-```bash
-./scripts/check-shell-format.sh
-./tests/run-all.sh --full --jobs 4
-git diff --check
-```
+Run the narrowest relevant regression and `./scripts/check-shell-format.sh`.
+Apply [Validation discipline](../../../AGENTS.md#validation-discipline)
+for the shared FULL decision, including any maintainer limit on local scope.
+Run `git diff --check` and inspect staged and unstaged changes.
 
 Run any additional component-specific qualification required by `TESTING.md`.
 Report checks that could not run instead of implying success.
