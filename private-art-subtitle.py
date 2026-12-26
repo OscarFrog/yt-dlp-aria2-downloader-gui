@@ -53,6 +53,10 @@ class SubtitleError(Exception):
     """A controlled subtitle diagnostic without source contents or URLs."""
 
 
+class JoinedTimingError(SubtitleError):
+    """Two cue timings occur in the same WebVTT block."""
+
+
 def timestamp_ms(value: str, *, srt: bool = False) -> int:
     match = TIMESTAMP.fullmatch(value)
     if match is None or not value.isascii() or (not srt and match[4] != "."):
@@ -155,7 +159,8 @@ def parse_settings(value: str) -> dict:
     return result
 
 
-def parse_webvtt(payload: bytes | str) -> dict:
+def parse_webvtt(payload: bytes | str, *, track_styles: set[str] | None = None,
+                 track_uses: set[str] | None = None) -> dict:
     value = normalized_input(payload)
     blocks = BLOCK_SEPARATOR.split(value.rstrip("\n"))
     if not TRACKS.WEBVTT_HEADER.match(value):
@@ -209,6 +214,8 @@ def parse_webvtt(payload: bytes | str) -> dict:
         settings = parse_settings(match[3] or "")
         if "region" in settings:
             raise SubtitleError("Subtitle uses an active REGION; standard SRT cannot preserve it")
+        if any("-->" in line and CUE_TIMING.fullmatch(line) for line in lines):
+            raise JoinedTimingError("WebVTT cue timings lack an empty separator line")
         text, styled, classes = cue_text("\n".join(lines))
         used_classes.update(classes)
         cues.append({"start_ms": start, "end_ms": end, "text": text, "markup": styled,
@@ -227,11 +234,15 @@ def parse_webvtt(payload: bytes | str) -> dict:
                 raise SubtitleError("Subtitle uses active or unsupported CSS; standard SRT cannot preserve it")
             if match["class"] in used_classes:
                 raise SubtitleError("Subtitle references an active STYLE class; standard SRT cannot preserve it")
+            if track_styles is not None:
+                track_styles.add(match["class"])
             position = match.end()
     # WebVTT also defines built-in color classes without an explicit STYLE.
     if used_classes & {"white", "lime", "cyan", "red", "yellow", "magenta", "blue", "black",
                        "bg_white", "bg_lime", "bg_cyan", "bg_red", "bg_yellow", "bg_magenta", "bg_blue", "bg_black"}:
         raise SubtitleError("Subtitle uses an active color class; standard SRT cannot preserve it")
+    if track_uses is not None:
+        track_uses.update(used_classes)
     return {"cues": cues, "timestamp_map": mapping, "styles": styles, "regions": regions,
             "positioning_dropped": any(cue["settings"] for cue in cues)}
 
@@ -295,8 +306,9 @@ def normalize_fragments(fragments: list[dict], discontinuities=None) -> tuple[li
         raise SubtitleError("Subtitle discontinuity inventory is inconsistent")
     result, previous_keys, previous_mpegts, wrap, first_offset = [], Counter(), None, 0, None
     previous_mapped = pending_discontinuity = False
-    for fragment, discontinuity in zip(fragments, discontinuities, strict=True):
-        pending_discontinuity = pending_discontinuity or discontinuity
+    for index, fragment in enumerate(fragments):
+        if index and discontinuities[index]:
+            pending_discontinuity = True
         mapped = fragment["timestamp_map"] is not None
         if not mapped and not fragment["cues"]:
             # An empty segment breaks adjacency, but supplies no clock sample.
@@ -312,8 +324,8 @@ def normalize_fragments(fragments: list[dict], discontinuities=None) -> tuple[li
                 wrap += MPEGTS_WRAP
             elif delta < 0 or delta >= MPEGTS_WRAP // 2:
                 raise SubtitleError("Subtitle clock resets or jumps without a common anchor; this discontinuity is unsupported")
-            if pending_discontinuity and not (mapped and previous_mapped):
-                raise SubtitleError("Subtitle discontinuity lacks an explicit shared timestamp map")
+        if pending_discontinuity and not (mapped and previous_mapped):
+            raise SubtitleError("Subtitle discontinuity lacks an explicit shared timestamp map")
         previous_mpegts, previous_mapped = mpegts, mapped
         pending_discontinuity = False
         offset = mpegts + wrap - mapping["local_ms"] * 90
@@ -428,6 +440,32 @@ def ffmpeg_capability(binary: str, directory: Path) -> bool:
         return False
 
 
+def verify_native_join(payload: bytes, fragments: list[dict], boundaries: set[int]) -> None:
+    """Prove that inserting missing block separators alone restores the raw cues."""
+    expected = []
+    joins = set()
+    for index, fragment in enumerate(fragments):
+        if index in boundaries and fragment["cues"]:
+            joins.add(len(expected))
+        expected.extend(fragment["cues"])
+        if len(expected) > MAX_CUES:
+            raise SubtitleError("Subtitle joined cue inventory exceeds the limit")
+    lines = normalized_input(payload).split("\n")
+    seen = 0
+    for index, line in enumerate(lines):
+        if "-->" not in line or not CUE_TIMING.fullmatch(line):
+            continue
+        if seen in joins:
+            start = index - int(expected[seen]["id"] is not None)
+            if start > 0 and lines[start - 1]:
+                lines[start] = "\n" + lines[start]
+        seen += 1
+    # Reject any unrelated syntax error, clock, identity or text difference.
+    repaired = parse_webvtt("\n".join(lines))
+    if repaired["cues"] != expected or repaired["timestamp_map"] != fragments[0]["timestamp_map"]:
+        raise SubtitleError("Subtitle joined timings differ from the preserved fragments")
+
+
 def build_reference(plan: dict, expected: dict, directory: Path, *, ffmpeg: str = "ffmpeg") -> dict:
     TRACKS.validate_plan_provenance(plan, expected)
     descriptor = TRACKS.private_parent(directory / "reference.json")
@@ -449,25 +487,43 @@ def build_reference(plan: dict, expected: dict, directory: Path, *, ffmpeg: str 
         total_bytes += len(native_bytes)
         if total_bytes > MAX_TOTAL:
             raise SubtitleError("Original subtitle evidence exceeds the total byte limit")
-        native = parse_webvtt(native_bytes)
         raw_hashes = []
         if source.get("protocol") in ("m3u8", "m3u8_native"):
             structure = playlist_structure(source.get("hls_media_playlist_data", ""))
             fragments = []
+            track_styles, track_uses = set(), set()
+            missing_lf = set()
             for index in range(1, structure["count"] + 1):
                 raw = read_private_bytes(directory / f"source.{key}.vtt.part-Frag{index}")
                 total_bytes += len(raw)
                 if total_bytes > MAX_TOTAL:
                     raise SubtitleError("Original subtitle evidence exceeds the total byte limit")
                 raw_hashes.append(hashlib.sha256(raw).hexdigest())
-                fragments.append(parse_webvtt(raw))
+                fragments.append(parse_webvtt(raw, track_styles=track_styles, track_uses=track_uses))
+                if index < structure["count"] and fragments[-1]["cues"] and not raw.endswith(b"\n"):
+                    missing_lf.add(index)
+            # Native assembly can drop a STYLE block in a later fragment of this track.
+            if not track_styles.isdisjoint(track_uses):
+                raise SubtitleError("Subtitle references an active STYLE class across fragments; standard SRT cannot preserve it")
             # Unplanned fragment files could otherwise hide an incomplete or
             # different native transfer under a superficially valid filename.
             present = list(directory.glob(f"source.{key}.vtt.part-Frag*"))
             if len(present) != structure["count"]:
                 raise SubtitleError("Preserved subtitle fragments differ from the frozen playlist")
             cues, timeline = normalize_fragments(fragments, structure["discontinuities"])
+            # HlsFD can join two cues when a fragment lacks a final LF.
+            # Only the derived merge may fail here. Every raw fragment and
+            # its clock have already passed independent validation.
+            try:
+                native_cues = parse_webvtt(native_bytes)["cues"]
+            except JoinedTimingError:
+                if not missing_lf:
+                    raise
+                verify_native_join(native_bytes, fragments, missing_lf)
+                native_cues = []
         else:
+            native = parse_webvtt(native_bytes)
+            native_cues = native["cues"]
             raw_hashes.append(hashlib.sha256(native_bytes).hexdigest())
             cues, timeline = normalize_fragments([native])
         if total_bytes > MAX_TOTAL:
@@ -480,7 +536,7 @@ def build_reference(plan: dict, expected: dict, directory: Path, *, ffmpeg: str 
         # each segment's original map independently. A native dedup/hinge
         # transformation never becomes the independent source reference.
         native_mapped = []
-        for cue in native["cues"]:
+        for cue in native_cues:
             mapped = dict(cue)
             mapped["start_ms"] = (cue["start_ms"] * 90 + timeline["first_offset_ticks"] + 45) // 90
             mapped["end_ms"] = (cue["end_ms"] * 90 + timeline["first_offset_ticks"] + 45) // 90

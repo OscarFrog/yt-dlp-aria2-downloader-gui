@@ -3871,6 +3871,11 @@ single-application mapping and unsupported discontinuity refusal are explicit
 regressions. Test both directions across zero on the 33-bit clock, the
 ambiguous half-cycle boundary, and unmapped empty fragments between
 repeated cues, including discontinuities and missing anchors.
+Join two native cues after a fragment without a final LF. Require both raw
+timings to survive, and refuse broken raw fragments, an unrelated invalid
+merge or joined timings without evidence of a missing LF. Split a class
+definition and its use across fragments in both orders. Check that an
+unrelated class stays admissible.
 Source counts are never obtained through the demuxer under test.
 The standard-mode normalization compares display text with WebVTT entities
 decoded once, literal SRT ampersands preserved, line endings normalized to LF

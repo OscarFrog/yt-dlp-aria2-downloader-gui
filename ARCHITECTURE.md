@@ -1670,11 +1670,18 @@ inside a cue belongs to its text. A timing line following a cue ID takes
 precedence over a metadata keyword in that ID. A missing cue ID stays absent
 across HLS fragments. Original settings remain in the private reference. Standard UTF-8 SRT deliberately drops
 positioning; active CSS, regions, ruby/karaoke or an unsupported clock change
-cause a controlled refusal. Only proven repetitions across neighbouring raw
+cause a controlled refusal. Check STYLE definitions and class use across
+all raw fragments of the same track, even when the merged VTT has lost a
+later definition. Only proven repetitions across neighbouring raw
 HLS fragments are deduplicated. Compare both endpoints on the common 90 kHz
 clock before rounding to SubRip milliseconds. Timestamps are mapped once.
 The native merged VTT is compared with this independent reference rather
-than trusted as a cue-count oracle. No rounded EXTINF accumulation or
+than trusted as a cue-count oracle. When a nonfinal fragment with cues lacks
+a trailing LF, the merged VTT can join two timings in one block. Only this
+merge error may use the controlled writer after the full raw inventory,
+individual fragments and clock have passed. Reparse the complete merge with
+only the missing separators inserted. Require matching raw cues and the
+first timestamp map. No rounded EXTINF accumulation or
 first-cue rebasing occurs. SubRip millisecond quantization rounds mapped ticks
 to the nearest millisecond. Empty segments without a timestamp map interrupt
 cue deduplication but supply no clock sample. Carry any discontinuity forward

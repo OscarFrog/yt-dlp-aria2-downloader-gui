@@ -456,6 +456,8 @@ class ParserTests(unittest.TestCase):
         empty = SUBS.parse_webvtt("WEBVTT\n\n")
         mapped = SUBS.parse_webvtt(mapped_vtt("00:00:00.000", 900000, "00:00:01.000", "00:00:02.000"))
         unmapped = SUBS.parse_webvtt(VTT)
+        with self.assertRaisesRegex(SUBS.SubtitleError, "lacks an explicit"):
+            SUBS.normalize_fragments([empty, unmapped], [False, True])
         for flags in ([False, True, False], [False, False, True]):
             with self.assertRaisesRegex(SUBS.SubtitleError, "lacks an explicit"):
                 SUBS.normalize_fragments([unmapped, empty, mapped], flags)
@@ -826,6 +828,51 @@ else:
         for index, payload in enumerate(fragment_payloads, 1):
             SUBS.write_private_bytes(self.directory / f"source.fr.vtt.part-Frag{index}", payload)
         rewrite_expected(self.plan, self.expected)
+
+    def test_native_join_without_trailing_lf_uses_complete_raw_fragments(self):
+        first = b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nA"
+        second = b"WEBVTT\n\nID\n00:00:06.000 --> 00:00:07.000\nB\n\n"
+        native = first + b"\n" + second.split(b"\n\n", 1)[1]
+        manifest = "#EXTM3U\n#EXTINF:5,\na.vtt\n#EXTINF:5,\nb.vtt\n#EXT-X-ENDLIST\n"
+        self.prepare_hls([first, second], native, manifest)
+        with mock.patch.object(SUBS, "ffmpeg_capability", return_value=True), \
+                mock.patch.object(SUBS, "ffmpeg_convert") as convert:
+            track = SUBS.build_reference(self.plan, self.expected, self.directory)["tracks"][0]
+        convert.assert_not_called()
+        self.assertFalse(track["native_cues_exact"])
+        self.assertEqual(track["conversion"], "controlled-srt")
+        self.assertEqual(SUBS.parse_srt(Path(track["path"]).read_bytes()), [
+            {"start_ms": 1000, "end_ms": 2000, "text": "A"},
+            {"start_ms": 6000, "end_ms": 7000, "text": "B"}])
+
+    def test_join_recovery_requires_valid_raw_cues_and_evidence_of_a_missing_lf(self):
+        first = b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nA"
+        second = b"WEBVTT\n\n00:00:06.000 --> 00:00:07.000\nB\n\n"
+        native = first + b"\n" + second.split(b"\n\n", 1)[1]
+        manifest = "#EXTM3U\n#EXTINF:5,\na.vtt\n#EXTINF:5,\nb.vtt\n#EXT-X-ENDLIST\n"
+        self.prepare_hls([first, second], native, manifest)
+        for left, right, merged in [(first + b"\n", second, native), (first, native, native),
+                                    (first, second, b"garbage"), (first, second, first + b" &lt;"),
+                                    (first, second, native + b"BAD\n"), (first, second, first + b"\nX --> Y\nB"),
+                                    (first, second, first + b"\n00:81.000 --> 00:88.000\nB"),
+                                    (first, second, native.replace(b"07.000", b"08.000")),
+                                    (first, second, native.replace(b"\nB", b"\nC"))]:
+            with self.subTest(left=left, right=right, merged=merged):
+                for name, content in [("", merged), (".part-Frag1", left), (".part-Frag2", right)]:
+                    (self.directory / ("source.fr.vtt" + name)).write_bytes(content)
+                with mock.patch.object(SUBS, "ffmpeg_capability", return_value=False), \
+                        self.assertRaises(SUBS.SubtitleError):
+                    SUBS.build_reference(self.plan, self.expected, self.directory)
+                self.assertFalse((self.directory / "prepared.fr.srt").exists())
+
+    def test_native_merge_cannot_hide_a_later_style_declaration(self):
+        first = b"WEBVTT\n\n00:01.000 --> 00:02.000\n<c.other.speaker>A</c>\n\n"
+        cue = b"00:06.000 --> 00:07.000\nB\n\n"
+        second = b"WEBVTT\n\nSTYLE\n::cue(.speaker) { color: lime; }\n\n" + cue
+        self.prepare_hls([first, second], first + cue, "#EXTM3U\n#EXTINF:5,\na.vtt\n#EXTINF:5,\nb.vtt\n#EXT-X-ENDLIST\n")
+        with self.assertRaisesRegex(SUBS.SubtitleError, "active STYLE"):
+            SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg=self.fake_ffmpeg("empty"))
+        self.assertFalse((self.directory / "prepared.fr.srt").exists())
 
     def test_native_first_map_is_applied_exactly_once(self):
         first = mapped_vtt("00:00:00.000", 450000, "00:00:01.080", "00:00:02.001", "first")
