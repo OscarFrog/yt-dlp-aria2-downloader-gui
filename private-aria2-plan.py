@@ -611,7 +611,11 @@ def read_json(path: Path, label: str) -> object:
                         raise
                     except (ValueError, RecursionError) as exc:
                         raise PlanError(f"unable to read valid JSON from {label}") from exc
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+    except OSError as exc:
+        raise PlanError(
+            f"unable to read {label}", diagnostic_id="PRIVATE_STORAGE", errno_number=exc.errno
+        ) from exc
+    except (UnicodeError, json.JSONDecodeError) as exc:
         raise PlanError(f"unable to read valid JSON from {label}") from exc
 
 

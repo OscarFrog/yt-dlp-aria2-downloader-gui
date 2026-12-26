@@ -5270,6 +5270,11 @@ the remaining bytes exactly once after the complete file appears.
 The frozen replay scenario checks direct classification bytes and the
 engine's reservation handoff with CP037 stdout. The multitrack progress case
 requires a complete UTF-8 plan and a controlled status 70 on `/dev/full`.
+For private JSON inputs, inject EIO while inspecting the opened descriptor.
+Require PRIVATE_STORAGE with the original errno before decoding and verify
+descriptor release. A lone stream close error uses the same diagnostic.
+When decoding already failed, require PLAN_INVALID and retain the close
+error as a secondary note.
 The resource and late-signal cases check exact ASCII build and commit counts
 with CP037 text streams. A pending signal during handler restoration must
 preserve the committed components and suppress the success record.

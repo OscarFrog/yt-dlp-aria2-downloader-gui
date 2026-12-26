@@ -1327,7 +1327,11 @@ name alone. The disk-space estimate is three times known component bytes plus
 The planner opens private JSON inputs and local media sources with
 `O_NONBLOCK` so a substituted FIFO cannot stall the open waiting for a writer.
 It checks the open descriptor for a regular file before reading any bytes.
-This does not bound ordinary disk I/O.
+This does not bound ordinary disk I/O. After the initial private-file
+check, a system error while opening, reading, inspecting or closing a
+JSON input produces PRIVATE_STORAGE with the available errno. Invalid
+JSON or UTF-8 produces PLAN_INVALID. Both retain status 65 and the
+original failure takes precedence over subsequent cleanup errors.
 Cleanup requires a child name under a verified physical parent. It rejects
 a filesystem root or a final `..` before opening the parent. It then
 authenticates the live session's workspace identity and snapshots its tree;

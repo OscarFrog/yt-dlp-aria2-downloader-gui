@@ -1675,6 +1675,41 @@ assert module.parse_identity("0007:0009") == (7, 9)
 json_input = root / "private-read.json"
 json_input.write_text("{}", encoding="utf-8")
 json_input.chmod(0o600)
+
+# EIO while inspecting an opened input is a storage failure even when its
+# content is valid JSON. Fail before decoding and release the descriptor.
+json_fstat = os.fstat
+json_identity = json_input.stat()
+json_refusal = OSError(errno.EIO, "PRIVATE_JSON_INPUT")
+json_descriptors = []
+
+
+def refuse_json_attributes(descriptor):
+    info = json_fstat(descriptor)
+    if os.path.samestat(info, json_identity):
+        json_descriptors.append(descriptor)
+        raise json_refusal
+    return info
+
+
+with patch.object(os, "fstat", refuse_json_attributes), patch.object(module.json, "load") as decode:
+    try:
+        module.read_json(json_input, "fixture")
+    except module.PlanError as error:
+        assert error.__cause__ is json_refusal
+        assert error.diagnostic_id == "PRIVATE_STORAGE" and error.errno_number == errno.EIO
+        assert str(error) == "unable to read fixture"
+    else:
+        raise AssertionError("private JSON reader ignored a failed descriptor inspection")
+decode.assert_not_called()
+json_descriptor, = json_descriptors
+try:
+    os.fstat(json_descriptor)
+except OSError as closed:
+    assert closed.errno == errno.EBADF
+else:
+    raise AssertionError("private JSON reader retained the unverified descriptor")
+
 # The decoder controls its own nesting limit. Preserve its primary error
 # and close the borrowed stream without assuming a particular decoder depth.
 depth_failure = RecursionError("synthetic decoder refusal")
@@ -1769,7 +1804,9 @@ def check_json_read_close(valid):
             primary = error.__cause__
             if valid:
                 assert primary is close_error
+                assert error.diagnostic_id == "PRIVATE_STORAGE" and error.errno_number == errno.EIO
             else:
+                assert error.diagnostic_id == "PLAN_INVALID" and error.errno_number is None
                 assert isinstance(primary, json.JSONDecodeError) and primary.pos == 1
                 assert primary.__notes__ == ["Private JSON stream close also failed (errno 5)."]
         else:
