@@ -1856,6 +1856,58 @@ test_monitor_late_plans() {
     finish_failure
 }
 
+assert_monitor_plan() {
+    local worker=$1 label=$2 percent=$3 caption=$4
+    local dir="${TEST_ROOT}/plan-limits" bar expected
+    shift 4
+
+    printf '%s\n' "$@" >"${dir}/log"
+    timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/absent" video "${dir}" \
+        >"${dir}/out" 2>"${dir}/err"
+    bar=$(map_download_to_zenity "${percent}")
+    printf -v expected '%s\n# Downloading %s\n%s\n# Download ended before the final file was confirmed.' \
+        "${bar}" "${caption}" "${bar}"
+    assert_file_text_lf "${dir}/out" "${expected}" \
+        "${label}: expected ${caption} with bar ${bar}" "${label}: cannot compare monitor output"
+    [[ ! -s ${dir}/err ]] || fail "${label}: unexpected progress diagnostic"
+}
+
+test_monitor_plan_limits() {
+    local worker plan
+    local ids='a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p'
+    local overflow="YTDLP_PLAN_V2|17|${ids}|q"
+    local finished='YTDLP_PROGRESS_V2|m|q|finished|0|0|0|0|0|100%||'
+    local aria='[#a 1B/1B(100%)]'
+
+    # Each fresh monitor drains one log after the worker exits. A previous
+    # exact plan could otherwise hide acceptance of a seventeenth format.
+    mkdir -- "${TEST_ROOT}/plan-limits"
+    true &
+    worker=$!
+    wait "${worker}"
+    assert_monitor_plan "${worker}" v2-one 50 'the media - 50%' \
+        'YTDLP_PLAN_V2|1|a' "${finished}" 'YTDLP_PROGRESS_V2|m|a|downloading|0|0|0|0|0|50%||'
+    assert_monitor_plan "${worker}" v2-sixteen 6 'item 16/16 - 100%' \
+        "YTDLP_PLAN_V2|16|${ids}" 'YTDLP_PROGRESS_V2|m|p|finished|0|0|0|0|0|100%||'
+    assert_monitor_plan "${worker}" v2-seventeen 100 'the media - 100%' "${overflow}" "${finished}"
+    for plan in '0' '0|a' '01|a' '2|a' '1|a|b' '2|a|a'; do
+        assert_monitor_plan "${worker}" "v2-invalid-${plan}" 100 'the media - 100%' \
+            "YTDLP_PLAN_V2|${plan}" "${finished}"
+    done
+    assert_monitor_plan "${worker}" v2-retained 50 'item 2/2 - 100%' \
+        'YTDLP_PLAN_V2|2|a|q' "${overflow}" "${finished}"
+
+    # Without a valid aria2 plan the video profile reserves two slots.
+    assert_monitor_plan "${worker}" aria-one 100 'the media - 100% (aria2c)' 'ARIA2_PLAN|1' "${aria}"
+    assert_monitor_plan "${worker}" aria-sixteen 6 'item 1/16 - 100% (aria2c)' 'ARIA2_PLAN|16' "${aria}"
+    for plan in '17' '0' '01' '1|extra'; do
+        assert_monitor_plan "${worker}" "aria-invalid-${plan}" 50 'item 1/2 - 100% (aria2c)' \
+            "ARIA2_PLAN|${plan}" "${aria}"
+    done
+    assert_monitor_plan "${worker}" aria-retained 6 'item 1/16 - 100% (aria2c)' \
+        'ARIA2_PLAN|16' 'ARIA2_PLAN|17' "${aria}"
+}
+
 test_monitor_multistream_unicode_plan() {
     local completed_video_expected maximum_percent complete_expected
     local dir="${TEST_ROOT}/literal-ids" worker option variant item comparison checks=0
@@ -1977,6 +2029,7 @@ main() {
     test_monitor_failure_and_input_hardening
     test_monitor_display_fields
     test_monitor_byte_estimates
+    test_monitor_plan_limits
     test_monitor_multistream_unicode_plan
     test_monitor_late_plans
     printf '%s\n' 'Progress-monitor integration tests passed.'
