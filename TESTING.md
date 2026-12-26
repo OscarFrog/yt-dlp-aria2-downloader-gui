@@ -3861,6 +3861,9 @@ conversion despite exit zero. Extra blank separator lines in WebVTT and SRT
 must preserve cue IDs, indentation and internal line breaks. Vary separators
 across a fragment boundary and check both repeated and distinct IDs.
 Exercise NOTE, STYLE and REGION as identifiers before a timing line.
+Check that a decoder dropping a NOTE cue or mishandling a nonbreaking
+space fails the probe. Verify that a real conversion that loses text
+after a successful probe is still fatal.
 Keep space-only lines inside cue text and refuse ambiguous adjacent timings
 before publishing a partial subtitle.
 Fragment repetition, nonzero X-TIMESTAMP-MAP,

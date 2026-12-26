@@ -400,7 +400,12 @@ def ffmpeg_convert(binary: str, source: Path, destination: Path, *, copy_srt: bo
 def ffmpeg_capability(binary: str, directory: Path) -> bool:
     # Test the installed binary's behavior; version strings cannot establish
     # whether its WebVTT decoder stops at STYLE and returns a zero-byte SRT.
-    fixture = b"WEBVTT\n\nSTYLE\n::cue(.unused) { color: red; }\n\nREGION\nid:unused\nwidth:40%\n\nNOTE capability probe\n\nprobe-one\n00:00:46.080 --> 00:00:47.125\nHello &amp; <i>world</i>\nsecond line\n\nprobe-two\n00:00:47.000 --> 00:00:48.001\nOverlap\n"
+    # Some builds drop cues whose ID starts with NOTE or emit a literal
+    # \h for a non-breaking space. Check both before converting any track.
+    fixture = (b"WEBVTT\n\nSTYLE\n::cue(.unused) { color: red; }\n\nREGION\nid:unused\nwidth:40%\n\n"
+               b"NOTE capability probe\n\nprobe-one\n00:00:46.080 --> 00:00:47.125\n"
+               b"Hello &amp; <i>world</i>\nsecond line\n\nNOTE probe-two\n00:00:47.000 --> 00:00:48.001\n"
+               b"Overlap&nbsp;? L&#39;&eacute;t&eacute; &quot;A&#160;B&#xA0;C&quot;\n")
     source, output = directory / "capability.vtt", directory / "capability.srt"
     write_private_bytes(source, fixture)
     expected = normalized_cues(parse_webvtt(fixture)["cues"])

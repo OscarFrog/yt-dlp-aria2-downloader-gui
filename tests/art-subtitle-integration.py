@@ -475,7 +475,8 @@ elif mode=='empty-after-probe' and not capability:
 elif mode=='partial' or not capability:
     output.write_bytes(b'1\\n00:00:46,080 --> 00:00:47,125\\npartial\\n\\n')
 else:
-    output.write_bytes(b'1\\n00:00:46,080 --> 00:00:47,125\\nHello & world\\nsecond line\\n\\n2\\n00:00:47,000 --> 00:00:48,001\\nOverlap\\n\\n')
+    output.write_bytes(('1\\n00:00:46,080 --> 00:00:47,125\\nHello & world\\nsecond line\\n\\n'
+                        '2\\n00:00:47,000 --> 00:00:48,001\\nOverlap\\xa0? L\\x27été "A\\xa0B\\xa0C"\\n\\n').encode())
 '''.replace("MODE", repr(mode))
         path.write_text(script)
         path.chmod(0o700)
@@ -701,6 +702,35 @@ else:
                                   if mode == "ordinary" else [expected, expected])
                         self.assertEqual(reference["tracks"][0]["cues"], wanted)
                     self.assertEqual(run.call_count, int(mode != "ordinary"))
+
+    def test_capability_probe_checks_metadata_like_identifiers(self):
+        def drops_note_id(_binary, origin, destination):
+            cues = SUBS.parse_webvtt(origin.read_bytes())["cues"]
+            kept = [cue for cue in cues if not (cue["id"] or "").startswith("NOTE ")]
+            destination.write_bytes(SUBS.serialize_srt(kept))
+            return True
+
+        with mock.patch.object(SUBS, "ffmpeg_convert", side_effect=drops_note_id):
+            self.assertFalse(SUBS.ffmpeg_capability("ffmpeg", self.directory))
+
+    def test_capability_probe_checks_decoding_character_references(self):
+        source = self.directory / "source.fr.vtt"
+        source.write_bytes(b"WEBVTT\n\n00:01.000 --> 00:02.000\nQuoi&nbsp;? L&#39;&eacute;t&eacute; &quot;A&#160;B&#xA0;C&quot;\n")
+
+        def partial_decoder(_binary, origin, destination):
+            # Preserve the structure and timing but mishandle just one entity.
+            raw = origin.read_bytes().replace(b"&nbsp;", b"\\h")
+            destination.write_bytes(SUBS.serialize_srt(SUBS.parse_webvtt(raw)["cues"]))
+            return True
+
+        with mock.patch.object(SUBS, "ffmpeg_convert", side_effect=partial_decoder) as convert:
+            reference = SUBS.build_reference(self.plan, self.expected, self.directory)
+        self.assertEqual(convert.call_count, 1)
+        self.assertFalse(reference["ffmpeg_webvtt_capable"])
+        track = reference["tracks"][0]
+        self.assertEqual(track["conversion"], "controlled-srt")
+        self.assertEqual(SUBS.parse_srt(Path(track["path"]).read_bytes()), [
+            {"start_ms": 1000, "end_ms": 2000, "text": "Quoi\xa0? L'été \"A\xa0B\xa0C\""}])
 
     def test_real_source_comparison_is_required_even_after_capability_pass(self):
         with self.assertRaisesRegex(SUBS.SubtitleError, "empty, partial or changed"):
