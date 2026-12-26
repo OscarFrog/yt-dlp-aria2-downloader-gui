@@ -1665,8 +1665,10 @@ a refused foreign resource invalidates resume authority before cleanup.
 Its bounded UTF-8 parser handles BOM/line endings, cue IDs, text entities,
 basic text markup, NOTE, unused STYLE/REGION and overlapping cues. WebVTT and
 SRT readers consume runs of blank separator lines together after normalizing
-line endings. A missing cue ID stays absent across HLS fragments. Original
-settings remain in the private reference. Standard UTF-8 SRT deliberately drops
+line endings. A separator starts with an empty line. A space-only line
+inside a cue belongs to its text. A timing line following a cue ID takes
+precedence over a metadata keyword in that ID. A missing cue ID stays absent
+across HLS fragments. Original settings remain in the private reference. Standard UTF-8 SRT deliberately drops
 positioning; active CSS, regions, ruby/karaoke or an unsupported clock change
 cause a controlled refusal. Only proven repetitions across neighbouring raw
 HLS fragments are deduplicated. Compare both endpoints on the common 90 kHz

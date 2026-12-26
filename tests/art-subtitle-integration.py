@@ -194,6 +194,30 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(len(parsed["regions"]), 1)
         self.assertEqual(len(parsed["cues"]), 2)
 
+    def test_timing_takes_precedence_over_a_metadata_like_cue_id(self):
+        timing = "00:00.001 --> 00:01.000\nA"
+        for identifier in ("NOTE", "NOTE x", "NOTE\tx", "REGION", "STYLE"):
+            with self.subTest(identifier=identifier):
+                parsed = SUBS.parse_webvtt(f"WEBVTT\n\n{identifier}\n{timing}\n\n")
+                self.assertEqual([(c["id"], c["text"]) for c in parsed["cues"]], [(identifier, "A")])
+                self.assertEqual(parsed["regions"], [])
+                self.assertEqual(parsed["styles"], [])
+                actual = SUBS.parse_srt(SUBS.serialize_srt(parsed["cues"]))
+                self.assertEqual(actual, [{"start_ms": 1, "end_ms": 1000, "text": "A"}])
+
+    def test_whitespace_inside_a_cue_preserves_the_next_line(self):
+        for space in (" ", "\t", " \t "):
+            with self.subTest(space=space):
+                text = f"A\n{space}\nNOTE B"
+                source = f"WEBVTT\n\n00:00.001 --> 00:01.000\n{text}\n\n00:02.000 --> 00:03.000\nC"
+                parsed = SUBS.parse_webvtt(source)
+                self.assertEqual([c["text"] for c in parsed["cues"]], [text, "C"])
+                actual = SUBS.parse_srt(SUBS.serialize_srt(parsed["cues"]))
+                self.assertEqual([c["text"] for c in actual], [text, "C"])
+        # An ambiguous second timing line must not silently turn B into its ID.
+        with self.assertRaises(SUBS.SubtitleError):
+            SUBS.parse_webvtt("WEBVTT\n\n00:00.000 --> 00:01.000\nA\n \nB\n00:02.000 --> 00:03.000\nC")
+
     def test_active_css_is_explicitly_refused(self):
         active = VTT.replace(b"Bonjour &amp;", b"<c.unused>Bonjour</c> &amp;")
         with self.assertRaisesRegex(SUBS.SubtitleError, "active STYLE"):

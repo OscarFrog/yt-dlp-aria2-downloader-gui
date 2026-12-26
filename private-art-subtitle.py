@@ -38,9 +38,10 @@ MAX_CUES = 100000
 MAX_FRAGMENTS = 4096
 MAX_TOTAL = 64 * 1024 * 1024
 MPEGTS_WRAP = 1 << 33
-# Consume complete blank lines together. A leftover newline would invent an
-# empty cue ID, changing the identity used to compare neighbouring fragments.
-BLOCK_SEPARATOR = re.compile(r"\n[ \t\n]*\n")
+# Require an empty line before consuming any extra separator lines.
+# A space-only line inside a cue belongs to its text. Stop before the
+# next nonblank line so indentation and cue identifiers stay intact.
+BLOCK_SEPARATOR = re.compile(r"\n\n(?:[ \t\n]*\n)?")
 TIMESTAMP = re.compile(r"(?:(\d{2,4}):)?([0-5]\d):([0-5]\d)([.,])(\d{3})\Z")
 CUE_TIMING = re.compile(r"([^ \t]+)[ \t]+-->[ \t]+([^ \t]+)(?:[ \t]+(.*))?\Z")
 TAG = re.compile(r"<([^<>]*)>")
@@ -184,7 +185,9 @@ def parse_webvtt(payload: bytes | str) -> dict:
         if not block.strip():
             continue
         lines = block.split("\n")
-        first = lines[0].strip()
+        # A timing line can follow an identifier such as NOTE or REGION.
+        # Never discard a block containing a timing arrow as metadata.
+        first = lines[0].strip() if "-->" not in block else ""
         if first == "NOTE" or first.startswith("NOTE ") or first.startswith("NOTE\t"):
             continue
         if first in ("STYLE", "REGION"):
