@@ -3974,6 +3974,9 @@ supplies stream types, attached-picture dispositions, `start_time` and
 video requires an explicit integer `attached_pic` of 0 (content) or 1
 (cover). Check both orders, audio without a disposition, missing or malformed
 flags including booleans and floats, and a bad entry after a valid pair.
+An absent `format` section, an empty object or unavailable times still
+permit structural validation. Reject any present non-object `format`,
+including false or empty values, without assigning a partial summary.
 For immediate FFprobe exits 124 and 137, require status 65, no published
 result and the stable `probe-timeout` reason. The diagnostic must leave
 both a timeout and an early process exit possible.

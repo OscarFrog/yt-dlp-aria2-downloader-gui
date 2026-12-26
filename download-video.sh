@@ -2909,9 +2909,10 @@ for stream in streams:
         if attached_pic == 0:
             video_present = True
 
-format_info = payload.get("format") or {}
+# Missing timing data permits structural validation. A malformed section does not.
+format_info = payload.get("format", {})
 if not isinstance(format_info, dict):
-    format_info = {}
+    raise SystemExit(2)
 
 limit = Decimal("9000000000000")
 scale = Decimal(1000000)

@@ -439,6 +439,10 @@ video = {"codec_type": "video", "disposition": {"attached_pic": 0}}
 cover = {"codec_type": "video", "disposition": {"attached_pic": 1}}
 for payload, status, expected in (
     ({"streams": [video, audio]}, 0, "true true - -"),
+    ({"streams": [video, audio], "format": {}}, 0, "true true - -"),
+    ({"streams": [video, audio], "format": {"duration": "N/A"}}, 0, "true true - -"),
+    *(({"streams": [video, audio], "format": value}, 1, "unchanged")
+      for value in ("invalid", "", None, False, 0, [], [{}])),
     ({"streams": [cover, audio]}, 0, "false true - -"),
     ({"streams": [video, cover, audio]}, 0, "true true - -"),
     ({"streams": [cover, video, audio]}, 0, "true true - -"),
