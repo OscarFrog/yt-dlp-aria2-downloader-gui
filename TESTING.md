@@ -3773,6 +3773,8 @@ Synthetic DASH descriptors test representation attribution and refusal of
 ambiguous identities. Read shared descriptors once per adaptation set with
 a valid representation. Check their order, independent nested values and
 the combined 32-descriptor limit. Empty sets ignore unused descriptors.
+In the multitrack inventory, reject non-text codec types with the same
+diagnostic as unknown streams. Exercise video, audio and subtitle positions.
 Reject arrays and objects in expected audio and subtitle roles with the
 same diagnostic as an unknown role. Require status 65 and no remux arguments.
 A late audio partial replacement must invalidate resume authority. Check

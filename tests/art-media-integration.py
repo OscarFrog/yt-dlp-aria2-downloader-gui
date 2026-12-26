@@ -972,6 +972,17 @@ class MediaValidationTests(unittest.TestCase):
             with self.subTest(audio_forced=value), self.assertRaisesRegex(MEDIA.MediaError, "^Forced audio disposition is invalid$"):
                 MEDIA.validate_media(self.probe, self.expected, {})
 
+    def test_unexpected_stream_types_use_the_same_media_refusal(self) -> None:
+        reason = "Output contains an unexpected stream or attachment"
+        for index in range(len(self.probe["streams"])):
+            for kind in ("data", None, True, 1, [], {"type": "audio"}):
+                probe = copy.deepcopy(self.probe)
+                probe["streams"][index]["codec_type"] = kind
+                with self.subTest(index=index, kind=kind):
+                    with self.assertRaises(MEDIA.MediaError) as caught:
+                        MEDIA.content_streams(probe)
+                    self.assertEqual(str(caught.exception), reason)
+
     def test_source_disposition_can_be_absent_but_must_be_an_object_if_present(self) -> None:
         self.probe["streams"].pop()
         video = self.probe["streams"][0]
