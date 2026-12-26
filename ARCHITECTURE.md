@@ -801,9 +801,12 @@ the signal. Quiescence and collection remain independent. A requested signal
 retains its first 128+signal status. No PID service, systemd or cgroups are required.
 
 A child can also exit with 124 or 137 before the deadline. A child killed
-by SIGKILL can produce 137. For the final FFprobe summary, `probe-timeout`
-groups these statuses for compatibility. It cannot establish elapsed time
-or who stopped the process. Validation still fails before publication.
+by SIGKILL can produce 137. For the final FFprobe summary and the
+supervised track probe, `probe-timeout` groups these statuses. It cannot
+establish elapsed time or who stopped the process. An incomplete track
+probe cannot establish a track mismatch. Source, remux and final checks
+still fail before publication. Component probe interruptions keep their
+status without a timing failure message.
 
 When a track validation helper alone returns 129, 130 or 143, the
 engine preserves that interruption status before translating other

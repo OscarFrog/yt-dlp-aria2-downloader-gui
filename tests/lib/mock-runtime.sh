@@ -618,19 +618,23 @@ run_supervised_command() {
     REQUESTED_EXIT_STATUS=${fixture_status}
 }
 validate_arte_media_file "$1/retained.media" "$3" || {
-    printf 'validation refusal\n' >&2
+    printf 'validation refusal %s\n' "${FINAL_MEDIA_VALIDATION_REASON}" >&2
     exit 65
 }
 exit 99
 '''
 for phase in ('source', 'remux', 'final'):
-    for status in (130, 143):
-        result = run(arte_cancellation, status, phase, 'true')
-        assert result.returncode == status, ('ARTE validation lost cancellation', phase, status, result.stderr)
-        assert not result.stdout and not result.stderr, 'ARTE cancellation became a media validation failure'
-        assert media.read_bytes() == b'unchanged retained fixture', 'ARTE cancellation changed retained media'
-    result = run(arte_cancellation, 23, phase, 'false')
-    assert result.returncode == 65 and result.stderr == 'validation refusal\n', 'ARTE non-signal failure no longer refuses validation'
+    for status in (129, 130, 143):
+        for requested in ('true', 'false'):
+            result = run(arte_cancellation, status, phase, requested)
+            assert result.returncode == status, ('ARTE validation lost cancellation', phase, status, result.stderr)
+            assert not result.stdout and not result.stderr, 'ARTE cancellation became a media validation failure'
+            assert media.read_bytes() == b'unchanged retained fixture', 'ARTE cancellation changed retained media'
+    for status, reason in ((23, 'track-validation'), (124, 'probe-timeout'), (137, 'probe-timeout')):
+        result = run(arte_cancellation, status, phase, 'false')
+        assert result.returncode == 65 and not result.stdout, (phase, status, result)
+        assert result.stderr == f'validation refusal {reason}\n', (phase, status, result.stderr)
+        assert media.read_bytes() == b'unchanged retained fixture'
 
 validation = r'''
 fixture_reason=$2
@@ -638,7 +642,16 @@ PATH_RECORD_FD_PATH=$1/path-record
 MODE=video
 MACHINE_PROGRESS=true
 HLS_SOURCE_TO_CLEAN=''
-if [[ ${fixture_reason} == probe-error ]]; then
+if [[ ${fixture_reason} == track-probe ]]; then
+    ARTE_ENABLED=true
+    ARTE_COMPONENT_RECORDS=$1/components
+    ARTE_EXPECTATION=$1/expected
+    PRIVATE_ARIA2_METADATA=$1
+    PROCESS_SUPERVISOR=unused
+    ARTE_MEDIA_HELPER=$1/must-not-run
+    fixture_status=$3
+    run_supervised_command() { DOWNLOAD_STATUS=$fixture_status; }
+elif [[ ${fixture_reason} == probe-error ]]; then
     PROBE_OUTPUT_FILE=$1/invalid-cover.json
     RESULT_FILE=$1/invalid-cover.result
     probe_media=$1/retained.media
@@ -684,6 +697,17 @@ for reason, explanation in (
     assert '[MEDIA_VALIDATION]' in result.stderr and explanation in result.stderr
     assert 'Inspect the reported media location' in result.stderr, 'missing media inspection advice'
     assert media.read_bytes() == b'unchanged retained fixture', 'diagnostic changed retained media'
+
+for status in (124, 137):
+    result = run(validation, 'track-probe', status)
+    assert result.returncode == 65, result.stderr
+    assert result.stdout.splitlines() == ['YTDLP_POSTPROCESS|started|MediaValidation',
+                                        'YTDLP_POSTPROCESS|error|MediaValidation']
+    assert 'Media validation reason: probe-timeout\n' in result.stderr
+    assert '[MEDIA_VALIDATION] Track verification stopped.' in result.stderr
+    assert 'A timeout or an early process exit is possible.' in result.stderr
+    assert 'FFprobe' not in result.stderr and 'track-validation' not in result.stderr
+    assert media.read_bytes() == b'unchanged retained fixture'
 
 snapshot_code = '''
 def snapshot(directory):

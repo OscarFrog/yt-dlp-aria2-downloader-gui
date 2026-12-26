@@ -3178,6 +3178,10 @@ validate_media_tail_consistency() {
     esac
 }
 
+report_arte_probe_stop() {
+    engine_stderr '[MEDIA_VALIDATION] Track verification stopped. A timeout or an early process exit is possible. Inspect the media and available storage before retrying.'
+}
+
 validate_arte_media_file() {
     local media_path=$1
     local phase=${2:-final}
@@ -3205,6 +3209,9 @@ validate_arte_media_file() {
     fi
     if ((DOWNLOAD_STATUS != 0)); then
         preserve_validation_interrupt "${DOWNLOAD_STATUS}"
+        if ((DOWNLOAD_STATUS == 124 || DOWNLOAD_STATUS == 137)); then
+            FINAL_MEDIA_VALIDATION_REASON=probe-timeout
+        fi
         return 1
     fi
     python3 -I -B "${ARTE_MEDIA_HELPER}" validate --expected "${ARTE_EXPECTATION}" \
@@ -4922,7 +4929,11 @@ execute_selected_transport() {
             --timeout 600 --grace 2 -- python3 -I -B "${ARTE_MEDIA_HELPER}" probe-components \
             --expected "${ARTE_EXPECTATION}" --plan "${PRIVATE_ARIA2_PLAN}" \
             --output "${ARTE_COMPONENT_RECORDS}"
+        if [[ ${SHUTDOWN_REQUESTED} == true ]]; then
+            exit "${REQUESTED_EXIT_STATUS:-143}"
+        fi
         if ((DOWNLOAD_STATUS != 0)); then
+            preserve_validation_interrupt "${DOWNLOAD_STATUS}"
             error 'Source component timing could not be verified; refusing publication.'
             exit "${DOWNLOAD_STATUS}"
         fi
@@ -5348,7 +5359,11 @@ remux_hls_result() {
         hls_final_path="${hls_source_dir}/${hls_source_stem}.tracks.mkv"
         # shellcheck disable=SC2310 # This validator checks each operation explicitly.
         validate_arte_media_file "${hls_source_path}" source || {
-            error 'the assembled media does not match the selected tracks; refusing publication.'
+            if [[ ${FINAL_MEDIA_VALIDATION_REASON} == probe-timeout ]]; then
+                report_arte_probe_stop
+            else
+                error 'the assembled media does not match the selected tracks; refusing publication.'
+            fi
             exit 65
         }
         if [[ -n ${ARTE_SUBTITLE_REFERENCE} ]]; then
@@ -5482,7 +5497,11 @@ remux_hls_result() {
         # shellcheck disable=SC2310 # Failure preserves the unconfirmed source.
         validate_arte_media_file "${HLS_REMUX_TMP}" remux || {
             emit_machine_postprocess error FFmpegVideoRemuxer
-            error 'The MKV failed track validation; no final file was published.'
+            if [[ ${FINAL_MEDIA_VALIDATION_REASON} == probe-timeout ]]; then
+                report_arte_probe_stop
+            else
+                error 'The MKV failed track validation; no final file was published.'
+            fi
             exit 65
         }
     fi
@@ -5591,7 +5610,11 @@ validate_and_publish_result() {
                 engine_stderr '[MEDIA_VALIDATION] Final audio validation found a content video stream. Inspect the reported media location and selected audio format before retrying.'
                 ;;
             probe-timeout)
-                engine_stderr '[MEDIA_VALIDATION] FFprobe validation stopped. A timeout or an early process exit is possible. Inspect the reported media location and storage availability before retrying.'
+                if [[ ${ARTE_ENABLED} == true ]]; then
+                    report_arte_probe_stop
+                else
+                    engine_stderr '[MEDIA_VALIDATION] FFprobe validation stopped. A timeout or an early process exit is possible. Inspect the reported media location and storage availability before retrying.'
+                fi
                 ;;
             probe-error | probe-tail-error)
                 engine_stderr '[MEDIA_VALIDATION] FFprobe could not validate the media contents. Inspect the reported media location before retrying.'

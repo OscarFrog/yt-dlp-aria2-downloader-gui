@@ -4070,6 +4070,11 @@ including false or empty values, without assigning a partial summary.
 For immediate FFprobe exits 124 and 137, require status 65, no published
 result and the stable `probe-timeout` reason. The diagnostic must leave
 both a timeout and an early process exit possible.
+For the supervised track probe, test the same statuses at the source,
+remux and final boundaries. Distinguish an incomplete probe from a
+selection mismatch. Check the final machine events and diagnostic.
+Keep the ordinary refusal reason for 23. Exercise 129, 130 and 143 with
+and without an engine cancellation request and require silent interruption.
 For track validation, interrupt the helper alone with HUP, INT and
 TERM in the source, remux, final and audio-only paths. Require the
 injection marker, child status, unchanged input, no publication and
