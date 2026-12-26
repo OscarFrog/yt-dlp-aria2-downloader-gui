@@ -243,19 +243,19 @@ class SubtitleReferenceTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.path = self.root / "reference.json"
         self.expected = expected_fixture()
-        self.expected.update(selection_digest="selection", plan_digest="plan")
-        self.expected["subtitles"][0]["source_identity"] = "source"
+        self.expected.update(selection_digest="a" * 64, plan_digest="b" * 64)
+        self.expected["subtitles"][0]["source_identity"] = "c" * 64
         payload = b"1\n00:00:01,000 --> 00:00:02,000\nSynthetic dialogue\n\n"
         subtitle = self.root / "prepared.fr.srt"
         subtitle.write_bytes(payload)
         subtitle.chmod(0o600)
-        self.entry = {"id": "fr", "source_identity": "source", "path": str(subtitle),
+        self.entry = {"id": "fr", "source_identity": "c" * 64, "path": str(subtitle),
                       "sha256": hashlib.sha256(payload).hexdigest(),
                       "cues": MEDIA.subtitle_parser().parse_srt(payload)}
 
     def write_reference(self, tracks: list, *, version: object = 1) -> None:
-        self.path.write_text(json.dumps({"version": version, "selection_digest": "selection",
-                                         "plan_digest": "plan", "tracks": tracks}))
+        self.path.write_text(json.dumps({"version": version, "selection_digest": "a" * 64,
+                                         "plan_digest": "b" * 64, "tracks": tracks}))
         self.path.chmod(0o600)
 
     def test_only_integer_versions_authorize_media_state(self) -> None:
@@ -275,7 +275,7 @@ class SubtitleReferenceTests(unittest.TestCase):
                 track["source_identity"] = path.name
                 files.append({"path": str(path), "source_identity": path.name,
                               "identity": MEDIA.file_identity(path.stat()), "parent_identity": [parent.st_dev, parent.st_ino]})
-            records = {"version": version, "selection_digest": "selection", "plan_digest": "plan",
+            records = {"version": version, "selection_digest": "a" * 64, "plan_digest": "b" * 64,
                        "files": files, "streams": probe_fixture()["streams"][:2]}
             # Supply two disposable component paths; the admission and cleanup are real.
             with self.subTest(document="components", version=version), mock.patch.object(MEDIA, "component_paths", return_value=paths):
@@ -313,6 +313,32 @@ class SubtitleReferenceTests(unittest.TestCase):
         self.assertEqual(MEDIA.read_subtitle_reference(None, self.expected), {"tracks": []})
         self.write_reference([])
         self.assertEqual(MEDIA.read_subtitle_reference(self.path, self.expected)["tracks"], [])
+
+    def test_reference_requires_present_matching_digests_before_reading_any_srt(self) -> None:
+        self.write_reference(self.two_subtitle_tracks())
+        original = json.loads(self.path.read_bytes())
+        self.assertEqual(MEDIA.read_subtitle_reference(self.path, self.expected), original)
+        reason = "Subtitle reference does not match the executed selection"
+        for field in ("selection_digest", "plan_digest", "source_identity"):
+            for value in (None, False, [], "", "a" * 63, "A" * 64, "g" * 64, "absent", "mismatch"):
+                with self.subTest(field=field, value=value):
+                    expected = copy.deepcopy(self.expected)
+                    reference = copy.deepcopy(original)
+                    left, right = expected, reference
+                    if field == "source_identity":
+                        left, right = expected["subtitles"][1], reference["tracks"][1]
+                    if value == "absent":
+                        del left[field], right[field]
+                    elif value == "mismatch":
+                        right[field] = "f" * 64
+                    else:
+                        left[field] = right[field] = value
+                    self.path.write_text(json.dumps(reference), encoding="utf-8")
+                    with mock.patch.object(MEDIA, "private_media_stream", wraps=MEDIA.private_media_stream) as opened:
+                        with self.assertRaises(MEDIA.MediaError) as caught:
+                            MEDIA.read_subtitle_reference(self.path, expected)
+                    self.assertEqual(str(caught.exception), reason)
+                    self.assertEqual([Path(call.args[0]) for call in opened.call_args_list], [self.path])
 
     def test_subtitle_parser_failure_stays_inside_media_boundary(self) -> None:
         self.write_reference([self.entry])
@@ -504,14 +530,17 @@ class SubtitleReferenceTests(unittest.TestCase):
                 self.assertEqual(outputs[0].parent.exists(), cleanup_error)
 
 
-    def test_non_object_tracks_are_refused_before_reading_subtitles(self) -> None:
+    def two_subtitle_tracks(self) -> list[dict]:
         second_path = self.root / "prepared.en.srt"
         second_path.write_bytes(Path(self.entry["path"]).read_bytes())
         second_path.chmod(0o600)
-        second = dict(self.entry, id="en", source_identity="source-en", path=str(second_path))
+        second = dict(self.entry, id="en", source_identity="d" * 64, path=str(second_path))
         self.expected["subtitles"].append(dict(self.expected["subtitles"][0], id="en", language="en",
-                                               source_identity="source-en"))
-        valid_tracks = [self.entry, second]
+                                               source_identity="d" * 64))
+        return [self.entry, second]
+
+    def test_non_object_tracks_are_refused_before_reading_subtitles(self) -> None:
+        valid_tracks = self.two_subtitle_tracks()
         self.write_reference(valid_tracks)
         self.assertEqual(MEDIA.read_subtitle_reference(self.path, self.expected)["tracks"], valid_tracks)
         for invalid in (None, 7, "track", [], True):

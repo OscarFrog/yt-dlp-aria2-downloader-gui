@@ -3690,6 +3690,10 @@ first ID is valid. Keep the successful two-track handoff as a control.
 For media validation, distinguish missing or unavailable stream origins from
 invalid ones at duration, packet probing and final comparison. Exercise flags
 and packet presence with Boolean and fractional impostors as well as integers.
+Start from a valid two-track reference. Omit or corrupt the same selection,
+plan or subtitle source digest on both sides. Also vary just one side.
+Refuse every invalid binding before opening even the first SRT, including
+a mismatch on the last track. Preserve the absent unselected reference.
 Check both saved and extracted cue times against integer 0 and 1, equal
 Boolean and floating values, and malformed metadata or cue maps. Require
 parser import and child setup failures to retain their causes without a

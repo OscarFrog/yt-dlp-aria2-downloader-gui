@@ -273,6 +273,11 @@ def has_integer_cue_times(cues: object) -> bool:
                     and type(cue.get("end_ms")) is int for cue in cues))
 
 
+def matches_subtitle_digest(actual: object, expected: object) -> bool:
+    """Two missing values cannot bind a prepared subtitle to its selection."""
+    return isinstance(actual, str) and re.fullmatch(r"[a-f0-9]{64}", actual) is not None and actual == expected
+
+
 def read_subtitle_reference(path: Path | None, expected: dict) -> dict:
     if path is None:
         if expected["subtitles"]:
@@ -280,19 +285,19 @@ def read_subtitle_reference(path: Path | None, expected: dict) -> dict:
         return {"tracks": []}
     reference = read_private_json(path)
     tracks = reference.get("tracks")
-    if (not version_one(reference) or reference.get("selection_digest") != expected.get("selection_digest")
-            or reference.get("plan_digest") != expected.get("plan_digest") or not isinstance(tracks, list)
-            or len(tracks) != len(expected["subtitles"])
-            or any(not isinstance(entry, dict) for entry in tracks)
-            or [entry.get("id") for entry in tracks]
-            != [entry["id"] for entry in expected["subtitles"]]):
+    if (not version_one(reference)
+            or not matches_subtitle_digest(reference.get("selection_digest"), expected.get("selection_digest"))
+            or not matches_subtitle_digest(reference.get("plan_digest"), expected.get("plan_digest"))
+            or not isinstance(tracks, list) or len(tracks) != len(expected["subtitles"])
+            or any(not isinstance(entry, dict) or entry.get("id") != selected["id"]
+                   or not matches_subtitle_digest(entry.get("source_identity"), selected.get("source_identity"))
+                   for entry, selected in zip(tracks, expected["subtitles"]))):
         raise MediaError("Subtitle reference does not match the executed selection")
     parser = subtitle_parser()
     for entry, selected in zip(tracks, expected["subtitles"]):
         subtitle_path = entry.get("path")
         if (not isinstance(subtitle_path, str) or not Path(subtitle_path).is_absolute()
-                or Path(subtitle_path) != path.parent / f"prepared.{selected['id']}.srt"
-                or entry.get("source_identity") != selected.get("source_identity")):
+                or Path(subtitle_path) != path.parent / f"prepared.{selected['id']}.srt"):
             raise MediaError("Prepared subtitle path is invalid")
         with private_media_stream(subtitle_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, "rb") as handle:
             metadata = os.fstat(handle.fileno())
