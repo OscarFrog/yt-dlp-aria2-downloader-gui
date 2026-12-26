@@ -15,7 +15,7 @@ source "${PROJECT_DIR}/tests/lib/assert.sh"
 # shellcheck disable=SC1090 # Use the project-owned child absence check before wait.
 source "${PROJECT_DIR}/private-process-signals.sh"
 
-for required_command in awk bash cmp grep head mkdir mkfifo mktemp python3 rm sed sleep stat tail timeout tr wc; do
+for required_command in awk bash cmp grep head mkdir mkfifo mktemp mv python3 rm sed sleep stat tail timeout tr wc; do
     require_test_command "${required_command}"
 done
 
@@ -929,6 +929,24 @@ EOF_OVERSIZED
     ((reader_value_count <= 8)) \
         || fail "missing progress log produced an unbounded loop: ${reader_value_count} values"
     finish_failure
+
+    # The open descriptor survives a temporary rename. Require the first
+    # advanced percentage to recover the remux caption after repeated warnings.
+    start_scenario reader-restored video
+    printf '%s\n' 'FFMPEG_PROGRESS_DURATION|1000' 'out_time_us=250' >>"${LOG_FILE}"
+    wait_for_numeric_occurrences "${CAPTURE_FILE}" 93 1 'initial remux time'
+    mv -- "${LOG_FILE}" "${LOG_FILE}.held"
+    wait_for_text "${CAPTURE_FILE}" 'Progress information is unavailable' 'missing log during remux'
+    count_progress_lines reader_value_count -Fxc 93 "${CAPTURE_FILE}"
+    wait_for_numeric_occurrences "${CAPTURE_FILE}" 93 "$((reader_value_count + 1))" 'second missing log poll'
+    mv -- "${LOG_FILE}.held" "${LOG_FILE}"
+    printf '%s\n' 'out_time_us=900' >>"${LOG_FILE}"
+    wait_for_numeric_occurrences "${CAPTURE_FILE}" 97 1 'remux time after log recovery'
+    finish_failure
+    local recovered_message
+    recovered_message=$(sed -n '/^97$/{n;p;q;}' "${CAPTURE_FILE}") || test_error 'Cannot read the resumed progress caption.'
+    assert_equals '# Remuxing the media into an MKV container...' "${recovered_message}" \
+        'the first new remux time clears the missing log warning'
 
     # Records appended immediately before worker exit must be drained from the
     # regular log file before the monitor performs final result verification.

@@ -1301,6 +1301,7 @@ monitor_worker_progress() {
             consume_log_data "${chunk}"
         fi
         if [[ ! -r ${LOG_FILE} ]]; then
+            message_before_warning=${message_before_warning:-${message}}
             message='Progress information is unavailable; the download continues...'
         fi
 
