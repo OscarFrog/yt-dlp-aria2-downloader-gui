@@ -1774,7 +1774,10 @@ Every final subtitle is extracted as SRT and its complete normalized text,
 cue count and start/end milliseconds are compared with the independent
 reference after all postprocessing. Both sets of cue times must contain
 integer milliseconds. Optional metadata and cue maps may be absent, but
-explicit values must be objects. Parser loading errors and failure to set
+explicit values must be objects. Final stream and container tags must have
+text values and unique names irrespective of case. This also applies to
+permitted metadata such as the encoder and the duration.
+Parser loading errors and failure to set
 the extraction child's file size limit stop validation before publication.
 One FFmpeg pass extracts every selected
 subtitle, with per-file and aggregate output limits and a size-dependent

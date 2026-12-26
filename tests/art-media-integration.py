@@ -792,6 +792,24 @@ class MediaValidationTests(unittest.TestCase):
                 with self.assertRaisesRegex(MEDIA.MediaError, "^Final subtitle reference inventory changed$"):
                     MEDIA.validate_media(self.probe, self.expected, {})
 
+    def test_final_tags_are_unique_text_even_across_key_variants(self) -> None:
+        self.probe["streams"][0]["tags"] = {"DURATION": "00:00:20.000"}
+        MEDIA.validate_media(self.probe, self.expected, {})
+        for index, key in ((None, "ENCODER"), (0, "DURATION"), (1, "title"), (2, "title")):
+            category = "extraction" if index is None else "stream"
+            for variant in ("same", "other", "object", "null"):
+                probe = copy.deepcopy(self.probe)
+                tags = (probe["format"] if index is None else probe["streams"][index])["tags"]
+                if variant in ("same", "other"):
+                    tags[key.swapcase()] = tags[key] if variant == "same" else "different"
+                else:
+                    # An optional field must still be text if present.
+                    tags["encoder"] = {} if variant == "object" else None
+                    tags.pop("ENCODER", None)
+                with self.subTest(index=index, variant=variant):
+                    with self.assertRaisesRegex(MEDIA.MediaError, f"^Output retains unexpected {category} metadata$"):
+                        MEDIA.validate_media(probe, self.expected, {})
+
     def test_identified_languages_validate_the_complete_tag_before_normalization(self) -> None:
         for kind, index in (("audio", 1), ("subtitles", 2)):
             track = self.expected[kind][0]

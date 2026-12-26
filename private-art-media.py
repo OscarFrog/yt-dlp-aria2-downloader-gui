@@ -873,6 +873,21 @@ def probe_media(path: Path, expected: dict, *, source: bool = False, reference: 
     return result
 
 
+def valid_output_tags(tags: object, allowed: set[str]) -> bool:
+    """FFprobe tags are text. Case variants must not hide a second value."""
+    if not isinstance(tags, dict) or len(tags) > len(allowed):
+        return False
+    seen: set[str] = set()
+    for key, value in tags.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            return False
+        name = key.lower()
+        if name not in allowed or name in seen:
+            return False
+        seen.add(name)
+    return True
+
+
 def validate_media(probe: dict, expected: dict, plan: dict, *, source: bool = False,
                    baseline: dict | None = None, reference: Path | None = None,
                    components: dict | None = None) -> None:
@@ -944,11 +959,10 @@ def validate_media(probe: dict, expected: dict, plan: dict, *, source: bool = Fa
             raise MediaError("Output video default disposition is invalid")
         container = probe.get("format", {})
         format_tags = container.get("tags", {}) if isinstance(container, dict) else None
-        if not isinstance(format_tags, dict) or set(key.lower() for key in format_tags) - {"encoder"}:
+        if not valid_output_tags(format_tags, {"encoder"}):
             raise MediaError("Output retains unexpected extraction metadata")
         for stream in [*video, *audio, *subtitles]:
-            tags = stream.get("tags", {})
-            if not isinstance(tags, dict) or set(key.lower() for key in tags) - {"language", "title", "duration", "encoder"}:
+            if not valid_output_tags(stream.get("tags", {}), {"language", "title", "duration", "encoder"}):
                 raise MediaError("Output retains unexpected stream metadata")
 
 

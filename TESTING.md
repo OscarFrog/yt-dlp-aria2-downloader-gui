@@ -3723,7 +3723,9 @@ Exercise numeric regions, primary-language mux tags and invalid trailing subtags
 Vary the case of the language key in source and final stream tags. Check a
 valid baseline before changing only its language. Reject contradictory or
 repeated tags, including repeated language keys and repeated parent objects
-in raw probe and private input.
+in raw probe and private input. In the final inventory, exercise duplicate
+titles, encoder names and durations with different key casing and both equal
+and conflicting values. Refuse non-text tag values even under allowed keys.
 Check that a rejected component record leaves both files intact. Distinguish
 an omitted source tag from null and keep final omissions specific to audio
 selected as `und`.
