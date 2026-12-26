@@ -1134,7 +1134,12 @@ and no trailing bytes. Only the reader uses the C locale for byte counting.
   the exact yt-dlp-selected destination without overwriting an existing path,
   rolling back partial publication when possible. A real kernel no-replace
   rename supports local filesystems without hard links; no unsafe rename
-  emulation is used.
+  emulation is used. In `publish_without_overwrite`, the source inspection
+  immediately before linking, the link and its no-replace fallback can
+  raise validation errors (status 65) with the failing operation's errno.
+  A source unlink failure that escapes rollback as an OS error yields 70.
+  The engine maps both to 65 and preserves collision and interruption
+  statuses separately.
 
 Private plans, manifests, and staging directories must belong to the effective
 user. Commit rejects duplicate staging sources before publishing any component,

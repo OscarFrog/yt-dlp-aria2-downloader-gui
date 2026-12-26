@@ -5357,6 +5357,20 @@ assert stdout == b'transfer_count=1\n', 'unexpected build summary after collisio
 component = staging / 'item-000.download'
 component.write_bytes(b'completed synthetic component')
 component_before = file_snapshot(component)
+
+# A failed no-replace fallback must report its own cause, not the
+# unsupported hard link that selected it. Neither exception may leak a name.
+for number in (errno.EIO, errno.ENOSPC, errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+    with patch.object(module.os, 'link', side_effect=OSError(errno.EOPNOTSUPP, marker)), \
+            patch.object(module, 'rename_without_overwrite', side_effect=OSError(number, marker)) as rename:
+        status, stdout, stderr = publish([sys.argv[1], 'commit', '--manifest', str(private / 'manifest.json')])
+    rename.assert_called_once_with(component, witness)
+    reason = ('component filesystem does not support safe no-overwrite publication'
+              if number == errno.EOPNOTSUPP else 'unable to publish downloaded component')
+    assert status == 65 and not stdout and '[PLAN_INVALID]' in stderr
+    assert reason in stderr and f'errno={number},' in stderr and marker not in stderr
+    assert file_snapshot(component) == component_before and not os.path.lexists(witness)
+
 witness.write_bytes(b'new private-name collision')
 before = file_snapshot(witness)
 status, stdout, stderr = publish([sys.argv[1], 'commit', '--manifest', str(private / 'manifest.json')])

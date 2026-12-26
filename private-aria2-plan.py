@@ -2381,9 +2381,12 @@ def publish_without_overwrite(
                 "destination already exists"
             ) from collision
         except OSError as rename_error:
-            raise PlanError(
+            reason = (
                 "component filesystem does not support safe no-overwrite publication"
-            ) from rename_error
+                if rename_error.errno in (errno.EOPNOTSUPP, errno.ENOTSUP)
+                else "unable to publish downloaded component"
+            )
+            raise PlanError(reason, errno_number=rename_error.errno) from rename_error
 
     # From this point the helper has created a final-directory name. Record it
     # before verification so every later exception participates in rollback.
