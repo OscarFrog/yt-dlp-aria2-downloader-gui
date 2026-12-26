@@ -1521,9 +1521,11 @@ all keys for one request and representation before choosing a reliable
 language. Conflicting reliable primary languages require quarantine.
 Cross-host subtitle aliases require content identity. The HLS proof binds
 each segment's bytes, length, order and preceding clock discontinuity.
-The proof and cue readers share the same playlist parser. Both refuse
-encryption, initialization maps, byte ranges and gaps before relying on
-the segment list. Malformed quotes in master `#EXT-X-MEDIA` attributes
+Each selected native HLS subtitle playlist must pass the shared segment
+parser before handoff and again on replay. The proof and cue readers use
+the same parser. It requires a finite list of 1 to 4096 segments and refuses
+encryption, initialization maps, byte ranges and gaps. Alias content
+comparison retains its stricter limit of 128 segments. Malformed quotes in master `#EXT-X-MEDIA` attributes
 fail discovery. Replay checks the saved proof format, agreement and plan
 provenance without fetching the remote bytes again.
 Each selected private entry must be an object before any subtitle fetch.

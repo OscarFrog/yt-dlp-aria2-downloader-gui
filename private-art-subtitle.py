@@ -35,7 +35,7 @@ TRACKS = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(TRACKS)
 MAX_BYTES = 8 * 1024 * 1024
 MAX_CUES = 100000
-MAX_FRAGMENTS = 4096
+MAX_FRAGMENTS = TRACKS.MAX_SUBTITLE_FRAGMENTS
 MAX_TOTAL = 64 * 1024 * 1024
 MPEGTS_WRAP = 1 << 33
 # Require an empty line before consuming any extra separator lines.
@@ -286,14 +286,10 @@ def serialize_srt(cues: list[dict]) -> bytes:
 
 
 def playlist_structure(manifest: str) -> dict:
-    if len(manifest.encode()) > TRACKS.MAX_MANIFEST:
-        raise SubtitleError("Subtitle requires a frozen finite HLS playlist")
     try:
         segments = TRACKS.subtitle_segments(manifest)
     except TRACKS.ArteError as error:
         raise SubtitleError(str(error)) from error
-    if not 1 <= len(segments) <= MAX_FRAGMENTS:
-        raise SubtitleError("Subtitle fragment count is unsupported")
     return {"count": len(segments), "discontinuities": [flag for _, flag in segments]}
 
 

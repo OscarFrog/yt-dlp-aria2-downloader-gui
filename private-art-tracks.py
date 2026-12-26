@@ -41,6 +41,7 @@ POLICY = "ordinary-tracks-v2"
 CATALOGUE_POLICY = "track-local-accessibility-v10"
 MAX_JSON = 16 * 1024 * 1024
 MAX_MANIFEST = 2 * 1024 * 1024
+MAX_SUBTITLE_FRAGMENTS = 4096
 MAX_SUBTITLE = 8 * 1024 * 1024
 MAX_NETWORK = 32 * 1024 * 1024
 MAX_TRACKS = 32
@@ -767,7 +768,9 @@ def subtitle_playlist_lines(manifest: str) -> list[str]:
 
 
 def subtitle_segments(manifest: str) -> list[tuple[str, bool]]:
-    """Keep alias proofs and cue normalization on the same segment timeline."""
+    """Apply the same finite playlist contract at selection, replay and conversion."""
+    if len(manifest.encode()) > MAX_MANIFEST:
+        raise ArteError("Subtitle requires a frozen finite HLS playlist")
     unsupported = ("#EXT-X-KEY", "#EXT-X-MAP", "#EXT-X-BYTERANGE", "#EXT-X-GAP")
     segments = []
     discontinuity = False
@@ -779,6 +782,8 @@ def subtitle_segments(manifest: str) -> list[tuple[str, bool]]:
         elif line and not line.startswith("#"):
             segments.append((line, discontinuity))
             discontinuity = False
+    if not 1 <= len(segments) <= MAX_SUBTITLE_FRAGMENTS:
+        raise ArteError("Subtitle fragment count is unsupported")
     return segments
 
 
@@ -811,7 +816,7 @@ def subtitle_content(source: dict, fetch) -> str:
         return hashlib.sha256(payload).hexdigest()
     manifest = hls_text(payload)
     segments = subtitle_segments(manifest)
-    if not 1 <= len(segments) <= 128:
+    if len(segments) > 128:
         raise ArteError("Subtitle alias has an unsupported segment count")
     digest = hashlib.sha256()
     size = 0
@@ -1353,7 +1358,9 @@ def resolve_subtitles(private: dict, selection: dict, fetch) -> tuple[dict, dict
         if source.get("protocol") in ("m3u8", "m3u8_native"):
             # Native HlsFD later consumes this frozen playlist. In particular,
             # none/empty selections never enter this branch or fetch a body.
-            source["hls_media_playlist_data"] = hls_text(fetch(source["url"], source["http_headers"], MAX_MANIFEST))
+            manifest = hls_text(fetch(source["url"], source["http_headers"], MAX_MANIFEST))
+            subtitle_segments(manifest)
+            source["hls_media_playlist_data"] = manifest
             entry["source_identity"] = source_identity(source, entry["evidence"])
         resolved[key] = entry
     groups = {}
@@ -1522,9 +1529,11 @@ def validate_plan_provenance(plan: dict, expected: dict) -> None:
         if not isinstance(source, dict):
             raise ArteError("Subtitle request header origin is unavailable")
         check_native_subtitle_headers(source)
-        if (source.get("protocol") in ("m3u8", "m3u8_native")
-                and not isinstance(source.get("hls_media_playlist_data"), str)):
-            raise ArteError("Native subtitle replay requires a frozen playlist")
+        if source.get("protocol") in ("m3u8", "m3u8_native"):
+            manifest = source.get("hls_media_playlist_data")
+            if not isinstance(manifest, str):
+                raise ArteError("Native subtitle replay requires a frozen playlist")
+            subtitle_segments(manifest)
     preserved = ("version", "catalogue_id", "audio_mode", "subtitle_mode", "audio", "default_audio")
     if any(selection.get(key) != requested.get(key) for key in preserved):
         raise ArteError("Resolved selection changed the requested audio or intent")

@@ -1575,6 +1575,36 @@ class CatalogueTests(unittest.TestCase):
                     self.apply(changed, selection)
                 self.assertEqual(self.fetch.calls, [])
 
+    def test_single_native_playlist_checked_before_handoff_and_replay(self):
+        catalogue = self.catalogue()
+        choice = ARTE.choose(catalogue)
+        url = BASE + "film_st_VO-FRA_id.m3u8"
+        for count in (1, 129, 4096):
+            with self.subTest(count=count):
+                self.resources[url] = b"#EXTM3U\n" + b"text.vtt\n" * count + b"#EXT-X-ENDLIST\n"
+                self.fetch.calls.clear()
+                plan, expected, _ = self.apply(catalogue, choice)
+                ARTE.validate_plan_provenance(plan, expected)
+                self.assertEqual(self.fetch.calls, [url])
+
+        for fragment in (b"#EXT-X-GAP\ntext.vtt\n", b"#EXT-X-KEY:METHOD=NONE\ntext.vtt\n",
+                         b"#EXT-X-MAP:URI=init\ntext.vtt\n", b"#EXT-X-BYTERANGE:1\ntext.vtt\n",
+                         b"", b"text.vtt\n" * 4097):
+            with self.subTest(tag=fragment[:20], length=len(fragment)):
+                self.resources[url] = b"#EXTM3U\n" + fragment + b"#EXT-X-ENDLIST\n"
+                self.fetch.calls.clear()
+                with self.assertRaisesRegex(ARTE.ArteError, "unsupported"):
+                    self.apply(catalogue, choice)
+                self.assertEqual(self.fetch.calls, [url])
+
+        # Reproduce an older, internally consistent checkpoint written before
+        # single-playlist handoff used the shared segment parser.
+        self.resources[url] = b"#EXTM3U\n#EXT-X-GAP\ntext.vtt\n#EXT-X-ENDLIST\n"
+        with mock.patch.object(ARTE, "subtitle_segments", return_value=[("text.vtt", False)]):
+            checkpoint, expected, _ = self.apply(catalogue, choice)
+        with self.assertRaisesRegex(ARTE.ArteError, "^Subtitle playlist uses an unsupported"):
+            ARTE.validate_plan_provenance(checkpoint, expected)
+
     def test_resume_binds_the_delivered_subtitle_protocol(self):
         catalogue = self.catalogue()
         selection = ARTE.choose(catalogue, audio_mode="auto", subtitle_mode="custom", subtitles=["fr"])
