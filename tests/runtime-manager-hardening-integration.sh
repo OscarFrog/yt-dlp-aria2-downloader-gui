@@ -2785,10 +2785,43 @@ for directory, prefix, asset in components:
     check_mark(directory / (prefix + "5"), boot)
 
 if supported:
-    # Preserve the real ID and change only the framing of each obsolete binary's
-    # descriptor evidence. Both paths must be visited before a healthy later boot.
     ambiguous = "00000000-0000-4000-8000-000000000003"
     assert ambiguous not in (boot, old_boot, next_boot)
+    # Change an already opened directory or lose an observed link before
+    # the first receipt refresh. A refusal must preserve both receipts.
+    receipts = [check_mark(d / (prefix + "5"), boot) for d, prefix, _ in components]
+    first = components[0][0]
+    for case, directory in (("root", root), ("component", first),
+                            ("active", active.parent), ("readlink", None)):
+        script = simulated_manager(ambiguous)
+        payload = script.read_bytes()
+        checkpoint = b"        epochs.add(receipt(active_fd,"
+        fault = f"        Path({str(work / case)!r}).touch()\n"
+        if directory is not None:
+            fault += f"        os.chmod({str(directory)!r}, 0o750)\n"
+        else:
+            checkpoint = b"    target = os.readlink(name, dir_fd=fd)"
+            fault = f"""    if name == "previous":
+        Path({str(work / case)!r}).touch()
+        raise FileNotFoundError(errno.ENOENT, "injected readlink")
+"""
+        assert payload.count(checkpoint) == 1
+        script.write_bytes(payload.replace(checkpoint, fault.encode() + checkpoint))
+        try:
+            result = subprocess.run([script, "ensure"], stderr=subprocess.PIPE, timeout=30, check=True)
+            assert (work / case).is_file(), f"receipt guard not exercised: {case}"
+            if directory is not None:
+                assert stat.S_IMODE(directory.stat().st_mode) == 0o750
+        finally:
+            if directory is not None:
+                directory.chmod(0o700)
+        assert not (work / "network").exists()
+        assert b"runtime retention could not be completed safely" in result.stderr, case
+        assert inventory() == retained, case
+        assert receipts == [check_mark(d / (prefix + "5"), boot) for d, prefix, _ in components], case
+
+    # Preserve the real ID and change only the framing of each obsolete binary's
+    # descriptor evidence. Both paths must be visited before a healthy later boot.
     script = simulated_manager(ambiguous)
     targets = {retained[d / (prefix + "2") / asset][:2]: case
                for (d, prefix, asset), case in zip(components, ("short", "duplicate"), strict=True)}
@@ -2823,6 +2856,13 @@ for _ in range(2):
     for directory, prefix, _asset in components:
         check_mark(directory / (prefix + "5"), next_boot)
 if supported:
+    # A missing optional link at the first lookup remains a valid state.
+    for directory, _, _ in components:
+        (directory / "previous").unlink()
+    ensure(later)
+    for directory, prefix, _asset in components:
+        assert not os.path.lexists(directory / "previous")
+        check_mark(directory / (prefix + "5"), next_boot)
     print("Runtime collection: repaired active receipt refreshed, obsolete yt-dlp and Deno removed, repeat stable.")
 PY_RUNTIME_COLLECTION
 }

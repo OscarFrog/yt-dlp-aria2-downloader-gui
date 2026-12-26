@@ -5828,7 +5828,12 @@ when the verified rollback target is already active.
 The cache-identity fixture simulates boot changes in private manager copies.
 Check both components across repeated activations, active-file replacement,
 receipt refresh and a subsequent stable boot. Compare the entire directory
-inventory before and after. Inject a truncated mount ID for one obsolete
+inventory before and after. Change the mode of the open root, component
+and active version directories separately. Also simulate losing a previously
+observed `previous` link during `readlink`. Each case must reach the injected
+condition and leave both receipts and all versions unchanged. Check that
+a link absent at the first lookup still allows normal operation.
+Inject a truncated mount ID for one obsolete
 executable and a duplicate ID for the other. Require both injection markers,
 an unchanged inventory and refreshed active receipts. Only a subsequent
 healthy boot may collect those two marked executables and their empty

@@ -2306,12 +2306,22 @@ def mount_id(fd):
     return mount_id_bytes
 
 
-def directory(stack, name, parent=None):
-    fd = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-    stack.callback(os.close, fd)
+def private_directory_info(fd):
     info = os.fstat(fd)
     if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
         raise ValueError
+    return info
+
+
+def same_directory(fd, name, parent=None):
+    # A descriptor pins the directory, but its owner and mode can change.
+    return os.path.samestat(private_directory_info(fd), os.stat(name, dir_fd=parent, follow_symlinks=False))
+
+
+def directory(stack, name, parent=None):
+    fd = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    stack.callback(os.close, fd)
+    private_directory_info(fd)
     if parent is not None and mount_id(fd) != mount:
         raise ValueError
     return fd
@@ -2324,8 +2334,14 @@ def identity(info):
             info.st_nlink, info.st_size, info.st_ctime_ns)
 
 
-def link(fd, name, pattern):
-    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+def link(fd, name, pattern, *, optional=False):
+    try:
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        if optional:
+            return "", ""
+        raise
+    # Once observed, even an optional link must remain readable.
     target = os.readlink(name, dir_fd=fd)
     if info.st_uid != os.geteuid() or info.st_nlink != 1 or not re.fullmatch(pattern, target):
         raise ValueError
@@ -2339,12 +2355,12 @@ def protected():
     if (str(os.getppid()) != owner or lock.st_mode != (stat.S_IFREG | 0o600)
             or lock.st_uid != os.geteuid() or lock.st_nlink != 1
             or not os.path.samestat(lock, os.stat(f"/proc/{owner}/fd/{lock_fd}"))
-            or not os.path.samestat(os.fstat(root), os.stat(path, follow_symlinks=False))):
+            or not same_directory(root, path)):
         raise ValueError
     result = {}
     for component, fd in roots.items():
         version, _, pattern = components[component]
-        if not os.path.samestat(os.fstat(fd), os.stat(component, dir_fd=root, follow_symlinks=False)):
+        if not same_directory(fd, component, root):
             raise ValueError
         try:
             os.stat(".activation-journal", dir_fd=fd, follow_symlinks=False)
@@ -2355,10 +2371,7 @@ def protected():
         current = link(fd, "current", pattern)
         if current[0] != version:
             raise ValueError
-        try:
-            previous = link(fd, "previous", pattern)
-        except FileNotFoundError:
-            previous = ("", "")
+        previous = link(fd, "previous", pattern, optional=True)
         result[component] = current, previous
     return result
 
@@ -2376,7 +2389,7 @@ def inspect_version(fd, binary):
     finally:
         os.close(item)
     # Writing a directory xattr changes its ctime, but not its mtime.
-    folder = os.fstat(fd)
+    folder = private_directory_info(fd)
     return folder.st_ino, folder.st_mtime_ns, identity(info)
 
 
@@ -2406,7 +2419,7 @@ def receipt(fd, component, name, evidence, current_hash=None):
     if current_hash is not None:
         fresh = encode(boot, current_hash)
         if fresh != prior:
-            if protected() != links:
+            if protected() != links or not same_directory(fd, name, roots[component]):
                 raise ValueError
             try:
                 os.setxattr(fd, ATTR, fresh, os.XATTR_CREATE if prior is None else os.XATTR_REPLACE)
@@ -2453,11 +2466,10 @@ with ExitStack() as stack:
                         continue
                     if protected() != links:
                         raise ValueError
-                    if (not os.path.samestat(os.fstat(fd), os.stat(name, dir_fd=base, follow_symlinks=False))
-                            or inspect_version(fd, asset) != proof):
+                    if not same_directory(fd, name, base) or inspect_version(fd, asset) != proof:
                         continue
                     os.unlink(asset, dir_fd=fd)
-                    if os.path.samestat(os.fstat(fd), os.stat(name, dir_fd=base, follow_symlinks=False)):
+                    if same_directory(fd, name, base):
                         os.rmdir(name, dir_fd=base)
 PY_RUNTIME_RETENTION
     then
