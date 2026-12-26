@@ -71,10 +71,11 @@ with a parent-directory launch. Do not retain or transmit the rendered prompt.
 Check expected review and refusal cases with `codex execpolicy check`, then
 confirm actual sandbox and reviewer settings separately. Inspect the active
 pre-push hook on each checkout. Never extend trust to repair discovery.
-For Claude Code, confirm the `CLAUDE.md` import of `AGENTS.md` with
-[the instructions view](https://code.claude.com/docs/en/memory) when available.
-A desktop chat or file attachment alone does not demonstrate agent startup.
-Follow the explicit file routes if automatic discovery is unavailable.
+In Claude Code, check `/context all` and the
+[loaded instructions](https://code.claude.com/docs/en/memory) for `CLAUDE.md`
+and its `AGENTS.md` import when supported. A desktop chat or file attachment
+alone does not demonstrate agent startup. If project skills are absent, open
+the relevant `.agents/skills/<name>/SKILL.md` by the path in `AGENTS.md`.
 
 Choose focused tests from this table; `tests/run-all.sh --list` and
 `tests/mock-integration.sh --list-groups` are the authoritative accepted names.
@@ -103,8 +104,12 @@ change, not repeated identical test runs. External GitHub reads still need
 their own authorized network access; a hermetic full pass does not check live
 release-tag availability.
 
-Schedule one native FULL run for a frozen candidate. A suite or mock group
-that passed in FULL can use that result for its individual qualification.
+Follow [Validation discipline](AGENTS.md#validation-discipline) for the
+local FULL decision throughout this guide. A maintainer limit on local
+checks does not qualify a full audit, an external environment or a release.
+When required, schedule one native FULL run for the frozen candidate.
+A suite or mock group that passed in FULL can use that result for its
+individual qualification.
 Match the commit, tree, environment, tool versions and requested selection.
 Link the canonical suite ID to its start, completion, exit status and log.
 Keep individual skips visible. If FULL stops early, retain the successful
@@ -162,7 +167,7 @@ and performance experiments independently reviewable.
    argument array, source and collector identities, per-function dependencies
    and open boundaries. For the same selection across branches supply the
    previous detailed scan and independently recorded digest. If unavailable
-   or a parser is missing, identify the affected sites and review them directly.
+   or a parser is missing, record the affected sites and review them directly.
 2. **Compare.** Start a refresh with [one comparison](#compare-detailed-scans)
    of verified receipts. Combine `--expect-changed` for known paths,
    `--pair-sources`, directory counts and [recorded dependencies](#check-recorded-declaration-dependencies).
@@ -175,8 +180,8 @@ and performance experiments independently reviewable.
    [Reconcile IDs](#reconcile-indexed-ids) in one batch against the original
    scan and supplied ledgers by label, role and multiplicity. Check homonyms,
    dynamic calls, exits, unowned records and embedded code separately. An empty
-   hit cannot exclude a caller. For an absent or stale index use complete
-   records, record the gap and rebuild before relying on indexed results.
+   hit cannot exclude a caller or an entry point. For an absent or stale index
+   use complete records, note the gap and rebuild before relying on the index.
 4. **Prioritize and review.** Start with [queue counts](#prioritize-pending-call-sites),
    then fetch selected IDs. In bounded batches prioritize shared functions
    with many open callers and failures affecting test verdicts. Break ties by
@@ -202,7 +207,8 @@ Match owners, operands and local guards even for equal-width edits. Use
 only for independent checks with comparable timings. Serialize shared fixtures,
 leave capacity for observers and signals and prefer bounded readiness checks
 to sleeps. Measure repeated I/O, conversions and external calls before changes.
-Compare failure paths, locale, privacy, cancellation and cleanup as well as speed.
+Preserve and compare failure paths, locale boundaries, privacy, cancellation
+and cleanup as well as speed.
 
 ### Root cause and recovery
 
@@ -5935,13 +5941,17 @@ paths and injected descriptor filesystem observations. Removing its CIFS check
 must fail the same no-mutation/refusal oracle. These controlled positive CIFS
 probes exercise classification only and never qualify a real mount.
 
-After focused tests, run the canonical contract:
+After focused tests, follow [Validation discipline](AGENTS.md#validation-discipline).
+This network qualification includes both runner profiles. For ordinary
+changes, reuse overlapping checks under [the evidence rules](#codex-session-setup-and-task-routing).
+Do not infer FAST scheduling or selection from FULL.
 
 ```bash
+python3 -B scripts/check-push-version.py coherence
 ./tests/run-all.sh --doctor
+./scripts/check-shell-format.sh
 ./tests/run-all.sh --fast --jobs 4
 ./tests/run-all.sh --full --jobs 4
-./scripts/check-shell-format.sh
 ./scripts/git-inspect.sh diff-check
 ```
 

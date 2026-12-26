@@ -92,9 +92,10 @@ evidence. For a small edit the diff and its focused check usually suffice.
   Reuse only evidence whose dependencies and assumptions still hold. Reconcile
   exact IDs, not totals. Report [site progress](TESTING.md#report-call-progress)
   separately from execution and closure. Keep unresolved boundaries visible.
-- Assign distinct work and one owner per expensive run. Require independent
-  review of sensitive changes, oracles and conclusions. Keep a compact private
-  checkpoint with the next action. Share relevant excerpts and proof references.
+- Give each parallel agent distinct work and a concrete deliverable. Assign
+  one owner per expensive run. Require independent review of sensitive changes,
+  oracles and conclusions. Keep a compact private checkpoint with the next
+  action. Share only relevant excerpts, source identities and proof references.
 - Use the [task table](TESTING.md#codex-session-setup-and-task-routing),
   [shared verification helpers](TESTING.md#one-verification-pass-per-evidence-set)
   and [measured concurrency](TESTING.md#fast-feedback-timing-and-concurrency).
@@ -302,9 +303,11 @@ When the maintainer limits local qualification to the changed contract, run the
 focused checks locally and verify the full contract in the required PR CI.
 Otherwise, run the complete local contract once on the frozen candidate
 before review. Apply this same decision to all relevant skills together.
-A partial run never establishes a full pass. Preserve required repetitions,
-[the real graphical journey](TESTING.md#real-world-checks-on-fedora-45)
-and protected CI in either case.
+A partial run never establishes a full pass. Preserve protected CI and all
+repetitions and specialist checks required by the task, change or release.
+When graphical qualification applies, include
+[the real graphical journey](TESTING.md#real-world-checks-on-fedora-45).
+A documentation-only change does not itself require a graphical campaign.
 
 ```bash
 ./tests/run-all.sh --full --jobs 4
