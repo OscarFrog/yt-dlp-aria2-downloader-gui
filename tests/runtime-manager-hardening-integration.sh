@@ -2635,7 +2635,7 @@ EOF_CHECKSUM_STATUS
 check_runtime_version_collection() {
     local work="${TEST_ROOT}/version-collection" root='' release=''
     root="${work}/data/yt-dlp-aria2-downloader/runtime"
-    for release in 1 2 3 4 5; do
+    for release in 1 2 3 4 5 6; do
         make_ytdlp "${root}/yt-dlp/2026.07.0${release}/${YTDLP_ASSET}" "2026.07.0${release}"
         make_deno "${root}/deno/2.9.${release}/deno" "2.9.${release}"
     done
@@ -2729,7 +2729,8 @@ def check_mark(directory, expected_boot):
 
 
 earlier = simulated_manager(old_boot)
-for release in range(2, 6):
+# Activate 6 first so that a second obsolete version has a valid receipt.
+for release in (6, 2, 3, 4, 5):
     for directory, prefix, _asset in components:
         for link, number in (("current", release), ("previous", release - 1)):
             path = directory / link
@@ -2776,7 +2777,7 @@ assert not os.path.samestat(original, active.stat())
 assert check_mark(active.parent, old_boot) == old_receipt
 retained = inventory()
 for directory, prefix, asset in components:
-    for number in range(1, 6):
+    for number in range(1, 7):
         assert directory / (prefix + str(number)) / asset in retained
     check_unmarked(directory / (prefix + "1"))
 ensure(manager)
@@ -2823,9 +2824,10 @@ if supported:
     # Preserve the real ID and change only the framing of each obsolete binary's
     # descriptor evidence. Both paths must be visited before a healthy later boot.
     script = simulated_manager(ambiguous)
-    targets = {retained[d / (prefix + "2") / asset][:2]: case
-               for (d, prefix, asset), case in zip(components, ("short", "duplicate"), strict=True)}
-    assert len(targets) == 2
+    targets = {retained[d / (prefix + number) / asset][:2]: case + number
+               for (d, prefix, asset), case in zip(components, ("short", "duplicate"), strict=True)
+               for number in ("2", "6")}
+    assert len(targets) == 4
     for case in targets.values():
         assert case not in os.listdir(root.parent)
     anchor = b'    with open(f"/proc/self/fdinfo/{fd}", "rb") as info:\n'
@@ -2837,7 +2839,7 @@ if supported:
         if case:
             record = next(row for row in info if row.startswith(b"mnt_id:"))
             assert record.endswith(b"\\n")
-            info = (record[:-1],) if case == "short" else (record, record)
+            info = (record[:-1],) if case.startswith("short") else (record, record)
             Path(path).parent.joinpath(case).touch()
 """
     script.write_bytes(payload.replace(anchor, anchor + injection.encode("ascii")))
@@ -2847,8 +2849,36 @@ if supported:
     assert inventory() == retained, "ambiguous mount evidence permitted runtime collection"
     for directory, prefix, asset in components:
         check_mark(directory / (prefix + "5"), ambiguous)
-        obsolete = directory / (prefix + "2")
+    # Local permission failures must not starve the other component.
+    partial = "00000000-0000-4000-8000-000000000004"
+    assert partial not in (boot, old_boot, next_boot, ambiguous)
+    script = simulated_manager(partial)
+    payload = script.read_bytes()
+    for operation, call, version in (("unlink", b"os.unlink(asset, dir_fd=fd)", "2026.07.02"),
+                                     ("rmdir", b"os.rmdir(name, dir_fd=base)", "2026.07.06")):
+        assert payload.count(call) == 1
+        indent = payload[:payload.index(call)].rsplit(b"\n", 1)[-1]
+        assert not indent.strip()
+        fault = [f'if key == "yt-dlp" and name == "{version}":',
+                 f'    Path({str(work / operation)!r}).touch()',
+                 '    raise PermissionError(errno.EACCES, "injected removal failure")', '']
+        payload = payload.replace(call, (b"\n" + indent).join(line.encode() for line in fault) + call)
+    script.write_bytes(payload)
+    result = subprocess.run([script, "ensure"], stderr=subprocess.PIPE, timeout=30, check=True)
+    assert result.stderr.count(b"runtime retention could not be completed safely") == 1
+    assert not (work / "network").exists()
+    assert (work / "unlink").is_file() and (work / "rmdir").is_file(), "incomplete removal attempts"
+    deno, prefix, asset = components[1]
+    for number in ("2", "6"):
+        obsolete = deno / (prefix + number)
         del retained[obsolete / asset], retained[obsolete]
+    del retained[first / "2026.07.06" / components[0][2]]
+    assert inventory() == retained, "local refusal blocked Deno or removed the wrong entry"
+    # A same-boot retry must not reopen the collection window.
+    ensure(simulated_manager(partial))
+    assert inventory() == retained, "retried collection during the same boot"
+    obsolete = first / "2026.07.02"
+    del retained[obsolete / components[0][2]], retained[obsolete]
 later = simulated_manager(next_boot)
 for _ in range(2):
     ensure(later)

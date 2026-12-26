@@ -5833,12 +5833,15 @@ and active version directories separately. Also simulate losing a previously
 observed `previous` link during `readlink`. Each case must reach the injected
 condition and leave both receipts and all versions unchanged. Check that
 a link absent at the first lookup still allows normal operation.
-Inject a truncated mount ID for one obsolete
-executable and a duplicate ID for the other. Require both injection markers,
-an unchanged inventory and refreshed active receipts. Only a subsequent
-healthy boot may collect those two marked executables and their empty
-directories. A host without local receipt support
-reports preservation-only coverage.
+Inject truncated mount IDs for obsolete yt-dlp executables and duplicate
+IDs for obsolete Deno executables. Require all four injection markers,
+an unchanged inventory and refreshed active receipts. On the following
+boot, deny one yt-dlp unlink and a different yt-dlp directory removal.
+Require both attempts, one warning, preservation of the refused entries
+and normal Deno collection. A retry in the same boot must change nothing.
+Only a later healthy boot may collect the remaining marked executable.
+Keep the empty directory from the refused removal. A host without local
+receipt support reports preservation-only coverage.
 
 The cache-identity fixture fails only the second version probe of an active
 binary. For each component it requires both probe markers, the injected

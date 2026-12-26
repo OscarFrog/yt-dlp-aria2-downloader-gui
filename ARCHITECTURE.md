@@ -1947,8 +1947,11 @@ XFS, Btrfs and tmpfs are eligible. Without the required identities or extended
 attributes, retain the versions. Preserve both activation targets and every
 unmarked, changed or ambiguous entry. Recheck the lock owner, links, private
 directories and single regular executable before unlinking by directory
-descriptor. Remove only the resulting empty version directory. Neither
-`require`, path queries nor rollback initiate collection.
+descriptor. Remove only the resulting empty version directory. A permission
+refusal during either removal leaves that entry in place. Continue checking
+other candidates and report incomplete collection once. A failed check of
+the shared lock or activation links still stops collection immediately.
+Neither `require`, path queries nor rollback initiate collection.
 
 Updates are serialized with a lock, candidates are downloaded into
 private work areas, authenticated or checksum-verified according to the

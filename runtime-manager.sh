@@ -2449,6 +2449,7 @@ with ExitStack() as stack:
     # not let another invocation repeat or widen this boot's deletion window.
     if action != "collect" or len(epochs) != 1 or None in epochs or boot in epochs:
         sys.exit(0)
+    removal_refused = False
     for key, base in roots.items():
         active, asset, syntax = components[key]
         with os.scandir(base) as versions:
@@ -2468,9 +2469,20 @@ with ExitStack() as stack:
                         raise ValueError
                     if not same_directory(fd, name, base) or inspect_version(fd, asset) != proof:
                         continue
-                    os.unlink(asset, dir_fd=fd)
+                    # Only a local refusal to remove this entry is recoverable.
+                    # Keep identity checks and unexpected I/O failures fatal.
+                    try:
+                        os.unlink(asset, dir_fd=fd)
+                    except PermissionError:
+                        removal_refused = True
+                        continue
                     if same_directory(fd, name, base):
-                        os.rmdir(name, dir_fd=base)
+                        try:
+                            os.rmdir(name, dir_fd=base)
+                        except PermissionError:
+                            removal_refused = True
+    if removal_refused:
+        sys.exit(1)
 PY_RUNTIME_RETENTION
     then
         warning 'runtime retention could not be completed safely.'
