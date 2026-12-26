@@ -3981,6 +3981,10 @@ representation is valid. They compare every AAC packet's count, SHA-256, size,
 PTS and DTS without requiring a remuxer to change the endpoint or regenerate
 a duration tag. Deterministic fixtures separately exercise preserved and nominal
 durations, including both permitted duration-tag representations.
+Tie the maximum PTS on either side, with identical and distinct packet
+contents in both orders. Refuse the partial AAC exception in each case.
+Retain ordinary clock comparisons and allow a later unique maximum to
+supersede an earlier tie.
 For preserved packet ends, a duration tag may also describe the full observed
 packet span, including negative AAC priming timestamps. That value is derived
 from the actual packets, never a fixed offset or a larger clock tolerance.

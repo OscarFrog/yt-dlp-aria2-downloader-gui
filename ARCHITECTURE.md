@@ -1823,6 +1823,10 @@ AAC can report a shortened terminal packet duration in MP4 and the nominal
 frame duration in MKV, including a regenerated duration tag on a second remux.
 Remuxers that preserve the partial duration satisfy the ordinary clock checks;
 neither a changed endpoint nor a regenerated duration tag is required.
+The partial-frame exception requires a unique maximum presentation timestamp
+on both sides. Two nonempty packets at that maximum cannot identify one
+terminal frame, even when their bytes match. A tie at an earlier timestamp
+does not affect a later unique maximum. Ordinary clock checks still apply.
 The nominal-duration representation is accepted only with matching sample rates, terminal packet bytes and
 PTS/DTS, a proven original partial frame, and endpoint metadata consistent with
 either that original endpoint or the same frame's nominal endpoint. The

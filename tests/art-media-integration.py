@@ -1426,6 +1426,25 @@ class MediaValidationTests(unittest.TestCase):
         self.assertEqual(reference["terminal_packet"]["pts"], "5")
         self.assertTrue(MEDIA.aac_partial_terminal_frame(original, current, reference, remux, tick))
         MEDIA.compare_clocks([current], {"0": remux}, [original], {"0": reference})
+
+        # A partial frame must be uniquely identifiable. An earlier tie
+        # disappears when a later maximum arrives, even in decode order.
+        earlier = observe(original, [old[0], old[0], old[2], old[1]], "5.005")
+        self.assertTrue(MEDIA.aac_partial_terminal_frame(original, current, earlier, remux, tick))
+        for side, stream, packets, duration in (("source", original, old, "5.005"),
+                                                ("output", current, tail, "5.020")):
+            for other_hash in (digest, "SHA256:" + "b" * 64):
+                extra = dict(packets[-1], data_hash=other_hash, pts_time="5.000")
+                for first in (False, True):
+                    with self.subTest(side=side, identical=other_hash == digest, first=first):
+                        sample = [extra, *packets] if first else [*packets, extra]
+                        tied = observe(stream, sample, duration)
+                        before = tied if side == "source" else reference
+                        after = tied if side == "output" else remux
+                        self.assertFalse(MEDIA.aac_partial_terminal_frame(original, current, before, after, tick))
+                        with self.assertRaisesRegex(MEDIA.MediaError, "audio timestamps changed at the end"):
+                            MEDIA.compare_clocks([current], {"0": after}, [original], {"0": before})
+                        MEDIA.compare_clocks([stream], {"0": tied}, [stream], {"0": tied})
         for position in (0, -1):
             for missing in (None, "N/A"):
                 with self.subTest(position=position, missing=missing):

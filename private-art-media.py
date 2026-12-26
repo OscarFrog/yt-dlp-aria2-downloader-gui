@@ -629,6 +629,10 @@ def stream_evidence(path: Path, stream: dict, selected: dict, video_duration: De
                 unranked = observed
             else:
                 terminal, last_pts = observed, pts
+        elif pts == last_pts and terminal is not None:
+            # Keep the clock for ordinary comparisons. A tie cannot prove
+            # one specific final frame for the partial AAC exception.
+            terminal["tied_pts"] = True
         timestamp = pts if pts is not None else dts
         if timestamp is None:
             continue
@@ -1150,6 +1154,8 @@ def aac_partial_terminal_frame(original: dict, current: dict, before: dict, afte
         return False
     old = before.get("terminal_packet") or {}
     new = after.get("terminal_packet") or {}
+    if old.get("tied_pts", False) is not False or new.get("tied_pts", False) is not False:
+        return False
     digest = old.get("data_hash")
     size = probe_count(old.get("size"))
     if (not isinstance(digest, str) or not digest.startswith("SHA256:") or len(digest) != 71
