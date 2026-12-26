@@ -3885,7 +3885,8 @@ fragment boundary, a change of local origin can describe the same interval.
 Verify that equal 90 kHz endpoints still deduplicate and that distinct
 endpoints survive even when they round to the same SubRip times. For
 identical display intervals and text, exercise both faithful and lossy
-zero-status SRT copies. Ordinary cues must avoid that extra probe.
+zero-status SRT copies after both positive and negative WebVTT probes.
+Ordinary cues must avoid that extra probe.
 
 The media suite's unit tests belong to the canonical static schedule. Its
 `--real-tools` qualification additionally requires actual yt-dlp, FFmpeg and

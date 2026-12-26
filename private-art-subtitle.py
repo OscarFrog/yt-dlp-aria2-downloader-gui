@@ -548,9 +548,11 @@ def build_reference(plan: dict, expected: dict, directory: Path, *, ffmpeg: str 
         candidate = directory / f"candidate.{key}.srt"
         prepared = directory / f"prepared.{key}.srt"
         conversion = "controlled-srt"
-        # FFmpeg does not apply WebVTT's HLS timestamp map. Any nonzero offset
-        # therefore uses the controlled writer, even on a capable decoder.
-        if capable and native_exact and timeline["first_offset_ticks"] == 0:
+        # WebVTT conversion can collapse identical packets or ignore the
+        # HLS offset. Use the independent writer for both cases and keep the
+        # stream-copy check below. Equal normalized cues are adjacent.
+        repeated = any(left == right for left, right in pairwise(expected_cues))
+        if capable and native_exact and not repeated and timeline["first_offset_ticks"] == 0:
             if not ffmpeg_convert(ffmpeg, source_path, candidate):
                 raise SubtitleError("FFmpeg subtitle conversion failed; no final media was published")
             candidate_bytes = read_private_bytes(candidate)
@@ -564,9 +566,8 @@ def build_reference(plan: dict, expected: dict, directory: Path, *, ffmpeg: str 
                 raise SubtitleError("Controlled SRT conversion changed a source cue")
             write_private_bytes(prepared, controlled)
         payload = read_private_bytes(prepared)
-        # The SRT demuxer can silently collapse identical packets even during
-        # stream copy. Equal normalized cues are adjacent in the sorted reference.
-        if any(left == right for left, right in pairwise(expected_cues)):
+        # The SRT demuxer can also drop repeated packets during stream copy.
+        if repeated:
             copied = directory / f"copy.{key}.srt"
             if (not ffmpeg_convert(ffmpeg, prepared, copied, copy_srt=True)
                     or parse_srt(read_private_bytes(copied)) != expected_cues):

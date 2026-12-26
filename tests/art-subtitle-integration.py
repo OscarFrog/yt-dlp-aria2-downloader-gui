@@ -719,13 +719,13 @@ else:
         cue = b"00:01.500 --> 00:02.500\nRepeat\n\n"
         expected = {"start_ms": 1500, "end_ms": 2500, "text": "Repeat"}
         ordinary = cue + b"00:01.500 --> 00:02.500\nSecond\n\n00:03.000 --> 00:04.000\nRepeat\n\n"
-        for mode in ("ordinary", "preserved", "collapsed"):
+        for mode in ("ordinary", "preserved", "collapsed", "preserved-capable", "collapsed-capable"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory(dir=self.directory) as tmp:
                 root = Path(tmp)
                 payload = ordinary if mode == "ordinary" else cue * 2
                 SUBS.write_private_bytes(root / "source.fr.vtt", b"WEBVTT\n\n" + payload)
 
-                def copy_srt(argv, *, preserve=mode == "preserved", **kwargs):
+                def copy_srt(argv, *, preserve=mode.startswith("preserved"), **kwargs):
                     source, destination = kwargs["pass_fds"]
                     self.assertIn("-copyts", argv)
                     self.assertEqual(argv[argv.index("-i") - 2:argv.index("-i") + 2],
@@ -738,9 +738,9 @@ else:
                     Path(argv[-1]).write_bytes(result)
                     return subprocess.CompletedProcess(argv, 0)
 
-                with mock.patch.object(SUBS, "ffmpeg_capability", return_value=False), \
+                with mock.patch.object(SUBS, "ffmpeg_capability", return_value=mode.endswith("-capable")), \
                         mock.patch.object(SUBS.subprocess, "run", side_effect=copy_srt) as run:
-                    if mode == "collapsed":
+                    if mode.startswith("collapsed"):
                         with self.assertRaisesRegex(SUBS.SubtitleError, "^FFmpeg cannot preserve repeated subtitle cues"):
                             SUBS.build_reference(self.plan, self.expected, root)
                     else:
@@ -748,6 +748,7 @@ else:
                         wanted = ([expected, dict(expected, text="Second"), dict(expected, start_ms=3000, end_ms=4000)]
                                   if mode == "ordinary" else [expected, expected])
                         self.assertEqual(reference["tracks"][0]["cues"], wanted)
+                        self.assertEqual(reference["tracks"][0]["conversion"], "controlled-srt")
                     self.assertEqual(run.call_count, int(mode != "ordinary"))
 
     def test_capability_probe_checks_metadata_like_identifiers(self):

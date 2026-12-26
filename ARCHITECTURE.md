@@ -1695,8 +1695,9 @@ overlap, multiline text and character references including nonbreaking spaces.
 A decoder that cannot preserve the fixture uses the bounded controlled SRT
 writer for all selected tracks. A capable decoder's real conversion is checked
 against the source reference. When several cues share both text and millisecond
-endpoints, a local FFmpeg stream copy also checks the prepared SRT before
-the audio or video transfer. Its demuxer can silently drop a repeated packet even with a
+endpoints, use the controlled writer even after a successful probe. Check
+the prepared SRT with a local FFmpeg stream copy before any audio or video
+transfer. Its demuxer can silently drop a repeated packet even with a
 successful exit. The independent final MKV check still compares every cue.
 Truly empty selected sources have a distinct error.
 Original VTT, fragments, generated SRT and cue
