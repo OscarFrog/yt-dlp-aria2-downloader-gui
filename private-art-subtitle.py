@@ -216,10 +216,12 @@ def parse_webvtt(payload: bytes | str) -> dict:
         if len(cues) > MAX_CUES:
             raise SubtitleError("Subtitle has too many cues")
     for style in styles:
+        # CLASS_STYLE consumes trailing whitespace after each rule.
+        # Only a wholly blank block needs a separate check.
+        if style.isspace():
+            continue
         position = 0
         while position < len(style):
-            if not style[position:].strip():
-                break
             match = CLASS_STYLE.match(style, position)
             if match is None:
                 raise SubtitleError("Subtitle uses active or unsupported CSS; standard SRT cannot preserve it")

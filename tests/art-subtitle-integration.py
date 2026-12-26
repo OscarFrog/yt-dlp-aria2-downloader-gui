@@ -228,6 +228,19 @@ class ParserTests(unittest.TestCase):
         with self.assertRaisesRegex(SUBS.SubtitleError, "unsupported CSS"):
             SUBS.parse_webvtt(active)
 
+    def test_style_whitespace_and_last_rule(self):
+        header = "WEBVTT\n\nSTYLE\n"
+        cue = "\n\n00:01.000 --> 00:02.000\n<c.last>text</c>\n"
+        spaces = "\u00a0\u2003\u3000"
+        self.assertEqual(SUBS.parse_webvtt(header + spaces)["styles"], [spaces])
+        style = ("::cue(.unused){}" + spaces + "\n") * 1024 + "::cue(.other){}" + spaces
+        self.assertEqual(SUBS.parse_webvtt(header + style + cue)["styles"], [style])
+        with self.assertRaisesRegex(SUBS.SubtitleError, "active STYLE"):
+            SUBS.parse_webvtt(header + style + "::cue(.last){}" + cue)
+        for malformed in (spaces + style, style + "\u200b", style + "::cue{}"):
+            with self.subTest(prefix=malformed[:4]), self.assertRaisesRegex(SUBS.SubtitleError, "unsupported CSS"):
+                SUBS.parse_webvtt(header + malformed + cue)
+
     def test_active_region_is_explicitly_refused(self):
         active = VTT.replace(b"align:start position:10%", b"region:unused")
         with self.assertRaisesRegex(SUBS.SubtitleError, "active REGION"):
