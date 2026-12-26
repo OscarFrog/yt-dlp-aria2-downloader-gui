@@ -1505,6 +1505,19 @@ class MediaValidationTests(unittest.TestCase):
                         with self.assertRaisesRegex(MEDIA.MediaError, "initial packet clock"):
                             MEDIA.compare_clocks([stream], samples[0], [stream], samples[1])
 
+    def test_terminal_packet_must_be_an_object_on_both_sides(self) -> None:
+        stream = {"index": 0, "codec_name": "aac", "time_base": "1/1000"}
+        good = {"0": {"first_pts_time": "5", "end": "9", "tail_complete": True,
+                      "terminal_packet": {"pts": "9"}, "head_timestamps": [{"pts": "5"}]}}
+        MEDIA.compare_clocks([stream], good, [stream], good)
+        for side in (0, 1):
+            for value in (None, {}, [], [{}], "packet", True, 1):
+                with self.subTest(side=side, packet=value):
+                    samples = [copy.deepcopy(good), copy.deepcopy(good)]
+                    samples[side]["0"]["terminal_packet"] = value
+                    with self.assertRaisesRegex(MEDIA.MediaError, "terminal packet presentation timestamps"):
+                        MEDIA.compare_clocks([stream], samples[0], [stream], samples[1])
+
     def test_terminal_dts_may_be_absent_but_must_be_valid_when_present(self) -> None:
         stream = {"index": 0, "codec_name": "aac", "time_base": "1/1000"}
         good = {"0": {"first_pts_time": "5", "end": "9", "tail_complete": True,

@@ -4004,7 +4004,9 @@ For preserved packet ends, a duration tag may also describe the full observed
 packet span, including negative AAC priming timestamps. That value is derived
 from the actual packets, never a fixed offset or a larger clock tolerance.
 Missing terminal packets, changed clocks, packet identities or inconsistent duration
-metadata must fail; real copy mutations also exercise truncation.
+metadata must fail. Exercise truncation with real copies. Replace the saved
+terminal packet on either side with a non-object and require a controlled
+timestamp refusal before any AAC exception can apply.
 Reject a present non-array `packets` field at the probe boundary, even
 for an empty object or string. In both packet windows distinguish a malformed
 section from an omitted or empty array, which supplies no packet evidence.

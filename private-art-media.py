@@ -1163,8 +1163,10 @@ def compare_clocks(streams: list[dict], evidence: dict, originals: list[dict], s
         if before.get("tail_complete") is not True or after.get("tail_complete") is not True:
             raise MediaError("Source or output has no complete end-of-stream packet evidence")
         allowance = clock_tolerance(stream, previous)
-        old_terminal = before.get("terminal_packet") or {}
-        new_terminal = after.get("terminal_packet") or {}
+        old_terminal = before.get("terminal_packet")
+        new_terminal = after.get("terminal_packet")
+        if not isinstance(old_terminal, dict) or not isinstance(new_terminal, dict):
+            raise MediaError("The terminal packet presentation timestamps changed or are unavailable")
         old_pts, new_pts = decimal_value(old_terminal.get("pts")), decimal_value(new_terminal.get("pts"))
         if old_pts is None or new_pts is None or abs(old_pts - new_pts) > allowance:
             raise MediaError("The terminal packet presentation timestamps changed or are unavailable")
