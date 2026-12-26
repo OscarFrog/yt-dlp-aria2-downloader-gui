@@ -1845,6 +1845,35 @@ class CatalogueTests(unittest.TestCase):
                 with self.assertRaisesRegex(ARTE.ArteError, "does not match"):
                     ARTE.validate_plan_provenance(selected, expected)
 
+    def test_dash_shared_descriptors_are_read_once_and_copied_per_representation(self):
+        manifest = b"""<MPD><Period><AdaptationSet>
+          <Role value="main"/><Representation id="first"><Label>Local</Label></Representation>
+          <Label>Shared</Label><Representation id="second"/>
+        </AdaptationSet></Period></MPD>"""
+        with mock.patch.object(ARTE, "text_value", wraps=ARTE.text_value) as checked:
+            roles = ARTE.dash_roles(manifest)
+        self.assertEqual(checked.call_args_list.count(mock.call("Shared")), 1)
+        self.assertEqual(roles["first"], roles["second"] + [{"label": "Local"}])
+        roles["first"][0]["Role"]["value"] = "description"
+        self.assertEqual(roles["second"], [{"Role": {"schemeIdUri": "", "value": "main"}},
+                                           {"label": "Shared"}])
+
+    def test_dash_descriptor_limit_combines_both_scopes(self):
+        prefix = b"<MPD><Period><AdaptationSet>" + b"<Label>A</Label>" * ARTE.MAX_TRACKS
+        suffix = b"</AdaptationSet></Period></MPD>"
+        first = b'<Representation id="first"/>'
+        second = b'<Representation id="second"><Role value="main"/></Representation>'
+        self.assertEqual(len(ARTE.dash_roles(prefix + first + suffix)["first"]), ARTE.MAX_TRACKS)
+        with self.assertRaisesRegex(ARTE.ArteError, "Too many DASH descriptors"):
+            ARTE.dash_roles(prefix + first + second + suffix)
+        # Preserve identity checks before processing unused group descriptors.
+        excess = prefix + b"<Label>Too many</Label>"
+        self.assertEqual(ARTE.dash_roles(excess + suffix), {})
+        with self.assertRaisesRegex(ARTE.ArteError, "identity is ambiguous"):
+            ARTE.dash_roles(excess + b'<Representation id=""/>' + suffix)
+        with self.assertRaisesRegex(ARTE.ArteError, "invalid text"):
+            ARTE.dash_roles(excess + b"<Representation/>" + suffix)
+
     def test_dash_descriptors_inherit_only_within_their_adaptation_set(self):
         manifest = BASE + "movie.mpd"
         self.plan["formats"] = [

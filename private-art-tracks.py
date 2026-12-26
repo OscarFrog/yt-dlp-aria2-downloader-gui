@@ -479,6 +479,19 @@ def hls_text(payload: bytes) -> str:
     return value
 
 
+def append_dash_descriptors(scope: ElementTree.Element, fields: list) -> None:
+    """Append direct descriptors, counting inherited fields toward the same limit."""
+    for node in scope:
+        tag = node.tag.rsplit("}", 1)[-1]
+        if tag == "Label":
+            fields.append({"label": text_value(node.text or "")})
+        elif tag in ("Role", "Accessibility"):
+            fields.append({tag: {"schemeIdUri": text_value(node.get("schemeIdUri", "")),
+                                 "value": text_value(node.get("value", ""))}})
+        if len(fields) > MAX_TRACKS:
+            raise ArteError("Too many DASH descriptors")
+
+
 def dash_roles(payload: bytes) -> dict[str, list]:
     """Project DASH labels and roles by representation. Never follow XML links."""
     try:
@@ -492,21 +505,18 @@ def dash_roles(payload: bytes) -> dict[str, list]:
         raise ArteError("Expected a DASH manifest")
     result: dict[str, list] = {}
     for group in root.findall("./{*}Period/{*}AdaptationSet"):
+        inherited = None
         for rep in group.findall("{*}Representation"):
             key = text_value(rep.get("id"), limit=128)
             if not key or key in result or len(result) >= 512:
                 raise ArteError("DASH representation identity is ambiguous")
-            fields = []
-            for scope in (group, rep):
-                for node in scope:
-                    tag = node.tag.rsplit("}", 1)[-1]
-                    if tag == "Label":
-                        fields.append({"label": text_value(node.text or "")})
-                    elif tag in ("Role", "Accessibility"):
-                        fields.append({tag: {"schemeIdUri": text_value(node.get("schemeIdUri", "")),
-                                             "value": text_value(node.get("value", ""))}})
-                    if len(fields) > MAX_TRACKS:
-                        raise ArteError("Too many DASH descriptors")
+            # Read the group only after the first valid identity. Give each
+            # representation independent copies, including nested role data.
+            if inherited is None:
+                inherited = []
+                append_dash_descriptors(group, inherited)
+            fields = copy.deepcopy(inherited) if inherited else []
+            append_dash_descriptors(rep, fields)
             result[key] = fields
     return result
 
