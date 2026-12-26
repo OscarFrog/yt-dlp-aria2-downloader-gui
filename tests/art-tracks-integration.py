@@ -358,6 +358,23 @@ class CatalogueTests(unittest.TestCase):
         self.assertEqual(first["audio"], ["fr"])
         self.assertIn("original_audio_ambiguous", first["messages"])
 
+    def test_ambiguous_original_tie_break_ignores_display_order(self):
+        formats = [
+            {"format_id": lang, "vcodec": "none", "url": BASE + lang, "language": lang,
+             "role": "main" if lang == "de" else "original", "default": False}
+            for lang in ("de", "ja", "nl")
+        ]
+        for order in (formats, formats[::-1]):
+            with self.subTest(first=order[0]["language"]):
+                plan = {"extractor_key": "ArteTV", "formats": order}
+                catalogue = ARTE.public_catalogue(ARTE.build_catalogue(plan, self.fetch))
+                self.assertEqual([row["id"] for row in catalogue["audio"]], ["ja", "nl", "de"])
+                proposal = ARTE.choose(catalogue)
+                self.assertEqual(proposal["audio"], ["de"])
+                self.assertIn("original_audio_ambiguous", proposal["messages"])
+                ARTE.validate_selection(catalogue, proposal)
+        self.assertEqual(self.fetch.calls, [])
+
     def test_automatic_translation_missing_never_uses_forced(self):
         catalogue = self.catalogue()
         catalogue["subtitles"] = [item for item in catalogue["subtitles"] if item["id"] != "fr"]

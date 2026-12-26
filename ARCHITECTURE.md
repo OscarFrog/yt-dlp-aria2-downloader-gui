@@ -1594,8 +1594,10 @@ the retained tracks and merged aliases. This partial inventory cannot
 reconstruct the initial proposals. Final GUI subtitle choices are
 always explicit custom or none. A new URL starts a new selection. Reliable track-local
 original-language evidence takes precedence over French dubbing. When it is
-absent or ambiguous, the fallback prefers ordinary French, an explicit source
-default, then stable catalogue order, with an explanatory message. Multiple
+absent or ambiguous, the fallback prefers ordinary French, then an explicit
+source default. Remaining ties are resolved by normalized language and
+track ID, independently of display order. A notice explains the missing
+or ambiguous original. Multiple
 audio selections prefer an included original as their default, then retain an
 explicit default when still selected, otherwise use deterministic ordering.
 Automatic subtitles follow that selected default audio: French requires none; a known foreign
