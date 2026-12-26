@@ -41,9 +41,11 @@ links are read on demand. Codex discovers global guidance first, then the
 project-to-working-directory chain, preferring `AGENTS.override.md` over
 `AGENTS.md` in each directory. The default combined budget is 32 KiB.
 Project `.codex/rules` requires a trusted, active project configuration layer.
-Skills under `.agents/skills` are discovered upward from the startup directory,
-not by scanning unrelated child repositories. Their descriptions are loaded
-before their full instructions. See the official
+Codex discovers `.agents/skills` upward from the startup directory.
+Since CLI 0.176.0, the default initial list contains names and paths.
+[Descriptions can be omitted](https://learn.chatgpt.com/docs/build-skills#skill-descriptions-in-codex-cli)
+even when a skill is available. Use the change-type table in `AGENTS.md`
+to choose the relevant skill and read its `SKILL.md` on demand. See the official
 [instruction discovery](https://learn.chatgpt.com/docs/agent-configuration/agents-md),
 [rules](https://learn.chatgpt.com/docs/agent-configuration/rules) and
 [skills](https://learn.chatgpt.com/docs/build-skills) documentation.
