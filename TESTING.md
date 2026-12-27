@@ -6051,6 +6051,9 @@ before the dispatch check compares the two sequences.
 For both components, rollback admission first proves that a direct probe
 can write its marker. An invalid version directory name must prevent that
 probe through the active link, explicit rollback and automatic recovery.
+Require advice to check the active versions when explicit rollback fails
+or automatic activation fails. A rejected candidate followed by a successful
+fresh installation must report the fallback without asking for a retry.
 Recovery with a missing active link also checks the report and both links
 when the verified rollback target is already active.
 The cache-identity fixture simulates boot changes in private manager copies.

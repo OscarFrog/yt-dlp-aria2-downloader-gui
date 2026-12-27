@@ -2149,7 +2149,10 @@ rollback_component() {
         *) return 2 ;;
     esac || {
         reuse_status=$?
-        error "could not complete ${component} rollback. Run 'runtime-manager.sh versions' before retrying."
+        # Automatic recovery can still install a fresh version on status 1.
+        if [[ ${rejection} == remember ]] || ((reuse_status != 1)); then
+            error "could not complete ${component} rollback. Run 'runtime-manager.sh versions' before retrying."
+        fi
         return "${reuse_status}"
     }
     if [[ -n ${replaced_target} && ${replaced_target} != "${previous_target}" &&

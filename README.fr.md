@@ -546,6 +546,9 @@ La bascule a peut-être déjà eu lieu.
 
 Si le gestionnaire ne peut pas déterminer si une version précédente existe,
 la récupération automatique s’arrête avant de demander une nouvelle installation.
+Si la version précédente échoue à la validation, la récupération peut se
+poursuivre avec une nouvelle installation. Attendez le résultat final avant
+de réessayer.
 Si l’activation d’une version vérifiée échoue, le gestionnaire peut réessayer
 avec le fichier local. Il ne téléchargera plus cette même version au cours
 de la commande. Si la récupération échoue, relancez `./runtime-manager.sh ensure`.

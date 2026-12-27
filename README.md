@@ -506,6 +506,8 @@ already have changed.
 
 If the manager cannot tell whether a previous version is available,
 automatic recovery stops before requesting a fresh installation.
+If a previous version fails validation, recovery can continue with a fresh
+installation. Wait for the final result before retrying.
 If activating a verified version fails, the manager can retry with the local
 file. It will not download that same version again during the command.
 If recovery fails, run `./runtime-manager.sh ensure` again. A new command

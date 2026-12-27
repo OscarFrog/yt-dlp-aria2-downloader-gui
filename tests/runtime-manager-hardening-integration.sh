@@ -1725,8 +1725,10 @@ test_rollback_candidate_admission() {
             status=0
             MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" \
                 XDG_DATA_HOME="${data_home}" \
-                "${RUNTIME_MANAGER}" rollback "${component}" >/dev/null 2>&1 || status=$?
+                "${RUNTIME_MANAGER}" rollback "${component}" >/dev/null 2>"${data_home}/rollback.err" || status=$?
             assert_equals 1 "${status}" "${component} ${scenario} rollback admission"
+            assert_file_contains "${data_home}/rollback.err" "Run 'runtime-manager.sh versions' before retrying." \
+                'explicit rollback must advise checking the active versions'
             [[ ! -e ${marker} ]] || fail "${component} executed a rejected ${scenario} rollback candidate"
             assert_link_target "${root}/current" "${current}" 'rejected rollback changed current'
             assert_link_target "${root}/previous" "${previous}" 'rejected rollback changed previous'
@@ -1741,7 +1743,11 @@ test_rollback_candidate_admission() {
                 "${data_home}/yt-dlp-aria2-downloader/runtime/yt-dlp/2026.07.04/${YTDLP_ASSET}" \
                 "${data_home}/yt-dlp-aria2-downloader/runtime/deno/2.9.5/deno" >"${data_home}/expected-attestation"
             "${runtime_env[@]}" XDG_DATA_HOME="${data_home}" "${RUNTIME_MANAGER}" prepare update \
-                >"${data_home}/actual-attestation"
+                >"${data_home}/actual-attestation" 2>"${data_home}/recovery.err"
+            assert_file_contains "${data_home}/recovery.err" "no verified previous ${component} runtime is usable" \
+                'recovery did not reach the fresh installation'
+            assert_file_not_contains "${data_home}/recovery.err" 'before retrying' \
+                'successful recovery must not request a retry'
             cmp -s -- "${data_home}/expected-attestation" "${data_home}/actual-attestation" || {
                 case $? in
                     1) fail 'recovery did not emit the expected runtime attestation' ;;
@@ -2114,6 +2120,8 @@ SH_INSTALLED_ACTIVATION
             [[ -f ${root}/${scenario}/.activation-journal ]] || fail 'rollback lost its journal'
             [[ ! -s ${requests} ]] || fail "${scenario} activation failure triggered bootstrap"
             assert_file_contains "${log}" "could not complete ${scenario} rollback" 'rollback diagnostic'
+            assert_file_contains "${log}" "Run 'runtime-manager.sh versions' before retrying." \
+                'failed automatic activation must advise checking the active versions'
         fi
         MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" XDG_DATA_HOME="${data_home}" \
             "${RUNTIME_MANAGER}" ensure >/dev/null

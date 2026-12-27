@@ -2287,7 +2287,10 @@ On that channel, `update` skips offers numerically equal to or older than
 the recorded version. A newer offer can proceed without clearing the link.
 A different yt-dlp channel or a readable non-version name supplies no threshold.
 An unreadable link or indeterminate comparison fails that component's update
-check. Automatic recovery never writes the record.
+check. Automatic recovery never writes the record. If the previous version
+fails admission, recovery warns that it will try a fresh installation.
+Advice to check the active versions before retrying applies to a failed
+explicit rollback or a failed activation during recovery.
 
 The activation journal covers `previous` and `current`. A failure can occur
 after either link has changed. Publication of `rejected` follows activation,
