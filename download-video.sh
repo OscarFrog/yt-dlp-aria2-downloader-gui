@@ -2649,36 +2649,28 @@ remove_marked_private_aria2_sensitive_metadata() {
     local candidate=$1
     shift
     local candidate_name=${candidate##*/}
-    local candidate_owner=''
-    local candidate_mode=''
+    local candidate_attributes=''
     local candidate_parent=''
     local marker_path="${candidate}/${PRIVATE_ARIA2_STAGING_MARKER}"
-    local marker_owner=''
-    local marker_mode=''
-    local marker_size=''
+    local marker_attributes=''
     local marker_value=''
     local sensitive_name=''
     local sensitive_path=''
-    local sensitive_owner=''
-    local sensitive_mode=''
+    local sensitive_attributes=''
     local removal_status=0
     local -a sensitive_names=("$@")
 
     [[ ${candidate} == "${PRIVATE_ARIA2_METADATA}" ]] || return 1
     [[ ${candidate_name} =~ ^[.]yt-dlp-aria2[.][A-Za-z0-9]{8}$ ]] || return 1
     [[ ! -L ${candidate} && -d ${candidate} ]] || return 1
-    candidate_owner=$(stat -c '%u' -- "${candidate}" 2>/dev/null) || return 1
-    candidate_mode=$(stat -c '%a' -- "${candidate}" 2>/dev/null) || return 1
-    [[ ${candidate_owner} == "${EUID}" && ${candidate_mode} == 700 ]] || return 1
+    candidate_attributes=$(stat -c '%u:%a' -- "${candidate}" 2>/dev/null) || return 1
+    [[ ${candidate_attributes} == "${EUID}:700" ]] || return 1
     candidate_parent=$(realpath -e -- "${candidate}/.." 2>/dev/null) || return 1
     [[ ${candidate_parent} == "${OUTPUT_LOCK_ROOT}" ]] || return 1
 
     [[ ! -L ${marker_path} && -f ${marker_path} ]] || return 1
-    marker_owner=$(stat -c '%u' -- "${marker_path}" 2>/dev/null) || return 1
-    marker_mode=$(stat -c '%a' -- "${marker_path}" 2>/dev/null) || return 1
-    marker_size=$(stat -c '%s' -- "${marker_path}" 2>/dev/null) || return 1
-    [[ ${marker_owner} == "${EUID}" && ${marker_mode} == 600 ]] || return 1
-    [[ ${marker_size} == "$((${#PRIVATE_ARIA2_STAGING_MARKER_VALUE} + 1))" ]] \
+    marker_attributes=$(stat -c '%u:%a:%s' -- "${marker_path}" 2>/dev/null) || return 1
+    [[ ${marker_attributes} == "${EUID}:600:$((${#PRIVATE_ARIA2_STAGING_MARKER_VALUE} + 1))" ]] \
         || return 1
     IFS= read -r marker_value <"${marker_path}" || return 1
     [[ ${marker_value} == "${PRIVATE_ARIA2_STAGING_MARKER_VALUE}" ]] || return 1
@@ -2698,17 +2690,8 @@ remove_marked_private_aria2_sensitive_metadata() {
             removal_status=1
             continue
         fi
-        sensitive_owner=$(stat -c '%u' -- "${sensitive_path}" 2>/dev/null) \
-            || {
-                removal_status=1
-                continue
-            }
-        sensitive_mode=$(stat -c '%a' -- "${sensitive_path}" 2>/dev/null) \
-            || {
-                removal_status=1
-                continue
-            }
-        if [[ ${sensitive_owner} != "${EUID}" || ${sensitive_mode} != 600 ]] \
+        if ! sensitive_attributes=$(stat -c '%u:%a' -- "${sensitive_path}" 2>/dev/null) \
+            || [[ ${sensitive_attributes} != "${EUID}:600" ]] \
             || ! rm -f -- "${sensitive_path}"; then
             removal_status=1
         fi
@@ -2722,15 +2705,12 @@ private_aria2_staging_candidate_is_safe() {
     local candidate=$1
     local -n validated_entries=$2
     local candidate_name=${candidate##*/}
-    local candidate_owner=''
-    local candidate_mode=''
+    local candidate_attributes=''
     local candidate_parent=''
     local entry=''
     local entry_name=''
-    local entry_owner=''
-    local entry_mode=''
+    local entry_attributes=''
     local marker_value=''
-    local marker_size=''
     local marker_seen=false
     local previous_pid=''
     local inventory_pid=''
@@ -2742,9 +2722,8 @@ private_aria2_staging_candidate_is_safe() {
     [[ ${candidate_name} =~ ^[.]yt-dlp-aria2[.][A-Za-z0-9]{8}$ ]] || return 1
     [[ ! -L ${candidate} && -d ${candidate} ]] || return 1
 
-    candidate_owner=$(stat -c '%u' -- "${candidate}" 2>/dev/null) || return 1
-    candidate_mode=$(stat -c '%a' -- "${candidate}" 2>/dev/null) || return 1
-    [[ ${candidate_owner} == "${EUID}" && ${candidate_mode} == 700 ]] || return 1
+    candidate_attributes=$(stat -c '%u:%a' -- "${candidate}" 2>/dev/null) || return 1
+    [[ ${candidate_attributes} == "${EUID}:700" ]] || return 1
 
     candidate_parent=$(realpath -e -- "${candidate}/.." 2>/dev/null) || return 1
     [[ ${candidate_parent} == "${OUTPUT_DIR}" ]] || return 1
@@ -2772,15 +2751,13 @@ private_aria2_staging_candidate_is_safe() {
         entry_name=${entry##*/}
         [[ ! -L ${entry} && -f ${entry} ]] || return 1
 
-        entry_owner=$(stat -c '%u' -- "${entry}" 2>/dev/null) || return 1
-        entry_mode=$(stat -c '%a' -- "${entry}" 2>/dev/null) || return 1
-        [[ ${entry_owner} == "${EUID}" && ${entry_mode} == 600 ]] || return 1
+        entry_attributes=$(stat -c '%u:%a:%s' -- "${entry}" 2>/dev/null) || return 1
+        [[ ${entry_attributes} =~ ^${EUID}:600:[0123456789]+$ ]] || return 1
 
         case ${entry_name} in
             "${PRIVATE_ARIA2_STAGING_MARKER}")
                 [[ ${marker_seen} == false ]] || return 1
-                marker_size=$(stat -c '%s' -- "${entry}" 2>/dev/null) || return 1
-                [[ ${marker_size} == "$((${#PRIVATE_ARIA2_STAGING_MARKER_VALUE} + 1))" ]] \
+                [[ ${entry_attributes} == "${EUID}:600:$((${#PRIVATE_ARIA2_STAGING_MARKER_VALUE} + 1))" ]] \
                     || return 1
                 marker_value=''
                 IFS= read -r marker_value <"${entry}" || return 1

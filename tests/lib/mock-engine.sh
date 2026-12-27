@@ -3358,7 +3358,7 @@ def snapshot(path):
             metadata.st_mtime_ns, metadata.st_ctime_ns,
             hashlib.sha256(path.read_bytes()).hexdigest())
 
-# Exercise framing without invoking any removal path.
+# Check framing before exercising metadata fallback in the same fixture.
 for ending, expected in (("terminated", "0 1"), ("unterminated", "1 0")):
     with tempfile.TemporaryDirectory(dir=test_root) as raw:
         root = Path(raw)
@@ -3391,6 +3391,48 @@ printf '%s %s\n' "${status}" "${#entries[@]}"
         assert result.stdout == expected + "\n" and not result.stderr, (ending, result)
         marker, = staging.iterdir()
         assert marker.read_bytes() == b"yt-dlp-aria2-private-staging-v1\n", ending
+        # Admit complete values only after a successful stat. A failed
+        # inventory returns no entries, but fallback names are independent.
+        if ending != "terminated":
+            continue
+        plan, cookies = staging / "plan.json", staging / "cookies.txt"
+        for fault in ("stat", "mode", "marker"):
+            plan.write_bytes(b"synthetic plan\n")
+            plan.chmod(0o644 if fault == "mode" else 0o600)
+            cookies.write_bytes(b"synthetic cookies\n")
+            cookies.chmod(0o600)
+            if fault == "marker":
+                marker.write_bytes(marker.read_bytes() + b"x")
+            before = snapshot(plan), snapshot(marker), snapshot(cookies)
+            harness = source + r'''
+OUTPUT_DIR=$1 OUTPUT_LOCK_ROOT=$1 PRIVATE_ARIA2_METADATA=$2 fault=$3
+stat() {
+    command stat "$@" || exit 98
+    if [[ $fault == stat && ${!#} == "$PRIVATE_ARIA2_METADATA/plan.json" ]]; then
+        : >"$OUTPUT_DIR/$phase.injected"
+        printf 'synthetic diagnostic\n' >&2
+        return 23
+    fi
+}
+entries=(stale)
+phase=inventory status=0
+private_aria2_staging_candidate_is_safe "$2" entries || status=$?
+printf 'inventory %s %s\n' "$status" "${#entries[@]}"
+phase=fallback status=0
+remove_marked_private_aria2_sensitive_metadata "$2" plan.json cookies.txt || status=$?
+printf 'fallback %s\n' "$status"
+'''
+            checked = subprocess.run(["bash", "-s", "--", str(root), str(staging), fault],
+                                     input=harness, text=True, capture_output=True, timeout=10)
+            assert checked.returncode == 0 and not checked.stderr, (fault, checked)
+            assert checked.stdout == "inventory 1 0\nfallback 1\n", (fault, checked.stdout)
+            assert (snapshot(plan), snapshot(marker)) == before[:2], fault
+            if fault == "stat":
+                assert all((root / f"{step}.injected").is_file() for step in ("inventory", "fallback"))
+            if fault == "marker":
+                assert snapshot(cookies) == before[2]
+            else:
+                assert not cookies.exists(follow_symlinks=False), fault
 
 for fault in ("nominal", "unknown", "empty-error", "partial-error", "divergence"):
     with tempfile.TemporaryDirectory(dir=test_root) as raw:
@@ -3416,7 +3458,7 @@ inventory_fault=$3
 inventory_once=$4
 printf '%s\n' "${PRIVATE_ARIA2_STAGING_MARKER_VALUE}" >"$2/${PRIVATE_ARIA2_STAGING_MARKER}"
 chmod 600 "$2/${PRIVATE_ARIA2_STAGING_MARKER}"
-printf '%s\n' 'owned media' >"$2/item-000.download"
+printf '%s\n' 'owned media exceeds marker length' >"$2/item-000.download"
 chmod 600 "$2/item-000.download"
 find() {
     if [[ $# != 6 || $1 != "${PRIVATE_ARIA2_STAGING}" || $2 != -mindepth ||
@@ -3458,7 +3500,7 @@ exit 42
             owner_marker = staging / ".yt-dlp-aria2-owner-v1"
             assert owner_marker.is_file() and owner_marker.read_bytes() == b"yt-dlp-aria2-private-staging-v1\n", (fault, "owner marker changed")
             owned_media = staging / "item-000.download"
-            assert owned_media.is_file() and owned_media.read_bytes() == b"owned media\n", (fault, "owned media changed")
+            assert owned_media.is_file() and owned_media.read_bytes() == b"owned media exceeds marker length\n", (fault, "owned media changed")
         if fault == "nominal":
             assert not staging.exists(), completed.stderr
         else:
