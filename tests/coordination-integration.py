@@ -1542,7 +1542,7 @@ done
         source = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))
         actor = source.removesuffix('main "$@"\n') + r'''
-stage=$1 target=$2 number=$3 source_identity=$4
+stage=$1 target=$2 number=$3 source_identity=$4 ordinary_status=$5
 PRIVATE_ARIA2_METADATA=$PWD
 PRIVATE_ARIA2_HELPER=publication
 RESOURCE_STATE_FILE=state
@@ -1619,11 +1619,11 @@ import sys
 number = int(sys.argv[1])
 print("inject", number, flush=True)
 if not number:
-    raise SystemExit(23)
+    raise SystemExit(int(sys.argv[2]))
 signal.signal(number, signal.SIG_DFL)
 signal.raise_signal(number)
 raise SystemExit(91)
-' "$number" || status=$?
+' "$number" "$ordinary_status" || status=$?
     [[ $SHUTDOWN_REQUESTED == false && -z $REQUESTED_EXIT_STATUS ]] || exit 92
     printf '%s %s\n' "$4" "$status"
     return "$status"
@@ -1648,17 +1648,21 @@ exit 93
         ):
             for target in targets:
                 outcomes = (0,) if target == 'missing-identity' else (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, 0)
-                for number in outcomes:
-                    with self.subTest(stage=stage, target=target, number=number), tempfile.TemporaryDirectory() as work:
+                cases = [(number, 23) for number in outcomes]
+                if stage in ('source', 'remux') and target == 'probe':
+                    cases.extend((0, status) for status in (65, 124, 137))
+                for number, ordinary_status in cases:
+                    child = 128 + number if number else ordinary_status
+                    with self.subTest(stage=stage, target=target, child=child), tempfile.TemporaryDirectory() as work:
                         root = Path(work)
                         clip = root / 'clip.mp4'
                         clip.write_bytes(b'original')
                         info = clip.stat()
                         result = subprocess.run(
-                            ['bash', '-s', '--', stage, target, str(int(number)), f'{info.st_dev}:{info.st_ino}'],
+                            ['bash', '-s', '--', stage, target, str(int(number)),
+                             f'{info.st_dev}:{info.st_ino}', str(ordinary_status)],
                             cwd=root, input=actor_bytes, capture_output=True, timeout=5,
                         )
-                        child = 128 + number if number else 23
                         marker = f'inject {int(number)}\n{target} {child}\n'.encode('ascii')
                         if target == 'share-media':
                             marker = b'probe ok\nvalidate ok\n' + marker
@@ -1667,6 +1671,16 @@ exit 93
                         self.assertEqual(result.stdout, marker, result.stderr)
                         refusal = 73 if target in ('share-media', 'missing-identity') else 65
                         self.assertEqual(result.returncode, child if number else refusal, result.stderr)
+                        if stage in ('source', 'remux') and target == 'probe' and not number:
+                            stopped = b'[MEDIA_VALIDATION] Track verification stopped.'
+                            self.assertNotIn(b'does not match the selected tracks', result.stderr)
+                            if child in (124, 137):
+                                self.assertIn(stopped, result.stderr)
+                                self.assertNotIn(b'could not be verified in', result.stderr)
+                            else:
+                                self.assertNotIn(stopped, result.stderr)
+                                media = b'the assembled media' if stage == 'source' else b'the MKV'
+                                self.assertIn(b'The selected tracks could not be verified in ' + media, result.stderr)
                         if refusal == 73 and not number:
                             self.assertIn(b'unable to confirm the final local media for read access', result.stderr)
                         self.assertEqual(clip.read_bytes(), b'original')

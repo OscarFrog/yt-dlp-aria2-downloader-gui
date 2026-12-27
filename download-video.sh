@@ -5390,7 +5390,7 @@ remux_hls_result() {
             if [[ ${FINAL_MEDIA_VALIDATION_REASON} == probe-timeout ]]; then
                 report_arte_probe_stop
             else
-                error 'the assembled media does not match the selected tracks; refusing publication.'
+                error 'The selected tracks could not be verified in the assembled media. No final file was published.'
             fi
             exit 65
         }
@@ -5528,7 +5528,7 @@ remux_hls_result() {
             if [[ ${FINAL_MEDIA_VALIDATION_REASON} == probe-timeout ]]; then
                 report_arte_probe_stop
             else
-                error 'The MKV failed track validation; no final file was published.'
+                error 'The selected tracks could not be verified in the MKV. No final file was published.'
             fi
             exit 65
         }

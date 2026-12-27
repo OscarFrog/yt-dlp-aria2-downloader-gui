@@ -4080,6 +4080,9 @@ both a timeout and an early process exit possible.
 For the supervised track probe, test the same statuses at the source,
 remux and final boundaries. Distinguish an incomplete probe from a
 selection mismatch. Check the final machine events and diagnostic.
+For both source and remux, check that 124 and 137 report an interrupted
+check. Verify that 23 and 65 report unconfirmed tracks and identify
+the affected stage. The media helper can return 65 on its own timeout.
 Keep the ordinary refusal reason for 23. Exercise 129, 130 and 143 with
 and without an engine cancellation request and require silent interruption.
 For track validation, interrupt the helper alone with HUP, INT and

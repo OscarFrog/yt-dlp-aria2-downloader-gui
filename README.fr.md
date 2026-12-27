@@ -454,6 +454,7 @@ lorsque vous signalez un problème.
 | Erreur d'accès ou de montage | Permissions, disponibilité du montage et identifiants ; préservez les permissions privées de l'espace de travail. |
 | Fichier existant ou média réservé | Conservez le fichier. Si un autre téléchargement est en cours, attendez son arrêt. Si l’enregistrement de l’état échoue, ce média peut rester réservé dans ce dossier (code 75), même sans fichier `.part`. La reprise peut échouer. Consultez le journal. Si aucun transfert n’est actif, vous pouvez choisir un autre dossier. Ne supprimez jamais les verrous pour contourner un refus. |
 | `probe-timeout` | FFprobe ou le processus de vérification des pistes a pu dépasser le délai ou s’arrêter prématurément. Vérifiez l’emplacement indiqué pour le média et l’espace disponible avant de réessayer. |
+| Vérification des pistes impossible | Consultez le diagnostic précédent. La sonde a pu s’arrêter avant de comparer les pistes. Aucun fichier final n’a été publié. |
 | Validation ou copie incertaine | Lisez le diagnostic précis. Le chemin de la source du remuxage indique son dernier emplacement connu. Vérifiez ce qui s’y trouve encore avant de réessayer. |
 
 Pour la récupération du stockage, les limites d'annulation et l'interprétation

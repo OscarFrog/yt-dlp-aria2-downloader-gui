@@ -832,8 +832,11 @@ A child can also exit with 124 or 137 before the deadline. A child killed
 by SIGKILL can produce 137. For the final FFprobe summary and the
 supervised track probe, `probe-timeout` groups these statuses. It cannot
 establish elapsed time or who stopped the process. An incomplete track
-probe cannot establish a track mismatch. Source, remux and final checks
-still fail before publication. Component probe interruptions keep their
+probe cannot establish a track mismatch. The media helper can also reach
+its own time limit and return 65. For ordinary source and remux failures,
+the engine identifies the affected stage and leaves the cause
+to the helper diagnostic. Source, remux and final checks still fail
+before publication. Component probe interruptions keep their
 status without a timing failure message.
 
 When a track validation helper alone returns 129, 130 or 143, the
