@@ -3178,38 +3178,22 @@ validate_media_tail_consistency() {
                     return 1
                     ;;
             esac
-
-            validate_stream_tail_reaches_target \
-                "${media_path}" 'a:0' "${seek_seconds}" "${target_seconds}"
-            tail_probe_status=$?
-            if ((tail_probe_status != 0)); then
-                if ((tail_probe_status == 1)); then
-                    MEDIA_TAIL_VALIDATION_REASON='tail-inconsistent'
-                else
-                    MEDIA_TAIL_VALIDATION_REASON='probe-tail-error'
-                fi
-                return 1
-            fi
-            return 0
             ;;
-        audio)
-            validate_stream_tail_reaches_target \
-                "${media_path}" 'a:0' "${seek_seconds}" "${target_seconds}"
-            tail_probe_status=$?
-            if ((tail_probe_status != 0)); then
-                if ((tail_probe_status == 1)); then
-                    MEDIA_TAIL_VALIDATION_REASON='tail-inconsistent'
-                else
-                    MEDIA_TAIL_VALIDATION_REASON='probe-tail-error'
-                fi
-                return 1
-            fi
-            return 0
-            ;;
+        audio) ;;
         *)
             return 1
             ;;
     esac
+
+    validate_stream_tail_reaches_target \
+        "${media_path}" 'a:0' "${seek_seconds}" "${target_seconds}"
+    tail_probe_status=$?
+    case ${tail_probe_status} in
+        0) return 0 ;;
+        1) MEDIA_TAIL_VALIDATION_REASON='tail-inconsistent' ;;
+        *) MEDIA_TAIL_VALIDATION_REASON='probe-tail-error' ;;
+    esac
+    return 1
 }
 
 report_arte_probe_stop() {
