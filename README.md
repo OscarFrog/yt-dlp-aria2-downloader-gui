@@ -131,6 +131,10 @@ chmod +x test-static.sh tests/*.sh
 For ZIP/Git, keep the source directory: the launcher points to it. Run
 `./install-gui.sh install` again after moving it.
 
+If `install-gui.sh` reports helper status 129, 130 or 143 during installation
+or removal, check the launcher files before retrying. The command returns 1
+even if the files have already changed.
+
 ### Requirements
 
 Fedora 45 x86_64 for the managed runtimes, with:

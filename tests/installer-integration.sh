@@ -2712,6 +2712,40 @@ import sys
 import tempfile
 import time
 
+# A helper exit code alone says nothing about a signal to the wrapper.
+with tempfile.TemporaryDirectory(dir=sys.argv[2]) as work:
+    root = Path(work).resolve(strict=True)
+    (root / "install-gui.sh").write_bytes(Path(sys.argv[1]).read_bytes())
+    (root / "download-video-gui.sh").touch(mode=0o700)
+    (root / "private-launcher-manager.py").write_text(
+        "import os, sys\n"
+        "if sys.argv[1] != os.environ['ACTION']: sys.exit(80)\n"
+        "if os.environ['NOTE']: print('helper note', file=sys.stderr)\n"
+        "sys.exit(int(os.environ['STATUS']))\n",
+        encoding="utf-8",
+    )
+    for action in ("install", "uninstall"):
+        for code in (0, 65, 70, 75, 129, 130, 143):
+            summary = b""
+            if code in (129, 130, 143):
+                summary = (f"Error: launcher helper returned status {code}. "
+                           "Check the launcher files before retrying.\n").encode()
+            for mode in ("quiet", "note", "closed"):
+                command = ["bash", "./install-gui.sh", action]
+                expected = summary
+                if mode == "note":
+                    expected = b"helper note\n" + summary
+                if mode == "closed":
+                    command = ["bash", "-c", 'exec 2>&-; exec "$@"', "closed", *command]
+                    expected = b""
+                result = subprocess.run(
+                    command, cwd=work, capture_output=True, timeout=10, check=False,
+                    env=dict(os.environ, XDG_DATA_HOME=work, ACTION=action, STATUS=str(code),
+                             NOTE="yes" if mode == "note" else ""),
+                )
+                if (result.returncode, result.stdout, result.stderr) != (int(code != 0), b"", expected):
+                    raise RuntimeError(("helper status", action, code, mode, result))
+
 # The helper cannot exit successfully until the controller resumes it.
 helper = """
 import os, signal, sys

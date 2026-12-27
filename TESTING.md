@@ -2795,6 +2795,10 @@ The automated suite checks, among other things:
   broken stderr. Confirm each diagnostic on the working stream, preserve
   status 2 for usage, 127 for a missing command, 69 for an unsupported
   platform and 1 for an invalid data path, with no stdout or installation.
+- During installation and removal, let the helper alone return 129, 130
+  or 143. Require wrapper status 1 and a diagnostic naming the helper
+  status after any earlier message. Check closed stderr separately.
+  Confirm no extra diagnostic on 0, 65, 70 or 75.
 - Start the wrapper with inherited Bash job control in a new session.
   Confirm its disposable launcher helper stays in the wrapper's process
   group and job control is disabled during the wait. Stop the helper after
