@@ -203,6 +203,35 @@ run_final_ytdlp_transfer
 
 
 class DiagnosticStatusTests(unittest.TestCase):
+    def test_plan_help_requires_delivery_to_stdout(self):
+        def run(*args, output=subprocess.PIPE, unbuffered=False, closed=False):
+            command = [sys.executable, '-IBu' if unbuffered else '-IB', str(HELPER), *args]
+            if closed:
+                command = ['bash', '-c', 'exec "$@" >&-', 'closed-stdout', *command]
+            return subprocess.run(command, stdin=subprocess.DEVNULL, stdout=output,
+                                  stderr=subprocess.PIPE, timeout=10, check=False)
+
+        for prefix, marker in (((), b'coordination-roots'), (('classify',), b'--allow-https-direct')):
+            args = (*prefix, '--help')
+            with self.subTest(command=prefix):
+                normal = run(*args)
+                self.assertEqual((normal.returncode, normal.stderr), (0, b''))
+                self.assertIn(marker, normal.stdout)
+                self.assertTrue(normal.stdout.endswith(b'\n'))
+                with open('/dev/full', 'wb', buffering=0) as full:
+                    for unbuffered in (False, True):
+                        result = run(*args, output=full, unbuffered=unbuffered)
+                        self.assertEqual(result.returncode, 70, result.stderr)
+                        self.assertIn(b'cannot write help', result.stderr)
+                        self.assertNotIn(b'Exception ignored', result.stderr)
+                closed = run(*args, closed=True)
+                self.assertEqual((closed.returncode, closed.stdout), (70, b''))
+                self.assertIn(b'cannot write help', closed.stderr)
+                self.assertNotIn(marker, closed.stderr)
+        usage = run('classify')
+        self.assertEqual((usage.returncode, usage.stdout), (2, b''))
+        self.assertIn(b'--plan', usage.stderr)
+
     def test_exit_ignores_late_signal_before_retirement(self):
         """Inject just after disarming EXIT, before the first cleanup action."""
         closing = r'''

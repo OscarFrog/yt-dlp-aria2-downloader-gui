@@ -2637,8 +2637,26 @@ def commit_plan(args: argparse.Namespace) -> int:
     return 0
 
 
+class PlanArgumentParser(argparse.ArgumentParser):
+    """Report a failed CLI help write before argparse can return success."""
+
+    def print_help(self, file=None) -> None:
+        stream = sys.stdout
+        if file is not None or (stream is not None and stream is not sys.__stdout__):
+            super().print_help(file)
+            return
+        # argparse can silently discard write errors or send help to stderr
+        # when stdout is absent. A buffered failure can also surface at exit.
+        try:
+            if stream is None or stream.closed:
+                raise OSError(errno.EBADF, "standard output is unavailable")
+            write_machine_output(self.format_help().encode(stream.encoding, stream.errors or "strict"))
+        except OSError:
+            self.exit(EXIT_IO, "Error: cannot write help to standard output.\n")
+
+
 def create_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = PlanArgumentParser(
         description="Build or publish a private aria2 direct-transfer plan."
     )
     subparsers = parser.add_subparsers(dest="command", required=True)

@@ -1439,6 +1439,12 @@ features can select native transport before all fields are inspected;
 malformed fields encountered during validation are errors, while native
 fallback leaves unsupported transport handling to yt-dlp.
 
+For the private aria2 helper and its subcommands, `--help` writes to
+standard output and exits with 0 only after delivery. A closed descriptor,
+a full destination or a pipe without a reader yields 70. The helper sends
+only a short error to standard error if available. Argument errors still
+use status 2. Neither help nor invalid usage runs a transfer handler.
+
 Human diagnostics are separate from these machine interfaces. Stable bracketed
 identifiers classify important failures without changing their numeric status.
 The helper renders controlled reasons, operation labels and bounded system error

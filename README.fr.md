@@ -440,6 +440,7 @@ lorsque vous signalez un problème.
 | `HLS_LIVE_UNSAFE` | Le HLS en direct ou incertain est refusé avant le transfert du média. Utilisez un enregistrement à la demande validé ; changer les cookies ne contourne pas cette protection. |
 | `TRANSPORT_UNSAFE` / `YTDLP_FFMPEG_REFUSED` | Un programme externe aurait besoin de l'URL privée. Choisissez la vidéo complète, un autre format ou une autre source. |
 | `ENOSPC` / `EDQUOT` | Espace libre et quota sur l'espace local de travail et la destination. |
+| `cannot write help` de `private-aria2-plan.py` | L’auxiliaire n’a pas pu écrire son aide (code 70). Vérifiez le fichier de sortie ou le tube, ou relancez `--help` dans un terminal. |
 | `PRIVATE_STORAGE` après création | Si le journal indique que l’identité du fichier n’a pas pu être confirmée, un fichier privé vide peut subsister. Vérifiez le stockage local avant de réessayer. |
 | Erreur d'accès ou de montage | Permissions, disponibilité du montage et identifiants ; préservez les permissions privées de l'espace de travail. |
 | Fichier existant ou média réservé | Conservez le fichier. Si un autre téléchargement est en cours, attendez son arrêt. Si l’enregistrement de l’état échoue, ce média peut rester réservé dans ce dossier (code 75), même sans fichier `.part`. La reprise peut échouer. Consultez le journal. Si aucun transfert n’est actif, vous pouvez choisir un autre dossier. Ne supprimez jamais les verrous pour contourner un refus. |

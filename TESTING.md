@@ -5335,6 +5335,12 @@ verdict so EOF cannot fake cancellation. Keyboard readiness does not extend the
 adapter's 10-second dialog-result timeout or retry a failed semantic action.
 The ordinary headless CI matrix remains independent.
 
+In `tests/coordination-integration.py`, check the private aria2 helper's
+top-level and `classify` help with ordinary, closed and full stdout.
+Require 70 when help cannot be delivered, including unbuffered output.
+Check that a closed stdout does not redirect the help text to stderr.
+A missing required option must still return 2 with no standard output.
+
 The private-plan suite exercises shared/exclusive ancestor reservations,
 including `tests/coordination-integration.py` against isolated copies of both
 historical UID roots. Real locks cover nominal conflicts, old/new launch orders,
