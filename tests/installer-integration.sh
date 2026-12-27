@@ -1782,57 +1782,64 @@ assert_no_private_artifacts(late_home)
 
 # Fail the last publication, then one restore and the cleanup of another
 # entry. The original error must survive both warnings in that order.
-mixed_home = test_root / "mixed-backup-errors"
-module.install_launcher(str(mixed_home), str(old_target), str(old_icon))
-desktop = mixed_home / "applications" / module.DESKTOP_NAME
-icon = mixed_home / "icons/hicolor/scalable/apps" / module.ICON_NAME
-old_desktop_stat, old_icon_stat = desktop.lstat(), icon.lstat()
-link = mixed_home / module.APP_ID / "launch"
-old_link_stat = link.lstat()
-mixed_unlink = module.os.unlink
-restore_order: list[str] = []
-copies: dict[str, str] = {}
-restore_error = OSError(errno.EIO, "injected icon restore failure")
-cleanup_error = OSError(errno.EACCES, "injected desktop cleanup failure")
+def check_mixed_install(failed_name: str, failed_label: str) -> None:
+    mixed_home = test_root / f"mixed-backup-errors-{failed_name}"
+    module.install_launcher(str(mixed_home), str(old_target), str(old_icon))
+    desktop = mixed_home / "applications" / module.DESKTOP_NAME
+    icon = mixed_home / "icons/hicolor/scalable/apps" / module.ICON_NAME
+    link = mixed_home / module.APP_ID / "launch"
+    original = {leaf: (leaf.lstat(), path_state(leaf)) for leaf in (desktop, icon, link)}
+    mixed_unlink = module.os.unlink
+    restore_order: list[str] = []
+    copies: dict[str, str] = {}
+    restore_error = OSError(errno.EIO, "injected restore failure")
+    cleanup_error = OSError(errno.EACCES, "injected desktop cleanup failure")
+
+    def refuse_restore(directory_fd: int, name: str, backup: str) -> None:
+        restore_order.append(name)
+        copies[name] = backup
+        if name == failed_name:
+            raise restore_error
+        real_restore(directory_fd, name, backup)
+
+    def refuse_desktop_cleanup(name: str, *, dir_fd: int | None = None) -> None:
+        if name == copies.get(module.DESKTOP_NAME):
+            raise cleanup_error
+        mixed_unlink(name, dir_fd=dir_fd)
+
+    diagnostics = io.StringIO()
+    with (
+        patch.object(module, "restore_published_leaf", refuse_restore),
+        patch.object(module.os, "unlink", refuse_desktop_cleanup),
+        contextlib.redirect_stderr(diagnostics),
+    ):
+        fail_install_publication(mixed_home, new_target, new_icon, 3)
+    if restore_order != [module.DESKTOP_NAME, module.ICON_NAME, "launch"]:
+        raise RuntimeError(f"unexpected restore order: {restore_order}")
+    if diagnostics.getvalue() != (
+        f"Warning: unable to confirm rollback of the {failed_label}: {restore_error}.\n"
+        f"Warning: unable to clean the desktop entry backup: {cleanup_error}.\n"
+    ):
+        raise RuntimeError(f"unexpected mixed warnings: {diagnostics.getvalue()}")
+    for leaf, (identity, state) in original.items():
+        backup = leaf.with_name(copies[leaf.name])
+        if leaf == desktop or leaf.name == failed_name:
+            if not os.path.samestat(identity, backup.lstat()) or path_state(backup) != state:
+                raise RuntimeError(f"lost original copy of {leaf.name}")
+        elif os.path.lexists(backup):
+            raise RuntimeError(f"unexpected backup of {leaf.name}")
+        if leaf.name != failed_name:
+            if not os.path.samestat(identity, leaf.lstat()) or path_state(leaf) != state:
+                raise RuntimeError(f"unexpected state after restoring {leaf.name}")
+        elif leaf == icon:
+            if icon.read_bytes() != new_icon.read_bytes():
+                raise RuntimeError("unexpected icon after failed restore")
+        elif os.readlink(link) != str(new_target):
+            raise RuntimeError("unexpected link after failed restore")
 
 
-def refuse_icon_restore(directory_fd: int, name: str, backup: str) -> None:
-    restore_order.append(name)
-    copies[name] = backup
-    if name == module.ICON_NAME:
-        raise restore_error
-    real_restore(directory_fd, name, backup)
-
-
-def refuse_desktop_cleanup(name: str, *, dir_fd: int | None = None) -> None:
-    if name == copies.get(module.DESKTOP_NAME):
-        raise cleanup_error
-    mixed_unlink(name, dir_fd=dir_fd)
-
-
-diagnostics = io.StringIO()
-with (
-    patch.object(module, "restore_published_leaf", refuse_icon_restore),
-    patch.object(module.os, "unlink", refuse_desktop_cleanup),
-    contextlib.redirect_stderr(diagnostics),
-):
-    fail_install_publication(mixed_home, new_target, new_icon, 3)
-if restore_order != [module.DESKTOP_NAME, module.ICON_NAME, "launch"]:
-    raise RuntimeError(f"unexpected restore order: {restore_order}")
-if diagnostics.getvalue() != (
-    f"Warning: unable to confirm rollback of the application icon: {restore_error}.\n"
-    f"Warning: unable to clean the desktop entry backup: {cleanup_error}.\n"
-):
-    raise RuntimeError(f"unexpected mixed warnings: {diagnostics.getvalue()}")
-for entry, identity in ((desktop, old_desktop_stat), (icon, old_icon_stat)):
-    if not os.path.samestat(identity, entry.with_name(copies[entry.name]).lstat()):
-        raise RuntimeError(f"lost original copy of {entry.name}")
-if (
-    not os.path.samestat(old_desktop_stat, desktop.lstat())
-    or not os.path.samestat(old_link_stat, link.lstat())
-    or icon.read_bytes() != new_icon.read_bytes()
-):
-    raise RuntimeError("unexpected state after partial rollback")
+check_mixed_install(module.ICON_NAME, "application icon")
+check_mixed_install("launch", "launcher link")
 
 
 def expect_interrupted_install(
