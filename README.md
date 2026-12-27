@@ -493,6 +493,8 @@ After an interruption or a rollback warning, check the installed files.
 The change or its reversal may already have completed. Look for hidden
 `.*.recovery.*.backup` files beside the desktop entry, icon or launcher link.
 Later installer runs preserve these copies for manual recovery.
+A backup cleanup warning means an extra name may remain even when the
+original file is in place. Check the installed file before restoring a copy.
 
 ## More documentation
 

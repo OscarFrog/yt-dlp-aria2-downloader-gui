@@ -1151,9 +1151,8 @@ def restore_published_leaf(
             src_dir_fd=directory_fd,
             dst_dir_fd=directory_fd,
         )
-        # rename(2) is a successful no-op when both names are hard links to
-        # the same inode, so explicitly remove a surviving backup name.
-        remove_nondirectory_at(directory_fd, backup_name)
+        # If both names link to the same inode, replace succeeds and leaves
+        # both in place. The transaction cleans the extra name in its finally block.
         return
 
     try:
@@ -1588,12 +1587,6 @@ def install_launcher(
                         restore_published_leaf(
                             directory_fd, target_name, backup_name
                         )
-                        if label == "desktop entry":
-                            desktop_backup = ""
-                        elif label == "application icon":
-                            icon_backup = ""
-                        else:
-                            launcher_backup = ""
                     except Exception as rollback_error:
                         rollback_failures.append((label, rollback_error))
             raise
@@ -1796,12 +1789,6 @@ def uninstall_launcher(
                         restore_published_leaf(
                             directory_fd, target_name, backup_name
                         )
-                        if label == "desktop entry":
-                            desktop_backup = ""
-                        elif label == "application icon":
-                            icon_backup = ""
-                        else:
-                            launcher_backup = ""
                     except Exception as rollback_error:
                         rollback_failures.append((label, rollback_error))
             raise

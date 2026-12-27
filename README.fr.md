@@ -530,6 +530,9 @@ les fichiers installés. La modification ou son annulation peut déjà être
 terminée. Recherchez les fichiers cachés `.*.recovery.*.backup` à côté de l’entrée de
 bureau, de l’icône ou du lien de lancement. Les exécutions suivantes de
 l’installateur conservent ces copies pour une récupération manuelle.
+Un avertissement de nettoyage de la sauvegarde signifie qu’un second nom
+peut subsister même si le fichier d’origine est en place. Vérifiez le fichier
+installé avant de restaurer une copie.
 
 ## Documentation complémentaire
 

@@ -1602,6 +1602,54 @@ for failure_step in (1, 2, 3):
     assert_no_private_artifacts(data_home)
 
 
+# A refused mutation leaves the original and its backup on the same inode.
+# Restoring it succeeds even if removing the extra name later fails.
+for action in ("install", "uninstall"):
+    data_home = test_root / f"surplus-backup-{action}"
+    module.install_launcher(str(data_home), str(old_target), str(old_icon))
+    state_before = launcher_state(data_home)
+    icon = data_home / "icons/hicolor/scalable/apps" / module.ICON_NAME
+    identity = icon.lstat()
+    original_unlink = module.os.unlink
+    removal_error = OSError(errno.EACCES, "injected icon removal failure")
+    surplus_errors: list[OSError] = []
+
+    def refuse_surplus(name: str, *, dir_fd: int | None = None) -> None:
+        if action == "uninstall" and name == module.ICON_NAME:
+            raise removal_error
+        if name.endswith(".backup") and os.path.samestat(
+            identity, os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        ):
+            surplus_errors.append(OSError(errno.EACCES, "injected surplus cleanup failure", name))
+            raise surplus_errors[-1]
+        original_unlink(name, dir_fd=dir_fd)
+
+    diagnostics = io.StringIO()
+    module.os.unlink = refuse_surplus
+    try:
+        with contextlib.redirect_stderr(diagnostics):
+            if action == "install":
+                fail_install_publication(data_home, new_target, new_icon, 2)
+            else:
+                try:
+                    module.uninstall_launcher(str(data_home))
+                except OSError as error:
+                    if error is not removal_error:
+                        raise
+                else:
+                    raise RuntimeError("icon removal refusal was not observed")
+    finally:
+        module.os.unlink = original_unlink
+    if launcher_state(data_home) != state_before or not os.path.samestat(identity, icon.lstat()):
+        raise RuntimeError(f"{action} changed the previous launcher")
+    if len(surplus_errors) != 1 or not os.path.samestat(
+        identity, icon.with_name(surplus_errors[0].filename).lstat()
+    ):
+        raise RuntimeError(f"{action} did not retain the surplus backup after one attempt")
+    if diagnostics.getvalue() != f"Warning: unable to clean the application icon backup: {surplus_errors[0]}.\n":
+        raise RuntimeError(f"incorrect {action} backup warning: {diagnostics.getvalue()}")
+
+
 # A partial installation must only attempt to remove entries it backed up.
 for missing in (module.DESKTOP_NAME, "launch", module.ICON_NAME):
     data_home = test_root / f"partial-removal-{missing}"

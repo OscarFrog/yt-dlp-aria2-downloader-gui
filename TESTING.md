@@ -2874,6 +2874,10 @@ The automated suite checks, among other things:
   Omit the desktop entry, link or icon in turn, retaining its parent.
   Require exactly the other two removal attempts in order and verify
   the final state, including the absence of backup files.
+  Refuse icon publication or removal before the original changes, then
+  refuse removal of its extra backup name. Require the original exception,
+  unchanged launcher state, both names on the original inode and exactly
+  one backup cleanup warning.
   Inject a failure after the last removal and refuse all three restores.
   Require the original exception, reverse restoration order and all three
   diagnostics. Also raise an error after restoring the icon. Check the

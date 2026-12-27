@@ -116,7 +116,11 @@ link backups in each destination directory allow every already-attempted leaf
 publication or removal to roll back in reverse order when a later step fails.
 Each new backup uses `<prefix>recovery.<24 hex digits>.backup` from creation.
 The owning transaction removes it after commit or successful restoration.
-Later sweeps never claim it. A rollback warning means restoration could
+When publication or removal fails before changing the original, replacing
+it with a hard link to itself leaves both names in place. The transaction
+reports a failure to remove the extra name as a backup cleanup warning.
+It leaves backups for unconfirmed restorations untouched.
+Later sweeps never claim them. A rollback warning means restoration could
 not be confirmed. A final check can fail after the original is back in
 place. If restoration or cleanup fails, or the process
 dies abruptly, a hidden copy may remain for manual recovery. Earlier
