@@ -1755,10 +1755,10 @@ test_mock_engine_private_staging() {
     local replacement_identities replacement_status_code
     local successful_mutation_staging successful_mutation_variable
     local -a successful_mutation_cases=(input manifest)
-    local -a setgid_arguments
+    local -a setgid_arguments sticky_arguments
     local setgid_output_dir setgid_protocol setgid_directory setgid_template
     local literal_dollar='%(id&$|$)s'
-    local sticky_output_dir sticky_output_parent sticky_staging_leftover
+    local sticky_directory sticky_output_dir sticky_output_parent sticky_staging_leftover
     local staging_symlink_target symlink_candidate symlink_text
     local successful_mode successful_media
 
@@ -1776,9 +1776,15 @@ test_mock_engine_private_staging() {
         --output-dir "${sticky_output_dir}" \
         --mode audio \
         -- 'https://example.com/watch?v=sticky-output-parent'
+    sticky_directory=$(realpath -e -- "${sticky_output_dir}") \
+        || test_error 'Cannot resolve the destination below the sticky parent.'
+    read_arguments "${MOCK_ARIA2_ARG_LOG}" sticky_arguments
+    assert_no_http_url_in_argv "${sticky_arguments[@]}"
+    assert_array_contains_prefix sticky_arguments "--dir=${sticky_directory}/.yt-dlp-aria2." \
+        'direct transfer used the destination below the sticky parent for staging'
     sticky_staging_leftover=$(find "${sticky_output_dir}" \
-        -mindepth 1 -maxdepth 1 -type d \
-        -name '.yt-dlp-aria2.????????' -print -quit 2>/dev/null)
+        -mindepth 1 -maxdepth 1 -name '.yt-dlp-aria2.*' -print -quit) \
+        || test_error 'Cannot check for staging below the sticky parent.'
     [[ -z ${sticky_staging_leftover} ]] \
         || fail 'Sticky shared output ancestor retained private staging.'
     rm -rf -- "${sticky_output_parent}"

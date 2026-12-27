@@ -2376,6 +2376,9 @@ the two metadata fields cleared before embedding, later admitted actions must
 preserve the empty value. An option or transformation outside the fixture's
 supported syntax produces a test error.
 
+Under a sticky shared parent (1777), check that aria2 stages the transfer
+inside the private destination and leaves no staging entry there.
+
 In a local setgid destination (2755), check the direct aria2 input and
 staging path, then the native audio output template and unchanged empty
 aria2 log. Both transfers must publish the media, preserve the destination
