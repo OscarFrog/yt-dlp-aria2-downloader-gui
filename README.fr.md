@@ -68,8 +68,12 @@ Lancez l’installateur depuis votre compte, sans le préfixer par `sudo`.
 Il appelle `sudo` pour les opérations système. Il refuse de démarrer sous
 root (code 77), y compris pour un RPM de développement. Les runtimes sont
 ainsi installés et vérifiés sous le compte qui utilisera l’application.
-Après avoir contrôlé la plateforme, l’installateur vérifie la présence de
-`sudo` avant d’ouvrir le RPM. Si `sudo` manque, il se termine avec le code 127.
+
+L’installateur a besoin de la commande `awk`, fournie par le paquet
+`gawk` de Fedora. Après avoir contrôlé la plateforme, il vérifie la
+présence des commandes requises, dont `awk` et `sudo`, avant d’ouvrir
+le RPM. Il indique la première commande manquante et se termine alors
+avec le code 127.
 
 Utilisez le bootstrap plutôt qu'une installation directe du RPM sur une Fedora
 fraîche. Il vérifie les signatures, active RPM Fusion Free si nécessaire,

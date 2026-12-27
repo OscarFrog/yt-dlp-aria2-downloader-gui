@@ -67,9 +67,12 @@ packages=(./*-1.fc45.x86_64.rpm)
 Run the installer from your own account, without prefixing it with `sudo`.
 It calls `sudo` for system operations. It refuses to start as root (exit 77),
 including for development RPMs. This keeps runtime installation and version
-checks under the account that will use the application. After checking
-the platform, the installer checks for `sudo` before opening your RPM.
-If `sudo` is missing, the installer exits with status 127.
+checks under the account that will use the application.
+
+The installer needs `awk`, provided by Fedora’s `gawk` package. After
+checking the platform, it checks for the required commands, including
+`awk` and `sudo`, before opening your RPM. If a command is missing, it
+names the first one it cannot find and exits with status 127.
 
 Use the bootstrap rather than installing the RPM directly on a fresh Fedora
 system. It verifies the signatures, enables RPM Fusion Free when needed,
@@ -89,8 +92,9 @@ downloaded package must also verify against the pinned signing certificate.
 If the local RPM database cannot establish whether RPM Fusion Free or
 `ffmpeg-free` is installed, the installer stops and reports the failed check.
 
-If RPM cannot confirm the installed application, `ffmpeg` or its vendor,
-the installer identifies the failed check and keeps RPM's exit status.
+If RPM cannot confirm that the application and `ffmpeg` are installed or
+cannot query the `ffmpeg` vendor, the installer identifies the failed
+check and keeps RPM's exit status.
 
 Before reporting success, the installer checks that the application,
 FFmpeg and aria2 each return a version. If a check fails or the first

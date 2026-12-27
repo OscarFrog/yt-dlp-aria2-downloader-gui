@@ -2158,7 +2158,11 @@ The standalone installer authenticates the staged signed application RPM
 against its isolated keyring before configuring RPM Fusion. The persistent
 application key import runs immediately before the signed DNF transaction,
 after media dependencies. An installation failure reports possible persistent
-changes according to the stages attempted, preserving the original status.
+changes according to the stages attempted. Warnings and cleanup preserve
+the status selected by the failing stage. For example, a child returning
+130 during staging can lead to status 70 for a failed copy or 65 for a
+failed RPM query. This differs from an interrupt received by the installer
+itself, which requests exit status 130.
 Shared keys, repositories and packages have no exclusive installer ownership.
 Only private staging belongs to the cleanup path. A signature state change
 always fails with 65 before the development warning. An explicitly allowed
