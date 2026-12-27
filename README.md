@@ -288,7 +288,8 @@ Unsupported formatting/timing or missing tracks causes an explicit error.
 If subtitle verification cannot finish, check that FFmpeg is available
 and the temporary directory has enough free space before retrying.
 If the subtitle reference was saved but the summary could not be written,
-check the terminal or log destination. The media transfer has not started.
+check the terminal or log destination. The engine reports incomplete
+subtitle preparation. The media transfer has not started.
 
 ## Command-line usage
 

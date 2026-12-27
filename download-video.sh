@@ -4516,7 +4516,7 @@ prepare_arte_subtitles() {
         --timeout 240 --grace 2 -- python3 -I -B "${ARTE_SUBTITLES_HELPER}" build \
         --expected "${ARTE_EXPECTATION}" --plan "${PRIVATE_ARIA2_PLAN}" \
         --directory "${subtitle_directory}" --output "${ARTE_SUBTITLE_REFERENCE}"
-    check_track_command 'subtitle validation failed; no video or audio was downloaded.'
+    check_track_command 'subtitle preparation did not complete. No video or audio was downloaded.'
 }
 
 # Run the metadata-only PLAN pass and validate the transport classifier output.

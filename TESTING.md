@@ -4124,6 +4124,9 @@ For catalogue preparation, check that a pending shutdown takes priority
 over both success and failure. Require the original diagnostic for a
 normal refusal and none for interruption. For the component timing probe,
 count the stage diagnostic once on refusal and never on cancellation.
+With a selected subtitle, simulate a build returning 65 after saving the
+reference. Keep its summary diagnostic and report incomplete preparation
+without claiming that subtitle validation failed.
 For track validation, interrupt the helper alone with HUP, INT and
 TERM in the source, remux, final and audio-only paths. Require the
 injection marker, child status, unchanged input, no publication and

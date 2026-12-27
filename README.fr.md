@@ -308,6 +308,7 @@ est disponible et que le répertoire temporaire dispose de suffisamment
 d’espace libre avant de réessayer.
 Si la référence des sous-titres a été enregistrée mais que l’écriture du
 résumé a échoué, vérifiez le terminal ou la destination du journal.
+Le moteur indique que la préparation des sous-titres n’a pas abouti.
 Le transfert audio et vidéo n’a pas encore commencé.
 
 ## Utilisation en ligne de commande

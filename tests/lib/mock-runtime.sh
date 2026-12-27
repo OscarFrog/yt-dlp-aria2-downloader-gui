@@ -623,6 +623,36 @@ for worker, request, expected in ((65, '', 65), (129, '', 129), (143, '', 143), 
     assert result.returncode == expected, result
     assert result.stderr == ('Error: track analysis failed; no media was downloaded.\n' if expected == 65 else ''), result
 
+subtitle_summary = r'''
+PRIVATE_ARIA2_METADATA=$1
+PRIVATE_ARIA2_PLAN=$1/plan.json
+OUTPUT_DIR=$1 FINAL_OUTPUT_DIR=$1 FINAL_OUTPUT_IDENTITY=unused
+RESOURCE_STATE_FILE=unused MODE=video MACHINE_PROGRESS=false
+ARTE_EXPECTATION=unused ARTE_TRACKS_HELPER=tracks PRIVATE_ARIA2_HELPER=plan
+YT_DLP_OPTIONS=() YTDLP_BIN=unused PROCESS_SUPERVISOR=unused ARTE_SUBTITLES_HELPER=subtitles
+python3() {
+    case "$3 $4" in
+        'tracks check-replay' | 'plan check-native-final') return 0 ;;
+        'tracks subtitle-languages') printf 'fr\n' ;;
+        *) exit 98 ;;
+    esac
+}
+run_supervised_ytdlp() { DOWNLOAD_STATUS=0; }
+run_supervised_command() {
+    [[ ${13} == subtitles && ${14} == build ]] || exit 97
+    printf 'summary unavailable after saving reference\n' >&2
+    DOWNLOAD_STATUS=65
+}
+prepare_arte_subtitles
+exit 99
+'''
+result = run(subtitle_summary)
+assert result.returncode == 65, result
+assert result.stderr.splitlines() == [
+    'summary unavailable after saving reference',
+    'Error: subtitle preparation did not complete. No video or audio was downloaded.',
+], result
+
 media = root / 'retained.media'
 media.write_bytes(b'unchanged retained fixture')
 (root / 'path-record').write_text(str(media) + '\n')

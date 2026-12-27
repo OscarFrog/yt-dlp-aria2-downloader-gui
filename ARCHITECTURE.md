@@ -1817,7 +1817,8 @@ does not establish that the track selection is invalid.
 The private reference is published before its summary. If stdout is absent,
 skip the summary. A failed write to an available stdout returns 65 with a
 separate diagnostic. Write the summary directly to avoid a late flush
-changing the process status to 120.
+changing the process status to 120. The engine reports incomplete subtitle
+preparation for a failed build, since verification may already have succeeded.
 Original VTT, fragments, generated SRT and cue
 references remain in the private metadata session until the normal cleanup.
 This data policy follows the [WebVTT specification](https://www.w3.org/TR/webvtt1/)
