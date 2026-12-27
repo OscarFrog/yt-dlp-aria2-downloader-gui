@@ -440,9 +440,15 @@ def verify_native_join(payload: bytes, fragments: list[dict], boundaries: set[in
     """Prove that inserting missing block separators alone restores the raw cues."""
     expected = []
     joins = set()
+    pending_join = False
     for index, fragment in enumerate(fragments):
-        if index in boundaries and fragment["cues"]:
+        # Empty fragments contribute no cue to the native merge. The missing
+        # separator belongs before the next cue, even several fragments later.
+        if index in boundaries:
+            pending_join = True
+        if pending_join and fragment["cues"]:
             joins.add(len(expected))
+            pending_join = False
         expected.extend(fragment["cues"])
         if len(expected) > MAX_CUES:
             raise SubtitleError("Subtitle joined cue inventory exceeds the limit")

@@ -1769,8 +1769,9 @@ than trusted as a cue-count oracle. When a nonfinal fragment with cues lacks
 a trailing LF, the merged VTT can join two timings in one block. Only this
 merge error may use the controlled writer after the full raw inventory,
 individual fragments and clock have passed. Reparse the complete merge with
-only the missing separators inserted. Require matching raw cues and the
-first timestamp map. No rounded EXTINF accumulation or
+only the missing separators inserted. If intervening fragments contain no
+cues, the separator belongs before the next fragment that has a cue.
+Require matching raw cues and the first timestamp map. No rounded EXTINF accumulation or
 first-cue rebasing occurs. SubRip millisecond quantization rounds mapped ticks
 to the nearest millisecond. Empty segments without a timestamp map interrupt
 cue deduplication but supply no clock sample. Carry any discontinuity forward

@@ -3916,8 +3916,10 @@ ambiguous half-cycle boundary, and unmapped empty fragments between
 repeated cues, including discontinuities and missing anchors.
 Join two native cues after a fragment without a final LF. Require both raw
 timings to survive, and refuse broken raw fragments, an unrelated invalid
-merge or joined timings without evidence of a missing LF. Split a class
-definition and its use across fragments in both orders. Check that an
+merge or joined timings without evidence of a missing LF. Repeat with
+two empty fragments between the cues. Reject changes to the second cue's
+text or timing before writing any prepared SRT. Split a class definition
+and its use across fragments in both orders. Check that an
 unrelated class stays admissible.
 Source counts are never obtained through the demuxer under test.
 The standard-mode normalization compares display text with WebVTT entities

@@ -281,7 +281,9 @@ Si un sous-titre sélectionné exige des en-têtes HTTP privés, choisissez un a
 
 Les sous-titres utilisent le SRT UTF-8 en conservant le texte, les retours à la ligne
 et les horaires. Les lignes vides supplémentaires entre les blocs ne changent
-pas les répliques conservées.
+pas les répliques conservées. Si deux répliques se retrouvent accolées
+malgré des fragments vides entre elles, le téléchargeur peut rétablir
+le séparateur manquant après avoir comparé les deux répliques à la source.
 Si FFmpeg supprime des répliques identiques aux mêmes horaires pendant la vérification,
 le programme s’arrête avant le transfert audio ou vidéo. Choisissez une autre
 piste de sous-titres ou **No subtitles**.

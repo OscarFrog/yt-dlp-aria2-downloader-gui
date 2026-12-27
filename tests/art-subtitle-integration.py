@@ -907,6 +907,31 @@ else:
             {"start_ms": 1000, "end_ms": 2000, "text": "A"},
             {"start_ms": 6000, "end_ms": 7000, "text": "B"}])
 
+    def test_native_join_across_empty_fragments_requires_matching_raw_cues(self):
+        first = b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nA"
+        last = b"WEBVTT\n\n00:00:16.000 --> 00:00:17.000\nB\n\n"
+        native = first + b"\n" + last.split(b"\n\n", 1)[1]
+        manifest = ("#EXTM3U\n#EXTINF:5,\na.vtt\n#EXTINF:5,\nb.vtt\n"
+                    "#EXTINF:5,\nc.vtt\n#EXTINF:5,\nd.vtt\n#EXT-X-ENDLIST\n")
+        self.prepare_hls([first, b"WEBVTT\n\n", b"WEBVTT\n\n", last], native, manifest)
+        merged = self.directory / "source.fr.vtt"
+        with mock.patch.object(SUBS, "ffmpeg_capability", return_value=True), \
+                mock.patch.object(SUBS, "ffmpeg_convert") as convert:
+            for changed in (native.replace(b"\nB", b"\nC"), native.replace(b"17.000", b"18.000")):
+                with self.subTest(changed=changed):
+                    merged.write_bytes(changed)
+                    with self.assertRaises(SUBS.SubtitleError):
+                        SUBS.build_reference(self.plan, self.expected, self.directory)
+                    self.assertFalse((self.directory / "prepared.fr.srt").exists())
+            merged.write_bytes(native)
+            track = SUBS.build_reference(self.plan, self.expected, self.directory)["tracks"][0]
+        convert.assert_not_called()
+        self.assertEqual(track["conversion"], "controlled-srt")
+        self.assertEqual(track["timeline"]["fragments"], 4)
+        self.assertEqual(SUBS.parse_srt(Path(track["path"]).read_bytes()), [
+            {"start_ms": 1000, "end_ms": 2000, "text": "A"},
+            {"start_ms": 16000, "end_ms": 17000, "text": "B"}])
+
     def test_join_recovery_requires_valid_raw_cues_and_evidence_of_a_missing_lf(self):
         first = b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nA"
         second = b"WEBVTT\n\n00:00:06.000 --> 00:00:07.000\nB\n\n"
