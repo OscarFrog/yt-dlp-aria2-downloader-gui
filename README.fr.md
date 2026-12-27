@@ -288,6 +288,12 @@ piste de sous-titres ou **No subtitles**.
 Les positions de la source ne sont pas conservées ; la présentation
 dépend du lecteur. Une mise en forme/horloge non prise en charge ou une piste
 manquante produit une erreur explicite.
+Si la vérification des sous-titres ne peut pas aboutir, vérifiez que FFmpeg
+est disponible et que le répertoire temporaire dispose de suffisamment
+d’espace libre avant de réessayer.
+Si la référence des sous-titres a été enregistrée mais que l’écriture du
+résumé a échoué, vérifiez le terminal ou la destination du journal.
+Le transfert audio et vidéo n’a pas encore commencé.
 
 ## Utilisation en ligne de commande
 

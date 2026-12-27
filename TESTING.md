@@ -3930,6 +3930,15 @@ endpoints survive even when they round to the same SubRip times. For
 identical display intervals and text, exercise both faithful and lossy
 zero-status SRT copies after both positive and negative WebVTT probes.
 Ordinary cues must avoid that extra probe.
+Run the subtitle helper with a missing FFmpeg executable and with an
+existing output record after successful preparation. Require status 65,
+empty stdout and the same neutral diagnostic. Verify that the missing tool
+leaves no reference and that the existing record retains its exact bytes.
+Check the same helper with regular and unbuffered Python output. Compare
+the exact successful summary with the refusal on `/dev/full`. Both output
+failures must return 65, report the failed summary and leave a readable
+reference for the selected plan. With stdout closed at startup, check for
+status zero and no summary on either stream.
 
 The media suite's unit tests belong to the canonical static schedule. Its
 `--real-tools` qualification additionally requires actual yt-dlp, FFmpeg and

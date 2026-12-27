@@ -273,6 +273,10 @@ If FFmpeg drops repeated cues with identical timing during the subtitle check, t
 before transferring audio or video. Choose another subtitle track or **No subtitles**.
 Source positioning is not retained; appearance depends on your player.
 Unsupported formatting/timing or missing tracks causes an explicit error.
+If subtitle verification cannot finish, check that FFmpeg is available
+and the temporary directory has enough free space before retrying.
+If the subtitle reference was saved but the summary could not be written,
+check the terminal or log destination. The media transfer has not started.
 
 ## Command-line usage
 

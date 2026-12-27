@@ -1795,6 +1795,14 @@ plan and all subtitle source digests against the corresponding expected
 values. Each must be present as 64 lowercase hexadecimal digits. Remux and
 final validation additionally check the executed plan itself.
 Truly empty selected sources have a distinct error.
+The helper preserves specific subtitle and track diagnostics. For an
+unclassified error, including a missing converter or failure to write the
+reference, it reports incomplete verification and returns 65. Such a failure
+does not establish that the track selection is invalid.
+The private reference is published before its summary. If stdout is absent,
+skip the summary. A failed write to an available stdout returns 65 with a
+separate diagnostic. Write the summary directly to avoid a late flush
+changing the process status to 120.
 Original VTT, fragments, generated SRT and cue
 references remain in the private metadata session until the normal cleanup.
 This data policy follows the [WebVTT specification](https://www.w3.org/TR/webvtt1/)

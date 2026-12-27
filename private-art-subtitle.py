@@ -597,16 +597,31 @@ def run_cli() -> int:
     try:
         reference = build_reference(TRACKS.read_json(args.plan), TRACKS.read_json(args.expected), Path(args.directory), ffmpeg=args.ffmpeg)
         TRACKS.write_json(args.output, reference)
-        print(f'[SUBTITLE_VALIDATION] Verified {len(reference["tracks"])} source subtitle track(s); original WebVTT retained privately.')
-        return 0
     except (SubtitleError, TRACKS.ArteError) as error:
         with suppress(OSError):
             print(f"[SUBTITLE_VALIDATION] {error}", file=sys.stderr)
         return 65
     except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
         with suppress(OSError):
-            print("[SUBTITLE_VALIDATION] Unable to verify private subtitle sources or conversion; analyse and select again.", file=sys.stderr)
+            print("[SUBTITLE_VALIDATION] Unable to complete subtitle verification.", file=sys.stderr)
         return 65
+
+    # The reference has already been published. A buffered write could fail
+    # only at interpreter shutdown, replacing the selected status with 120.
+    message = (f'[SUBTITLE_VALIDATION] Verified {len(reference["tracks"])} source subtitle track(s); '
+               'original WebVTT retained privately.')
+    if sys.stdout is None:
+        return 0
+    with suppress(OSError, ValueError):
+        if sys.stdout is not sys.__stdout__:
+            print(message)
+            return 0
+        payload = (message + "\n").encode("ascii")
+        if os.write(sys.stdout.fileno(), payload) == len(payload):
+            return 0
+    with suppress(OSError):
+        print("[SUBTITLE_VALIDATION] Subtitle reference saved, but its summary could not be written.", file=sys.stderr)
+    return 65
 
 
 if __name__ == "__main__":

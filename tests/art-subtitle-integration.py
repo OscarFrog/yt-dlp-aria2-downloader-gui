@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -803,6 +804,66 @@ else:
         path.write_bytes(b"WEBVTT\n\n")
         with self.assertRaisesRegex(SUBS.SubtitleError, "genuinely empty"):
             SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg=self.fake_ffmpeg("empty"))
+
+    def test_build_reports_tool_and_output_errors_without_blaming_the_selection(self):
+        plan = self.directory / "plan.json"
+        expected = self.directory / "expected.json"
+        TRACKS.write_json(plan, self.plan)
+        TRACKS.write_json(expected, self.expected)
+        for cause in ("missing-ffmpeg", "existing-reference"):
+            with self.subTest(cause=cause):
+                workspace = self.directory / cause
+                workspace.mkdir(mode=0o700)
+                SUBS.write_private_bytes(workspace / "source.fr.vtt", VTT)
+                output = workspace / "reference.json"
+                binary = workspace / "missing-ffmpeg"
+                if cause == "existing-reference":
+                    SUBS.write_private_bytes(output, b"unchanged\n")
+                    binary = self.fake_ffmpeg("empty")
+                result = subprocess.run(
+                    [sys.executable, "-IB", str(ROOT / "private-art-subtitle.py"), "build",
+                     "--plan", plan, "--expected", expected, "--directory", workspace,
+                     "--output", output, "--ffmpeg", binary],
+                    capture_output=True, timeout=10, check=False,
+                )
+                self.assertEqual(result.returncode, 65)
+                self.assertEqual(result.stdout, b"")
+                if cause == "existing-reference":
+                    self.assertTrue((workspace / "prepared.fr.srt").is_file())
+                    self.assertEqual(output.read_bytes(), b"unchanged\n")
+                else:
+                    self.assertTrue((workspace / "capability.vtt").is_file())
+                    self.assertFalse(output.exists())
+                self.assertEqual(result.stderr, b"[SUBTITLE_VALIDATION] Unable to complete subtitle verification.\n")
+
+    def test_build_distinguishes_summary_failure_after_publication(self):
+        plan, expected = sample_plan(with_subtitles=False)
+        TRACKS.write_json(self.directory / "plan.json", plan)
+        TRACKS.write_json(self.directory / "expected.json", expected)
+        for option in ("-IB", "-IBu"):
+            for sink in ("normal", "full", "closed"):
+                with self.subTest(option=option, sink=sink), open("/dev/full", "wb", buffering=0) as full:
+                    output = self.directory / f"reference-{option}-{sink}.json"
+                    command = [sys.executable, option, str(ROOT / "private-art-subtitle.py"), "build",
+                               "--plan", self.directory / "plan.json", "--expected", self.directory / "expected.json",
+                               "--directory", self.directory, "--output", output]
+                    if sink == "closed":
+                        command = ["bash", "-c", 'exec "$@" >&-', "bash", *command]
+                    result = subprocess.run(command, stdout=full if sink == "full" else subprocess.PIPE,
+                                            stderr=subprocess.PIPE, timeout=10, check=False)
+                    reference = TRACKS.read_json(output)
+                    self.assertEqual(reference["tracks"], [])
+                    self.assertEqual(reference["plan_digest"], expected["plan_digest"])
+                    if sink == "full":
+                        self.assertEqual(result.returncode, 65)
+                        self.assertEqual(result.stderr, b"[SUBTITLE_VALIDATION] Subtitle reference saved, "
+                                         b"but its summary could not be written.\n")
+                    elif sink == "closed":
+                        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""))
+                    else:
+                        self.assertEqual((result.returncode, result.stderr), (0, b""))
+                        self.assertEqual(result.stdout, b"[SUBTITLE_VALIDATION] Verified 0 source subtitle track(s); "
+                                         b"original WebVTT retained privately.\n")
 
     def test_no_subtitle_selection_needs_no_ffmpeg(self):
         self.plan, self.expected = sample_plan(with_subtitles=False)
