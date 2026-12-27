@@ -86,6 +86,10 @@ avec le certificat attendu.
 Si la base RPM locale ne permet pas de déterminer si RPM Fusion Free ou
 `ffmpeg-free` est installé, l’installateur s’arrête et indique le contrôle en échec.
 
+Si RPM ne peut pas confirmer l’installation de l’application ou de
+`ffmpeg`, ou identifier le fournisseur de `ffmpeg`, l’installateur
+indique le contrôle en échec et conserve le code de sortie de RPM.
+
 Avant d’annoncer la réussite de l’installation, l’installateur vérifie
 que l’application, FFmpeg et aria2 renvoient chacun une version. Si un
 contrôle échoue ou si la première ligne est vide, il nomme le programme

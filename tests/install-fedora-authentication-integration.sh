@@ -1046,6 +1046,65 @@ EOF_VERSION_REPORT
     done
 }
 
+test_required_package_queries() {
+    local library_copy=$1
+    local trace="${TEST_ROOT}/required-queries"
+    local mode='' expected=0 diagnostic='' queries=''
+
+    for mode in yt-dlp-aria2-downloader-gui ffmpeg vendor; do
+        case ${mode} in
+            yt-dlp-aria2-downloader-gui)
+                expected=1
+                queries=${mode}
+                diagnostic="Error: unable to confirm installed package ${mode}."
+                ;;
+            ffmpeg)
+                expected=2
+                queries=$'yt-dlp-aria2-downloader-gui\nffmpeg'
+                diagnostic='Error: unable to confirm installed package ffmpeg.'
+                ;;
+            vendor)
+                expected=23
+                queries=$'yt-dlp-aria2-downloader-gui\nffmpeg\nffmpeg-free\nvendor'
+                diagnostic=$'fixture rpm failure\nError: unable to query the installed ffmpeg vendor.'
+                ;;
+            *) test_error "Unknown required package query: ${mode}" ;;
+        esac
+        assert_status_split "${expected}" "failed post-install query ${mode}" \
+            bash -s -- "${library_copy}" "${trace}" "${mode}" <<'EOF_REQUIRED_QUERIES'
+source "$1"
+exec 3>"$2"
+failed_query=$3
+rpm() {
+    if [[ $# == 2 && $1 == -q ]]; then
+        printf '%s\n' "$2" >&3
+        if [[ $2 == "$failed_query" ]]; then
+            [[ $2 == ffmpeg ]] && return 2
+            printf 'fixture package missing\n'
+            return 1
+        fi
+        return 0
+    fi
+    if [[ $# == 5 && $1 == -qa && $5 == name=ffmpeg-free ]]; then
+        printf 'ffmpeg-free\n' >&3
+        printf 'rpm:0:6.1.0:x86_64\n'
+        return 0
+    fi
+    [[ $# == 4 && $1 == -q && $2 == --qf && $3 == '%{VENDOR}\n' && $4 == ffmpeg ]] || return 92
+    printf 'vendor\n' >&3
+    printf 'RPM Fusion\n'
+    printf 'fixture rpm failure\n' >&2
+    return 23
+}
+validate_installed_system vendor
+exit 93
+EOF_REQUIRED_QUERIES
+        assert_equals "${queries}" "$(<"${trace}")" "stop at failed query ${mode}"
+        assert_equals '' "${ASSERT_STDOUT}" "no success after failed query ${mode}"
+        assert_equals "${diagnostic}" "${ASSERT_STDERR}" "post-install query diagnostic ${mode}"
+    done
+}
+
 test_installed_package_queries() {
     local library_copy=$1 mock_bin=$2 mode
     local expected=0 reason=''
@@ -1158,6 +1217,7 @@ main() {
     : >"${TEST_ROOT}/dnf.log"
     prepare_fixture "${library_copy}" "${mock_bin}"
     test_runtime_version_report "${library_copy}"
+    test_required_package_queries "${library_copy}"
     test_installed_package_queries "${library_copy}" "${mock_bin}"
     # A terminal LF in a symlink target must not select its RPM sibling.
     path_case=${TEST_ROOT}/$'path\n'

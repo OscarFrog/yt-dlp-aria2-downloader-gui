@@ -13,6 +13,8 @@
 
 ### Application fixes
 
+- Identify failed RPM queries for the application, FFmpeg and its vendor
+  after installation while keeping the original command status.
 - Stop the Fedora installer from reporting success when the version
   returned by the application, FFmpeg or aria2 has an empty first line.
 - Give FFprobe an explicit interval end. FFprobe 9.0 can otherwise return no

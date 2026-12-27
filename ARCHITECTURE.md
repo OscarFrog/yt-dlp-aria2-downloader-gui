@@ -2169,6 +2169,12 @@ record can establish absence. Recheck `ffmpeg-free` after the transaction.
 Reject a query failure with 69 and an ambiguous reply with 65. This observes
 the local database at each decision, without assuming that it remains unchanged.
 
+The post-install queries for the application, ffmpeg and its vendor
+preserve the failing RPM command's status and stderr. The installer names
+the failed check. A query failure alone cannot establish that the package
+is absent. A successful vendor query with an unexpected vendor still
+fails validation with 65.
+
 Before announcing installation success, require a successful version
 probe and a nonempty first line from the application, FFmpeg and aria2.
 A failed or empty result from these final checks stops the report with

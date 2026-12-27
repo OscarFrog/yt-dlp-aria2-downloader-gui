@@ -812,16 +812,27 @@ validate_installed_system() {
     local detected_ffmpeg_vendor=''
     local free_id=''
     local command_name=''
+    local query_status=0
+    local package=''
 
-    rpm -q "${PACKAGE_NAME}" >/dev/null
-    rpm -q ffmpeg >/dev/null
+    for package in "${PACKAGE_NAME}" ffmpeg; do
+        rpm -q "${package}" >/dev/null || {
+            query_status=$?
+            error "unable to confirm installed package ${package}."
+            exit "${query_status}"
+        }
+    done
     read_installed_rpm ffmpeg-free free_id
     if [[ -n ${free_id} ]]; then
         error 'ffmpeg-free is still installed.'
         exit 65
     fi
 
-    detected_ffmpeg_vendor=$(rpm -q --qf '%{VENDOR}\n' ffmpeg)
+    detected_ffmpeg_vendor=$(rpm -q --qf '%{VENDOR}\n' ffmpeg) || {
+        query_status=$?
+        error 'unable to query the installed ffmpeg vendor.'
+        exit "${query_status}"
+    }
     if [[ ${detected_ffmpeg_vendor} != *'RPM Fusion'* ]]; then
         error "ffmpeg is not provided by RPM Fusion: vendor=${detected_ffmpeg_vendor}"
         exit 65

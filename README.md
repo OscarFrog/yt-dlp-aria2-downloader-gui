@@ -85,6 +85,9 @@ downloaded package must also verify against the pinned signing certificate.
 If the local RPM database cannot establish whether RPM Fusion Free or
 `ffmpeg-free` is installed, the installer stops and reports the failed check.
 
+If RPM cannot confirm the installed application, `ffmpeg` or its vendor,
+the installer identifies the failed check and keeps RPM's exit status.
+
 Before reporting success, the installer checks that the application,
 FFmpeg and aria2 each return a version. If a check fails or the first
 line is empty, the installer names the affected program and exits with 65.

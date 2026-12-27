@@ -2958,7 +2958,11 @@ The automated suite checks, among other things:
 - exercise both orders of the installed-package query. Reject a failed query
   even after a plausible record, as well as truncated, empty, missing or
   duplicate records. Verify the exact pre- and post-transaction queries for
-  `ffmpeg-free`, the swap request and refusal if that package remains;
+  `ffmpeg-free`, the swap request and refusal if that package remains.
+  For the application, ffmpeg and its vendor, fail each direct post-install
+  query separately. Verify that the installer names the failed check,
+  preserves the command's status and stderr, and stops before the next
+  query even when the vendor output appears valid.
 - simulate failed RPM Fusion, dependency and application transactions (73)
   and a failed system application key import (74). Check the isolated signature
   verification, exact operation order, failure marker, stage-specific warnings,
