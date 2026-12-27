@@ -248,7 +248,7 @@ PY_PLAN_REDACTION
         'Media validation reason: probe-error' \
         'FFprobe failure bounded reason'
     assert_text_contains "${ASSERT_OUTPUT}" \
-        '[MEDIA_VALIDATION] FFprobe could not validate the media contents.' \
+        '[MEDIA_VALIDATION] The media contents could not be verified.' \
         'FFprobe failure advice follows the verified reason'
     assert_text_contains "${ASSERT_OUTPUT}" 'Inspect the reported media location before retrying.' \
         'FFprobe failure preserves the need for inspection'
@@ -732,8 +732,8 @@ for reason, explanation in (
     ('missing-content-video', 'no content video stream'),
     ('unexpected-content-video', 'audio validation found a content video stream'),
     ('probe-timeout', 'A timeout or an early process exit is possible.'),
-    ('probe-error', 'could not validate the media contents'),
-    ('probe-tail-error', 'could not validate the media contents'),
+    ('probe-error', '[MEDIA_VALIDATION] The media contents could not be verified.'),
+    ('probe-tail-error', '[MEDIA_VALIDATION] The media contents could not be verified.'),
     ('tail-inconsistent', 'could not confirm the declared end'),
     ('unknown', 'could not confirm a usable result'),
 ):

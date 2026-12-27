@@ -2886,7 +2886,7 @@ for name, status in cases.items():
                                              'YTDLP_POSTPROCESS|error|FFmpegVideoRemuxer'], name
         cancelled = name == 'remux-ffmpeg-cancel'
         lines = result.stderr.splitlines()
-        failure = f'Error: unable to remux the intermediate file into MKV (FFmpeg status {status}).'
+        failure = f'Error: unable to remux the intermediate file into MKV (status {status}).'
         assert lines.count(failure) == int(not cancelled), name
         assert lines.count('Remux interrupted (exit status 130).') == int(cancelled), name
         assert lines.count(f'Last known remux source path (verify before use): {media}/Ring.mkv') == 1, name

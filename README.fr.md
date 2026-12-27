@@ -486,6 +486,8 @@ lorsque vous signalez un problème.
 | Fichier existant ou média réservé | Conservez le fichier. Si un autre téléchargement est en cours, attendez son arrêt. Si l’enregistrement de l’état échoue, ce média peut rester réservé dans ce dossier (code 75), même sans fichier `.part`. La reprise peut échouer. Consultez le journal. Si aucun transfert n’est actif, vous pouvez choisir un autre dossier. Ne supprimez jamais les verrous pour contourner un refus. |
 | `probe-timeout` | FFprobe ou le processus de vérification des pistes a pu dépasser le délai ou s’arrêter prématurément. Vérifiez l’emplacement indiqué pour le média et l’espace disponible avant de réessayer. |
 | Vérification des pistes impossible | Consultez le diagnostic précédent. La sonde a pu s’arrêter avant de comparer les pistes. Aucun fichier final n’a été publié. |
+| `probe-error` / `probe-tail-error` | Le contrôle n’a pas permis de vérifier le fichier. Vérifiez l’emplacement indiqué pour le média et consultez le diagnostic précédent. Le contrôle peut échouer avant le lancement de la sonde. |
+| Échec de la remise en conteneur MKV | Vérifiez le dernier chemin connu de la source. Le code de sortie concerne toute l’étape, y compris le démarrage. |
 | `Remux interrupted` | Le moteur a reçu une demande d’arrêt. Vérifiez le dernier chemin connu de la source avant de réessayer. Le code de sortie est celui du moteur. |
 | Validation ou copie incertaine | Lisez le diagnostic précis. Vérifiez le dernier chemin connu de la source. Si l’emplacement du résultat est incertain, cherchez un MKV renommé dans le même dossier avant de réessayer. |
 

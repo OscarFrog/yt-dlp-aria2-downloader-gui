@@ -840,7 +840,10 @@ A child can also exit with 124 or 137 before the deadline. A child killed
 by SIGKILL can produce 137. For the final FFprobe summary and the
 supervised track probe, `probe-timeout` groups these statuses. It cannot
 establish elapsed time or who stopped the process. An incomplete track
-probe cannot establish a track mismatch. The media helper can also reach
+probe cannot establish a track mismatch. For `probe-error` and
+`probe-tail-error`, the engine reports that verification failed. Startup
+errors and malformed probe output can reach the same diagnostic.
+The media helper can also reach
 its own time limit and return 65. For ordinary source and remux failures,
 the engine identifies the affected stage and leaves the cause
 to the helper diagnostic. Source, remux and final checks still fail
@@ -1359,8 +1362,10 @@ name, identity and open descriptor remain available for EXIT cleanup.
 Both the browser-assisted HLS and selected-track paths use the same MKV
 remux. If the engine requests shutdown while supervising FFmpeg, the
 interruption message reports the engine's exit status. The same status
-from the tool alone does not establish a shutdown request. Both paths
-keep the error event and the last known source path. A retained MKV
+from the tool alone does not establish a shutdown request. A failed
+launch and a tool exit can yield the same status, so the error reports
+the remux status without identifying which process returned it. Both
+paths keep the error event and the last known source path. A retained MKV
 is reported as verified only after its identity is checked again.
 A failed move can still have renamed the file. If the location cannot be
 confirmed, the diagnostic gives the last known path and asks the user to

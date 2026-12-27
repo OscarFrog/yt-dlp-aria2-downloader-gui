@@ -3363,9 +3363,10 @@ The automated suite checks, among other things:
   With an admissible source, inject FFmpeg status 9 after checking the
   duration probe and remux arguments. Require the exact machine events,
   the original status and a profile-neutral recovery hint. Compare status
-  130 with and without a shutdown request. Only the former reports an
-  interruption, and only the latter attributes that status to FFmpeg.
-  Require the last known source path exactly once in both cases. A missing
+  130 with and without a shutdown request. Require an interruption
+  message only for a request. Otherwise require the remux status without
+  attributing it to a particular process. Require the last known source
+  path exactly once in both cases. A missing
   file must not be attributed to FFprobe before the probe runs.
   Verify preserved media, private metadata removal and no publication.
   Load the real signal library in the source-only recovery and diagnostic
@@ -4183,7 +4184,9 @@ At the Bash boundary, exercise a read that assigns values but returns failure.
 Reject missing fields, another record and out-of-range or malformed times.
 Preserve explicit unknown times and bounded signed starts and nonnegative durations.
 Malformed evidence must produce `probe-error` and status 65 before the
-tail check or publication. Keep the retained file intact. The real-tool
+tail check or publication. Keep the retained file intact. For both
+`probe-error` and `probe-tail-error`, require the advice to identify the
+failed media check without assuming that FFprobe started. The real-tool
 mutant changes only the decision on already validated integer flags.
 When finite timeline metadata is available, a second probe seeks near the
 declared end and requires the final required A/V timeline to reach within 2% of
