@@ -1359,6 +1359,9 @@ name, identity and open descriptor remain available for EXIT cleanup.
 Both the browser-assisted HLS and selected-track paths use the same MKV
 remux. A recovery hint gives the last known source path. A retained MKV
 is reported as verified only after its identity is checked again.
+A failed move can still have renamed the file. If the location cannot be
+confirmed, the diagnostic gives the last known path and asks the user to
+check the same directory for the renamed file.
 The temporary MKV remux is kept open from
 before FFmpeg starts, the result record is likewise opened and authenticated,
 and their primary no-overwrite publications are bound to those descriptors

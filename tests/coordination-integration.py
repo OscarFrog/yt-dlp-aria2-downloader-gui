@@ -3332,7 +3332,8 @@ require_install_tree_commands"""
             ('download-video.sh', 'MACHINE_PROGRESS=false\nvalidate_hls_duration_parity 4000000 3000000 foreign', 65,
              b'Source duration: 4000000 us; remuxed duration: 3000000 us; allowed loss: 500000 us.\n'),
             ('download-video.sh', validation, 65, b'Media validation reason: missing-audio\n'),
-            ('download-video.sh', changed, 13, b'Warning: preserving a changed temporary MKV remux in place: foreign\n'),
+            ('download-video.sh', changed, 13, b'Warning: unable to confirm the temporary MKV remux. It may have been renamed in the same directory.\n'
+             b'Last known path (verify before use): foreign\n'),
             ('download-video.sh', source_changed, 0, b'Warning: preserving a changed remux source: foreign\n'),
             ('download-video.sh', 'parse_arguments --mode', 2, b'Error: option --mode requires a value.\n'),
             ('download-video.sh', 'parse_arguments --unknown', 2, b'Error: unknown option: --unknown\n'),
@@ -3441,7 +3442,7 @@ require_install_tree_commands"""
                         self.assertEqual(result.stdout, markers)
                         if sink == 'normal':
                             if filename in ('progress-monitor.sh', 'packaging/install-tree.sh') or code in (
-                                    changed_signature, unsigned):
+                                    changed_signature, unsigned, changed):
                                 self.assertEqual(result.stderr, message)
                             elif message.startswith(b'Usage:'):
                                 self.assertTrue(result.stderr.startswith(message), result.stderr)
@@ -3602,6 +3603,65 @@ exit 84
                                                 b'preserving active temporary files.\n')
                 self.assertEqual((root / 'clip.ts').read_bytes(), b'source')
                 self.assertFalse((root / 'clip.mkv').exists())
+
+    def test_remux_publication_unconfirmed_name(self):
+        """A command can fail after moving the verified remux to a different name."""
+        engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+        self.assertTrue(engine.endswith('main "$@"\n'))
+        actor = r'''
+MACHINE_PROGRESS=true
+HLS_REMUX_TMP=$PWD/.yt-dlp-remux.ABC12345.mkv
+PATH_RECORD_FD_PATH=$PWD/record
+get_path_identity initial source regular-file
+get_path_identity HLS_REMUX_TMP_IDENTITY "$HLS_REMUX_TMP" regular-file
+exec {HLS_REMUX_FD}<"$HLS_REMUX_TMP"
+HLS_REMUX_FD_PATH=/proc/$BASHPID/fd/$HLS_REMUX_FD
+ln() { return 17; }
+mv() {
+    [[ $# == 4 && $1 == -nT && $2 == -- && $3 == "$HLS_REMUX_TMP" && $4 == "$PWD/$target" ]] || exit 81
+    command mv "$@" || exit 82
+    [[ $fault == stat ]] || return 17
+}
+stat() {
+    if [[ $fault == stat && $# == 4 && $1 == -c && $2 == %d:%i && $4 == "$PWD/final" ]]; then
+        return 17
+    fi
+    command stat "$@"
+}
+publish_hls_remux_result source "$PWD/final" "$initial"
+'''
+        for fault, target in (('retain', '.yt-dlp-retained-remux.ABC12345.mkv'),
+                              ('move', 'final'), ('stat', 'final')):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder).resolve()
+                (root / 'source').write_bytes(b'source')
+                (root / 'record').write_bytes(b'old')
+                if fault == 'retain':
+                    (root / 'final').write_bytes(b'neighbour')
+                remux = root / '.yt-dlp-remux.ABC12345.mkv'
+                remux.write_bytes(b'verified')
+                before = remux.lstat()
+                result = subprocess.run(['bash', '-s'], cwd=root, capture_output=True, timeout=5,
+                                        input=(engine.removesuffix('main "$@"\n') +
+                                               f'fault={fault} target={target}\n' + actor).encode())
+                self.assertEqual(result.returncode, 13, result.stderr)
+                self.assertEqual(result.stdout, b'YTDLP_POSTPROCESS|error|FFmpegVideoRemuxer\n')
+                self.assertFalse(os.path.lexists(remux))
+                self.assertTrue(os.path.samestat(before, (root / target).lstat()))
+                self.assertEqual((root / target).read_bytes(), b'verified')
+                self.assertEqual((root / 'record').read_bytes(), b'old')
+                self.assertEqual((root / 'source').read_bytes(), b'source')
+                if fault == 'retain':
+                    self.assertEqual((root / 'final').read_bytes(), b'neighbour')
+                kind = b'retained' if fault == 'retain' else b'temporary'
+                warning = (b'Warning: unable to confirm the ' + kind + b' MKV remux. '
+                           b'It may have been renamed in the same directory.\n'
+                           b'Last known path (verify before use): ' + os.fsencode(remux) + b'\n')
+                self.assertTrue(result.stderr.endswith(warning), result.stderr)
+                if fault == 'stat':
+                    self.assertIn(b'unable to confirm the final MKV identity during publication.', result.stderr)
+                if fault == 'move':
+                    self.assertIn(b'unable to confirm publication of the final MKV.', result.stderr)
 
     def test_publication_fallback_rechecks_parent_after_link_refusal(self):
         """Neither fallback may move a file on stale directory evidence."""
@@ -3895,7 +3955,7 @@ exit 91
                 if mode == 'record-missing':
                     self.assertIn(b'unable to read the intermediate file path.', result.stderr)
                 if mode == 'published-change':
-                    self.assertIn(b'the final MKV identity changed during publication.', result.stderr)
+                    self.assertIn(b'unable to confirm the final MKV identity during publication.', result.stderr)
                 self.assertNotIn(b'unbound variable', result.stderr)
                 self.assertNotIn(b'workspace cleanup was incomplete', result.stderr)
                 if mode == 'ordinary-start':

@@ -3165,6 +3165,10 @@ The automated suite checks, among other things:
   private cleanup, including the result record and temporary HLS remux.
   Check the retained remux name, identity, descriptor and workspace veto
   on lookup errors, then descriptor closure on confirmed absence.
+  Fail a publication or retention move after the rename, then separately
+  fail the final identity lookup after a successful move. Require status 13,
+  the original inode at the new name, unchanged source, neighbor and record,
+  and a warning that identifies the old name as the last known path.
   Place a dangling link last in the group of unclaimed
   names. Verify marker fallback accepts genuine absence and rejects a
   successful probe with no reply.

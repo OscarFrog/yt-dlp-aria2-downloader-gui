@@ -5110,7 +5110,9 @@ preserve_verified_hls_remux() {
         || ! private_directory_chain_is_safe "${retained_remux_dir:-/}" \
         || [[ -L ${retained_remux_path} || ! -f ${retained_remux_path} ]]; then
         MEDIA_WORKSPACE_CLEANUP_SAFE=false
-        engine_stderr "Warning: preserving a changed temporary MKV remux in place: ${retained_remux_path}"
+        engine_stderr \
+            'Warning: unable to confirm the temporary MKV remux. It may have been renamed in the same directory.' \
+            "Last known path (verify before use): ${retained_remux_path}"
     else
         retained_remux_identity=${HLS_REMUX_TMP_IDENTITY}
         retained_remux_name=${retained_remux_path##*/}
@@ -5133,7 +5135,9 @@ preserve_verified_hls_remux() {
             current_retained_identity "${retained_remux_path}" regular-file \
             || [[ ${current_retained_identity} != "${retained_remux_identity}" ]]; then
             MEDIA_WORKSPACE_CLEANUP_SAFE=false
-            engine_stderr "Warning: preserving an identity-changed retained MKV remux: ${retained_remux_path}"
+            engine_stderr \
+                'Warning: unable to confirm the retained MKV remux. It may have been renamed in the same directory.' \
+                "Last known path (verify before use): ${retained_remux_path}"
         else
             if [[ -n ${MEDIA_WORKSPACE} ]]; then
                 MEDIA_RETAINED_PATHS+=("${retained_remux_path}")
@@ -5223,7 +5227,7 @@ publish_hls_remux_result() {
         if ! mv -nT -- "${HLS_REMUX_TMP}" "${final_path}" \
             || [[ -e ${HLS_REMUX_TMP} || -L ${HLS_REMUX_TMP} ]]; then
             emit_machine_postprocess error FFmpegVideoRemuxer
-            error 'unable to publish the final MKV without overwriting an existing path.'
+            error "unable to confirm publication of the final MKV. Check this path before use: ${final_path}"
             preserve_verified_hls_remux
             exit 13
         fi
@@ -5233,7 +5237,7 @@ publish_hls_remux_result() {
         current_remux_identity "${final_path}" regular-file \
         || [[ ${current_remux_identity} != "${opened_remux_identity}" ]]; then
         emit_machine_postprocess error FFmpegVideoRemuxer
-        error 'the final MKV identity changed during publication.'
+        error "unable to confirm the final MKV identity during publication. Check this path before use: ${final_path}"
         preserve_verified_hls_remux
         exit 13
     fi

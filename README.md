@@ -451,7 +451,7 @@ Include the application version and diagnostic identifier when reporting a probl
 | Existing file or reserved media | Keep the file. If another download is running, wait for it to stop. If saving the checkpoint failed, this media may remain reserved in this folder (exit 75), even without a `.part` file. Resuming may fail. Check the log. If no transfer is active, you can choose a different folder. Never delete locks to bypass a refusal. |
 | `probe-timeout` | FFprobe or the track verification process may have timed out or exited early. Check the reported media location and available storage before retrying. |
 | Selected tracks could not be verified | Check the preceding media diagnostic. A probe may have stopped before it could compare the tracks. No final file was published. |
-| Validation or uncertain copy | Read the specific diagnostic. A remux source path is its last known location. Check what remains there before retrying. |
+| Validation or uncertain copy | Read the specific diagnostic. Check the last known source path. If the remux location is uncertain, look in the same directory for a renamed MKV before retrying. |
 
 For storage recovery, cancellation limits and diagnostic interpretation, see
 [engine details](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/ARCHITECTURE.md#engine-pipeline)
