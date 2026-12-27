@@ -5151,9 +5151,12 @@ when there is no group veto. In the first two cases the bounded attempt must ret
 without entering wait. After a terminal state, exercise the independent
 group veto, collection of status 23 and preservation of an earlier 143.
 For GUI completion before group confirmation, check a valid result and a
-NUL-bearing record after collecting status zero. Refuse missing, mismatched
-or extended PGID records, an unconfirmed stop, an absent status, an engine
-error, a technical startup failure or a pending track selection.
+NUL-bearing record after collecting status zero. With no result record,
+require the final file diagnostic for an exact PID marker and the startup
+diagnostic if the marker is also missing. Check the media bytes in both cases.
+Refuse missing, mismatched or extended PGID records, an unconfirmed stop,
+an absent status, an engine error, a technical startup failure or a pending
+track selection.
 For an early exit with status 73, confirm collection on the first clear
 observation or after a single inconclusive one. Two consecutive vetoes must
 retain the worker without calling wait. A technical startup failure keeps
