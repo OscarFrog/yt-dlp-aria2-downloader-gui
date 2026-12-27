@@ -477,7 +477,8 @@ probe_duration_microseconds value unused
 printf '<%s>\n' "$value"
 '''
 for record, expected in (
-    (b'0008.0000099\n', '8000009'),
+    # The unnormalized seconds alone exceed the digit count of the bound.
+    (b'00000000000000000008.0000099\n', '8000009'),
     (b'8999999999999.9999999\n', '8999999999999999999'),
     (b'9000000000000.0000000\n', '9000000000000000000'),
     (b'9000000000000.000001\n', ''), (b'9000000000000.0000001\n', ''),

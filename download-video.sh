@@ -2966,21 +2966,20 @@ probe_duration_microseconds() {
             probe_size=$(stat -Lc '%s' -- /proc/self/fd/0) \
                 && IFS= read -r probe_duration \
                 && [[ ${probe_size} == "$((${#probe_duration} + 1))" ]]
-        } 2>/dev/null <"${PROBE_OUTPUT_FILE}"; then
-        if [[ ${probe_duration} =~ ^([0-9]+)(\.([0-9]+))?$ ]]; then
-            probe_seconds=${BASH_REMATCH[1]}
-            probe_fraction=${BASH_REMATCH[3]:-0}
-            normalize_decimal_component probe_seconds "${probe_seconds}"
-            compare_decimal_components \
-                seconds_bound_comparison "${probe_seconds}" '9000000000000'
-            # Bound the entire decimal before dropping sub-microsecond digits.
-            if ((seconds_bound_comparison < 0)) \
-                || { ((seconds_bound_comparison == 0)) && [[ ${probe_fraction} != *[1-9]* ]]; }; then
-                probe_fraction="${probe_fraction}000000"
-                probe_fraction=${probe_fraction:0:6}
-                probe_duration_microseconds=$((\
-                    10#${probe_seconds} * 1000000 + 10#${probe_fraction}))
-            fi
+        } 2>/dev/null <"${PROBE_OUTPUT_FILE}" \
+        && [[ ${probe_duration} =~ ^([0-9]+)(\.([0-9]+))?$ ]]; then
+        probe_seconds=${BASH_REMATCH[1]}
+        probe_fraction=${BASH_REMATCH[3]:-0}
+        normalize_decimal_component probe_seconds "${probe_seconds}"
+        compare_decimal_components \
+            seconds_bound_comparison "${probe_seconds}" '9000000000000'
+        # Bound the entire decimal before dropping sub-microsecond digits.
+        if ((seconds_bound_comparison < 0)) \
+            || { ((seconds_bound_comparison == 0)) && [[ ${probe_fraction} != *[1-9]* ]]; }; then
+            probe_fraction="${probe_fraction}000000"
+            probe_fraction=${probe_fraction:0:6}
+            probe_duration_microseconds=$((\
+                10#${probe_seconds} * 1000000 + 10#${probe_fraction}))
         fi
     fi
 
