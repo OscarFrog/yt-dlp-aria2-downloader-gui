@@ -144,6 +144,8 @@ uses `wait -f -p` for collection and restores shell options on return.
 The wrapper resumes an interrupted wait even if procfs was unreadable.
 Persistent observation failure can prevent cancellation, so the helper may finish normally while
 the wrapper preserves the requested signal status.
+The Python helper installs its own handlers for HUP, INT and TERM even
+when it inherits an ignored disposition, including an ignored HUP.
 The Python handler records the first request without
 raising at an arbitrary bytecode; explicit checkpoints convert it into a
 transaction exception only after the affected resource is registered. Later

@@ -2869,6 +2869,8 @@ The automated suite checks, among other things:
   Require the original exception, reverse restoration order and all three
   diagnostics. Check each surviving inode and its content or link target
   before and after the next removal, reinstallation and removal.
+  Begin the HUP publication test with HUP ignored. The helper must install
+  its own handler, return status 129 and restore the previous entries.
   Overlapping install/uninstall transactions must follow a serial order, each
   publication/removal fault must restore the prior three-leaf state, late root
   or executable-target replacement must reject success, lock/validator waits

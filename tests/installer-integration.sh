@@ -1671,6 +1671,8 @@ def expect_interrupted_install(
 
 
 module.shutil.which = lambda _name: None
+# The first publication must still roll back when HUP was initially ignored.
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
 for signal_number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
     data_home = test_root / f"signal-publication-{signal_number}"
     original_replace = module.os.replace
