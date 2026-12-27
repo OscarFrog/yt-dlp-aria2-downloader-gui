@@ -1381,7 +1381,6 @@ validate_deno() {
     local version=''
     local major=''
     local minor=''
-    local supported=false
     local identity=''
 
     VALIDATED_DENO_VERSION=''
@@ -1404,31 +1403,9 @@ validate_deno() {
     [[ ${minor} =~ ^0*([0-9]+)$ ]] || return 1
     minor=${BASH_REMATCH[1]}
 
-    # The minimum is Deno 2.3.0. Compare normalized decimal components
-    # without Bash arithmetic so arbitrarily long version components cannot
-    # overflow fixed-width shell integers.
-    if ((${#major} > 1)); then
-        supported=true
-    else
-        case ${major} in
-            [3-9])
-                supported=true
-                ;;
-            2)
-                if ((${#minor} > 1)); then
-                    supported=true
-                else
-                    case ${minor} in
-                        [3-9]) supported=true ;;
-                        *) ;;
-                    esac
-                fi
-                ;;
-            *) ;;
-        esac
-    fi
-
-    if [[ ${supported} != true ]]; then
+    # Below 2.3.0 are 0.x, 1.x and 2.0 through 2.2. Match whole normalized
+    # components so even very long decimal strings need no integer conversion.
+    if [[ ${major} == [01] || (${major} == 2 && ${minor} == [012]) ]]; then
         error 'Deno runtime validation failed: Deno 2.3.0 or later is required.'
         return 1
     fi
