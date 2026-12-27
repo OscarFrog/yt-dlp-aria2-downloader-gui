@@ -1755,6 +1755,7 @@ test_mock_engine_private_staging() {
     local replacement_identities replacement_status_code
     local successful_mutation_staging successful_mutation_variable
     local -a successful_mutation_cases=(input manifest)
+    local setgid_output_dir
     local sticky_output_dir sticky_output_parent sticky_staging_leftover
     local staging_symlink_target symlink_candidate symlink_text
     local successful_mode successful_media
@@ -1779,6 +1780,27 @@ test_mock_engine_private_staging() {
     [[ -z ${sticky_staging_leftover} ]] \
         || fail 'Sticky shared output ancestor retained private staging.'
     rm -rf -- "${sticky_output_parent}"
+
+    # A local setgid destination must keep its own mode while the private
+    # transfer directory beneath it must be exactly 0700, including on cleanup.
+    setgid_output_dir="${TEST_ROOT}/setgid-output"
+    mkdir -- "${setgid_output_dir}"
+    chmod -- 2755 "${setgid_output_dir}"
+    assert_path_mode "${setgid_output_dir}" 2755 'setgid destination fixture'
+    prepare_argument_log 'private-staging-setgid-output'
+    assert_status 0 'setgid destination permits private staging' \
+        env MOCK_OUTPUT_DIR="${setgid_output_dir}" \
+        "${PROJECT_DIR}/download-video.sh" \
+        --output-dir "${setgid_output_dir}" \
+        --mode audio \
+        -- 'https://example.com/watch?v=setgid-output'
+    assert_text_not_contains "${ASSERT_OUTPUT}" 'requires local disk staging' \
+        'setgid alone does not redirect the transfer'
+    assert_path_mode "${setgid_output_dir}" 2755 'unchanged setgid destination'
+    owned_staging_leftover=$(find "${setgid_output_dir}" \
+        -mindepth 1 -maxdepth 1 -name '.yt-dlp-aria2.*' -print -quit)
+    [[ -z ${owned_staging_leftover} ]] \
+        || fail 'Setgid destination retained private staging.'
 
     # Regression guard: active private staging cleanup must not follow a
     # pathname that has been replaced by a different filesystem object.

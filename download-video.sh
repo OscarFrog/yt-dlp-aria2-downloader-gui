@@ -4152,7 +4152,8 @@ prepare_private_work_files() {
         error 'unable to create the private aria2 staging directory.'
         exit 13
     fi
-    if ! chmod -- 700 "${PRIVATE_ARIA2_STAGING}"; then
+    # Clear inherited setgid before the planner and cleanup require exactly 0700.
+    if ! chmod -- 00700 "${PRIVATE_ARIA2_STAGING}"; then
         finish_signal_registration
         error 'unable to secure the private aria2 staging directory.'
         exit 13
