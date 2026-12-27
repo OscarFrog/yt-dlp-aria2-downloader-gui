@@ -2924,8 +2924,10 @@ The automated suite checks, among other things:
   Both diagnostics go to stderr with empty stdout. In the parser fixture,
   require usage status 2 for the development option alone and repeated
   without a package. Preserve paths beginning with a dash and paths
-  prefixed with `./` with or without the development option. After a
-  successful platform check, omit sudo from an isolated command path.
+  prefixed with `./` with or without the development option. Verify that
+  platform refusal takes precedence over missing commands. With realpath
+  and sudo both unavailable, require the diagnostic naming realpath.
+  After a successful platform check, omit only sudo from the command path.
   Expect 127 and the missing command diagnostic before path resolution
   for both a present and an absent RPM fixture.
 - fail-closed rejection of an unsigned PR RPM by the production Fedora bootstrap,
@@ -2966,7 +2968,8 @@ The automated suite checks, among other things:
   duplicate records. Verify the exact pre- and post-transaction queries for
   `ffmpeg-free`, the swap request and refusal if that package remains.
   For the application, ffmpeg and its vendor, fail each direct post-install
-  query separately. Verify that the installer names the failed check,
+  query separately. Exercise both package failures with and without a
+  diagnostic from RPM. Verify that the installer names the failed check,
   preserves the command's status and stderr, and stops before the next
   query even when the vendor output appears valid.
 - simulate failed RPM Fusion, dependency and application transactions (73)

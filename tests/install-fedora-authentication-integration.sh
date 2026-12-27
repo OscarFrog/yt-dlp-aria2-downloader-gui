@@ -1049,9 +1049,11 @@ EOF_VERSION_REPORT
 test_required_package_queries() {
     local library_copy=$1
     local trace="${TEST_ROOT}/required-queries"
-    local mode='' expected=0 diagnostic='' queries=''
+    local variant='' mode='' expected=0 diagnostic='' queries=''
 
-    for mode in yt-dlp-aria2-downloader-gui ffmpeg vendor; do
+    for variant in yt-dlp-aria2-downloader-gui ffmpeg vendor \
+        yt-dlp-aria2-downloader-gui:stderr ffmpeg:stderr; do
+        mode=${variant%:stderr}
         case ${mode} in
             yt-dlp-aria2-downloader-gui)
                 expected=1
@@ -1070,15 +1072,20 @@ test_required_package_queries() {
                 ;;
             *) test_error "Unknown required package query: ${mode}" ;;
         esac
-        assert_status_split "${expected}" "failed post-install query ${mode}" \
-            bash -s -- "${library_copy}" "${trace}" "${mode}" <<'EOF_REQUIRED_QUERIES'
+        if [[ ${variant} == *:stderr ]]; then
+            diagnostic=$'fixture rpm failure\n'"${diagnostic}"
+        fi
+        assert_status_split "${expected}" "failed post-install query ${variant}" \
+            bash -s -- "${library_copy}" "${trace}" "${variant}" <<'EOF_REQUIRED_QUERIES'
 source "$1"
 exec 3>"$2"
-failed_query=$3
+failed_query=${3%:stderr}
+variant=$3
 rpm() {
     if [[ $# == 2 && $1 == -q ]]; then
         printf '%s\n' "$2" >&3
         if [[ $2 == "$failed_query" ]]; then
+            if [[ $variant == *:stderr ]]; then printf 'fixture rpm failure\n' >&2; fi
             [[ $2 == ffmpeg ]] && return 2
             printf 'fixture package missing\n'
             return 1
@@ -1099,9 +1106,9 @@ rpm() {
 validate_installed_system vendor
 exit 93
 EOF_REQUIRED_QUERIES
-        assert_equals "${queries}" "$(<"${trace}")" "stop at failed query ${mode}"
-        assert_equals '' "${ASSERT_STDOUT}" "no success after failed query ${mode}"
-        assert_equals "${diagnostic}" "${ASSERT_STDERR}" "post-install query diagnostic ${mode}"
+        assert_equals "${queries}" "$(<"${trace}")" "stop at failed query ${variant}"
+        assert_equals '' "${ASSERT_STDOUT}" "no success after failed query ${variant}"
+        assert_equals "${diagnostic}" "${ASSERT_STDERR}" "post-install query diagnostic ${variant}"
     done
 }
 
@@ -1196,9 +1203,30 @@ test_missing_sudo() {
 
     # Only command availability is under test. No executable can stage a package.
     mkdir -- "${tools}"
-    for name in awk chmod dnf install mkdir mktemp rm rpm rpmkeys realpath; do
+    assert_status_split 69 'platform refusal precedes the command check' \
+        bash -s -- "${library_copy}" "${tools}" <<'EOF_PLATFORM_FIRST'
+source "$1"
+export PATH="$2"
+detect_supported_fedora() { exit 69; }
+initialize_fedora_paths() { exit 91; }
+install_fedora absent.rpm
+EOF_PLATFORM_FIRST
+    assert_equals '' "${ASSERT_STDERR}" 'no missing tool diagnostic before platform check'
+    assert_equals '' "${ASSERT_STDOUT}" 'no preparation before platform check'
+
+    for name in awk chmod dnf install mkdir mktemp rm rpm rpmkeys; do
         ln -s -- /usr/bin/false "${tools}/${name}"
     done
+    assert_status_split 127 'realpath is checked before sudo' \
+        bash -s -- "${library_copy}" "${tools}" <<'EOF_REALPATH_FIRST'
+source "$1"
+export PATH="$2"
+require_fedora_installer_commands
+EOF_REALPATH_FIRST
+    assert_equals 'Error: required installer command is absent: realpath' \
+        "${ASSERT_STDERR}" 'report the first missing command'
+    assert_equals '' "${ASSERT_STDOUT}" 'missing realpath prevents preparation'
+    ln -s -- /usr/bin/false "${tools}/realpath"
     : >"${present}"
     for path in "${present}" "${TEST_ROOT}/missing.rpm"; do
         assert_status_split 127 'missing sudo precedes RPM path resolution' \
