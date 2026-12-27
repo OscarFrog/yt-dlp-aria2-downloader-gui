@@ -2822,12 +2822,17 @@ wait() {
     builtin wait "$@" || rc=$?
     printf 'wait %s %s\n' "${completed_pid:-missing}" "$rc"
     # The fixture still owns a stopped job if the wrapper returns early.
-    if ((rc != 0)); then builtin wait -f "$INSTALLER_HELPER_PID" || :; fi
+    if ((rc != 0)); then
+        local cleanup_rc=0
+        builtin wait -f "$INSTALLER_HELPER_PID" || cleanup_rc=$?
+        printf 'cleanup wait %s\n' "$cleanup_rc"
+    fi
     if [[ $- == *m* || $1 != -f ]]; then exit 83; fi
     return "$rc"
 }
 source ./install-gui.sh uninstall
 [[ $- == *m* ]] || exit 84
+printf 'restored\n'
 '''
 with tempfile.TemporaryDirectory(dir=sys.argv[2]) as work:
     root = Path(work).resolve(strict=True)
@@ -2874,8 +2879,9 @@ with tempfile.TemporaryDirectory(dir=sys.argv[2]) as work:
             finally:
                 os.close(descriptor)
             output, errors = wrapper.communicate(timeout=5)
-            if early or wrapper.returncode or output != f"resumed\nwait {pid} 0\n".encode("ascii") or stat.exists():
-                raise RuntimeError(("launcher did not collect the resumed helper", early, output, errors, wrapper.returncode))
+            expected = f"resumed\nwait {pid} 0\nrestored\n".encode("ascii")
+            if early or wrapper.returncode or output != expected or stat.exists():
+                raise RuntimeError(("unexpected launcher wait or return", early, output, errors, wrapper.returncode))
         finally:
             if wrapper.poll() is None:
                 # Let the wrapper retire its own helper even if observation
