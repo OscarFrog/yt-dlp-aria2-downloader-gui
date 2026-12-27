@@ -3637,10 +3637,15 @@ for host in 'WWW.YOUTUBE-NOCOOKIE.COM.' 'YOUTUBE.COM.example.invalid' 'YOUTUBE-N
 done
 PROBE_OUTPUT_FILE="$1/durée.txt"
 capture_media_probe() { return 0; }
-for value in '12.5' '12,5' '١.5' '１.5'; do
+for value in '12.5' '0000.000000' '0007.000001' '12,5' '١.5' '１.5'; do
     printf '%s\n' "$value" >"$PROBE_OUTPUT_FILE"
     probe_duration_microseconds actual 'synthetic media'
-    if [[ $value == 12.5 ]]; then [[ $actual == 12500000 ]]; else [[ -z $actual ]]; fi
+    case $value in
+        12.5) [[ $actual == 12500000 ]] ;;
+        0000.000000) [[ $actual == 0 ]] ;;
+        0007.000001) [[ $actual == 7000001 ]] ;;
+        *) [[ -z $actual ]] ;;
+    esac
 done
 (
     # Observe the real decimal comparison. Empty output alone also follows a

@@ -486,7 +486,8 @@ normalize_decimal_component() {
     # Strip all leading zeroes without converting the external decimal string.
     # Bash arithmetic uses fixed-width integers, so conversion must happen only
     # after a caller has proved that the value is representable.
-    decimal_value=${decimal_value#"${decimal_value%%[!0]*}"}
+    local leading_zeros=${decimal_value%%[!0]*}
+    decimal_value=${decimal_value:${#leading_zeros}}
     [[ -n ${decimal_value} ]] || decimal_value=0
     printf -v "${decimal_output_variable}" '%s' "${decimal_value}"
 }
