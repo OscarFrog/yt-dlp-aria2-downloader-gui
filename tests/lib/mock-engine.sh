@@ -1755,7 +1755,9 @@ test_mock_engine_private_staging() {
     local replacement_identities replacement_status_code
     local successful_mutation_staging successful_mutation_variable
     local -a successful_mutation_cases=(input manifest)
-    local setgid_output_dir setgid_protocol
+    local -a setgid_arguments
+    local setgid_output_dir setgid_protocol setgid_directory setgid_template
+    local literal_dollar='%(id&$|$)s'
     local sticky_output_dir sticky_output_parent sticky_staging_leftover
     local staging_symlink_target symlink_candidate symlink_text
     local successful_mode successful_media
@@ -1799,11 +1801,24 @@ test_mock_engine_private_staging() {
             "${PROJECT_DIR}/download-video.sh" \
             --output-dir "${setgid_output_dir}" --mode audio \
             -- 'https://example.com/watch?v=setgid-output'
+        # Both routes must exercise the local directory with the setgid bit.
+        setgid_directory=$(realpath -e -- "${setgid_output_dir}") \
+            || test_error 'Cannot resolve the setgid destination.'
         if [[ ${setgid_protocol} == http ]]; then
-            [[ -s ${MOCK_ARIA2_ARG_LOG} ]] || fail 'Direct transfer did not use aria2.'
+            read_arguments "${MOCK_ARIA2_ARG_LOG}" setgid_arguments
+            assert_no_http_url_in_argv "${setgid_arguments[@]}"
+            assert_array_contains_prefix setgid_arguments '--input-file=' \
+                'direct transfer used the private aria2 input'
+            assert_array_contains_prefix setgid_arguments "--dir=${setgid_directory}/.yt-dlp-aria2." \
+                'direct transfer used staging below the setgid destination'
         else
             assert_mock_logs_stayed_empty "${prepared_logs}" \
                 'Native transfer unexpectedly used aria2.' "${MOCK_ARIA2_ARG_LOG}"
+            read_arguments "${MOCK_ARG_LOG}" setgid_arguments
+            setgid_template=${setgid_directory//%/%%}
+            setgid_template=${setgid_template//\$/"${literal_dollar}"}
+            assert_ytdlp_option_value setgid_arguments '--output' \
+                "${setgid_template}/Mock media [abc123].webm" 'native transfer used the setgid destination'
         fi
         successful_media="${setgid_output_dir}/Mock media [abc123].webm"
         [[ ! -L ${successful_media} && -f ${successful_media} && -s ${successful_media} ]] \

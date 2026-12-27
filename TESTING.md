@@ -2376,6 +2376,11 @@ the two metadata fields cleared before embedding, later admitted actions must
 preserve the empty value. An option or transformation outside the fixture's
 supported syntax produces a test error.
 
+In a local setgid destination (2755), check the direct aria2 input and
+staging path, then the native audio output template and unchanged empty
+aria2 log. Both transfers must publish the media, preserve the destination
+mode and remove the private staging directory without a warning.
+
 The crash/residue scenario shares one dedicated destination for its crash,
 conflicting retry and independent-media control; its active checkpoint cannot
 contaminate unrelated scenarios. A conflicting retry must reach planning once,
