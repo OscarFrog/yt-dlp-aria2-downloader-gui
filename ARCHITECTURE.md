@@ -178,6 +178,8 @@ interpreter shutdown. Transaction errors retain their diagnostics and status.
 An absent optional branch remains represented by `None` only at orchestration
 boundaries; backup and rollback helpers explicitly reject or skip it so Python
 can never reinterpret it as the process working directory.
+Installation checks the link type before setting launcher directory permissions
+or clearing stale entries and checks again after the sweep.
 Before the uninstall sweep or any backup, check that an existing `launch`
 entry is a symbolic link, as required at installation. A conflicting file
 or directory stops the transaction before removal of any launcher component.

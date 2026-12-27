@@ -1397,13 +1397,14 @@ def install_launcher(
         validate_managed_path_identities(
             data_home, data_fd, applications_fd, launcher_fd, icon_fd
         )
+        launch_path = child_display_path(child_display_path(data_home, APP_ID), "launch")
+        # Reject an existing conflict before changing permissions or clearing
+        # stale files. Recheck the entry after the sweep as well.
+        ensure_launcher_target_is_replaceable(launcher_fd, launch_path)
         os.fchmod(launcher_fd, 0o700)
         remove_stale_artifacts(applications_fd, launcher_fd, icon_fd)
         raise_pending_shutdown()
-        ensure_launcher_target_is_replaceable(
-            launcher_fd,
-            child_display_path(child_display_path(data_home, APP_ID), "launch"),
-        )
+        ensure_launcher_target_is_replaceable(launcher_fd, launch_path)
         raise_pending_shutdown()
 
         if after_anchor is not None:

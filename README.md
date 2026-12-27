@@ -461,8 +461,12 @@ For a launcher installed from a portable ZIP or Git checkout, run from its sourc
 ```
 
 If a regular file or directory occupies the launcher's `launch` link location,
-uninstallation stops before removing the desktop entry or icon. Check the
-conflicting item and move it to a location of your choice before retrying.
+installation and removal stop before changing the launcher directory mode
+or clearing stale files. Check the conflicting item before retrying.
+
+Save a copy of any custom `yt-dlp-aria2-downloader.desktop` entry under
+`$XDG_DATA_HOME/applications` (by default `~/.local/share/applications`).
+The portable installer replaces that entry and removes it on uninstall.
 
 If a launcher change is interrupted or cannot be rolled back, look for hidden
 `.*.recovery.*.backup` files beside the desktop entry, icon or launcher link.

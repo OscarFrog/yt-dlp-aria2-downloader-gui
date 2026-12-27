@@ -492,9 +492,14 @@ Pour un lanceur installé depuis une archive ZIP portable ou un checkout Git, ex
 ```
 
 Si un fichier ordinaire ou un dossier occupe la place du lien `launch`,
-la désinstallation s’arrête avant de retirer l’entrée de bureau ou l’icône.
-Vérifiez cet élément et déplacez-le à l’emplacement de votre choix avant
-de réessayer.
+l’installation et la désinstallation s’arrêtent avant de modifier les droits
+du dossier du lanceur ou de nettoyer les anciens fichiers temporaires.
+Vérifiez cet élément avant de réessayer.
+
+Conservez une copie de toute entrée `yt-dlp-aria2-downloader.desktop`
+personnalisée dans `$XDG_DATA_HOME/applications` (par défaut
+`~/.local/share/applications`). L’installateur portable remplace cette
+entrée à l’installation et la retire à la désinstallation.
 
 Si une modification du lanceur est interrompue ou si sa restauration échoue,
 recherchez les fichiers cachés `.*.recovery.*.backup` à côté de l’entrée de

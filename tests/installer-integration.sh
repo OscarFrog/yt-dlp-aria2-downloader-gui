@@ -786,7 +786,7 @@ test_installer_uninstall_symlink_boundaries() {
     local scalable_data="${TEST_ROOT}/uninstall-scalable-link"
     local scalable_victim="${TEST_ROOT}/uninstall-scalable-victim"
 
-    assert_status 0 'uninstall preserves a regular file in place of the launcher link' \
+    assert_status 0 'installer preserves files and mode on launcher conflict' \
         python3 -I -B - "${COPIED_PROJECT}" "${TEST_ROOT}/uninstall-file" <<'PY_LAUNCHER_FILE'
 import os
 from pathlib import Path
@@ -823,6 +823,19 @@ for complete in (False, True):
             raise AssertionError((expected, result.returncode, result.stdout, result.stderr))
         if snapshot(data) != before:
             raise AssertionError("uninstall changed files beside a conflicting launcher")
+    if complete:
+        # A conflicting launch entry must be refused before the install sweep.
+        entries[0].parent.chmod(0o755)
+        previous = data / "applications" / f".{app}.{'a' * 24}.desktop"
+        previous.write_bytes(b"earlier partial")
+        initial = snapshot(data)
+        result = subprocess.run(["bash", project / "install-gui.sh", "install"],
+                                env={**os.environ, "XDG_DATA_HOME": str(data)},
+                                capture_output=True, timeout=15, check=False)
+        if result.returncode != 1 or b"not a symbolic link" not in result.stderr:
+            raise AssertionError((result.returncode, result.stdout, result.stderr))
+        if entries[0].parent.stat().st_mode & 0o777 != 0o755 or snapshot(data) != initial:
+            raise AssertionError("installation changed directory mode or entries before refusal")
 PY_LAUNCHER_FILE
 
     mkdir -p -- \

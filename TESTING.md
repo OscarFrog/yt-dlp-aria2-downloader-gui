@@ -2843,6 +2843,8 @@ The automated suite checks, among other things:
   removal. With a regular file in place of `launch`, require uninstall to
   refuse with helper status 65 and wrapper status 1. Check the inode, mode
   and contents of the conflicting file alone and with the desktop entry and icon.
+  On install, an existing conflict must leave the launcher directory mode
+  and a stale desktop file with a recognized token unchanged.
   Compare every byte of the stable link target after reinstall
   and failed validation. An adjacent source directory that differs only
   by a trailing LF must never supply the launcher or the GUI's private
