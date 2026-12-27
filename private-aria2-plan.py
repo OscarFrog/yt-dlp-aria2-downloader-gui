@@ -1525,6 +1525,10 @@ def checkpoint_resources(
         snapshot = resource_snapshot(state)
         completed = getattr(args, 'completed_path', '')
         binding = state['binding']
+        # A failed preflight may not even have written its revocation.
+        # Only the inventory already accepted at admission can still resume.
+        if args.action == 'save' and getattr(args, 'preflight_pending', False) and snapshot != state['owned']:
+            binding = None
         if completed:
             completed = resolve_destination(completed, Path(state['final']), 'completed media').name
             if completed not in snapshot:
@@ -1665,8 +1669,9 @@ def native_final_template(args: argparse.Namespace) -> str:
         or state['final_name'] != final_name
     ):
         raise PlanError('resource admission does not match the native destination')
-    if state is not None and (root.get('arte_selection') is not None or root.get('arte_audio_selection') is not None):
-        # check_native_final revoked the binding before entering this preflight.
+    if state is not None:
+        # A partial or sidecar can appear after admission without changing
+        # any of the input or final names inspected below.
         if resource_snapshot(state) != state.get('owned'):
             raise DestinationExistsError('Resource family changed after admission; preserved')
         if state['output'] != state['final']:
@@ -2676,6 +2681,8 @@ def create_parser() -> argparse.ArgumentParser:
     ownership.add_argument('--state', required=True)
     ownership.add_argument('--registry', required=True, action='append')
     ownership.add_argument('--completed-path', default='')
+    ownership.add_argument('--preflight-pending', action='store_true',
+                           help='do not grant resume rights to changes observed during preflight')
     ownership.set_defaults(handler=resource_state)
 
     classify = subparsers.add_parser(

@@ -5204,7 +5204,9 @@ rejected(module.DestinationExistsError, state, changed, 'admit')
 second_registry = root / 'registry-second'
 second_registry.mkdir(mode=0o700)
 for name, foreign_name in (('late-native.mp4', 'late-native.mp4'),
-                           ('late-final.mp4', 'late-final.mkv')):
+                           ('late-final.mp4', 'late-final.mkv'),
+                           ('late-component.mp4', 'late-component.f1.mp4.part'),
+                           ('late-caption.mp4', 'late-caption.fr.srt')):
     owner, _ = plan(name)
     def both(action):
         return module.resource_state(argparse.Namespace(
@@ -5216,7 +5218,7 @@ for name, foreign_name in (('late-native.mp4', 'late-native.mp4'),
     preflight = argparse.Namespace(plan=owner.plan, output_dir=str(output),
         final_output_dir=str(output), final_output_identity=owner.final_output_identity,
         mode='video', ownership=owner.state)
-    if foreign_name != name:
+    if name == 'late-final.mp4':
         original_state = Path(owner.state).read_bytes()
         altered = json.loads(original_state)
         altered["final_name"] = "late-final.other.mkv"

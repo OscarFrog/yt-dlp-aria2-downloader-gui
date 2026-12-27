@@ -5449,6 +5449,15 @@ format IDs remain refused; the tests do not silently normalize those IDs.
 Colon-bearing IDs are accepted literally, without claiming their filename
 portability on every SMB/Windows server.
 
+In the coordination suite, fail the first state replacement during native
+preflight, both at admission and just before a native transfer. A new
+partial file must remain intact. Require two passive checkpoints without
+resume authority and refusal on retry. With an unchanged admitted partial,
+the same early failure must preserve its prior resume eligibility.
+Introduce a partial component and a subtitle after admission of ordinary
+plans. Require a preflight refusal, no replacement of either file and a
+refusal in each registry on retry.
+
 The remaining private-plan cases exercise
 Unicode/case aliases, different URLs and overlapping intermediate families,
 unchanged owned resumes, ambiguous legacy partials and active-record retention

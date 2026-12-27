@@ -665,6 +665,16 @@ and its acknowledgement can safely checkpoint only its own transaction. Native
 preflight temporarily revokes the binding before inspecting its paths and restores
 it only after success. A collision, interrupted inspection or failed restoration
 cannot turn an unexamined file into resume authority during cleanup.
+The engine marks preflight as pending before admission and only clears
+it at native transfer or replay after a successful direct commit.
+If cleanup runs in that interval, `resource-state`
+receives `--preflight-pending`. Even if the helper failed before it could
+revoke the binding, the passive checkpoint cannot authorize a different
+inventory from the one admitted. Saving never restores a revoked binding.
+For ordinary and track-selected plans, preflight compares the complete
+reserved family with the admitted inventory, including partial files and
+sidecars. A separate local workspace must have no files in that family.
+This observation cannot prevent a later write by an unrelated program.
 Selected-download fields inherit the root metadata when omitted; the same merged
 view supplies planning, classification, disk-space estimation and the resume
 binding. Replay uses selected formats in a private frozen plan without yt-dlp's webpage re-extraction fallback;

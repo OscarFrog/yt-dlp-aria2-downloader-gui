@@ -102,6 +102,14 @@ real_replace = m.replace_private_json
 activated = 0
 def replace(path, payload):
     global activated
+    if sys.argv[1] == 'check-native-final' and os.environ.get('COORDINATION_REVOKE') == 'fail':
+        assert payload['binding'] is None and payload['legacy_binding'] is None
+        print('INJECTED_REVOCATION_FAILURE', file=sys.stderr, flush=True)
+        if os.environ.get('COORDINATION_NEW_PART') == '1':
+            partial = root / 'output' / (os.environ['COORDINATION_NAME'] + '.part')
+            with partial.open('xb') as stream:
+                stream.write(b'other writer')
+        raise OSError(errno.EIO, 'fixture revocation failed')
     checkpoint = str(path).endswith('.resume.json')
     saving = checkpoint and '--action' in sys.argv and sys.argv[sys.argv.index('--action') + 1] == 'save'
     if saving and os.environ.get('COORDINATION_SAVE_FAILURE'):
@@ -176,9 +184,21 @@ Path(target).write_text(json.dumps({'id': 'fixture-media', 'extractor_key': 'Gen
     'ext': 'mp4', 'protocol': 'http', 'url': 'https://example.invalid/synthetic'}]}))
 PY_PLAN
 acquire_resource_reservations
-printf 'ADMITTED|%s\\n' "${RESOURCE_STATE_FILE}"
-IFS= read -r action
-[[ ${action} == exit ]]
+if [[ ${COORDINATION_REVOKE:-} == last ]]; then
+    export COORDINATION_REVOKE=fail
+    PRIVATE_TRANSPORT=native
+    run_final_ytdlp_transfer() { exit 88; }
+    execute_selected_transport
+    exit 89
+fi
+# Cross the real transfer boundary before the fixture can create partials.
+YTDLP_BIN=fixture PRIVATE_TRANSPORT=native
+run_supervised_ytdlp() {
+    printf 'ADMITTED|%s\\n' "${RESOURCE_STATE_FILE}"
+    IFS= read -r action
+    [[ ${action} == exit ]]
+}
+run_final_ytdlp_transfer
 '''
 
 
@@ -5187,6 +5207,39 @@ read() {
         self.finish(rejected, 65)
         self.assertIn('resource ownership', rejected['diagnostic'].read_text())
         self.assertEqual(record.read_text(), '{invalid JSON')
+
+    def test_failed_preflight_cannot_claim_new_files_at_cleanup(self):
+        for phase in ('fail', 'last'):
+            with self.subTest(phase=phase):
+                name = f'{phase}-transfer.mp4'
+                partial = self.output / f'{name}.part'
+                with mock.patch.dict(self.env, COORDINATION_REVOKE=phase, COORDINATION_NEW_PART='1'):
+                    refused = self.launch(name)
+                self.finish(refused, expected=65 if phase == 'last' else 70)
+                self.assertIn('INJECTED_REVOCATION_FAILURE', refused['diagnostic'].read_text())
+                self.assertEqual(partial.read_bytes(), b'other writer')
+                records = list(self.checkpoints(Path(name).stem).values())
+                self.assertEqual(len(records), 2)
+                self.assertTrue(all(not row['active'] for row in records))
+                retry = self.launch(name)
+                self.finish(retry, expected=1)
+                self.assertTrue(all(row['binding'] is None for row in records))
+                self.assertIn('ambiguous media resources', retry['diagnostic'].read_text())
+                self.assertEqual(partial.read_bytes(), b'other writer')
+
+    def test_failed_preflight_preserves_unchanged_resume(self):
+        owner = self.admitted(self.launch())
+        partial = self.output / 'same-media.mp4.part'
+        partial.write_bytes(b'previous transfer')
+        self.finish(owner, release=True)
+        with mock.patch.dict(self.env, COORDINATION_REVOKE='fail'):
+            refused = self.launch()
+        self.finish(refused, expected=70)
+        self.assertIn('INJECTED_REVOCATION_FAILURE', refused['diagnostic'].read_text())
+        retry = self.admitted(self.launch())
+        self.assertIn(partial.name, retry['state']['owned'])
+        self.finish(retry, release=True)
+        self.assertEqual(partial.read_bytes(), b'previous transfer')
 
     def test_passive_checkpoint_only_in_fallback_authorizes_exact_resume(self):
         owner = self.admitted(self.launch(old=True, probe='primary'))

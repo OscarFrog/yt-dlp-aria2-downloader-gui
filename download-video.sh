@@ -112,6 +112,7 @@ OUTPUT_LOCK_ROOT=''
 RESOURCE_LOCK_ROOT=''
 RESOURCE_STATE_FILE=''
 RESOURCE_STATE_ACTIVE=false
+RESOURCE_PREFLIGHT_PENDING=false
 RESOURCE_COMPLETED_PATH=''
 RESOURCE_LOCK_FDS=()
 RESOURCE_LOCK_ROOTS=()
@@ -191,10 +192,14 @@ cleanup() {
         MEDIA_WORKSPACE_HANDOFF_PENDING=true
     fi
     if [[ ${RESOURCE_STATE_ACTIVE} == true ]]; then
+        local -a checkpoint_options=()
+        if [[ ${RESOURCE_PREFLIGHT_PENDING} == true ]]; then
+            checkpoint_options+=(--preflight-pending)
+        fi
         if ! python3 -I -B "${PRIVATE_ARIA2_HELPER}" resource-state --action save \
             --state "${RESOURCE_STATE_FILE}" --registry "${RESOURCE_LOCK_ROOT}" \
             "${RESOURCE_REGISTRY_OPTIONS[@]}" \
-            --completed-path "${RESOURCE_COMPLETED_PATH}"; then
+            --completed-path "${RESOURCE_COMPLETED_PATH}" "${checkpoint_options[@]}"; then
             engine_stderr 'Warning: resource ownership checkpoint failed; ambiguous media will not be resumed.'
         fi
     fi
@@ -1220,6 +1225,7 @@ acquire_resource_reservations() {
     # Register cleanup before the helper can publish an active checkpoint.
     # Its transaction identity makes cleanup a no-op if admission never commits
     # or was refused; a signal after commit must not strand an active record.
+    RESOURCE_PREFLIGHT_PENDING=true
     RESOURCE_STATE_ACTIVE=true
     python3 -I -B "${PRIVATE_ARIA2_HELPER}" resource-state --action admit \
         --state "${RESOURCE_STATE_FILE}" --registry "${RESOURCE_LOCK_ROOT}" \
@@ -4681,6 +4687,9 @@ configure_download_reporting() {
 # Discard any planning or aria2 status before a startup signal can see it.
 # Native output options, if present, precede the fixed replay plan.
 run_final_ytdlp_transfer() {
+    # Only the native transfer or replay after a successful direct commit
+    # can account for new files in the reserved destination.
+    RESOURCE_PREFLIGHT_PENDING=false
     if [[ ${PRIVATE_TRANSPORT} == isolated ]]; then
         # yt-dlp can delegate a manifest to FFmpeg after reading it. Transfer
         # every component while FFmpeg is unavailable, so its arguments never

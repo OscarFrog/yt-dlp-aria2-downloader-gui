@@ -379,6 +379,9 @@ La configuration personnelle et les plugins yt-dlp sont désactivés.
 - Si le programme qui choisit le mode de transfert, prépare le plan aria2
   ou vérifie la destination native est interrompu, le transfert ne démarre
   pas. La commande renvoie 129 pour HUP, 130 pour INT ou 143 pour TERM.
+- Si un fichier partiel ou un sous-titre apparaît ou change avant le début
+  du transfert natif, la dernière vérification peut arrêter le téléchargement.
+  Examinez les fichiers existants avant de réessayer.
 - Les téléchargements natifs interrompus ne reprennent que si le site et les
   preuves d'appartenance enregistrées le permettent. Après confirmation de l'arrêt,
   l'annulation des transferts aria2 gérés par le moteur et des sessions réseau

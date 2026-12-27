@@ -360,6 +360,9 @@ and plugins are disabled.
 - If the helper selecting the transport, building the aria2 plan or checking
   the native destination is interrupted, the transfer does not start. The
   command exits with 129 for HUP, 130 for INT or 143 for TERM.
+- If a partial file or subtitle appears or changes before the native transfer
+  starts, the final check can stop the download. Inspect the existing files
+  before trying again.
 - Native interrupted downloads can resume only when the site and saved ownership
   checks permit it. Cancelled wrapper-managed aria2 transfers and isolated network
   sessions discard partial state after confirmed shutdown; the next run starts afresh.
