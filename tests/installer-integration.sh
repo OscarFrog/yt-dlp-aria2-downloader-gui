@@ -1380,6 +1380,7 @@ import pathlib
 import signal
 import stat
 import sys
+from unittest.mock import patch
 
 helper_path, test_root_raw = sys.argv[1:]
 test_root = pathlib.Path(test_root_raw)
@@ -1777,6 +1778,61 @@ if launcher_state(late_home) != late_state:
 if "unable to confirm rollback of the application icon" not in diagnostics.getvalue():
     raise RuntimeError("late restore error was not described as an uncertain result")
 assert_no_private_artifacts(late_home)
+
+
+# Fail the last publication, then one restore and the cleanup of another
+# entry. The original error must survive both warnings in that order.
+mixed_home = test_root / "mixed-backup-errors"
+module.install_launcher(str(mixed_home), str(old_target), str(old_icon))
+desktop = mixed_home / "applications" / module.DESKTOP_NAME
+icon = mixed_home / "icons/hicolor/scalable/apps" / module.ICON_NAME
+old_desktop_stat, old_icon_stat = desktop.lstat(), icon.lstat()
+link = mixed_home / module.APP_ID / "launch"
+old_link_stat = link.lstat()
+mixed_unlink = module.os.unlink
+restore_order: list[str] = []
+copies: dict[str, str] = {}
+restore_error = OSError(errno.EIO, "injected icon restore failure")
+cleanup_error = OSError(errno.EACCES, "injected desktop cleanup failure")
+
+
+def refuse_icon_restore(directory_fd: int, name: str, backup: str) -> None:
+    restore_order.append(name)
+    copies[name] = backup
+    if name == module.ICON_NAME:
+        raise restore_error
+    real_restore(directory_fd, name, backup)
+
+
+def refuse_desktop_cleanup(name: str, *, dir_fd: int | None = None) -> None:
+    if name == copies.get(module.DESKTOP_NAME):
+        raise cleanup_error
+    mixed_unlink(name, dir_fd=dir_fd)
+
+
+diagnostics = io.StringIO()
+with (
+    patch.object(module, "restore_published_leaf", refuse_icon_restore),
+    patch.object(module.os, "unlink", refuse_desktop_cleanup),
+    contextlib.redirect_stderr(diagnostics),
+):
+    fail_install_publication(mixed_home, new_target, new_icon, 3)
+if restore_order != [module.DESKTOP_NAME, module.ICON_NAME, "launch"]:
+    raise RuntimeError(f"unexpected restore order: {restore_order}")
+if diagnostics.getvalue() != (
+    f"Warning: unable to confirm rollback of the application icon: {restore_error}.\n"
+    f"Warning: unable to clean the desktop entry backup: {cleanup_error}.\n"
+):
+    raise RuntimeError(f"unexpected mixed warnings: {diagnostics.getvalue()}")
+for entry, identity in ((desktop, old_desktop_stat), (icon, old_icon_stat)):
+    if not os.path.samestat(identity, entry.with_name(copies[entry.name]).lstat()):
+        raise RuntimeError(f"lost original copy of {entry.name}")
+if (
+    not os.path.samestat(old_desktop_stat, desktop.lstat())
+    or not os.path.samestat(old_link_stat, link.lstat())
+    or icon.read_bytes() != new_icon.read_bytes()
+):
+    raise RuntimeError("unexpected state after partial rollback")
 
 
 def expect_interrupted_install(

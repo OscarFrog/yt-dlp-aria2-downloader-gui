@@ -1402,6 +1402,35 @@ def ensure_launcher_target_is_replaceable(launcher_fd: int, display_path: str) -
         )
 
 
+def cleanup_backups_and_report_failures(
+    *,
+    desktop: tuple[int | None, str],
+    icon: tuple[int | None, str],
+    launcher: tuple[int | None, str],
+    rollback_failures: list[tuple[str, BaseException]],
+    cleanup_failures: list[tuple[str, BaseException]],
+) -> None:
+    """Keep backups after uncertain restores and report cleanup failures last."""
+    failed_rollback_labels = {label for label, _error in rollback_failures}
+    for label, (directory_fd, backup_name) in (
+        ("desktop entry", desktop),
+        ("application icon", icon),
+        ("launcher link", launcher),
+    ):
+        if directory_fd is None or not backup_name or label in failed_rollback_labels:
+            continue
+        try:
+            remove_nondirectory_at(directory_fd, backup_name)
+        except Exception as cleanup_error:
+            cleanup_failures.append((f"{label} backup", cleanup_error))
+
+    # Cleanup cannot undo a committed change or replace the original error.
+    for label, rollback_error in rollback_failures:
+        report_diagnostic(f"Warning: unable to confirm rollback of the {label}: {rollback_error}.")
+    for label, cleanup_error in cleanup_failures:
+        report_diagnostic(f"Warning: unable to clean the {label}: {cleanup_error}.")
+
+
 def install_launcher(
     data_home: str,
     launcher_target: str,
@@ -1618,28 +1647,13 @@ def install_launcher(
                         cleanup_failures.append(
                             ("launcher staging directory", cleanup_error)
                         )
-                failed_rollback_labels = {
-                    label for label, _error in rollback_failures
-                }
-                for label, directory_fd, backup_name in (
-                    ("desktop entry", applications_fd, desktop_backup),
-                    ("application icon", icon_fd, icon_backup),
-                    ("launcher link", launcher_fd, launcher_backup),
-                ):
-                    if not backup_name or label in failed_rollback_labels:
-                        continue
-                    try:
-                        remove_nondirectory_at(directory_fd, backup_name)
-                    except Exception as cleanup_error:
-                        cleanup_failures.append((f"{label} backup", cleanup_error))
-
-                for label, rollback_error in rollback_failures:
-                    report_diagnostic(f"Warning: unable to confirm rollback of the {label}: {rollback_error}.")
-                for label, cleanup_error in cleanup_failures:
-                    report_diagnostic(f"Warning: unable to clean the {label}: {cleanup_error}.")
-                # Publication is already committed after final validation. Cleanup
-                # failures are reported but must not turn that committed state into
-                # an error that can no longer be rolled back.
+                cleanup_backups_and_report_failures(
+                    desktop=(applications_fd, desktop_backup),
+                    icon=(icon_fd, icon_backup),
+                    launcher=(launcher_fd, launcher_backup),
+                    rollback_failures=rollback_failures,
+                    cleanup_failures=cleanup_failures,
+                )
 
     raise_pending_shutdown()
     desktop_path = child_display_path(
@@ -1796,27 +1810,13 @@ def uninstall_launcher(
             raise
         finally:
             with defer_shutdown_interruptions():
-                failed_rollback_labels = {
-                    label for label, _error in rollback_failures
-                }
-                for label, directory_fd, backup_name in (
-                    ("desktop entry", applications_fd, desktop_backup),
-                    ("application icon", icon_fd, icon_backup),
-                    ("launcher link", launcher_fd, launcher_backup),
-                ):
-                    if directory_fd is None or not backup_name or label in failed_rollback_labels:
-                        continue
-                    try:
-                        remove_nondirectory_at(directory_fd, backup_name)
-                    except Exception as cleanup_error:
-                        cleanup_failures.append((f"{label} backup", cleanup_error))
-
-                for label, rollback_error in rollback_failures:
-                    report_diagnostic(f"Warning: unable to confirm rollback of the {label}: {rollback_error}.")
-                for label, cleanup_error in cleanup_failures:
-                    report_diagnostic(f"Warning: unable to clean the {label}: {cleanup_error}.")
-                # Removal is already committed after final validation. Cleanup
-                # failures are reported but must not create a non-restorable error.
+                cleanup_backups_and_report_failures(
+                    desktop=(applications_fd, desktop_backup),
+                    icon=(icon_fd, icon_backup),
+                    launcher=(launcher_fd, launcher_backup),
+                    rollback_failures=rollback_failures,
+                    cleanup_failures=cleanup_failures,
+                )
 
         try:
             remove_anchored_directory_if_empty(data_fd, APP_ID, launcher_fd)
