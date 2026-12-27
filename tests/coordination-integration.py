@@ -334,8 +334,11 @@ exit 86
             for fault, message in (('missing', 'this version of setsid does not support --wait.'),
                                    ('search', 'unable to inspect setsid capabilities.')):
                 with self.subTest(role=role, fault=fault), tempfile.TemporaryDirectory() as work:
-                    for helper in ('private-process-signals.sh', 'private-process-supervisor.py'):
-                        (Path(work) / helper).touch()
+                    if role == 'gui':
+                        # Use the real signal library so GUI startup reaches the setsid probe.
+                        library = PROJECT / 'private-process-signals.sh'
+                        (Path(work) / library.name).write_bytes(library.read_bytes())
+                        (Path(work) / 'private-process-supervisor.py').touch()
                     result = subprocess.run(['bash', '-s', '--', fault, role], input=script.encode(),
                                             cwd=work, capture_output=True, timeout=5)
                     if role == 'gui':
