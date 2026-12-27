@@ -133,7 +133,7 @@ DIAGNOSTIC_ACTIONS = {
     "PUB_UNCERTAIN": "Inspect the destination and local recovery files before starting another download; do not delete uncertain files.",
     "PUB_INTERRUPTED": "Inspect any remaining media before deciding whether to start another download.",
     "PUB_UNSUPPORTED": "Choose a destination that supports atomic no-overwrite publication.",
-    "TEMPORARY_PRESERVED": "Inspect the destination temporary after consumers have stopped; do not remove an uncertain file automatically.",
+    "TEMPORARY_PRESERVED": "After consumers stop, inspect .yt-dlp-publish.*.partial in the destination before retrying.",
 }
 PUBLICATION_OPERATIONS = {
     "source-directory": "opening the local source directory",
@@ -2049,7 +2049,7 @@ def publish_media(args: argparse.Namespace) -> int:
 
     def warn_temporary(primary: BaseException | None) -> None:
         try:
-            render_diagnostic("TEMPORARY_PRESERVED", "preserving unconfirmed media publication temporary file", severity="Warning")
+            render_diagnostic("TEMPORARY_PRESERVED", "a media publication temporary file may remain", severity="Warning")
         except OSError as report_error:
             if primary is None:
                 raise
@@ -2209,6 +2209,17 @@ def publish_media(args: argparse.Namespace) -> int:
                                 if temporary_error is None:
                                     stage = "temporary-cleanup"
                                     raise
+                                warn_temporary(temporary_error)
+                        elif not published and temporary_error is not None:
+                            # A lost reply can also mean the rename consumed
+                            # the name. Only confirmed absence rules out residue.
+                            try:
+                                os.stat(temporary_name, dir_fd=output_fd, follow_symlinks=False)
+                            except FileNotFoundError:
+                                pass
+                            except OSError:
+                                warn_temporary(temporary_error)
+                            else:
                                 warn_temporary(temporary_error)
                 except BaseException as error:
                     source_error = error

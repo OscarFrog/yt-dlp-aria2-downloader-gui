@@ -2657,6 +2657,13 @@ for stage in ("copy-read", "copy-write", "sync", "rename", "link", "confirmation
         assert ("A destination result may already exist" in stderr) == (expected_id == "PUB_UNCERTAIN")
         if expected_id == "PUB_UNCERTAIN":
             assert "Action: Inspect the destination and local recovery files" in stderr
+        retained = stage in {"rename", "link"} and expected_status == 70
+        assert stderr.count("[TEMPORARY_PRESERVED]") == int(retained), (stage, number, stderr)
+        partials = list(output.glob(".yt-dlp-publish.*.partial"))
+        assert len(partials) == int(retained)
+        if retained:
+            assert ".yt-dlp-publish.*.partial" in stderr and partials[0].name not in stderr
+            assert partials[0].read_bytes() == snapshots[0][1]
         unchanged(snapshots)
         if stage == "confirmation":
             assert (output / source.name).read_bytes() == snapshots[0][1]
@@ -2746,6 +2753,41 @@ for stage in ("rename", "link"):
         unchanged(snapshots)
         assert (output / source.name).read_bytes() == snapshots[0][1]
         assert len(list(output.iterdir())) == (2 if stage == "rename" else 3)
+        assert stderr.count("[TEMPORARY_PRESERVED]") == int(stage == "link")
+
+# A failed check for a leftover name and a failed warning are secondary.
+source, output, args, snapshots = guarded_case("unknown-temporary")
+probes = []
+
+
+def unreadable_temporary(name, *values, **options):
+    if failed_rename.called and str(name).startswith(".yt-dlp-publish."):
+        assert not options["follow_symlinks"]
+        assert os.path.samestat(os.fstat(options["dir_fd"]), output.stat())
+        probes.append(name)
+        raise OSError(errno.ESTALE, secret)
+    return real_stat(name, *values, **options)
+
+
+render = module.render_diagnostic
+
+
+def unavailable_warning(identifier, *values, **options):
+    if identifier == "TEMPORARY_PRESERVED":
+        raise OSError(errno.ENOSPC, secret)
+    return render(identifier, *values, **options)
+
+
+with patch.object(module, "rename_without_overwrite", side_effect=fail_with(errno.EACCES)) as failed_rename, \
+        patch.object(os, "stat", unreadable_temporary), \
+        patch.object(module, "render_diagnostic", side_effect=unavailable_warning) as reports:
+    status, stdout, stderr = publish_result(args)
+temporary, = output.glob(".yt-dlp-publish.*.partial")
+assert probes == [temporary.name] and temporary.read_bytes() == snapshots[0][1]
+assert [item.args[0] for item in reports.call_args_list] == ["TEMPORARY_PRESERVED", "PUB_UNCERTAIN"]
+assert status == 70 and not stdout and "stage=rename" in stderr and "code=EACCES" in stderr
+assert secret not in stderr and temporary.name not in stderr and not (output / source.name).exists()
+unchanged(snapshots)
 
 # Even a successful rename does not prove that the name still identifies
 # the copied bytes when read permissions are about to be granted.

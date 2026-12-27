@@ -6180,7 +6180,12 @@ EOPNOTSUPP at read, write, fsync, rename, hard-link and confirmation boundaries.
 It independently compares source and preexisting-file contents, inode and
 timestamps, checks failure status and empty result output, and rejects private
 exception sentinels in diagnostics. Server-applied rename/link errors preserve
-the final name and local source. HUP/INT/TERM during synchronization, atomic
+the final name and local source. Require exactly one `TEMPORARY_PRESERVED`
+warning for a remaining partial name, including a server-applied link.
+A completed rename with a lost reply must not warn about a consumed name.
+Fail both the residue lookup and warning delivery and preserve the original
+stage, errno, status, files and empty result.
+HUP/INT/TERM during synchronization, atomic
 publication and confirmation cannot produce success. A signal received during
 an unsupported rename must prevent the hard-link fallback. Check the attempted
 rename, absent link call, signal-specific exit, empty receipt, unchanged source

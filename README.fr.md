@@ -401,7 +401,10 @@ La configuration personnelle et les plugins yt-dlp sont désactivés.
   l'espace de travail indiqué dans le journal. Son contenu reste à valider
   et ne sera pas publié automatiquement. Si la copie échoue ou
   reste incertaine, inspectez la source conservée signalée et la destination avant
-  de réessayer. Ne supprimez pas les temporaires ou verrous incertains.
+  de réessayer. L’avertissement `TEMPORARY_PRESERVED` indique qu’un fichier caché
+  de la forme `.yt-dlp-publish.*.partial` peut subsister dans la destination.
+  Attendez la fin des transferts pour l’inspecter. Ne supprimez aucun fichier
+  ou verrou dont vous ignorez la provenance.
   Si le partage crée le lien physique final mais ne parvient pas à supprimer le lien
   temporaire, le téléchargement signale un échec et conserve la source locale,
   même si le nom final est visible.

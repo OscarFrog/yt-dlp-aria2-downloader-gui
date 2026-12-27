@@ -379,7 +379,9 @@ and plugins are disabled.
   the workspace reported in the log. Its contents are unvalidated and will
   not be published automatically.
   If copying fails or its outcome is uncertain, inspect the reported retained source
-  and destination before retrying. Do not remove uncertain temporary files or locks.
+  and destination before retrying. A `TEMPORARY_PRESERVED` warning means a hidden
+  file matching `.yt-dlp-publish.*.partial` may remain in the destination.
+  Wait for transfers to stop and inspect it. Do not remove uncertain files or locks.
   If a share creates the final hard link but fails to remove the temporary link,
   the download reports failure and keeps the local source even if the final name is visible.
 - Verified per-user runtimes update by default. A failed update check keeps the last
