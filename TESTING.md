@@ -3354,6 +3354,11 @@ The automated suite checks, among other things:
   records and the valid transport pair. Also fail while assigning a duplicate
   transport. No failed read may authorize the next operation;
 - an in-memory subtitle catalogue and resume check covering explicit empty header tables, origin-bound inheritance, conflicting master scopes and refusal before native transfer of a subtitle requiring private headers;
+- Run catalogue redirects through urllib with a synthetic HTTPS transport.
+  Require the second destination's own Host and check reuse of the cached
+  body. Accept an explicit Host within the same origin. On a change of
+  origin, refuse an explicit Host or any other nonpublic field before
+  sending a second request. Check response closure on both paths.
 - source and redirect admission with public headers, including an empty
   user field, invalid ports, preserved IPv6 targets, no opener or cache
   entry for rejected sources and closure of rejected redirect responses;

@@ -1584,6 +1584,10 @@ postpone the check of the analysis deadline between two reads.
 It caches a complete body only after its stream closes successfully. The opener
 handles intermediate redirect bodies separately. A refusal by the track header
 or URL policy closes its intermediate response without consuming its body.
+During discovery, urllib computes a new Host for each destination. Its
+non-forwarded Host matching the current authority is local to that request.
+An explicit Host still requires the same origin. All other fields retain
+their usual origin checks.
 For discovery, compare HTTP requests without client-side URL fragments.
 Check all aliases of each master for conflicting headers before the first
 fetch. Fetch the first spelling once per request and associate the DASH

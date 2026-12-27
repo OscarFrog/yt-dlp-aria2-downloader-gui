@@ -31,6 +31,7 @@ import unicodedata
 import unittest
 from unittest import mock
 import urllib.request
+import urllib.response
 from pathlib import Path
 
 
@@ -1327,6 +1328,53 @@ class CatalogueTests(unittest.TestCase):
                                  ["Could not close the private track response"] if close_fails else [])
                 self.assertFalse(fetch.cache)
                 self.assertEqual(fetch.total, 0)
+
+    def test_metadata_redirect_uses_the_destination_host(self):
+        # Keep urllib preprocessing and redirect handling. Only the two
+        # transport responses are synthetic, so no network is involved.
+        remote = OTHER + "master.m3u8"
+        local = MASTER + "?version=2"
+        host = "first.example.invalid"
+        for target, supplied, allowed in (
+            (remote, {}, True),
+            (remote, {"Accept": "text/plain"}, True),
+            (remote, {"Host": host}, False),
+            (remote, {"X-Track": "fixture"}, False),
+            (local, {"Host": host}, True),
+        ):
+            with self.subTest(target=target, fields=sorted(supplied)):
+                seen = []
+                bodies = []
+
+                def respond(_handler, request):
+                    url = request.full_url
+                    seen.append((url, request.get_header("Host"), request.get_header("Accept")))
+                    self.assertLessEqual(len(seen), 2)
+                    self.assertIn(url, (MASTER, target))
+                    body = io.BytesIO(b"" if url == MASTER else b"ok")
+                    bodies.append(body)
+                    reply = urllib.response.addinfourl(
+                        body, {"location": target} if url == MASTER else {},
+                        url, 302 if url == MASTER else 200,
+                    )
+                    reply.msg = "Found" if url == MASTER else "OK"
+                    return reply
+
+                with (mock.patch("urllib.request.getproxies", return_value={}),
+                      mock.patch.object(urllib.request.HTTPSHandler, "https_open", respond)):
+                    fetch = ARTE.Fetcher()
+                    expected = [(MASTER, host, supplied.get("Accept"))]
+                    if allowed:
+                        self.assertEqual(fetch(MASTER, supplied, 32), b"ok")
+                        self.assertEqual(fetch(MASTER, supplied, 32), b"ok")
+                        destination = host if target == local else "second.example.invalid"
+                        expected.append((target, destination, supplied.get("Accept")))
+                    else:
+                        with self.assertRaisesRegex(ARTE.ArteError, "private headers"):
+                            fetch(MASTER, supplied, 32)
+                        self.assertEqual(fetch.cache, {})
+                    self.assertEqual(seen, expected)
+                    self.assertTrue(all(body.closed for body in bodies))
 
     def test_redirect_admission_releases_only_the_response_it_refuses(self):
         for mode in ("reject", "reject-close", "accept", "stdlib-http-error"):

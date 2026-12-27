@@ -277,6 +277,12 @@ Les balises des pistes et du conteneur final doivent contenir du texte et avoir 
 Les codes ISO équivalents, comme `bg` et `bul`, désignent la même langue.
 Le MKV final ne doit conserver ni chapitres, ni titre ou langue sur la piste vidéo, ni indicateurs de piste supplémentaires.
 Pour une piste audio sélectionnée comme **Undetermined language** (langue indéterminée), le MKV peut omettre la balise de langue. Le titre de la piste et son statut de piste par défaut sont toujours vérifiés.
+
+L’analyse des pistes peut suivre une redirection entre deux serveurs
+de métadonnées publiques. Chaque serveur reçoit son propre nom d’hôte.
+Avec un en-tête `Host` explicite, les redirections doivent conserver la même
+origine (schéma, hôte et port).
+
 Si un sous-titre sélectionné exige des en-têtes HTTP privés, choisissez un autre sous-titre ou **No subtitles**. Le téléchargeur natif ne peut pas garantir qu’une redirection respecte l’origine autorisée. Pour reprendre une sélection enregistrée avec l’ancienne politique du catalogue, relancez l’analyse du programme et confirmez les pistes souhaitées.
 
 Les sous-titres utilisent le SRT UTF-8 en conservant le texte, les retours à la ligne

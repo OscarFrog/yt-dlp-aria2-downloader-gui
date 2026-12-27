@@ -391,7 +391,12 @@ class SafeRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         try:
             source_url(newurl)
-            check_header_origin(req.full_url, newurl, (key for key, _value in req.header_items()))
+            # urllib creates a non-forwarded Host for each request. Keep
+            # checking any explicit Host and every other header as before.
+            authority = urllib.parse.urlsplit(req.full_url).netloc
+            names = (key for key, value in req.header_items()
+                     if key != "Host" or key in req.headers or value != authority)
+            check_header_origin(req.full_url, newurl, names)
         except BaseException as primary:
             # urllib only releases this intermediate response after our admission.
             close_failed_response(fp, primary)

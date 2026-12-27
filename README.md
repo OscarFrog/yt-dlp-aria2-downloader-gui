@@ -265,6 +265,11 @@ Final track and container tags must contain text and have unique names, even whe
 Equivalent ISO language codes such as `bg` and `bul` identify the same language.
 The final MKV must have no chapters, video title, video language tag or extra track flags.
 For audio selected as **Undetermined language**, the MKV may omit the language tag. The track title and default disposition are still verified.
+
+Track discovery can follow redirects between public metadata servers.
+Each server receives its own hostname. An explicit `Host` header still
+restricts redirects to the same origin (scheme, host and port).
+
 If a selected subtitle needs private HTTP headers, choose another subtitle or **No subtitles**. The native downloader cannot guarantee that a redirect stays within the permitted origin. Resume a selection saved under the previous catalogue policy by analysing the programme again and confirming your tracks.
 
 Subtitles use UTF-8 SRT with text, line breaks and timing preserved.
