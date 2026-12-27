@@ -347,8 +347,8 @@ yt-dlp-aria2-downloader --help
 ```
 
 Separate a short option from its value with a space, as in `-m audio`.
-An unrecognized short option such as `-maudio` is rejected with status 2.
-The diagnostic omits the attached value.
+The engine rejects `-maudio` with status 2 and reports an unsupported
+form of `-m`. The diagnostic omits the attached value.
 
 A positional URL can appear in process arguments. Use the GUI or `--url-file FILE`
 with a private, user-owned file when that matters. URLs containing

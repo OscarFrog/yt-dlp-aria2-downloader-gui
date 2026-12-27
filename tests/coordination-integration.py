@@ -3119,7 +3119,11 @@ exit 86
         """A missing space after a short option must not turn its value into a diagnostic."""
         for argument, expected in (
                 ('-xFixtureValue42', b'unknown option: -x'),
-                ('-oFixtureValue42', b'unknown option: -o'),
+                ('-oFixtureValue42', b'unsupported option form: -o'),
+                ('-maudio', b'unsupported option form: -m'),
+                ('-m=FixtureValue42', b'unsupported option form: -m'),
+                ('-hFixtureValue42', b'unsupported option form: -h'),
+                ('-V=FixtureValue42', b'unsupported option form: -V'),
                 ('-x=FixtureValue42', b'unknown option: -x'),
                 ('--unknown=FixtureValue42', b'unknown option: --unknown'),
                 ('-x/FixtureValue42', b'unknown option'),

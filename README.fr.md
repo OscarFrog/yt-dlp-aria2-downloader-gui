@@ -368,8 +368,8 @@ yt-dlp-aria2-downloader --help
 ```
 
 Séparez une option courte de sa valeur par un espace, comme dans `-m audio`.
-Une forme non reconnue comme `-maudio` est refusée avec le code 2.
-Le diagnostic omet la valeur accolée.
+Le moteur refuse `-maudio` avec le code 2 et indique que cette forme de
+`-m` est incorrecte. Le diagnostic omet la valeur accolée.
 
 Une URL positionnelle peut apparaître dans les arguments des processus. Utilisez
 la GUI ou `--url-file FILE` avec un fichier privé vous appartenant si nécessaire.

@@ -430,6 +430,9 @@ to the current single native-audio profile.
    ownership, permissions and the complete read to one regular file descriptor.
    A final newline is optional. Read errors, an extra line and a missing
    record terminator are fatal before runtime preparation.
+   For a rejected short option with a conventional spelling, the diagnostic
+   distinguishes a known flag in an unsupported form from an unknown flag.
+   Both return 2 and show only the two-character flag.
 2. Ask `runtime-manager.sh prepare update` for an attested yt-dlp/Deno pair, or
    `prepare require` when automatic managed-runtime updates are disabled. This
    command is supervised as a signal-aware child and writes its output through

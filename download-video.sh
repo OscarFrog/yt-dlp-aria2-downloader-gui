@@ -3500,6 +3500,10 @@ parse_arguments() {
                     # A short option can have a value attached without an equals sign.
                     if [[ ${option_name} != --* ]]; then
                         option_name=${option_name:0:2}
+                        case ${option_name} in
+                            -h | -V | -m | -o) exit_usage_error "unsupported option form: ${option_name}" ;;
+                            *) ;;
+                        esac
                     fi
                     exit_usage_error "unknown option: ${option_name}"
                 fi
