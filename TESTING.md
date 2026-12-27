@@ -2008,8 +2008,9 @@ after losing its leader, the engine requires two matching inventories of group
 and session members, with identity revalidation for zombie witnesses. Exercise
 both the engine and GUI after ESRCH. Require two complete scans for an empty
 session and veto cleanup on a live member in another group, even on the second
-scan alone, or a read failure. A positive probe with no witness must still
-veto cleanup. Runner integration includes a
+scan alone, or a read failure. Also reject an empty first scan followed by
+a single zombie, even when both scans find no live member. A positive probe
+with no witness must still veto cleanup. Runner integration includes a
 non-reaping outer parent, a no-bootstrap negative control, and live-child,
 identity and exit-status checks for this fixture lifecycle.
 

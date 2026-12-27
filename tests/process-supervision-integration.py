@@ -6281,23 +6281,31 @@ sys.exit(status)
         observer_dir, member = Path('/proc/102'), Path('/proc/103')
         for case, error, status, scans in (
                 ('survivor', errno.ESRCH, 1, 1), ('late', errno.ESRCH, 1, 2),
+                ('late-zombie', errno.ESRCH, 1, 2),
                 ('empty', errno.ESRCH, 0, 2), ('unreadable', errno.ESRCH, 1, 2),
                 ('positive-empty', None, 1, 1), ('refused', errno.EPERM, 1, 0)):
             with self.subTest(case=case):
                 visits, reads = [], []
 
+                task = member / 'task' / member.name
+
                 def entries(directory):
+                    if directory == member / 'task':
+                        self.assertEqual(case, 'late-zombie')
+                        return [task]
                     self.assertEqual(directory, Path('/proc'))
                     visits.append(directory)
-                    present = case == 'survivor' or (case == 'late' and len(visits) == 2)
+                    present = case == 'survivor' or (case in ('late', 'late-zombie') and len(visits) == 2)
                     return [observer_dir, member] if present else [observer_dir]
 
                 def read(path, **_kwargs):
-                    self.assertIn(path, (observer_dir / 'stat', member / 'stat'))
+                    self.assertIn(path, (observer_dir / 'stat', member / 'stat', task / 'stat'))
                     reads.append(path)
                     if case == 'unreadable' and len(visits) == 2:
                         raise PermissionError(errno.EACCES, 'fixture read refused')
-                    row = 'S 1 103 101' if path.parent == member else 'R 1 102 102'
+                    row = 'R 1 102 102'
+                    if path.parent != observer_dir:
+                        row = 'Z 1 103 101' if case == 'late-zombie' else 'S 1 103 101'
                     return f'{path.parent.name} (fixture) {row}' + ' 0' * 15 + ' 14\n'
 
                 failure = OSError(error, 'fixture probe') if error is not None else None
@@ -6316,6 +6324,10 @@ sys.exit(status)
                 if case in ('survivor', 'late'):
                     # Initial match followed by process_quiescent revalidating the leader.
                     expected.extend([member / 'stat'] * 2)
+                elif case == 'late-zombie':
+                    # The new member is quiescent. Only the changed inventory can reject it.
+                    expected.append(member / 'stat')
+                    expected.extend([member / 'stat', task / 'stat'] * 2)
                 self.assertEqual(reads, expected)
 
     def test_group_quiescence_rejects_fork_after_enumeration(self):
@@ -6445,7 +6457,7 @@ os._exit(0)
             self.assertEqual(source.count(opening), 1)
             code = source.split(opening, 1)[1].split('\n' + marker, 1)[0]
             self.check_group_census(code, filename)
-            guard = '    repeated = []\n'
+            guard = '    repeated = quiescent_members(number)\n'
             witnesses = '    for path, start in zombies:\n'
             self.assertEqual(code.count(guard), 1)
             self.assertEqual(code.count(witnesses), 1)

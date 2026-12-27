@@ -1175,6 +1175,20 @@ def group_member(fields, number):
     return str(number) in fields[2:4]
 
 
+def quiescent_members(number):
+    members = []
+    for path in process_paths():
+        try:
+            fields = process_stat(path)
+        except FileNotFoundError:
+            continue
+        if group_member(fields, number):
+            if not process_quiescent(path.parent.name, fields[19]):
+                sys.exit(1)
+            members.append((path, fields[19]))
+    return members
+
+
 number = int(sys.argv[1])
 # A missing process group can still have live members in other groups of this session.
 group_missing = False
@@ -1187,32 +1201,14 @@ except OSError:
 # An orphaned zombie still makes kill(0) succeed, but owns no live descriptor
 # and cannot create a new child. Require a complete observation and revalidate
 # the positive zombie witnesses instead of waiting for an external reaper.
-zombies = []
 try:
-    for path in process_paths():
-        try:
-            fields = process_stat(path)
-        except FileNotFoundError:
-            continue
-        if group_member(fields, number):
-            if not process_quiescent(path.parent.name, fields[19]):
-                sys.exit(1)
-            zombies.append((path, fields[19]))
+    zombies = quiescent_members(number)
     if not zombies and not group_missing:
         sys.exit(1)
     # A member can fork after the first /proc enumeration and then become a
     # zombie. A second complete inventory must match before witnesses grant
     # quiescence; checking only the previously enumerated PIDs misses that child.
-    repeated = []
-    for path in process_paths():
-        try:
-            fields = process_stat(path)
-        except FileNotFoundError:
-            continue
-        if group_member(fields, number):
-            if not process_quiescent(path.parent.name, fields[19]):
-                sys.exit(1)
-            repeated.append((path, fields[19]))
+    repeated = quiescent_members(number)
     if set(repeated) != set(zombies):
         sys.exit(1)
     for path, start in zombies:
