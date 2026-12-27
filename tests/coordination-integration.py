@@ -41,6 +41,9 @@ spec = importlib.util.spec_from_file_location('production', sys.argv.pop(1))
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 root = Path(os.environ['COORDINATION_FIXTURE'])
+if os.environ.get('COORDINATION_TRACE_NATIVE') == '1' and sys.argv[1:2] == ['check-native-final']:
+    with (root / 'native-probes').open('ab') as probes:
+        probes.write(b'native\\n')
 real_candidates = m.private_root_candidates
 def candidates(*, disk, no_runtime):
     mapping = {'/tmp': root / 'primary', '/var/tmp': root / 'fallback'}
@@ -5588,14 +5591,18 @@ read() {
         self.assertEqual({path: path.read_bytes() for path in before}, before)
 
     def test_malformed_other_checkpoint_is_not_absence(self):
+        self.env['COORDINATION_TRACE_NATIVE'] = '1'
+        probes = self.root / 'native-probes'
         owner = self.admitted(self.launch())
         self.finish(owner, release=True)
+        self.assertEqual(probes.read_bytes(), b'native\n')
         record = next(path for path in self.checkpoints() if path.is_relative_to(self.registries[1]))
         record.write_text('{invalid JSON')
         rejected = self.launch()
         self.finish(rejected, 65)
         self.assertIn('resource ownership', rejected['diagnostic'].read_text())
         self.assertEqual(record.read_text(), '{invalid JSON')
+        self.assertEqual(probes.read_bytes(), b'native\n')
 
     def test_failed_preflight_cannot_claim_new_files_at_cleanup(self):
         for phase in ('fail', 'last'):
