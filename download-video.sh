@@ -516,7 +516,6 @@ compare_versions() {
     local LC_ALL=C
     local current=$1
     local minimum=$2
-    local current_triplet=''
     local current_major=''
     local current_minor=''
     local current_patch=''
@@ -538,11 +537,11 @@ compare_versions() {
     if [[ ! ${current} =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
         return 0
     fi
-    current_triplet=${BASH_REMATCH[0]}
+    # The anchored match gives the exact byte offset before normalization.
+    current_suffix=${current:${#BASH_REMATCH[0]}}
     normalize_decimal_component current_major "${BASH_REMATCH[1]}"
     normalize_decimal_component current_minor "${BASH_REMATCH[2]}"
     normalize_decimal_component current_patch "${BASH_REMATCH[3]}"
-    current_suffix=${current#"${current_triplet}"}
     # Match the release label in ASCII regardless of nocasematch. A build
     # suffix can follow a prerelease label without making it stable.
     if [[ ${current_suffix,,} =~ ^-(alpha|beta|pre|preview|rc)([.0-9+-]|$) ]]; then

@@ -3613,6 +3613,11 @@ with tempfile.TemporaryDirectory(dir=test_root) as temporary:
     run("download-video.sh", r'''
 compare_versions '2026.06.09' '2026.06.09'
 [[ $VERSION_PARSE_VALID == true && $VERSION_AT_LEAST == true ]]
+# The suffix begins after the reported triplet, including all leading zeros.
+compare_versions '0002.03.0000-RC.1+build' '2.3.0'
+[[ $VERSION_PARSE_VALID == true && $VERSION_AT_LEAST == false ]]
+compare_versions '0002.03.0000+build' '2.3.0'
+[[ $VERSION_PARSE_VALID == true && $VERSION_AT_LEAST == true ]]
 for value in '١.2.3' '１.2.3' '2026.０６.09'; do
     compare_versions "$value" '2.0.0'
     [[ $VERSION_PARSE_VALID == false && $VERSION_AT_LEAST == false ]]
