@@ -105,6 +105,11 @@ Si RPM ne peut pas confirmer l’installation de l’application ou de
 `ffmpeg`, ou identifier le fournisseur de `ffmpeg`, l’installateur
 indique le contrôle en échec et conserve le code de sortie de RPM.
 
+L’installateur prépare yt-dlp et Deno après avoir vérifié les paquets
+installés. Si cette mise à jour échoue, il indique l’étape concernée,
+conserve le code de sortie du gestionnaire et s’arrête avant de chercher
+les chemins des deux programmes.
+
 Si la recherche du chemin ou la lecture de la version échoue pour yt-dlp
 ou Deno, l’installateur nomme le programme concerné et conserve le code
 de sortie de la commande en échec. Si la commande de version réussit mais

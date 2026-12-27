@@ -863,7 +863,11 @@ update_managed_runtimes() {
     }
 
     printf 'Installing/updating verified yt-dlp and Deno runtimes for the current user...\n'
-    "${runtime_manager}" update
+    "${runtime_manager}" update || {
+        probe_status=$?
+        error 'unable to prepare the managed yt-dlp and Deno runtimes after package installation.'
+        return "${probe_status}"
+    }
 
     managed_ytdlp=$("${runtime_manager}" path yt-dlp) || {
         probe_status=$?

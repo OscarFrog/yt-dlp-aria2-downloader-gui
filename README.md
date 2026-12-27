@@ -102,6 +102,10 @@ If RPM cannot confirm that the application and `ffmpeg` are installed or
 cannot query the `ffmpeg` vendor, the installer identifies the failed
 check and keeps RPM's exit status.
 
+The installer prepares yt-dlp and Deno after checking the installed
+packages. If that update fails, it reports the stage, keeps the runtime
+manager's exit status and stops before looking up either program.
+
 If a path lookup or version check fails for yt-dlp or Deno, the installer
 names the affected runtime and keeps the failed command's exit status.
 If a version command succeeds but its first line is empty, the installer

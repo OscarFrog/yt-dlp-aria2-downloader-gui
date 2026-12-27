@@ -949,6 +949,10 @@ test_runtime_version_report() {
 #!/usr/bin/env bash
 if [[ $# == 1 && $1 == update ]]; then
     printf 'update %s\n' "${YTDLP_ARIA2_YTDLP_CHANNEL:?}" >&3 || exit 92
+    if [[ ${FIXTURE_REPORT_MODE:?} == runtime-update ]]; then
+        printf 'fixture update error\n' >&2
+        exit 23
+    fi
     exit 0
 fi
 [[ $# == 2 && $1 == path ]] || exit 92
@@ -970,13 +974,18 @@ case ${FIXTURE_REPORT_MODE}:$2 in
 esac
 EOF_VERSION_MANAGER
     chmod 0700 -- "${root}/runtime-manager.sh"
-    for mode in success nightly missing-ytdlp-path missing-deno-path failed-ytdlp-path failed-deno-path \
+    for mode in success nightly runtime-update missing-ytdlp-path missing-deno-path failed-ytdlp-path failed-deno-path \
         failed-ytdlp failed-deno empty-ytdlp empty-deno \
         empty-application empty-ffmpeg empty-aria2 \
         failed-application failed-ffmpeg failed-aria2; do
         diagnostic=''
         case ${mode} in
             success | nightly) expected=0 ;;
+            runtime-update)
+                expected=23
+                diagnostic=$'fixture update error\n'
+                diagnostic+='Error: unable to prepare the managed yt-dlp and Deno runtimes after package installation.'
+                ;;
             missing-ytdlp-path | failed-ytdlp-path)
                 expected=1
                 diagnostic='Error: unable to locate the managed yt-dlp runtime.'
@@ -1075,17 +1084,20 @@ report_fedora_installation 'RPM Fusion' "${ytdlp_version}" "${deno_version}"
 EOF_VERSION_REPORT
         expected_calls='update stable'
         [[ ${mode} != nightly ]] || expected_calls='update nightly'
-        expected_calls+=$'\npath yt-dlp'
-        [[ ${mode} == *-ytdlp-path ]] || expected_calls+=$'\npath deno'
-        if [[ ${mode} != *-path ]]; then
-            expected_calls+=$'\nyt-dlp'
-            [[ ${mode} == *-ytdlp ]] || expected_calls+=$'\ndeno'
-        fi
+        case ${mode} in
+            runtime-update) : ;;
+            *-ytdlp-path) expected_calls+=$'\npath yt-dlp' ;;
+            *-deno-path) expected_calls+=$'\npath yt-dlp\npath deno' ;;
+            *)
+                expected_calls+=$'\npath yt-dlp\npath deno\nyt-dlp'
+                [[ ${mode} == *-ytdlp ]] || expected_calls+=$'\ndeno'
+                ;;
+        esac
         case ${mode} in
             success | nightly | *-aria2) expected_calls+=$'\napplication\nffmpeg\naria2' ;;
             *-ffmpeg) expected_calls+=$'\napplication\nffmpeg' ;;
             *-application) expected_calls+=$'\napplication' ;;
-            *-path | *-ytdlp | *-deno) : ;;
+            runtime-update | *-path | *-ytdlp | *-deno) : ;;
             *) test_error "Unknown probe sequence: ${mode}" ;;
         esac
         assert_equals "${expected_calls}" "$(<"${root}/calls")" "runtime update, path and probe order (${mode})"
@@ -1097,9 +1109,9 @@ EOF_VERSION_REPORT
             assert_text_contains "${ASSERT_STDOUT}" $'\n'"${reported_version}"$'\ndeno 2.0.0\n' 'initial runtime versions'
             assert_text_contains "${ASSERT_STDOUT}" "yt-dlp      : ${reported_version}"$'\nDeno        : deno 2.0.0' 'reported versions'
             assert_text_not_contains "${ASSERT_STDOUT}" 'engine details' 'Deno version first line only'
-        elif [[ ${mode} == *-path ]]; then
+        elif [[ ${mode} == runtime-update || ${mode} == *-path ]]; then
             assert_equals 'Installing/updating verified yt-dlp and Deno runtimes for the current user...' \
-                "${ASSERT_STDOUT}" "no version or success after a failed path request (${mode})"
+                "${ASSERT_STDOUT}" "no version or success after a manager failure (${mode})"
         elif [[ ${mode} == *-application || ${mode} == *-ffmpeg || ${mode} == *-aria2 ]]; then
             assert_text_contains "${ASSERT_STDOUT}" 'deno 2.0.0' 'both managed probes completed before the report'
             assert_text_not_contains "${ASSERT_STDOUT}" 'Installation completed successfully.' 'no incomplete version report'

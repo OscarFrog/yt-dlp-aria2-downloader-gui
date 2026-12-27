@@ -2191,6 +2191,10 @@ the failed check. A query failure alone cannot establish that the package
 is absent. A successful vendor query with an unexpected vendor still
 fails validation with 65.
 
+The managed runtime update runs after the package checks. On failure,
+retain the manager's diagnostic, identify the failed stage and return
+the original status without requesting either path.
+
 After updating the managed runtimes, request the yt-dlp path and then
 the Deno path before starting either version probe. If a request fails,
 name the runtime and return the manager's status even if it printed a
