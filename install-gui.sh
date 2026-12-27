@@ -274,13 +274,14 @@ run_private_launcher_helper() {
     if [[ -n ${INSTALLER_REQUESTED_EXIT_STATUS} ]]; then
         return "${INSTALLER_REQUESTED_EXIT_STATUS}"
     fi
-    if ((helper_status == 129 || helper_status == 130 || helper_status == 143)); then
-        installer_stderr "Error: launcher helper returned status ${helper_status}. Check the launcher files before retrying."
-    fi
-    if ((helper_status != 0)); then
-        return 1
-    fi
-    return 0
+    case ${helper_status} in
+        0) return 0 ;;
+        129 | 130 | 137 | 143)
+            installer_stderr "Error: launcher helper returned status ${helper_status}. Check the launcher files before retrying."
+            ;;
+        *) ;;
+    esac
+    return 1
 }
 
 is_supported_install_platform() (

@@ -137,8 +137,10 @@ the original error takes precedence and the close failure is a warning.
 The Bash entrypoint isolates diagnostic writes so a closed descriptor or a
 broken pipe cannot replace the original refusal. It supervises the Python
 helper and keeps ordinary helper failures normalized to status 1.
-When only the helper returns 129, 130 or 143, the wrapper reports that code
-and returns 1. The files may already have changed. HUP, INT and TERM
+When only the helper returns 129, 130, 137 or 143, the wrapper reports
+that code and returns 1. The files may already have changed. A status of
+137 can also arise from an abrupt termination before cleanup. The wrapper
+reports the status without inferring the cause. HUP, INT and TERM
 received by the wrapper retain their public 129/130/143 statuses. Before forwarding
 TERM the wrapper checks the direct parent in the complete procfs stat record.
 The process name may contain a newline or a closing parenthesis. A failed

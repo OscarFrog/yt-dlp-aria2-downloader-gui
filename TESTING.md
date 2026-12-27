@@ -2795,10 +2795,12 @@ The automated suite checks, among other things:
   broken stderr. Confirm each diagnostic on the working stream, preserve
   status 2 for usage, 127 for a missing command, 69 for an unsupported
   platform and 1 for an invalid data path, with no stdout or installation.
-- During installation and removal, let the helper alone return 129, 130
-  or 143. Require wrapper status 1 and a diagnostic naming the helper
+- During installation and removal, let the helper alone return 129, 130,
+  137 or 143. Require wrapper status 1 and a diagnostic naming the helper
   status after any earlier message. Check closed stderr separately.
-  Confirm no extra diagnostic on 0, 65, 70 or 75.
+  Confirm no extra diagnostic on 0, 65, 70 or 75. Also let the disposable
+  helper terminate itself with SIGKILL. Require status 1 and exactly one
+  wrapper advisory for status 137 even if Bash prints its own notice.
 - Start the wrapper with inherited Bash job control in a new session.
   Confirm its disposable launcher helper stays in the wrapper's process
   group and job control is disabled during the wait. Stop the helper after
@@ -2808,7 +2810,8 @@ The automated suite checks, among other things:
   Check that the caller regains job control on return.
 - After installer cancellation, check the exit status and rollback separately
   from the captured diagnostics. Require a readable regular log without a
-  symlink. An empty log is valid. A traceback in the wrapper or process-group
+  symlink. An empty log is valid. Reject the helper status advisory when
+  the wrapper itself received a signal. A traceback in the wrapper or process-group
   cases, or an installation announcement after early INT, fails the test.
   In the early INT case, verify a real helper name containing both LF and
   a closing delimiter. Its TERM handler must acknowledge the same PID

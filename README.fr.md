@@ -133,7 +133,7 @@ Pour ZIP/Git, conservez le dossier source : le lanceur pointe vers celui-ci.
 Après un déplacement, relancez `./install-gui.sh install`.
 
 Si `install-gui.sh` signale que son programme auxiliaire a renvoyé le code
-129, 130 ou 143 pendant l’installation ou le retrait, vérifiez les fichiers
+129, 130, 137 ou 143 pendant l’installation ou le retrait, vérifiez les fichiers
 du lanceur avant de réessayer. La commande renvoie 1 même si les fichiers
 ont déjà changé.
 

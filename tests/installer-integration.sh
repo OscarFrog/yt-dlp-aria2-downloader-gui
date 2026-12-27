@@ -2746,6 +2746,8 @@ assert_installer_signal_log() {
     [[ -f ${log} && ! -L ${log} && -r ${log} ]] \
         || test_error "${label}: cannot verify the installer signal log."
     assert_file_not_contains "${log}" "${forbidden}" "${label}"
+    assert_file_not_contains "${log}" 'launcher helper returned status' "${label}"
+    assert_file_not_contains "${log}" 'Check the launcher files before retrying.' "${label}"
 }
 
 test_installer_signal_supervision() {
@@ -2775,16 +2777,17 @@ with tempfile.TemporaryDirectory(dir=sys.argv[2]) as work:
     (root / "install-gui.sh").write_bytes(Path(sys.argv[1]).read_bytes())
     (root / "download-video-gui.sh").touch(mode=0o700)
     (root / "private-launcher-manager.py").write_text(
-        "import os, sys\n"
+        "import os, signal, sys\n"
         "if sys.argv[1] != os.environ['ACTION']: sys.exit(80)\n"
+        "if os.environ['STATUS'] == 'kill': signal.raise_signal(signal.SIGKILL)\n"
         "if os.environ['NOTE']: print('helper note', file=sys.stderr)\n"
         "sys.exit(int(os.environ['STATUS']))\n",
         encoding="utf-8",
     )
     for action in ("install", "uninstall"):
-        for code in (0, 65, 70, 75, 129, 130, 143):
+        for code in (0, 65, 70, 75, 129, 130, 137, 143):
             summary = b""
-            if code in (129, 130, 143):
+            if code in (129, 130, 137, 143):
                 summary = (f"Error: launcher helper returned status {code}. "
                            "Check the launcher files before retrying.\n").encode()
             for mode in ("quiet", "note", "closed"):
@@ -2802,6 +2805,16 @@ with tempfile.TemporaryDirectory(dir=sys.argv[2]) as work:
                 )
                 if (result.returncode, result.stdout, result.stderr) != (int(code != 0), b"", expected):
                     raise RuntimeError(("helper status", action, code, mode, result))
+
+    # Bash can add its own termination notice. Require the wrapper's
+    # advice exactly once even when the helper could not run cleanup.
+    result = subprocess.run(
+        ["bash", "./install-gui.sh", "uninstall"], cwd=work, capture_output=True, timeout=10,
+        env=dict(os.environ, XDG_DATA_HOME=work, ACTION="uninstall", STATUS="kill", NOTE=""),
+    )
+    advice = b"Error: launcher helper returned status 137. Check the launcher files before retrying."
+    if result.returncode != 1 or result.stdout or result.stderr.splitlines().count(advice) != 1:
+        raise RuntimeError(("terminated helper", result))
 
 # The helper cannot exit successfully until the controller resumes it.
 helper = """
