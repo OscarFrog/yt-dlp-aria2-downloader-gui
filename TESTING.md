@@ -5976,6 +5976,18 @@ zero start coordinates, query phase, unknown source and original errno.
 No PID, start time or field value is published. A refusal still fails the
 sample. It cannot establish disappearance or authorize another census.
 
+Only the intermediate capture iterations after the nominal TERM call returns
+use the held group pidfd instead of binding a new handle while the engine is
+reaping its children. Each iteration still inventories adopted children,
+records new handles and rechecks the selected leader's start time before
+polling its exact generation. No event means still active. Accept only a
+single POLLIN, optionally with POLLHUP, for that descriptor as an exit
+observation. A different event fails the sample without another query.
+A missing handle requires a fresh group check. A refused check never falls
+back to polling. Registration, the pre-signal sample, both final censuses
+and rescue still require fresh group checks. No intermediate observation
+authorizes fixture release.
+
 A refusal in the HLS capture loop during the census, selected identity
 recheck or group check can carry a separate `hls_capture_loop`
 note. Its value is `before-nominal-term-return` or `after-nominal-term-return`

@@ -1108,6 +1108,65 @@ class ObservationFailureTests(unittest.TestCase):
                 self.assertEqual(first.__notes__, ['prior evidence'])
                 lookup.assert_called_once_with(pid)
 
+    def test_hls_capture_checks_the_held_group_only_after_term(self):
+        module = ProcessTests.hls_witness_module()
+        witness = object.__new__(module.CancellationWitness)
+        pid, start, fd = 321, 87, 18
+        key = pid, start
+        row = dict(parent=os.getpid(), start=start, state='R', group=pid, session=pid)
+        witness.records, witness.descriptors = {}, {}
+        witness.descendants_at_signal = ()
+        before_error = module.observer.ObservationError(errno.EIO, origin='native')
+        final_error = module.observer.ObservationError(errno.EIO, origin='native')
+        with (mock.patch.object(module.observer, 'snapshot', side_effect=dict),
+              mock.patch.object(module, 'direct_children', return_value={pid}),
+              mock.patch.object(module, 'identity', return_value=row) as identity,
+              mock.patch.object(module.os, 'pidfd_open', return_value=fd) as bind,
+              mock.patch.object(module.select, 'poll') as poll,
+              mock.patch.object(module.observer, 'threads_are_quiescent', side_effect=before_error) as fresh):
+            # A newly adopted child still needs admission and a separate identity check.
+            poll.return_value.poll.return_value = []
+            self.assertEqual(witness.sample(capture_after_term=True), {pid: row})
+            self.assertEqual(identity.call_args_list, [mock.call(pid)] * 3)
+            self.assertEqual(witness.descriptors, {key: fd})
+            poll.return_value.register.assert_called_once_with(fd, select.POLLIN)
+            poll.return_value.poll.assert_called_once_with(0)
+            for mask in (select.POLLIN, select.POLLIN | select.POLLHUP):
+                poll.return_value.poll.return_value = [(fd, mask)]
+                self.assertEqual(witness.sample(capture_after_term=True), {})
+            bind.assert_called_once_with(pid)
+            poll.reset_mock()
+            with self.assertRaises(module.observer.ObservationError) as before:
+                witness.sample(capture_after_term=False)
+            self.assertIs(before.exception, before_error)
+            self.assertEqual(json.loads(before_error.__notes__[0]),
+                             {'hls_capture_loop': 'before-nominal-term-return'})
+            # Even a readable handle in the capture loop cannot settle the final census.
+            fresh.side_effect = final_error
+            with self.assertRaises(module.observer.ObservationError) as final:
+                witness.quiescent()
+            self.assertIs(final.exception, final_error)
+            self.assertFalse(getattr(final_error, '__notes__', ()))
+            self.assertEqual(fresh.call_args_list, [mock.call(pid, row)] * 2)
+            poll.assert_not_called()
+            fresh.reset_mock()
+            for event in ((fd, select.POLLNVAL), (fd, select.POLLHUP), (fd, select.POLLIN | select.POLLERR),
+                          (fd + 1, select.POLLIN)):
+                poll.return_value.poll.side_effect = [[event], [(fd, select.POLLIN)]]
+                with self.assertRaises(module.observer.ObservationError) as caught:
+                    witness.sample(capture_after_term=True)
+                self.assertEqual((caught.exception.errno, caught.exception.origin), (errno.EIO, 'capture-pidfd'))
+                self.assertEqual(json.loads(caught.exception.__notes__[0]),
+                                 {'hls_capture_loop': 'after-nominal-term-return'})
+                poll.return_value.poll.assert_called_once_with(0)
+                poll.reset_mock()
+            identity.side_effect = (row, dict(row, start=start + 1))
+            with self.assertRaisesRegex(AssertionError, 'attributed process identity is uncertain'):
+                witness.sample(capture_after_term=True)
+            identity.side_effect = None
+            fresh.assert_not_called()
+            poll.assert_not_called()
+
     def test_hls_quiescence_failure_after_snapshot_keeps_only_public_evidence(self):
         """A successful census does not explain a later failure to check a group."""
         module = ProcessTests.hls_witness_module()
@@ -1115,6 +1174,7 @@ class ObservationFailureTests(unittest.TestCase):
         witness = object.__new__(module.CancellationWitness)
         row = dict(parent=1, start=91357, state='R', group=78, session=78)
         witness.records = {(45321, row['start']): row}
+        witness.descriptors = {}  # No bound handle can answer this group query.
         public = dict(schema=3, complete=True, errno=errno.EIO, operation='fdinfo',
                       phase='query', source='unknown')
         wire = dict(errno=errno.EIO, operation='fdinfo', phase='query', source='unknown',

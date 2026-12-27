@@ -41,6 +41,19 @@ def identity(pid):
             return None
 
 
+def held_group_exited(descriptor, *, origin):
+    """Return None when this generation has no retained pidfd."""
+    if descriptor is None:
+        return None
+    poller = select.poll()
+    poller.register(descriptor, select.POLLIN)
+    events = poller.poll(0)
+    if events and events not in ([(descriptor, select.POLLIN)],
+                                 [(descriptor, select.POLLIN | select.POLLHUP)]):
+        raise observer.ObservationError(errno.EIO, origin=origin)
+    return bool(events)
+
+
 def note_capture_stage(first, capture_after_term):
     """Only recurring capture samples have a known order against the nominal send."""
     if type(capture_after_term) is bool:
@@ -269,7 +282,15 @@ class CancellationWitness:
             if current['start'] != row['start']:
                 raise AssertionError('HLS attributed process identity is uncertain')
             try:
-                quiet = observer.threads_are_quiescent(pid, current)
+                # While the engine is reaping children, avoid rebinding a group
+                # we just revalidated. Admission and both final censuses still
+                # require fresh group checks.
+                quiet = None
+                if capture_after_term is True:
+                    descriptor = self.descriptors.get((pid, current['start']))
+                    quiet = held_group_exited(descriptor, origin='capture-pidfd')
+                if quiet is None:
+                    quiet = observer.threads_are_quiescent(pid, current)
             except observer.ObservationError as first:
                 note_capture_stage(first, capture_after_term)
                 raise
@@ -409,15 +430,7 @@ class CancellationWitness:
             # One bound consumer that has not exited already disproves completion.
             # Rescue still takes the full census, including adopted descendants.
             descriptor = self.descriptors.get(self.consumer)
-            consumer_pending = False
-            if descriptor is not None:
-                poller = select.poll()
-                poller.register(descriptor, select.POLLIN)
-                events = poller.poll(0)
-                if events and events not in ([(descriptor, select.POLLIN)],
-                                             [(descriptor, select.POLLIN | select.POLLHUP)]):
-                    raise observer.ObservationError(errno.EIO, origin='consumer-pidfd')
-                consumer_pending = not events
+            consumer_pending = held_group_exited(descriptor, origin='consumer-pidfd') is False
             quiet = not consumer_pending and self.quiescent()
         except observer.ObservationError as first:
             # communicate already delivered both streams. Retain the native refusal
