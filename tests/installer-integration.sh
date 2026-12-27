@@ -3395,8 +3395,11 @@ test_installer_allocation_failure_cleanup() {
         "${COPIED_PROJECT}/private-launcher-manager.py" \
         "${TEST_ROOT}/installer-allocation-failures" \
         "${COPIED_PROJECT}/download-video-gui.sh" <<'PYTHON_ALLOCATION_FAILURES'
+import contextlib
 import errno
 import importlib.util
+import io
+import os
 import pathlib
 import sys
 from unittest import mock
@@ -3562,6 +3565,65 @@ else:
 finally:
     module.os.write = original_write
 assert_no_staging(data_home)
+
+
+def check_io_diagnostic(action, failure, operation, number):
+    data = test_root / f"diagnostic-{action}-{failure}"
+    data.mkdir(mode=0o700)
+    if failure == "inspect":
+        (data / "applications").mkdir(mode=0o700)
+    argv = [helper_path, action, "--data-home", str(data)]
+    if action == "install":
+        argv += ["--launcher-target", launcher_target, "--icon-source", str(test_root / "missing-icon.svg")]
+    injected = OSError(number, "injected message", "unrelated name")
+    injected.add_note("unrelated note")
+    original_stat, original_write, original_replace = os.stat, os.write, os.replace
+    calls = 0
+
+    def inspect(name, *args, **kwargs):
+        if failure == "inspect" and name == "applications" and kwargs.get("dir_fd") is not None:
+            raise injected
+        return original_stat(name, *args, **kwargs)
+
+    def write(fd, payload):
+        nonlocal calls
+        if failure in ("desktop", "icon") and fd > 2:
+            suffix = ".desktop" if failure == "desktop" else ".tmp"
+            if os.readlink(f"/proc/self/fd/{fd}").endswith(suffix):
+                calls += 1
+                if calls == 1:
+                    return original_write(fd, payload[:7])
+                raise injected
+        return original_write(fd, payload)
+
+    def publish(source, target, **kwargs):
+        if failure == "publish" and source == target == "launch":
+            raise injected
+        return original_replace(source, target, **kwargs)
+
+    out, err = io.StringIO(), io.StringIO()
+    with (mock.patch.object(sys, "argv", argv), mock.patch.object(module.os, "stat", inspect),
+          mock.patch.object(module.os, "write", write), mock.patch.object(module.os, "replace", publish),
+          mock.patch.object(module, "install_shutdown_signal_handlers"),
+          mock.patch.object(module, "enable_immediate_shutdown_delivery"),
+          contextlib.redirect_stdout(out), contextlib.redirect_stderr(err)):
+        status = module.main()
+    code = f"(errno={number}, code={errno.errorcode[number]})"
+    message = f"Error: unable to {operation.format(data=data)} {code}.\n"
+    if (status, out.getvalue(), err.getvalue()) != (70, "", message):
+        raise AssertionError((action, failure, status, out.getvalue(), err.getvalue(), message))
+    if failure in ("desktop", "icon") and calls != 2:
+        raise AssertionError("partial write not reached")
+    assert_no_staging(data)
+    if any(path.is_symlink() or path.is_file() for path in data.rglob("*")):
+        raise AssertionError("unexpected launcher publication")
+
+
+for action in ("install", "uninstall"):
+    check_io_diagnostic(action, "inspect", "inspect installation directory: {data}/applications", errno.EACCES)
+check_io_diagnostic("install", "desktop", "prepare the desktop entry", errno.ENOSPC)
+check_io_diagnostic("install", "icon", "prepare the application icon", errno.ENOSPC)
+check_io_diagnostic("install", "publish", "publish the launcher link: {data}/" + module.APP_ID + "/launch", errno.EIO)
 PYTHON_ALLOCATION_FAILURES
 }
 

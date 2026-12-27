@@ -207,6 +207,20 @@ def filesystem_error_code(error: OSError) -> str:
     return f"(errno={number}, code={errno.errorcode.get(number, 'UNKNOWN')})"
 
 
+class LauncherDiagnostic(str):
+    """Only these exception notes are meant for the installer's user."""
+
+
+@contextmanager
+def launcher_operation(operation: str) -> Iterator[None]:
+    """Keep the original I/O error through rollback and report its operation in main."""
+    try:
+        yield
+    except OSError as exc:
+        exc.add_note(LauncherDiagnostic(f"unable to {operation} {filesystem_error_code(exc)}"))
+        raise
+
+
 def directory_open_flags() -> int:
     required_flags = ("O_CLOEXEC", "O_DIRECTORY", "O_NOFOLLOW")
 
@@ -266,7 +280,8 @@ def open_child_directory(
     for _attempt in range(MAX_DIRECTORY_BIND_ATTEMPTS):
         validate_directory_ancestor(parent_fd, os.path.dirname(display_path))
         try:
-            path_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            with launcher_operation(f"inspect installation directory: {display_path}"):
+                path_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
             if not create:
                 if missing_ok:
@@ -1446,14 +1461,14 @@ def install_launcher(
         rollback_failures: list[tuple[str, BaseException]] = []
         cleanup_failures: list[tuple[str, BaseException]] = []
         try:
-            with defer_shutdown_interruptions():
+            with defer_shutdown_interruptions(), launcher_operation("prepare the desktop entry"):
                 desktop_temporary = create_temporary_file(
                     applications_fd,
                     f".{APP_ID}.",
                     ".desktop",
                     desktop_content,
                 )
-            with defer_shutdown_interruptions():
+            with defer_shutdown_interruptions(), launcher_operation("prepare the application icon"):
                 icon_temporary = create_temporary_file(
                     icon_fd,
                     f".{APP_ID}.",
@@ -1499,13 +1514,14 @@ def install_launcher(
             validate_managed_path_identities(
                 data_home, data_fd, applications_fd, launcher_fd, icon_fd
             )
-            launcher_publication_attempted = True
-            os.replace(
-                "launch",
-                "launch",
-                src_dir_fd=launcher_temporary_fd,
-                dst_dir_fd=launcher_fd,
-            )
+            with launcher_operation(f"publish the launcher link: {launch_path}"):
+                launcher_publication_attempted = True
+                os.replace(
+                    "launch",
+                    "launch",
+                    src_dir_fd=launcher_temporary_fd,
+                    dst_dir_fd=launcher_fd,
+                )
             raise_pending_shutdown()
             if os.readlink("launch", dir_fd=launcher_fd) != launcher_target:
                 raise LauncherError("published launcher target is incorrect")
@@ -1869,7 +1885,11 @@ def main() -> int:
             report_diagnostic(f"Error: {exc}.")
             result_status = EXIT_VALIDATION
         except OSError as exc:
-            report_diagnostic(f"Error: launcher filesystem operation failed: {exc}.")
+            notes = getattr(exc, "__notes__", ())
+            detail = next((note for note in notes if isinstance(note, LauncherDiagnostic)), None)
+            if detail is None:
+                detail = f"launcher filesystem operation failed: {exc}"
+            report_diagnostic(f"Error: {detail}.")
             result_status = EXIT_IO
 
         raise_pending_shutdown()

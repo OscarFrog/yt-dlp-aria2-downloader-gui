@@ -2897,6 +2897,10 @@ The automated suite checks, among other things:
   Verify the numeric and symbolic cause, including an unknown number.
   Preserve the original exception without displaying its extra filename or
   message and check that all original entries remain intact.
+  Fail the child directory lookup during installation and removal. Stop each
+  temporary write after seven bytes and fail launcher link publication separately.
+  Require helper status 70 with the correct operation, numeric and symbolic
+  cause and no new launcher file, link or staging entry.
   Fail a second open of the data home, a managed branch and the launcher
   target. Require the system cause without claiming a replacement.
   Keep the existing missing-target and changed-inode assertions.
