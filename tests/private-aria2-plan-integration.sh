@@ -418,8 +418,10 @@ for index, protocol in enumerate(('m3u8_native', 'https', 'http_dash_segments'))
                 target(p).update({key: 12.5, 'is_live': False})), 'TRANSPORT_UNSAFE')
 for index, protocol in enumerate(('rtmp', 'rtmpe', 'rtmps', 'https+rtmp')):
     reject(f'rtmp-{index}', lambda p, protocol=protocol: delta(p).update(protocol=protocol), 'TRANSPORT_UNSAFE')
-reject('rtmp-without-protocol', lambda p: delta(p).update(
-    protocol=None, url='RTMP://example.invalid/app?private=' + url_marker), 'TRANSPORT_UNSAFE')
+rtmp_url = 'RTMP://example.invalid/app?private=' + url_marker
+reject('rtmp-without-protocol', lambda p: delta(p).update(protocol=None, url=rtmp_url), 'TRANSPORT_UNSAFE')
+reject('rtmp-omitted-protocol', lambda p: (delta(p).pop('protocol'), delta(p).update(url=rtmp_url)), 'TRANSPORT_UNSAFE')
+reject('rtmp-empty-protocol', lambda p: delta(p).update(protocol='', url=rtmp_url), 'TRANSPORT_UNSAFE')
 
 for label, template, safe, transport, diagnostic_id in refused + accepted:
     case = root / label

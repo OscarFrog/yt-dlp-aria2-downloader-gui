@@ -3320,8 +3320,10 @@ The automated suite checks, among other things:
 - a SAMPLE-AES recording first proves that yt-dlp alone gives its synthetic URL
   to FFmpeg. The engine must then fail with `YTDLP_FFMPEG_REFUSED` without an
   FFmpeg media invocation, an output or a private value. Private-plan cases
-  refuse clips and RTMP with `TRANSPORT_UNSAFE` and select `transport=isolated`
-  for every protocol outside the self-contained list;
+  refuse clips and RTMP with `TRANSPORT_UNSAFE`, including RTMP URLs with an
+  omitted, null or empty protocol. Check classification, resource planning and
+  native preflight. Other protocols outside the self-contained list must
+  select `transport=isolated`;
 - malformed or secret-bearing protocol metadata produces no traceback or raw
   protocol diagnostic, and case-insensitive duplicate header names select
   native transport without rewriting the header values;

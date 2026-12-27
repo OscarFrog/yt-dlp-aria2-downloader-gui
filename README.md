@@ -216,6 +216,7 @@ On-demand HLS is transferred while FFmpeg is unavailable to yt-dlp, then merged
 or converted from the local files. A stream that only FFmpeg can open is refused
 with `YTDLP_FFMPEG_REFUSED`. Clips, partial media and RTMP are refused with
 `TRANSPORT_UNSAFE`, because an external program would receive the private URL.
+RTMP URLs are also refused when the protocol field is missing, null or empty.
 If a required HLS or DASH fragment remains unavailable after retries, the
 download fails instead of publishing an incomplete result.
 

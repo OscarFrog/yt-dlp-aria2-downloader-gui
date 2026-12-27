@@ -1163,9 +1163,9 @@ def require_private_transfer_tools(plan: dict, selected: dict) -> None:
     formats = selected.get('requested_formats') or [selected]
     for item in formats:
         protocols = item.get('protocol')
-        names = protocols.split('+') if isinstance(protocols, str) else []
+        names = protocols.split('+') if isinstance(protocols, str) and protocols else []
         url = item.get('url')
-        # yt-dlp derives a missing protocol from the URL scheme.
+        # An empty protocol, like a missing one, leaves the URL scheme to check.
         if any(name.startswith('rtmp') for name in names) or (
                 not names and isinstance(url, str) and url.lower().startswith('rtmp')):
             raise PlanError(

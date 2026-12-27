@@ -222,7 +222,8 @@ Le HLS à la demande est transféré sans que yt-dlp ait accès à FFmpeg, puis
 fusionné ou converti à partir des fichiers locaux. Un flux que seul FFmpeg peut
 ouvrir est refusé avec `YTDLP_FFMPEG_REFUSED`. Les extraits, les médias partiels
 et le RTMP sont refusés avec `TRANSPORT_UNSAFE`, car un programme externe
-recevrait l'URL privée.
+recevrait l'URL privée. Le refus du RTMP s’applique aussi lorsque les
+métadonnées omettent le protocole ou indiquent une valeur nulle ou vide.
 Si un fragment HLS ou DASH nécessaire reste indisponible après les tentatives,
 le téléchargement échoue au lieu de publier un résultat incomplet.
 

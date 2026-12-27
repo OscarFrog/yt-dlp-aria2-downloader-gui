@@ -1251,8 +1251,10 @@ transfer.
 Two requests need an external tool whatever the protocol. A clip or a start
 offset (`section_start`, `section_end`) makes yt-dlp cut the remote media with
 FFmpeg, and RTMP uses rtmpdump. The helper refuses both before media transfer
-with status 65 and `TRANSPORT_UNSAFE`. Direct HTTP(S), DASH and other native
-transfers retain their existing transport, supervision and publication contracts.
+with status 65 and `TRANSPORT_UNSAFE`. When the selected protocol is absent,
+null or an empty string, the helper also checks the URL scheme for RTMP.
+Direct HTTP(S), DASH and other native transfers retain their existing transport,
+supervision and publication contracts.
 
 The classifier sends other unsupported transport features to native yt-dlp. Malformed
 URL/header fields encountered during direct classification remain validation
