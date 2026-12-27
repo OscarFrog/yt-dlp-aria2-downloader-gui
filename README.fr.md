@@ -514,6 +514,8 @@ Conservez une copie de toute entrée `yt-dlp-aria2-downloader.desktop`
 personnalisée dans `$XDG_DATA_HOME/applications` (par défaut
 `~/.local/share/applications`). L’installateur portable remplace cette
 entrée à l’installation et la retire à la désinstallation.
+Si le lanceur est incomplet, la désinstallation ne retire que les éléments
+qu’elle a pu sauvegarder. Une erreur de sauvegarde arrête le retrait.
 
 Si une modification du lanceur est interrompue ou si sa restauration échoue,
 recherchez les fichiers cachés `.*.recovery.*.backup` à côté de l’entrée de

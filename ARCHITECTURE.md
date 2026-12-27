@@ -200,6 +200,8 @@ Before the uninstall sweep or any backup, check that an existing `launch`
 entry is a symbolic link, as required at installation. A conflicting file
 or directory stops the transaction before removal of any launcher component.
 An absent link or an absent launcher directory permits partial cleanup.
+Uninstall attempts removal and rollback only for entries that had a backup.
+A missing entry has no prior contents to remove or restore.
 Stale cleanup recognizes only the current and legacy private token formats.
 After that sweep, transaction cleanup owns a launcher stage only once its
 `mkdir` succeeds, even if opening the new directory subsequently fails.

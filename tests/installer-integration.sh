@@ -1593,6 +1593,35 @@ for failure_step in (1, 2, 3):
     assert_no_private_artifacts(data_home)
 
 
+# A partial installation must only attempt to remove entries it backed up.
+for missing in (module.DESKTOP_NAME, "launch", module.ICON_NAME):
+    data_home = test_root / f"partial-removal-{missing}"
+    module.install_launcher(str(data_home), str(old_target), str(old_icon))
+    entries = (
+        data_home / "applications" / module.DESKTOP_NAME,
+        data_home / module.APP_ID / "launch",
+        data_home / "icons/hicolor/scalable/apps" / module.ICON_NAME,
+    )
+    next(entry for entry in entries if entry.name == missing).unlink()
+    attempted = []
+    original_remove = module.unlink_known_file
+
+    def track_removal(directory_fd: int, name: str, label: str) -> bool:
+        attempted.append(name)
+        return original_remove(directory_fd, name, label)
+
+    module.unlink_known_file = track_removal
+    try:
+        module.uninstall_launcher(str(data_home))
+    finally:
+        module.unlink_known_file = original_remove
+    if attempted != [entry.name for entry in entries if entry.name != missing]:
+        raise RuntimeError(f"unexpected removal attempts for missing {missing}: {attempted}")
+    if any(map(os.path.lexists, entries)):
+        raise RuntimeError(f"partial cleanup left a component for missing {missing}")
+    assert_no_private_artifacts(data_home)
+
+
 # If removal and then restoration both fail, the remaining links can be
 # the only copies. A later transaction must not sweep them as stale stages.
 recovery_home = test_root / "failed-restoration"

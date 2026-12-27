@@ -479,6 +479,8 @@ and nonempty. Otherwise, check `HOME`, which supplies the default path.
 Save a copy of any custom `yt-dlp-aria2-downloader.desktop` entry under
 `$XDG_DATA_HOME/applications` (by default `~/.local/share/applications`).
 The portable installer replaces that entry and removes it on uninstall.
+If part of the launcher is already missing, uninstall removes only the
+components it could back up. A backup error stops removal.
 
 If a launcher change is interrupted or cannot be rolled back, look for hidden
 `.*.recovery.*.backup` files beside the desktop entry, icon or launcher link.

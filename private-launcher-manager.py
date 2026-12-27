@@ -1710,7 +1710,7 @@ def uninstall_launcher(
             validate_managed_path_identities(
                 data_home, data_fd, applications_fd, launcher_fd, icon_fd
             )
-            if applications_fd is not None:
+            if applications_fd is not None and desktop_backup:
                 desktop_removal_attempted = True
                 launcher_removed = unlink_known_file(
                     applications_fd,
@@ -1718,7 +1718,7 @@ def uninstall_launcher(
                     desktop_path,
                 )
                 raise_pending_shutdown()
-            if launcher_fd is not None:
+            if launcher_fd is not None and launcher_backup:
                 launcher_removal_attempted = True
                 launcher_removed = (
                     unlink_known_file(
@@ -1731,7 +1731,7 @@ def uninstall_launcher(
                     or launcher_removed
                 )
                 raise_pending_shutdown()
-            if icon_fd is not None:
+            if icon_fd is not None and icon_backup:
                 icon_removal_attempted = True
                 launcher_removed = (
                     unlink_known_file(

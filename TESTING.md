@@ -2865,6 +2865,9 @@ The automated suite checks, among other things:
   cases preserved. A real staging `mkdir` collision after stale cleanup must preserve the
   original directory, link and target while removing owned temporary files.
   An open failure after successful creation must remove the new stage.
+  Omit the desktop entry, link or icon in turn, retaining its parent.
+  Require exactly the other two removal attempts in order and verify
+  the final state, including the absence of backup files.
   Inject a failure after the last removal and refuse all three restores.
   Require the original exception, reverse restoration order and all three
   diagnostics. Check each surviving inode and its content or link target
