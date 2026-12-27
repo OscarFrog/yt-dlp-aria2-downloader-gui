@@ -2869,6 +2869,9 @@ The automated suite checks, among other things:
   Require the original exception, reverse restoration order and all three
   diagnostics. Check each surviving inode and its content or link target
   before and after the next removal, reinstallation and removal.
+  With a relative HOME, check the resolved data path diagnostic when
+  XDG_DATA_HOME is absent and when it is empty. Preserve status 1 with
+  closed or broken stderr and check that the refused path stays absent.
   Begin the HUP publication test with HUP ignored. The helper must install
   its own handler, return status 129 and restore the previous entries.
   Overlapping install/uninstall transactions must follow a serial order, each

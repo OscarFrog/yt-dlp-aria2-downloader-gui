@@ -506,6 +506,10 @@ Si un signal interrompt `desktop-file-validate`, l’installateur indique
 le numéro du signal et conserve le lanceur précédent. Réessayez lorsque
 le validateur peut terminer son travail.
 
+L’installateur exige un chemin de données absolu. Vérifiez `XDG_DATA_HOME`
+si cette variable est définie et non vide. Sinon, vérifiez `HOME`, qui
+détermine le chemin par défaut.
+
 Conservez une copie de toute entrée `yt-dlp-aria2-downloader.desktop`
 personnalisée dans `$XDG_DATA_HOME/applications` (par défaut
 `~/.local/share/applications`). L’installateur portable remplace cette

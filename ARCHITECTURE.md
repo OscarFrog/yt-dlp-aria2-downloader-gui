@@ -79,6 +79,10 @@ The portable desktop entry uses the RPM entry's localized names, keywords,
 categories and startup notification setting. Its stable per-user launcher
 path is a single string in `TryExec` and a quoted command in `Exec`.
 
+The installer checks the resolved data path before dispatch. When
+`XDG_DATA_HOME` is unset or empty, it checks `$HOME/.local/share`.
+A relative path in either case fails with status 1.
+
 The portable launcher manager requires the data root and managed directories to
 be owned by the current user and not writable by group or others, rejects the
 filesystem root, rejects data paths that are not valid UTF-8 desktop-entry

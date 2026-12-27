@@ -473,6 +473,9 @@ or clearing stale files. Check the conflicting item before retrying.
 If a signal stops `desktop-file-validate`, the installer reports the signal
 and leaves the previous launcher in place. Retry once the validator can finish.
 
+The installer needs an absolute data path. Check `XDG_DATA_HOME` if set
+and nonempty. Otherwise, check `HOME`, which supplies the default path.
+
 Save a copy of any custom `yt-dlp-aria2-downloader.desktop` entry under
 `$XDG_DATA_HOME/applications` (by default `~/.local/share/applications`).
 The portable installer replaces that entry and removes it on uninstall.

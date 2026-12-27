@@ -333,7 +333,7 @@ env = {"PATH": str(bin_dir), "XDG_DATA_HOME": str(root / "refused-home")}
 
 def check(args, status, marker):
     command = ["/usr/bin/bash", str(installer), *args]
-    target = root / env["XDG_DATA_HOME"]
+    target = root / (env.get("XDG_DATA_HOME") or f"{env['HOME']}/.local/share")
     # Prove which rejection is reached before making the diagnostic unreadable.
     for sink in ("capture", "closed", "broken"):
         writer = subprocess.PIPE
@@ -371,7 +371,13 @@ check(["UNINSTALL"], 2, b"Usage:")
 del env["BASHOPTS"]
 check(["install"], 69, b"requires Fedora 45")
 env["XDG_DATA_HOME"] = "relative"
-check(["uninstall"], 1, b"must resolve to an absolute path")
+check(["uninstall"], 1, b"must resolve to an absolute path: relative")
+env["HOME"] = "relative-home"
+del env["XDG_DATA_HOME"]
+fallback = b"the XDG data path must resolve to an absolute path: relative-home/.local/share"
+check(["install"], 1, fallback)
+env["XDG_DATA_HOME"] = ""
+check(["uninstall"], 1, fallback)
 PYTHON_INSTALLER_STDERR
 
     readonly MISSING_PROJECT="${TEST_ROOT}/missing-gui-project"

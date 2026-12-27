@@ -102,7 +102,7 @@ initialize_install_paths() {
 
     data_home=${XDG_DATA_HOME:-${HOME}/.local/share}
     if [[ ${data_home} != /* ]]; then
-        installer_stderr "Error: XDG_DATA_HOME must resolve to an absolute path: ${data_home}"
+        installer_stderr "Error: the XDG data path must resolve to an absolute path: ${data_home}"
         exit 1
     fi
     if [[ ${data_home} == / ]]; then
