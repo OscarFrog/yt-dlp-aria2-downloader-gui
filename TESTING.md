@@ -5341,6 +5341,12 @@ Require 70 when help cannot be delivered, including unbuffered output.
 Check that a closed stdout does not redirect the help text to stderr.
 A missing required option must still return 2 with no standard output.
 
+Exercise the engine's `media-local-safe` decision with a temporary
+destination. Check that 0 stays in place and only 1 allocates a separate
+workspace. Require 129, 130 and 143 to propagate unchanged and other
+unexpected statuses to stop with 73. Check both the storage announcement
+and the actual directory contents.
+
 The private-plan suite exercises shared/exclusive ancestor reservations,
 including `tests/coordination-integration.py` against isolated copies of both
 historical UID roots. Real locks cover nominal conflicts, old/new launch orders,

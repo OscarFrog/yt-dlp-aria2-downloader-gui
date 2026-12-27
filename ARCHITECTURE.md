@@ -445,9 +445,11 @@ to the current single native-audio profile.
    filename-family reservations follow metadata planning. A shared media destination need not have private
    permissions. `private-aria2-plan.py media-local-safe` checks the actual
    filesystem and physical owner/write chain to decide whether external tools
-   may safely work there. Otherwise a separate private local disk workspace
-   becomes the processing directory; the chosen destination remains the final
-   publication target. `report_abandoned_private_aria2_staging` reports old
+   may safely work there. Status 0 keeps processing in place. Only status 1
+   selects a separate private local disk workspace and keeps the chosen
+   destination as the final publication target. Statuses 129, 130 and 143
+   stop the engine unchanged. Any other failure stops it with 73 before
+   workspace creation. `report_abandoned_private_aria2_staging` reports old
    destination residues for manual inspection; it does not recover or delete
    them by pattern, age or a marker alone.
 5. Use the shared `private-root` allocator for local mode-`0700` metadata

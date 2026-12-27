@@ -376,9 +376,10 @@ La configuration personnelle et les plugins yt-dlp sont désactivés.
   présente une fenêtre de collision tardive avec d'autres programmes : il n'offre
   pas une garantie atomique de non-écrasement. La publication réseau/depuis un
   espace privé refuse les collisions tardives. [Détails](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/ARCHITECTURE.md#shared-destination-reservations).
-- Si le programme qui choisit le mode de transfert, prépare le plan aria2
-  ou vérifie la destination native est interrompu, le transfert ne démarre
-  pas. La commande renvoie 129 pour HUP, 130 pour INT ou 143 pour TERM.
+- Si le programme est interrompu pendant le choix de l’espace de travail
+  ou du mode de transfert, la préparation du plan aria2 ou la vérification
+  de la destination native, le transfert ne démarre pas. La commande renvoie
+  129 pour HUP, 130 pour INT ou 143 pour TERM.
 - Les titres comme `… et la suite` et `Chanson／Artiste` conservent leurs
   caractères lors de la réservation du nom. Sous Linux, le gestionnaire de
   fichiers peut masquer un fichier dont le nom commence par un point.

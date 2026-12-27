@@ -3898,6 +3898,7 @@ private_directory_chain_is_safe() {
 
 # Canonicalize and lock the destination before creating any transfer state.
 prepare_output_directory() {
+    local storage_status=0
     local opened_identity=''
     local literal_dollar='%(id&$|$)s'
     if [[ -z ${OUTPUT_DIR} ]]; then
@@ -3946,6 +3947,12 @@ prepare_output_directory() {
     if python3 -I -B "${PRIVATE_ARIA2_HELPER}" media-local-safe --output-dir "${OUTPUT_DIR}"; then
         report_abandoned_private_aria2_staging
     else
+        storage_status=$?
+        if ((storage_status != 1)); then
+            preserve_validation_interrupt "${storage_status}"
+            error 'unable to select the media workspace.'
+            exit 73
+        fi
         local media_root=''
         # shellcheck disable=SC2310 # An invalid disk-root reply forbids workspace creation.
         if ! capture_aria2_reply media_root private-root --disk; then

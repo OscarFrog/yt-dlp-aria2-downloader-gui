@@ -340,6 +340,41 @@ exit 86
                     self.assertEqual((result.returncode, result.stdout, result.stderr),
                                      (status, b'', f'Error: {message}\n'.encode()))
 
+    def test_only_storage_verdict_one_selects_a_private_workspace(self):
+        """A failed probe must not silently change where the engine looks for partial files."""
+        engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+        self.assertTrue(engine.endswith('main "$@"\n'))
+        actor = engine.removesuffix('main "$@"\n') + r'''
+PRIVATE_ARIA2_HELPER=helper OUTPUT_DIR=$PWD MACHINE_PROGRESS=true helper_status=$1
+acquire_output_lock() { [[ $1 == "$PWD" ]] || exit 98; }
+report_abandoned_private_aria2_staging() { printf 'local\n'; }
+python3() {
+    [[ $# == 6 && $1 == -I && $2 == -B && $3 == helper && $4 == media-local-safe &&
+        $5 == --output-dir && $6 == "$PWD" ]] || exit 97
+    return "$helper_status"
+}
+capture_aria2_reply() {
+    [[ $2 == private-root && $3 == --disk ]] || exit 96
+    printf -v "$1" '%s' "$PWD"
+}
+prepare_output_directory
+'''
+        for status in (0, 1, 2, 65, 70, 129, 130, 137, 143):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as work:
+                result = subprocess.run(['bash', '-s', '--', str(status)], cwd=work, input=actor,
+                                        text=True, capture_output=True, timeout=5)
+                expected = status if status in (129, 130, 143) else 0 if status in (0, 1) else 73
+                self.assertEqual(result.returncode, expected, result.stderr)
+                output = {0: 'local\n', 1: 'YTDLP_STORAGE|local-disk\n'}.get(status, '')
+                self.assertEqual(result.stdout, output)
+                self.assertEqual(len(list(Path(work).iterdir())), int(status == 1))
+                if expected == 73:
+                    self.assertIn('unable to select the media workspace', result.stderr)
+                elif status == 1:
+                    self.assertIn('requires local disk staging', result.stderr)
+                else:
+                    self.assertEqual(result.stderr, '')
+
     def test_interrupted_transport_helper_stops_before_transfer(self):
         """A valid-looking reply cannot override the helper or a pending engine stop."""
         engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
