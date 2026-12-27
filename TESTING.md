@@ -5246,7 +5246,11 @@ a drain on persistent faults. Exercise a progress event split across
 worker exit without a final newline. The complete event must render.
 A distinct read error during polling or final drain must drop the pending
 prefix and report unavailable progress without skipping result verification.
-Repeat both cases with a diagnostic on stderr. Closing only the diagnostic
+After a polling read error, check recovery on both a short read at EOF
+and a full 65,536-byte read. For the full read, separate two failed worker
+probes with a confirmed presence. Require both complete events to render
+and final verification to run after confirmed exit.
+Repeat the polling and final drain errors with a diagnostic on stderr. Closing only the diagnostic
 reader must preserve the read status and the entire progress stream.
 For the engine, forbid wait on the looping entry and require the
 worker to remain tracked. Inject a failed field split with a

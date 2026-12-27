@@ -970,11 +970,21 @@ prefix='YTDLP_POSTPROCESS|started|FFmpeg'
 stage=prefix
 exec 4>&1
 process_is_running() {
-    if [[ ${stage} == prefix ]]; then
+    # A confirmed presence separates two failed probes before exit.
+    if [[ ${stage} == empty ]]; then
+        printf '%sMetadata\n%s' "${prefix}" "${prefix}" >>"${LOG_FILE}" || exit 80
+        stage=prefix
+        return 2
+    elif [[ ${stage} == prefix ]]; then
         [[ ${pending_data} == "${prefix}" ]] || exit 81
         printf '%s' Metadata >>"${LOG_FILE}" || exit 82
         stage=suffix
-        if [[ ${scenario} == active || ${scenario} == recover ]]; then return 0; fi
+        if [[ ${scenario} == active || ${scenario%-full} == recover ]]; then return 0; fi
+    elif [[ ${scenario} == recover-full && ${stage} == observed ]]; then
+        # A full read succeeds and must clear the previous read error.
+        printf '%-65536s' $'suffix\n'"${prefix}"$'Metadata\n' >>"${LOG_FILE}" || exit 85
+        stage=resumed
+        return 2
     elif [[ ${scenario} == recover && ${stage} == observed ]]; then
         printf 'suffix\n%sMetadata\n' "${prefix}" >>"${LOG_FILE}" || exit 85
         stage=resumed
@@ -999,20 +1009,23 @@ read() {
     fi
     builtin read "$@"
 }
-if [[ ${scenario} == recover ]]; then
+if [[ ${scenario} == recover-full ]]; then
+    stage=empty
+    : >"$2/drain-log"
+elif [[ ${scenario} == recover ]]; then
     printf '%sMetadata\n%s' "${prefix}" "${prefix}" >"$2/drain-log"
 else
     printf '%s' "${prefix}" >"$2/drain-log"
 fi
 main "$2/drain-log" 1 "$2/no-result" video "$2" >"$2/drain-capture"
 EOF_FINAL_DRAIN
-    for scenario in complete drain active recover; do
+    for scenario in complete drain active recover recover-full; do
         assert_status_split 0 "progress fragment ${scenario}" \
             timeout 5s bash "${probe}" "${scenario}" "${TEST_ROOT}"
         expected="${scenario} 74"
         if [[ ${scenario} == complete ]]; then
             expected='drain 1'
-        elif [[ ${scenario} == recover ]]; then
+        elif [[ ${scenario%-full} == recover ]]; then
             expected='active 74'
         fi
         assert_equals "${expected}" "${ASSERT_STDOUT}" "progress read witness ${scenario}"
@@ -1024,7 +1037,7 @@ EOF_FINAL_DRAIN
         if [[ ${scenario} == complete ]]; then
             assert_equals 92 "${maximum}" 'complete unterminated record reaches postprocessing'
             assert_file_has_line "${capture}" '# Writing media metadata...' 'final drain joined both fragments'
-        elif [[ ${scenario} == recover ]]; then
+        elif [[ ${scenario%-full} == recover ]]; then
             assert_file_has_line "${capture}" '# Progress information is unavailable; the download continues...' \
                 'interrupted fragment was discarded before recovery'
             count_progress_lines reader_value_count -Fc '# Writing media metadata...' "${capture}"
