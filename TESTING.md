@@ -2984,7 +2984,11 @@ The automated suite checks, among other things:
   query separately. Exercise both package failures with and without a
   diagnostic from RPM. Verify that the installer names the failed check,
   preserves the command's status and stderr, and stops before the next
-  query even when the vendor output appears valid.
+  query even when the vendor output appears valid. Also check the
+  diagnostic for a successful query returning another vendor, a missing
+  command on an empty search path and a non-executable runtime manager.
+  Expect 65 in each case. In the successful report, distinguish the
+  FFmpeg command version from the vendor of the installed package.
 - simulate failed RPM Fusion, dependency and application transactions (73)
   and a failed system application key import (74). Check the isolated signature
   verification, exact operation order, failure marker, stage-specific warnings,

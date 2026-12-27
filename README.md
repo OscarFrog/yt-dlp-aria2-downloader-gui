@@ -110,7 +110,13 @@ If the local RPM database cannot establish whether RPM Fusion Free or
 
 If RPM cannot confirm that the application and `ffmpeg` are installed or
 cannot query the `ffmpeg` vendor, the installer identifies the failed
-check and keeps RPM's exit status.
+check and keeps RPM's exit status. The report shows the vendor of the
+installed FFmpeg package and the version of the `ffmpeg` command it ran.
+If you have more than one copy, check which one your `PATH` selects.
+
+If the installer cannot find a required command, check your `PATH`. If
+it cannot run the runtime manager, check that the reported file exists
+and is executable.
 
 The installer prepares yt-dlp and Deno after checking the installed
 packages. If that update fails, it reports the stage, keeps the runtime

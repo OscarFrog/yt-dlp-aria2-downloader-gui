@@ -840,7 +840,7 @@ validate_installed_system() {
 
     for command_name in ffmpeg ffprobe aria2c python3 zenity; do
         command -v "${command_name}" >/dev/null 2>&1 || {
-            error "required command is absent after installation: ${command_name}"
+            error "cannot find required command after installation: ${command_name}"
             exit 65
         }
     done
@@ -858,7 +858,7 @@ update_managed_runtimes() {
 
     runtime_manager="${PRIVATE_DIR}/runtime-manager.sh"
     [[ -x ${runtime_manager} ]] || {
-        error "runtime manager is missing: ${runtime_manager}"
+        error "runtime manager is missing or not executable: ${runtime_manager}"
         exit 65
     }
 
@@ -934,7 +934,7 @@ report_fedora_installation() {
     printf '\nInstallation completed successfully.\n'
     printf 'Application : %s\n' "${application_version}"
     printf 'FFmpeg      : %s\n' "${ffmpeg_version}"
-    printf 'FFmpeg vendor: %s\n' "${ffmpeg_vendor}"
+    printf 'FFmpeg package vendor: %s\n' "${ffmpeg_vendor}"
     printf 'aria2       : %s\n' "${aria2_version}"
     printf 'yt-dlp      : %s\n' "${ytdlp_version}"
     printf 'Deno        : %s\n' "${deno_version}"

@@ -2192,7 +2192,10 @@ The post-install queries for the application, ffmpeg and its vendor
 preserve the failing RPM command's status and stderr. The installer names
 the failed check. A query failure alone cannot establish that the package
 is absent. A successful vendor query with an unexpected vendor still
-fails validation with 65.
+fails validation with 65. The report names the vendor of the installed
+FFmpeg package. The version comes from the command found in the calling
+environment, which may be a different copy. Failure to find a required
+command does not establish that its package is missing.
 
 The managed runtime update runs after the package checks. On failure,
 retain the manager's diagnostic, identify the failed stage and return

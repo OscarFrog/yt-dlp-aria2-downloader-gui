@@ -115,6 +115,13 @@ Si la base RPM locale ne permet pas de déterminer si RPM Fusion Free ou
 Si RPM ne peut pas confirmer l’installation de l’application ou de
 `ffmpeg`, ou identifier le fournisseur de `ffmpeg`, l’installateur
 indique le contrôle en échec et conserve le code de sortie de RPM.
+Le rapport donne le fournisseur du paquet FFmpeg installé et la version
+de la commande `ffmpeg` exécutée. Si vous avez plusieurs copies, vérifiez
+laquelle votre `PATH` sélectionne.
+
+Si l’installateur ne trouve pas une commande requise, vérifiez votre
+`PATH`. Si le gestionnaire des programmes ne démarre pas, vérifiez que le
+fichier indiqué existe et qu’il est exécutable.
 
 L’installateur prépare yt-dlp et Deno après avoir vérifié les paquets
 installés. Si cette mise à jour échoue, il indique l’étape concernée,

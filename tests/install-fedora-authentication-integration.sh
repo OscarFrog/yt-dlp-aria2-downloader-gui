@@ -973,6 +973,14 @@ case ${FIXTURE_REPORT_MODE}:$2 in
         ;;
 esac
 EOF_VERSION_MANAGER
+    chmod 0600 -- "${root}/runtime-manager.sh"
+    # shellcheck disable=SC2016 # The child receives the fixture directory as $2.
+    assert_status_split 65 'the installed runtime manager is not executable' \
+        bash -c 'source "$1"; update_managed_runtimes ytdlp_version deno_version' \
+        bash "${root}/report.sh" "${root}"
+    assert_equals '' "${ASSERT_STDOUT}" 'no runtime update when the manager cannot run'
+    assert_equals "Error: runtime manager is missing or not executable: ${root}/runtime-manager.sh" \
+        "${ASSERT_STDERR}" 'non-executable runtime manager diagnostic'
     chmod 0700 -- "${root}/runtime-manager.sh"
     for mode in success nightly runtime-update missing-ytdlp-path missing-deno-path failed-ytdlp-path failed-deno-path \
         failed-ytdlp failed-deno empty-ytdlp empty-deno \
@@ -1108,6 +1116,8 @@ EOF_VERSION_REPORT
                 "${ASSERT_STDOUT%%$'\n'*}" 'channel-neutral runtime announcement'
             assert_text_contains "${ASSERT_STDOUT}" $'\n'"${reported_version}"$'\ndeno 2.0.0\n' 'initial runtime versions'
             assert_text_contains "${ASSERT_STDOUT}" "yt-dlp      : ${reported_version}"$'\nDeno        : deno 2.0.0' 'reported versions'
+            assert_text_contains "${ASSERT_STDOUT}" $'FFmpeg      : fixture ffmpeg\nFFmpeg package vendor: RPM Fusion\n' \
+                'distinguish the invoked FFmpeg from the installed package vendor'
             assert_text_not_contains "${ASSERT_STDOUT}" 'engine details' 'Deno version first line only'
         elif [[ ${mode} == runtime-update || ${mode} == *-path ]]; then
             assert_equals 'Installing/updating verified yt-dlp and Deno runtimes for the current user...' \
@@ -1131,7 +1141,7 @@ test_required_package_queries() {
     local trace="${TEST_ROOT}/required-queries"
     local variant='' mode='' expected=0 diagnostic='' queries=''
 
-    for variant in yt-dlp-aria2-downloader-gui ffmpeg vendor \
+    for variant in yt-dlp-aria2-downloader-gui ffmpeg vendor other-vendor missing-command \
         yt-dlp-aria2-downloader-gui:stderr ffmpeg:stderr; do
         mode=${variant%:stderr}
         case ${mode} in
@@ -1149,6 +1159,15 @@ test_required_package_queries() {
                 expected=23
                 queries=$'yt-dlp-aria2-downloader-gui\nffmpeg\nffmpeg-free\nvendor'
                 diagnostic=$'fixture rpm failure\nError: unable to query the installed ffmpeg vendor.'
+                ;;
+            other-vendor | missing-command)
+                expected=65
+                queries=$'yt-dlp-aria2-downloader-gui\nffmpeg\nffmpeg-free\nvendor'
+                if [[ ${mode} == other-vendor ]]; then
+                    diagnostic='Error: ffmpeg is not provided by RPM Fusion: vendor=Other'
+                else
+                    diagnostic='Error: cannot find required command after installation: ffmpeg'
+                fi
                 ;;
             *) test_error "Unknown required package query: ${mode}" ;;
         esac
@@ -1179,10 +1198,19 @@ rpm() {
     fi
     [[ $# == 4 && $1 == -q && $2 == --qf && $3 == '%{VENDOR}\n' && $4 == ffmpeg ]] || return 92
     printf 'vendor\n' >&3
+    if [[ $variant == other-vendor ]]; then
+        printf 'Other\n'
+        return 0
+    fi
     printf 'RPM Fusion\n'
+    [[ $variant != missing-command ]] || return 0
     printf 'fixture rpm failure\n' >&2
     return 23
 }
+if [[ $variant == missing-command ]]; then
+    unset -f ffmpeg
+    PATH=$2.empty
+fi
 validate_installed_system vendor
 exit 93
 EOF_REQUIRED_QUERIES
