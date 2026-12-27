@@ -63,7 +63,7 @@ jobs:
       volumes:
         - /tmp
         - /var/tmp
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
       - name: Verify Fedora 45 userspace
         shell: bash
