@@ -173,6 +173,9 @@ test_rejected_private_directories() {
         '/usr/' \
         '/usr/.' \
         '/usr/..' \
+        '/usr' \
+        '/usr/lib/'$'a\nb' \
+        '/usr/lib/'$'a\rb' \
         '/usr//lib/yt-dlp-aria2-downloader' \
         '/usr/lib/yt-dlp-aria2-downloader/' \
         '/usr/lib/../lib/yt-dlp-aria2-downloader' \
@@ -185,6 +188,13 @@ test_rejected_private_directories() {
         [[ ! -e ${invalid_root} && ! -L ${invalid_root} ]] \
             || fail "Rejected PRIVATE_DIR left a staging path: ${invalid_private_dir}"
     done
+
+    # A case-insensitive pattern match would build launchers for a different root.
+    invalid_root="${root}/case-sensitive-prefix"
+    assert_status_split 2 'install-tree keeps the private prefix case-sensitive' \
+        bash -O nocasematch "${PROJECT_DIR}/packaging/install-tree.sh" "${invalid_root}" "${version}" /uSr/lib/app
+    assert_equals 'Error: invalid PRIVATE_DIR.' "${ASSERT_STDERR}" 'install-tree rejects a mixed-case prefix'
+    [[ ! -e ${invalid_root} && ! -L ${invalid_root} ]] || fail 'Mixed-case prefix left a staging path.'
 }
 
 test_install_tree_source_identity() {

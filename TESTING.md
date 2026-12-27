@@ -2909,6 +2909,9 @@ The automated suite checks, among other things:
   portable-only launcher helper. The staging test distinguishes sibling
   source directories by the first missing input with an empty search path,
   the current directory and a competing package directory in `CDPATH`.
+  Check that the private path starts with the literal `/usr/` even with
+  Bash `nocasematch` enabled. Reject line breaks and empty components
+  before creating a staging directory.
   The coordination suite verifies the install-tree refusal statuses 2, 66,
   69 and 127 with ordinary, closed, full and broken diagnostic streams;
 - the static suite checks the complete `Requires:       rpm` line for the
