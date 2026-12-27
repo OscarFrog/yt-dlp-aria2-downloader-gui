@@ -3996,7 +3996,7 @@ tests = Path(sys.argv[1])
 source = (tests / "runtime-manager-hardening-integration.sh").read_text()
 initial = [
     "test_runtime_setting_bounds", "test_runtime_command_and_lock_errors",
-    "test_runtime_lock_after_acquisition",
+    "test_runtime_lock_verification",
     "test_xdg_data_home_hardening", "test_probe_shell_options",
     "test_bounded_runtime_probes",
     "test_oversized_deno_versions", "test_invalid_runtime_path",

@@ -559,7 +559,7 @@ acquire_runtime_lock() {
     fd_path="/proc/${BASHPID}/fd/${LOCK_FD}"
     if ! runtime_lock_identity_is_safe false; then
         release_runtime_lock
-        error 'the opened runtime update lock does not match its safe path.'
+        error 'unable to verify the runtime update lock after opening.'
         return 73
     fi
     if ! chmod -- 600 "${fd_path}"; then
@@ -569,7 +569,7 @@ acquire_runtime_lock() {
     fi
     if ! runtime_lock_identity_is_safe true; then
         release_runtime_lock
-        error 'the runtime update lock changed while it was being secured.'
+        error 'unable to verify the runtime update lock after setting permissions.'
         return 73
     fi
     # flock relies on SIGALRM for its deadline. A launcher may have blocked it.

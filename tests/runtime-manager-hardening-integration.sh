@@ -726,54 +726,71 @@ EOF_CHMOD_RACE
     ) || lock_status=$?
     [[ ${lock_status} == 73 ]] \
         || fail "replaced lock path returned ${lock_status}, expected 73"
-    grep -Fq 'runtime update lock changed while it was being secured' \
+    grep -Fq 'unable to verify the runtime update lock after setting permissions' \
         <<<"${lock_error}" || fail 'replaced lock path diagnostic is missing'
     assert_file_contains "${chmod_race_lock}" replacement \
         'replacement lock path content'
 }
 
-test_runtime_lock_after_acquisition() {
-    local probe="${TEST_ROOT}/lock-check.sh" scenario='' status=0 original='' replacement=''
+test_runtime_lock_verification() {
+    local probe="${TEST_ROOT}/lock-check.sh" scenario='' status=0 original='' replacement='' phase=''
     sed '$d' "${RUNTIME_MANAGER}" >"${probe}"
     cat >>"${probe}" <<'EOF_LOCK_CHECK'
 LOCK_FILE=${PWD}/update.lock RUNTIME_LOCK_WAIT_SECONDS=1 scenario=$1
 exec 8<>update.lock 9<>next || exit 81
-# Intervene only once another open confirms the manager holds the lock.
+# The mode and an independent lock attempt distinguish the three checks.
 stat() {
-    local conflict=0
+    local conflict=0 mode=''
     if [[ $# == 4 && $1 == -Lc && $2 == '%d:%i' && $4 == "${LOCK_FILE}" ]]; then
+        mode=$(command stat -c '%a' -- "${LOCK_FILE}") || return 1
         flock -xn -E 75 "${LOCK_FILE}" true || conflict=$?
-        if ((conflict == 75)); then
-            printf '%s\n' "${LOCK_FD}" >held || return 1
-            [[ ${scenario} == replaced ]] || return 1
-            mv -- update.lock original || return 1
-            mv -- next update.lock || return 1
-        fi
+        case ${scenario}:${mode}:${conflict} in
+            opened:640:0 | secured:600:0 | metadata:600:75)
+                # A plausible identity cannot make a failed read successful.
+                command stat "$@" || return 1
+                printf '%s\n' "${LOCK_FD}" >checked || return 1
+                return 23
+                ;;
+            replaced:600:75)
+                printf '%s\n' "${LOCK_FD}" >checked || return 1
+                mv -- update.lock original || return 1
+                mv -- next update.lock || return 1
+                ;;
+            *) ;;
+        esac
     fi
     command stat "$@"
 }
 recover_all_activation_transactions() { exit 82; }
 status=0
 ensure_runtime_locked || status=$?
-IFS= read -r descriptor <held || exit 83
+IFS= read -r descriptor <checked || exit 83
 # Probe the original inode before shell exit could release a leaked lock.
 flock -xn 8 || exit 85
 [[ -z ${LOCK_FD} && ${descriptor} =~ ^[0-9]+$ && ! -L /proc/${BASHPID}/fd/${descriptor} ]] || exit 84
 [[ ! -L $2 && $2 -ef /proc/${BASHPID}/fd/8 && ! -L $3 && $3 -ef /proc/${BASHPID}/fd/9 ]] || exit 86
 exit "${status}"
 EOF_LOCK_CHECK
-    for scenario in metadata replaced; do
+    for scenario in opened secured metadata replaced; do
         mkdir -- "${TEST_ROOT}/lock-${scenario}"
         (
             cd -- "${TEST_ROOT}/lock-${scenario}"
             printf 'original\n' >update.lock
+            chmod 0640 -- update.lock
             printf 'replacement\n' >next
             original=update.lock replacement=next
-            if [[ ${scenario} == replaced ]]; then original=original replacement=update.lock; fi
+            case ${scenario} in
+                opened) phase=opening ;;
+                secured) phase='setting permissions' ;;
+                metadata) phase=acquisition ;;
+                replaced) phase=acquisition original=original replacement=update.lock ;;
+                *) fail "unexpected lock scenario: ${scenario}" ;;
+            esac
             bash "${probe}" "${scenario}" "${original}" "${replacement}" >out 2>err || status=$?
-            assert_equals 73 "${status}" "lock verification after acquisition (${scenario})"
+            assert_equals 73 "${status}" "lock verification after ${phase} (${scenario})"
             [[ ! -s out ]] || fail "unexpected lock output (${scenario})"
-            assert_file_text_lf err $'Error: unable to verify the runtime update lock after acquisition.\nError: unable to acquire the runtime update lock.' \
+            assert_file_text_lf err \
+                "Error: unable to verify the runtime update lock after ${phase}."$'\nError: unable to acquire the runtime update lock.' \
                 'lock diagnostic' 'cannot read diagnostic'
             assert_file_text_lf "${original}" original 'original changed' 'cannot read original'
             assert_file_text_lf "${replacement}" replacement 'replacement changed' 'cannot read replacement'
@@ -3364,7 +3381,7 @@ main() {
     if [[ ${group} == all || ${group} == validation ]]; then
         test_runtime_setting_bounds
         test_runtime_command_and_lock_errors
-        test_runtime_lock_after_acquisition
+        test_runtime_lock_verification
         test_xdg_data_home_hardening
         test_probe_shell_options
         test_bounded_runtime_probes

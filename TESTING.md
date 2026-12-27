@@ -3529,10 +3529,12 @@ The automated suite checks, among other things:
   validation and canonicalization, status 1 from reading `current`, inspecting
   `previous` and replaying the journal, and unchanged output variables.
   A searchable directory with no journal must still return success on replay.
-  After acquisition of the runtime update lock, compare a failed metadata
-  read with a replacement of the named file. Require status 73, the same
-  verification diagnostic, and both files intact. Reacquire the original
-  lock independently and check descriptor closure before the shell exits.
+  Make the metadata read return the expected identity but fail after
+  opening the runtime update lock, setting permissions and acquiring it.
+  Also replace the named file after acquisition. Require status 73, a
+  verification diagnostic naming the failed phase and both files intact.
+  Reacquire the original lock independently and check descriptor closure
+  before the shell exits.
   For a registered temporary, compare confirmed absence after removal with
   a looping parent. Require an explicit cleanup failure and preservation of
   the original directory on uncertainty. Both paths must close the held
