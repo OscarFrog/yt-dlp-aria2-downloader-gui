@@ -2010,8 +2010,8 @@ both the engine and GUI wrappers with distinct group IDs. Check that each
 rejects malformed IDs before observation and forwards the exact probe status.
 After ESRCH the shared probe must perform two complete scans for an empty
 session and veto cleanup on a live member in another group, even on the second
-scan alone, or a read failure. Also reject an empty first scan followed by
-a single zombie, even when both scans find no live member. A positive probe
+scan alone, or a read failure. A zombie appearing or disappearing between
+scans must stop the check before witness revalidation. A positive probe
 with no witness must still veto cleanup. Runner integration includes a
 non-reaping outer parent, a no-bootstrap negative control, and live-child,
 identity and exit-status checks for this fixture lifecycle.
@@ -2788,7 +2788,7 @@ The automated suite checks, among other things:
   parent CONT;
 - both entry points must load the adjacent signal library. Remove the group
   and thread checks one at a time from a loadable copy. Require status 66 and
-  a diagnostic before any media command runs;
+  a diagnostic before Zenity or any media command runs;
 - the two shared signal helpers close a simulated pidfd once. Inject a close
   failure alone, after a denied delivery and during interruption. Check the
   original exception by identity, the secondary errno and the CONT attempt

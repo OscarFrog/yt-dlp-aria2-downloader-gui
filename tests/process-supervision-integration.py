@@ -6394,7 +6394,7 @@ sys.exit(status)
 WORKER_PGID=7310 DOWNLOAD_WORKER_PGID=7311 WORKER_PID=8017 DOWNLOAD_WORKER_PID=8018
 python3() {
     printf 'probe %s %s\n' "$#" "$*"
-    cat >probe
+    cat >>probe
     return "$status"
 }
 for group in '' 0 12x 4242 65535; do
@@ -6419,7 +6419,8 @@ done
                                         text=True, capture_output=True, timeout=5)
                 self.assertEqual((result.returncode, result.stderr), (0, ''))
                 self.assertEqual(result.stdout.splitlines(), expected)
-                self.assertEqual((Path(work) / 'probe').read_text(), self.embedded_signal_probe('PY_GROUP_ABSENT') + '\n')
+                probe = self.embedded_signal_probe('PY_GROUP_ABSENT') + '\n'
+                self.assertEqual((Path(work) / 'probe').read_text(), probe * 6)
 
     def test_group_absence_rechecks_session_after_esrch(self):
         # The original PGID can disappear while another group in the same
@@ -6429,21 +6430,24 @@ done
         observer_dir, member = Path('/proc/102'), Path('/proc/103')
         for case, error, status, scans in (
                 ('survivor', errno.ESRCH, 1, 1), ('late', errno.ESRCH, 1, 2),
-                ('late-zombie', errno.ESRCH, 1, 2),
+                ('late-zombie', errno.ESRCH, 1, 2), ('lost-zombie', errno.ESRCH, 1, 2),
                 ('empty', errno.ESRCH, 0, 2), ('unreadable', errno.ESRCH, 1, 2),
-                ('positive-empty', None, 1, 1), ('refused', errno.EPERM, 1, 0)):
+                ('positive-empty', None, 1, 1), ('refused', errno.EPERM, 1, 0),
+                ('probe-error', errno.EIO, 1, 0)):
             with self.subTest(case=case):
                 visits, reads = [], []
+                zombie = case in ('late-zombie', 'lost-zombie')
 
                 task = member / 'task' / member.name
 
                 def entries(directory):
                     if directory == member / 'task':
-                        self.assertEqual(case, 'late-zombie')
+                        self.assertTrue(zombie)
                         return [task]
                     self.assertEqual(directory, Path('/proc'))
                     visits.append(directory)
-                    present = case == 'survivor' or (case in ('late', 'late-zombie') and len(visits) == 2)
+                    present = (case == 'survivor' or (case == 'lost-zombie' and len(visits) == 1)
+                               or (case in ('late', 'late-zombie') and len(visits) == 2))
                     return [observer_dir, member] if present else [observer_dir]
 
                 def read(path, **_kwargs):
@@ -6453,7 +6457,9 @@ done
                         raise PermissionError(errno.EACCES, 'fixture read refused')
                     row = 'R 1 102 102'
                     if path.parent != observer_dir:
-                        row = 'Z 1 103 101' if case == 'late-zombie' else 'S 1 103 101'
+                        if case == 'lost-zombie' and len(visits) == 2:
+                            raise FileNotFoundError(errno.ENOENT, 'fixture member gone')
+                        row = 'Z 1 103 101' if zombie else 'S 1 103 101'
                     return f'{path.parent.name} (fixture) {row}' + ' 0' * 15 + ' 14\n'
 
                 failure = OSError(error, 'fixture probe') if error is not None else None
@@ -6472,10 +6478,10 @@ done
                 if case in ('survivor', 'late'):
                     # Initial match followed by process_quiescent revalidating the leader.
                     expected.extend([member / 'stat'] * 2)
-                elif case == 'late-zombie':
-                    # The new member is quiescent. Only the changed inventory can reject it.
-                    expected.append(member / 'stat')
-                    expected.extend([member / 'stat', task / 'stat'] * 2)
+                elif zombie:
+                    # Reject either change at the second scan, before rechecking witnesses.
+                    position = 1 if case == 'lost-zombie' else 2
+                    expected[position:position] = [member / 'stat'] + [member / 'stat', task / 'stat'] * 2
                 self.assertEqual(reads, expected)
 
     def test_group_quiescence_rejects_fork_after_enumeration(self):
