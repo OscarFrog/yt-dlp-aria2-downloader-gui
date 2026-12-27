@@ -2349,7 +2349,13 @@ except OSError:
         return 0
     fi
 
+    # Poll in batches so a shutdown request can interrupt a long job.
+    # Keep the leader identity while descendants can still use the session.
+    # shellcheck disable=SC2310 # Bounded predicates keep long jobs responsive.
+    while [[ ${SHUTDOWN_REQUESTED} != true ]] && ! wait_for_download_exit 10; do :; done
     if [[ ${SHUTDOWN_REQUESTED} == true ]]; then
+        # A request before or during polling gets the same grace period.
+        # Keep tracking the worker if the final wait is inconclusive.
         # shellcheck disable=SC2310
         if ! wait_for_download_exit 100; then
             signal_download_worker KILL
@@ -2358,27 +2364,7 @@ except OSError:
         fi
         DOWNLOAD_STATUS=${REQUESTED_EXIT_STATUS:-143}
     else
-        # Poll rather than immediately reaping the session leader. A command
-        # can exit after leaving a same-session descendant behind; retaining
-        # the leader identity is the only safe authority for later group
-        # cancellation.
-        # shellcheck disable=SC2310 # Bounded predicates keep long jobs responsive.
-        while ! wait_for_download_exit 10; do
-            [[ ${SHUTDOWN_REQUESTED} == true ]] && break
-        done
-        if [[ ${SHUTDOWN_REQUESTED} == true ]]; then
-            # A signal interrupted wait. Bound shutdown and reap any group
-            # member that deliberately ignored the first graceful signal.
-            # shellcheck disable=SC2310
-            if ! wait_for_download_exit 100; then
-                signal_download_worker KILL
-                # shellcheck disable=SC2310
-                wait_for_download_exit 30 || true
-            fi
-            DOWNLOAD_STATUS=${REQUESTED_EXIT_STATUS:-143}
-        else
-            DOWNLOAD_STATUS=${DOWNLOAD_WAITED_STATUS:-125}
-        fi
+        DOWNLOAD_STATUS=${DOWNLOAD_WAITED_STATUS:-125}
     fi
 
     if [[ -z ${DOWNLOAD_WORKER_PID} && -z ${DOWNLOAD_WORKER_PGID} ]]; then
