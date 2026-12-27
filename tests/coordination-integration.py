@@ -2196,6 +2196,29 @@ exit 85
                     self.assertEqual((result.returncode, result.stdout, result.stderr),
                                      (1, b'stop\nUnable to open the progress channel.\n', b''))
 
+    def test_gui_reaps_both_children_without_changing_errexit(self):
+        """Cleanup can run during a selection with errexit disabled."""
+        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+wait() {
+    local code=0
+    builtin wait "$@" || code=$?
+    printf '%s\n' "$code"
+    return "$code"
+}
+set +e
+(exit 141) &
+ZENITY_PID=$!
+(exit 7) &
+PROGRESS_MONITOR_PID=$!
+reap_gui_children
+[[ $? == 0 && -z $ZENITY_PID && -z $PROGRESS_MONITOR_PID ]] || exit 81
+[[ $- != *e* ]] || exit 82
+'''
+        result = subprocess.run(['bash', '-s'], input=actor.encode(), capture_output=True, timeout=5)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b'141\n7\n', b''))
+
     def test_completed_dialog_requires_monitor_exit(self):
         """FIFO EOF does not prove that the producer exited or report its status."""
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')

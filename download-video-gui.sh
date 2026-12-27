@@ -613,7 +613,6 @@ run_zenity_capture() {
     local output_file=''
     local output=''
     local text_kind=text
-    local restore_errexit=false
     local status=0
 
     if [[ ${1-} == --entry ]]; then
@@ -675,15 +674,7 @@ run_zenity_capture() {
     gui_child_is_running "${ZENITY_PID}" ZENITY_START_TIME || ZENITY_START_TIME=''
     finish_signal_registration
 
-    if [[ $- == *e* ]]; then
-        restore_errexit=true
-    fi
-    set +e
-    wait "${ZENITY_PID}"
-    status=$?
-    if [[ ${restore_errexit} == true ]]; then
-        set -e
-    fi
+    wait "${ZENITY_PID}" || status=$?
     ZENITY_PID=''
     ZENITY_START_TIME=''
 
@@ -1356,9 +1347,8 @@ reap_gui_children() {
 
     for child_pid in "${ZENITY_PID}" "${PROGRESS_MONITOR_PID}"; do
         [[ -n ${child_pid} ]] || continue
-        set +e
-        wait "${child_pid}" 2>/dev/null
-        set -e
+        # Shutdown only needs to reap both children, regardless of exit status.
+        wait "${child_pid}" 2>/dev/null || :
     done
     ZENITY_PID=''
     ZENITY_START_TIME=''
@@ -3980,10 +3970,7 @@ run_progress_dialog() {
     PROGRESS_CHANNEL_FD=''
     finish_signal_registration
 
-    set +e
-    wait "${ZENITY_PID}"
-    zenity_status=$?
-    set -e
+    wait "${ZENITY_PID}" || zenity_status=$?
     ZENITY_PID=''
     ZENITY_START_TIME=''
 
