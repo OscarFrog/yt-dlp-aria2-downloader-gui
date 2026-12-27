@@ -527,8 +527,15 @@ main "$@"
 python3() {
     [[ $1 == -I && $2 == -B && $3 == helper && $4 == "$phase" ]] || return 92
     [[ $phase != build || $SIGNAL_REGISTRATION_ACTIVE == true ]] || return 91
+    if [[ $YOUTUBE_HLS_FIREFOX == true ]]; then
+        [[ " $* " == *' --mode video '* && " $* " == *' --hls '* ]] || return 90
+    fi
     printf '%s\n' "$phase" >&2
-    printf '%s' "$payload" || return 93
+    if [[ $payload == *'<NUL>'* ]]; then
+        printf '%s\0%s' "${payload%%<NUL>*}" "${payload#*<NUL>}" || return 93
+    else
+        printf '%s' "$payload" || return 93
+    fi
     if [[ $stop == yes ]]; then kill -TERM "$engine_pid" || return 94; fi
     return "$helper_status"
 }
@@ -542,6 +549,7 @@ parse_arguments() {
     phase=$1 payload=$2 helper_status=$3 stop=$4 engine_pid=$BASHPID
     PRIVATE_ARIA2_HELPER=helper PRIVATE_ARIA2_PLAN=/dev/null
     MODE=audio MACHINE_PROGRESS=false YOUTUBE_HLS_FIREFOX=false
+    if [[ ${5-} == hls ]]; then MODE=video YOUTUBE_HLS_FIREFOX=true; fi
     OUTPUT_DIR=. PRIVATE_TRANSPORT=direct YTDLP_BIN=unused YT_DLP_OPTIONS=()
     case $phase in
         classify) plan_selected_transport ;;
@@ -573,6 +581,17 @@ main "$@"
                         self.assertIn(failure, result.stderr)
                     else:
                         self.assertEqual(result.stderr, f'{command}\n')
+        # HLS forwards the status directly. Only a rejecting reader can turn
+        # the producer's broken pipe into a malformed reply.
+        complete = '/destination/video.mp4\n'
+        malformed = '/destination/vid<NUL>eo.mp4\n'
+        for status, payload, expected in ((141, complete, 141), (141, malformed, 65),
+                                          (70, malformed, 70), (143, malformed, 143)):
+            with self.subTest(profile='hls', status=status, payload=payload):
+                result = subprocess.run(['bash', '-s', '--', 'check-native-final', payload, str(status), 'no', 'hls'],
+                                        input=actor, text=True, capture_output=True, timeout=5)
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (expected, '', 'check-native-final\n'))
         pending = subprocess.run(['bash', '-s', '--', 'build', 'owned', '130', 'yes'],
                                  input=actor, text=True, capture_output=True, timeout=5)
         self.assertEqual((pending.returncode, pending.stdout, pending.stderr), (143, '', 'build\n'))

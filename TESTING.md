@@ -3159,6 +3159,10 @@ The automated suite checks, among other things:
   for the builder and native check. Refuse an unterminated native template
   or an extra line with 65. Send TERM to the engine during a
   simulated `build` returning 130 and require the engine's 143.
+  In the HLS video profile, check that the final native probe receives
+  `--hls`. A simulated helper status of 141 must survive a complete reply
+  but become 65 when the reader rejects an embedded NUL. Keep 70 and 143
+  even with the NUL. None of these failures may start a transfer.
   After a simulated successful transfer, send HUP, INT and TERM separately
   to the real commit helper after it moves a component. Require the signal
   marker, `PUB_INTERRUPTED`, rollback, metadata cleanup and engine status
