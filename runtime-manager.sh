@@ -2174,11 +2174,7 @@ recover_invalid_active_runtime() {
     local active=''
 
     if active=$(component_path "${component}" recover); then
-        case ${component} in
-            yt-dlp) validate_installed_runtime yt-dlp "${active}" && return 0 ;;
-            deno) validate_installed_runtime deno "${active}" && return 0 ;;
-            *) return 2 ;;
-        esac
+        validate_installed_runtime "${component}" "${active}" && return 0
     elif (($? == 3)); then
         return 1
     fi
@@ -2205,11 +2201,7 @@ recover_invalid_active_runtime() {
     esac
 
     active=$(component_path "${component}") || return 1
-    case ${component} in
-        yt-dlp) validate_installed_runtime yt-dlp "${active}" ;;
-        deno) validate_installed_runtime deno "${active}" ;;
-        *) return 2 ;;
-    esac
+    validate_installed_runtime "${component}" "${active}"
 }
 
 recover_invalid_active_runtimes() {
