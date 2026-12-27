@@ -2205,8 +2205,9 @@ exit 85
         self.assertTrue(source.endswith('main "$@"\n'))
         actor = source.removesuffix('main "$@"\n') + r'''
 wait() {
-    local code=0
-    builtin wait "$@" || code=$?
+    local code=0 completed=''
+    builtin wait -p completed "$@" || code=$?
+    [[ -n ${completed:-} && $completed == "$1" ]] || exit 83
     printf '%s\n' "$code"
     return "$code"
 }

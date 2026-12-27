@@ -3890,6 +3890,7 @@ test_static_release_contracts() {
         'exec_zenity() {' \
         'exec "${ZENITY_COMMAND[@]}" "$@"' \
         'run_zenity_capture() {' \
+        $'    local status=0\n' \
         'error_snapshot="${ZENITY_CAPTURE_DIR}/stderr-snapshot"' \
         'begin_signal_registration' \
         'exec 2>/dev/null || exit 70' \
@@ -3898,7 +3899,7 @@ test_static_release_contracts() {
         $') &\n    ZENITY_PID=$!\n' \
         'gui_child_is_running "${ZENITY_PID}" ZENITY_START_TIME' \
         'finish_signal_registration' \
-        $'wait "${ZENITY_PID}"\n    status=$?\n' \
+        $'    wait "${ZENITY_PID}" || status=$?\n' \
         'resolve_script_dir() {'
     assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
         "mkfifo -m 600 -- \"\${PROGRESS_PIPE}\"" \
