@@ -901,6 +901,38 @@ print('Fedora staging acquisition, registration, repeated signals, chmod and cle
 PY_STAGING_SIGNALS
 }
 
+test_application_stage_retry() {
+    local library_copy=$1
+    local stage="${TEST_ROOT}/application-stage"
+    local failure='Error: unable to remove root-owned application staging.'
+    local retry_status='' diagnostic=''
+
+    for retry_status in 0 9; do
+        assert_status_split 70 "application staging retry status ${retry_status}" \
+            bash -s -- "${library_copy}" "${stage}" "${retry_status}" <<'EOF_STAGE_RETRY'
+source "$1"
+ROOT_APPLICATION_STAGE=$2
+retry_status=$3
+attempt=0
+remove_root_stage() {
+    printf '%s\n' "$1"
+    attempt=$((attempt + 1))
+    if ((attempt == 1)); then return 7; fi
+    return "$retry_status"
+}
+trap cleanup EXIT
+release_application_stage
+exit 91
+EOF_STAGE_RETRY
+        assert_equals "${stage}"$'\n'"${stage}" "${ASSERT_STDOUT}" 'retry the same staging path once'
+        diagnostic=${failure}
+        if ((retry_status != 0)); then
+            diagnostic+=$'\n'"Warning: unable to remove root-owned application staging: ${stage}"
+        fi
+        assert_equals "${diagnostic}" "${ASSERT_STDERR}" 'report a remaining directory only after a failed retry'
+    done
+}
+
 test_runtime_version_report() {
     local library_copy=$1
     local root="${TEST_ROOT}/version probes"
@@ -1299,6 +1331,7 @@ main() {
     mock_bin="${TEST_ROOT}/bin"
     : >"${TEST_ROOT}/dnf.log"
     prepare_fixture "${library_copy}" "${mock_bin}"
+    test_application_stage_retry "${library_copy}"
     test_runtime_version_report "${library_copy}"
     test_fedora_arguments "${library_copy}"
     test_missing_sudo "${library_copy}"

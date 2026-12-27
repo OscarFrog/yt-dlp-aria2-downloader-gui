@@ -2984,6 +2984,9 @@ The automated suite checks, among other things:
   failure or return success without a name. Require the exact injection,
   diagnostic and status 70, no acquisition and an intact unrelated file.
   Keep the HUP, INT and TERM checks for successful allocation separate;
+- simulate a failed explicit removal of the application staging directory.
+  Require exactly one retry on exit with the same path and status 70 on
+  both outcomes. Only a failed retry adds a warning naming the directory.
 - combine an RPM Fusion download failure with a failed local removal and
   require the original status 69. After successful mock DNF, fail the
   privileged removal and check the ordered arguments, successful local

@@ -90,6 +90,10 @@ aux clés, dépôts et paquets partagés ne sont pas annulés automatiquement.
 Gardez le flux de sortie ouvert jusqu’à la fin de l’installation. Si le
 programme qui lit la sortie ferme le tube trop tôt, l’installateur peut
 s’arrêter avant d’afficher les derniers avertissements.
+Si le nettoyage échoue, un dossier de préparation peut rester dans
+`/tmp`. Le code 70 peut aussi survenir après l’installation du paquet.
+Consultez le diagnostic et l’historique DNF avant de réessayer.
+
 La révision du paquet de configuration RPM Fusion Free peut évoluer sous
 Fedora 45. L’installateur vérifie le nom, l’époque RPM, la version de Fedora
 et l’architecture. La signature du paquet téléchargé doit aussi être validée

@@ -88,6 +88,10 @@ warnings and DNF history. Shared keys, repositories and package changes are
 not automatically undone. Keep the output stream open until the installer
 exits. If a reader closes the pipe early, the installer can stop before
 printing its final warnings.
+If cleanup fails, a staging directory may remain in `/tmp`. Status 70 can
+also occur after package installation. Check the diagnostic and DNF
+history before retrying.
+
 The RPM Fusion Free release package may change revision within Fedora 45.
 The installer checks its name, epoch, Fedora version and architecture. A
 downloaded package must also verify against the pinned signing certificate.

@@ -2164,8 +2164,12 @@ the status selected by the failing stage. For example, a child returning
 failed RPM query. This differs from an interrupt received by the installer
 itself, which requests exit status 130.
 Shared keys, repositories and packages have no exclusive installer ownership.
-Only private staging belongs to the cleanup path. A signature state change
-always fails with 65 before the development warning. An explicitly allowed
+Only private staging belongs to the cleanup path. If the explicit release
+of application staging fails after the package transaction, exit with 70
+before the final checks. The exit handler retries the recorded path once,
+reports it if the retry fails and preserves 70 even if the retry succeeds.
+A signature state change always fails with 65 before the development
+warning. An explicitly allowed
 unsigned application still requires that warning to succeed. Lost output
 stops installation with 74 and retains the normal staging cleanup.
 The root staging name
