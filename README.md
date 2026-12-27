@@ -466,8 +466,9 @@ For a launcher installed from a portable ZIP or Git checkout, run from its sourc
 
 The portable installer needs read and search permissions on every parent
 directory. If it reports `EACCES`, check access to the named path.
-The installer identifies which directory it could not inspect, whether
-it was preparing the desktop entry or icon, or which link it could not publish.
+The installer identifies the directory it could not inspect or the link it
+could not publish. For the desktop entry and icon, it distinguishes a failure
+while preparing the file from a failure while publishing it.
 `ENOSPC` indicates that the filesystem ran out of space. If the installer
 cannot confirm a path during a second check, inspect the reported cause
 before retrying.

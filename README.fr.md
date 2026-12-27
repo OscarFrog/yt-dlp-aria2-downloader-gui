@@ -498,9 +498,10 @@ Pour un lanceur installé depuis une archive ZIP portable ou un checkout Git, ex
 
 L’installateur portable doit pouvoir lire et traverser chaque dossier parent.
 En cas de refus `EACCES`, vérifiez l’accès au chemin indiqué. L’installateur
-précise quel dossier il n’a pas pu inspecter, s’il préparait l’entrée de
-bureau ou l’icône, ou quel lien il n’a pas pu publier. Le code `ENOSPC`
-signale un manque de place sur le système de fichiers. Si l’installateur
+précise quel dossier il n’a pas pu inspecter ou quel lien il n’a pas pu
+publier. Pour l’entrée de bureau et l’icône, il indique si l’échec a eu
+lieu lors de la préparation du fichier ou de sa publication. Le code
+`ENOSPC` signale un manque de place sur le système de fichiers. Si l’installateur
 ne peut pas confirmer un chemin lors d’une seconde vérification, consultez
 la cause indiquée avant de réessayer.
 

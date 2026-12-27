@@ -3568,7 +3568,7 @@ assert_no_staging(data_home)
 
 
 def check_io_diagnostic(action, failure, operation, number):
-    data = test_root / f"diagnostic-{action}-{failure}"
+    data = test_root / f"diagnostic-{action}-{failure}-{number}"
     data.mkdir(mode=0o700)
     if failure == "inspect":
         (data / "applications").mkdir(mode=0o700)
@@ -3599,6 +3599,10 @@ def check_io_diagnostic(action, failure, operation, number):
     def publish(source, target, **kwargs):
         if failure == "publish" and source == target == "launch":
             raise injected
+        if failure == "publish-icon" and target == module.ICON_NAME and source.endswith(".tmp"):
+            raise injected
+        if failure == "publish-desktop" and target == module.DESKTOP_NAME and source.endswith(".desktop"):
+            raise injected
         return original_replace(source, target, **kwargs)
 
     out, err = io.StringIO(), io.StringIO()
@@ -3624,6 +3628,9 @@ for action in ("install", "uninstall"):
 check_io_diagnostic("install", "desktop", "prepare the desktop entry", errno.ENOSPC)
 check_io_diagnostic("install", "icon", "prepare the application icon", errno.ENOSPC)
 check_io_diagnostic("install", "publish", "publish the launcher link: {data}/" + module.APP_ID + "/launch", errno.EIO)
+for number in (errno.EACCES, errno.ENOSPC):
+    check_io_diagnostic("install", "publish-icon", "publish the application icon", number)
+    check_io_diagnostic("install", "publish-desktop", "publish the desktop entry", number)
 PYTHON_ALLOCATION_FAILURES
 }
 

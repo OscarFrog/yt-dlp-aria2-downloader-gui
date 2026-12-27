@@ -90,9 +90,10 @@ input, and opens every `XDG_DATA_HOME` component with
 `O_RDONLY|O_DIRECTORY|O_NOFOLLOW`. Parents must be readable and searchable.
 Directory creation, opening and lock failures use a numeric errno and symbolic
 code when available. The same applies to asset opens and backup link failures.
-For a failed child-directory inspection, temporary desktop or icon preparation,
-or launcher link publication, keep the operation on the original OS error
-through rollback and cleanup. The helper reports it with status 70.
+Keep the operation on the original OS error through rollback and cleanup.
+This covers inspecting a child directory, preparing the desktop entry or
+icon and publishing the link, icon or desktop entry. The helper reports
+the failed operation with status 70.
 Do not include the underlying exception text in these diagnostics.
 When a second open fails for lack of resources, I/O or access, report that
 the identity could not be confirmed. A missing entry or mismatched inode

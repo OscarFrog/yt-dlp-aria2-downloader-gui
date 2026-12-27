@@ -1527,21 +1527,23 @@ def install_launcher(
                 raise LauncherError("published launcher target is incorrect")
             raise_pending_shutdown()
             icon_publication_attempted = True
-            os.replace(
-                icon_temporary,
-                ICON_NAME,
-                src_dir_fd=icon_fd,
-                dst_dir_fd=icon_fd,
-            )
+            with launcher_operation("publish the application icon"):
+                os.replace(
+                    icon_temporary,
+                    ICON_NAME,
+                    src_dir_fd=icon_fd,
+                    dst_dir_fd=icon_fd,
+                )
             icon_temporary = ""
             raise_pending_shutdown()
             desktop_publication_attempted = True
-            os.replace(
-                desktop_temporary,
-                DESKTOP_NAME,
-                src_dir_fd=applications_fd,
-                dst_dir_fd=applications_fd,
-            )
+            with launcher_operation("publish the desktop entry"):
+                os.replace(
+                    desktop_temporary,
+                    DESKTOP_NAME,
+                    src_dir_fd=applications_fd,
+                    dst_dir_fd=applications_fd,
+                )
             desktop_temporary = ""
             raise_pending_shutdown()
             validate_launcher_target_identity(launcher_target, launcher_target_fd)

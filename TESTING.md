@@ -2898,7 +2898,9 @@ The automated suite checks, among other things:
   Preserve the original exception without displaying its extra filename or
   message and check that all original entries remain intact.
   Fail the child directory lookup during installation and removal. Stop each
-  temporary write after seven bytes and fail launcher link publication separately.
+  temporary write after seven bytes. Fail publication of the launcher link,
+  icon and desktop entry separately. For each file, check both access denial
+  and lack of space at publication.
   Require helper status 70 with the correct operation, numeric and symbolic
   cause and no new launcher file, link or staging entry.
   Fail a second open of the data home, a managed branch and the launcher
