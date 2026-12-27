@@ -1650,6 +1650,7 @@ def uninstall_launcher(
     desktop_path = child_display_path(
         child_display_path(data_home, "applications"), DESKTOP_NAME
     )
+    launch_path = child_display_path(child_display_path(data_home, APP_ID), "launch")
 
     with ExitStack() as stack:
         # Registered first so it runs after every descriptor callback, including
@@ -1682,10 +1683,7 @@ def uninstall_launcher(
                 data_home, data_fd, applications_fd, launcher_fd, icon_fd
             )
             if launcher_fd is not None:
-                ensure_launcher_target_is_replaceable(
-                    launcher_fd,
-                    child_display_path(child_display_path(data_home, APP_ID), "launch"),
-                )
+                ensure_launcher_target_is_replaceable(launcher_fd, launch_path)
             remove_stale_artifacts(applications_fd, launcher_fd, icon_fd)
             raise_pending_shutdown()
             with defer_shutdown_interruptions():
@@ -1721,14 +1719,7 @@ def uninstall_launcher(
             if launcher_fd is not None and launcher_backup:
                 launcher_removal_attempted = True
                 launcher_removed = (
-                    unlink_known_file(
-                        launcher_fd,
-                        "launch",
-                        child_display_path(
-                            child_display_path(data_home, APP_ID), "launch"
-                        ),
-                    )
-                    or launcher_removed
+                    unlink_known_file(launcher_fd, "launch", launch_path) or launcher_removed
                 )
                 raise_pending_shutdown()
             if icon_fd is not None and icon_backup:
