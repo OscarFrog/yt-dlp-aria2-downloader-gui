@@ -3626,9 +3626,27 @@ def check_io_diagnostic(action, failure, operation, number):
     injected = OSError(number, "injected message", "unrelated name")
     injected.add_note("unrelated note")
     original_stat, original_write, original_replace = os.stat, os.write, os.replace
+    original_mkdir, original_symlink = os.mkdir, os.symlink
+    staging_name = ""
     calls = 0
 
+    def mkdir(name, *args, **kwargs):
+        if failure == "stage-mkdir" and kwargs.get("dir_fd") is not None and name.startswith(".install."):
+            raise injected
+        return original_mkdir(name, *args, **kwargs)
+
+    def symlink(source, target, **kwargs):
+        if failure == "stage-link" and target == "launch" and kwargs.get("dir_fd") is not None:
+            raise injected
+        return original_symlink(source, target, **kwargs)
+
     def inspect(name, *args, **kwargs):
+        nonlocal staging_name
+        # The cleanup path inspects the same name again before rmdir.
+        if (failure == "stage-inspect" and not staging_name and kwargs.get("dir_fd") is not None
+                and isinstance(name, str) and name.startswith(".install.")):
+            staging_name = name
+            raise injected
         if failure == "inspect" and name == "applications" and kwargs.get("dir_fd") is not None:
             raise injected
         return original_stat(name, *args, **kwargs)
@@ -3655,13 +3673,14 @@ def check_io_diagnostic(action, failure, operation, number):
 
     out, err = io.StringIO(), io.StringIO()
     with (mock.patch.object(sys, "argv", argv), mock.patch.object(module.os, "stat", inspect),
+          mock.patch.object(module.os, "mkdir", mkdir), mock.patch.object(module.os, "symlink", symlink),
           mock.patch.object(module.os, "write", write), mock.patch.object(module.os, "replace", publish),
           mock.patch.object(module, "install_shutdown_signal_handlers"),
           mock.patch.object(module, "enable_immediate_shutdown_delivery"),
           contextlib.redirect_stdout(out), contextlib.redirect_stderr(err)):
         status = module.main()
     code = f"(errno={number}, code={errno.errorcode[number]})"
-    message = f"Error: unable to {operation.format(data=data)} {code}.\n"
+    message = f"Error: unable to {operation.format(data=data, stage=staging_name)} {code}.\n"
     if (status, out.getvalue(), err.getvalue()) != (70, "", message):
         raise AssertionError((action, failure, status, out.getvalue(), err.getvalue(), message))
     if failure in ("desktop", "icon") and calls != 2:
@@ -3675,6 +3694,9 @@ for action in ("install", "uninstall"):
     check_io_diagnostic(action, "inspect", "inspect installation directory: {data}/applications", errno.EACCES)
 check_io_diagnostic("install", "desktop", "prepare the desktop entry", errno.ENOSPC)
 check_io_diagnostic("install", "icon", "prepare the application icon", errno.ENOSPC)
+check_io_diagnostic("install", "stage-mkdir", "prepare the launcher staging directory", errno.ENOSPC)
+check_io_diagnostic("install", "stage-inspect", "inspect installation directory: {data}/" + module.APP_ID + "/{stage}", errno.EIO)
+check_io_diagnostic("install", "stage-link", "prepare the launcher link", errno.EACCES)
 check_io_diagnostic("install", "publish", "publish the launcher link: {data}/" + module.APP_ID + "/launch", errno.EIO)
 for number in (errno.EACCES, errno.ENOSPC):
     check_io_diagnostic("install", "publish-icon", "publish the application icon", number)

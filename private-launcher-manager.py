@@ -1476,7 +1476,8 @@ def install_launcher(
                 )
             with defer_shutdown_interruptions():
                 candidate = f".install.{secrets.token_hex(12)}"
-                os.mkdir(candidate, mode=0o700, dir_fd=launcher_fd)
+                with launcher_operation("prepare the launcher staging directory"):
+                    os.mkdir(candidate, mode=0o700, dir_fd=launcher_fd)
                 # Only a successful mkdir transfers cleanup responsibility.
                 launcher_temporary = candidate
                 launcher_temporary_fd = open_child_directory(
@@ -1489,7 +1490,8 @@ def install_launcher(
                     raise LauncherError("unable to open launcher staging directory")
 
             validate_desktop_file(applications_fd, desktop_temporary)
-            os.symlink(launcher_target, "launch", dir_fd=launcher_temporary_fd)
+            with launcher_operation("prepare the launcher link"):
+                os.symlink(launcher_target, "launch", dir_fd=launcher_temporary_fd)
             raise_pending_shutdown()
             with defer_shutdown_interruptions():
                 desktop_backup = create_backup_link(
