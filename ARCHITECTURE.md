@@ -448,7 +448,9 @@ to the current single native-audio profile.
    may safely work there. The engine requests `--print-verdict` and requires
    status 0 plus one LF-terminated record. `local` keeps processing in place.
    `workspace` selects a separate private disk and keeps the chosen destination
-   as the final publication target. An inspection or output I/O failure gives
+   as the final publication target. Only filesystem or directory-chain
+   policy refusals produce `workspace`. A relative path or a `..` component
+   gives status 65 without a verdict. Inspection or output I/O failures give
    helper status 70. The engine preserves 129, 130 and 143 and stops with 73
    on any other failure or malformed reply, before workspace creation.
    Without this option, the standalone check remains silent and returns 0

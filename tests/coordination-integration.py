@@ -381,6 +381,13 @@ exit 86
                     failed = probe(path, output=full)
                     self.assertEqual(failed.returncode, 70, failed.stderr)
                     self.assertIn(b'[IO_ERROR]', failed.stderr)
+        for invalid in ('relative', '..', '/dev/../proc', ''):
+            with self.subTest(invalid=invalid):
+                legacy = probe(invalid, explicit=False)
+                self.assertEqual((legacy.returncode, legacy.stdout, legacy.stderr), (1, b'', b''))
+                refused = probe(invalid)
+                self.assertEqual((refused.returncode, refused.stdout), (65, b''))
+                self.assertIn(b'absolute physical path', refused.stderr)
         # A non-directory fails the actual open, independently of the temporary directory's mount.
         self.assertEqual(probe('/dev/null', explicit=False).returncode, 1)
         failed = probe('/dev/null')

@@ -88,6 +88,10 @@ class PlanError(Exception):
         self.errno_number = errno_number
 
 
+class LocalStorageRefused(PlanError):
+    """The inspected location is unsuitable for local processing."""
+
+
 class PublicationInterrupted(PlanError):
     """A catchable signal interrupted publication."""
 
@@ -271,7 +275,7 @@ def require_local_filesystem(descriptor: int, *, disk: bool = False) -> None:
     if not disk:
         allowed = allowed | LOCAL_MEMORY_FILESYSTEMS
     if filesystem_type(descriptor) not in allowed:
-        raise PlanError("directory is not on a supported local filesystem")
+        raise LocalStorageRefused("directory is not on a supported local filesystem")
 
 
 def descriptor_mount_id(descriptor: int) -> int:
@@ -314,9 +318,9 @@ def directory_descriptor(path: Path, *, trusted_chain: bool = False):
             if trusted_chain:
                 metadata = os.fstat(descriptor)
                 if metadata.st_uid not in {0, os.geteuid()}:
-                    raise PlanError("directory chain has an untrusted owner")
+                    raise LocalStorageRefused("directory chain has an untrusted owner")
                 if metadata.st_mode & 0o022 and not metadata.st_mode & stat.S_ISVTX:
-                    raise PlanError("directory chain is writable without sticky protection")
+                    raise LocalStorageRefused("directory chain is writable without sticky protection")
         yield descriptor
     except BaseException as primary:
         try:
@@ -476,17 +480,19 @@ def coordination_roots(_args: argparse.Namespace) -> int:
 
 
 def media_local_safe(args: argparse.Namespace) -> int:
+    explicit = getattr(args, "print_verdict", False)
     try:
         with directory_descriptor(Path(args.output_dir), trusted_chain=True) as descriptor:
             require_local_filesystem(descriptor)
     except (OSError, PlanError) as exc:
-        if not getattr(args, "print_verdict", False):
+        if not explicit:
             return 1
-        if isinstance(exc, OSError):
+        # Invalid paths and failed inspections give no storage verdict.
+        if not isinstance(exc, LocalStorageRefused):
             raise
         verdict = b"workspace\n"
     else:
-        if not getattr(args, "print_verdict", False):
+        if not explicit:
             return 0
         verdict = b"local\n"
     write_machine_output(verdict)
