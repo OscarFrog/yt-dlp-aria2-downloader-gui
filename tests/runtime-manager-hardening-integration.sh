@@ -1081,16 +1081,6 @@ PY_CAPABILITY_READ
         'bounded Deno failure diagnostic'
     assert_runtime_diagnostic_size "${diagnostic_file}" 'Deno failure diagnostic'
 
-    make_deno "${deno_root}/2.2.9/deno" '2.2.9'
-    rm -f -- "${deno_root}/current"
-    ln -s 2.2.9 "${deno_root}/current"
-    status=0
-    MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" \
-        "${RUNTIME_MANAGER}" require >"${diagnostic_file}" 2>&1 || status=$?
-    assert_equals 69 "${status}" 'obsolete Deno version is rejected'
-    assert_file_contains "${diagnostic_file}" 'Deno 2.3.0 or later is required.' \
-        'obsolete Deno version reports the minimum'
-
     make_deno "${deno_root}/2.9.4/deno" '2.9.4+metadata'
     rm -f -- "${deno_root}/current"
     ln -s 2.9.4 "${deno_root}/current"
@@ -1107,18 +1097,31 @@ PY_CAPABILITY_READ
     ln -s 2.8.0 "${deno_root}/current"
 }
 
-test_oversized_deno_versions() {
-    local deno_overflow_case=''
-    local deno_overflow_version=''
+test_deno_version_bounds() {
+    local version status
+    local diagnostic_file="${TEST_ROOT}/deno-minimum.log"
 
-    # Deno version comparison must remain correct even when a syntactically
-    # valid component is wider than Bash's fixed-width arithmetic.
-    for deno_overflow_case in 'overflow-major:18446744073709551618.0.0' 'overflow-minor:2.18446744073709551618.0'; do
-        IFS=: read -r _ deno_overflow_version <<<"${deno_overflow_case}"
-        make_deno "${deno_root}/${deno_overflow_version}/deno" "${deno_overflow_version}"
+    # Strip leading zeros only for the minimum check. The installed version
+    # must still match its directory, even at the exact minimum.
+    # The last two versions also exceed Bash's fixed-width arithmetic.
+    for version in 2.2.9 02.02.9 02.03.0 18446744073709551618.0.0 2.18446744073709551618.0; do
+        make_deno "${deno_root}/${version}/deno" "${version}"
         rm -f -- "${deno_root}/current"
-        ln -s -- "${deno_overflow_version}" "${deno_root}/current"
-        MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" "${RUNTIME_MANAGER}" require >/dev/null || fail "Deno oversized semantic version was rejected: ${deno_overflow_version}"
+        ln -s -- "${version}" "${deno_root}/current"
+        status=0
+        MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" \
+            "${RUNTIME_MANAGER}" require >"${diagnostic_file}" 2>&1 || status=$?
+        case ${version} in
+            2.2.9 | 02.02.9)
+                assert_equals 69 "${status}" "obsolete Deno ${version} is rejected"
+                assert_file_has_line "${diagnostic_file}" \
+                    'Error: Deno runtime validation failed: Deno 2.3.0 or later is required.' \
+                    "Deno ${version} reports the minimum"
+                ;;
+            *)
+                assert_equals 0 "${status}" "supported Deno ${version} is accepted"
+                ;;
+        esac
     done
     rm -f -- "${deno_root}/current"
     ln -s 2.8.0 "${deno_root}/current"
@@ -3385,7 +3388,7 @@ main() {
         test_xdg_data_home_hardening
         test_probe_shell_options
         test_bounded_runtime_probes
-        test_oversized_deno_versions
+        test_deno_version_bounds
         test_invalid_runtime_path
         test_mismatched_ytdlp_candidate
         test_mismatched_deno_candidate

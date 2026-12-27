@@ -3999,7 +3999,7 @@ initial = [
     "test_runtime_lock_verification",
     "test_xdg_data_home_hardening", "test_probe_shell_options",
     "test_bounded_runtime_probes",
-    "test_oversized_deno_versions", "test_invalid_runtime_path",
+    "test_deno_version_bounds", "test_invalid_runtime_path",
     "test_mismatched_ytdlp_candidate", "test_mismatched_deno_candidate",
     "test_release_location_and_archive_hardening", "test_symlinked_managed_data_root",
     "test_missing_empty_gpg_capture", "test_signature_failure_bootstrap",

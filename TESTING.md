@@ -3490,9 +3490,12 @@ The automated suite checks, among other things:
   strict zero-network `require` mode, exact-tag stable/nightly/stable switching,
   isolation from personal curl/yt-dlp configuration and yt-dlp plugins, exact
   executable-version binding to the resolved yt-dlp and Deno release tags,
-  bounded runtime-probe output and invalid-version diagnostics. Hold the
-  pipe open in a separate session after the probe exits successfully, with
-  SIGALRM initially ignored and blocked. Require the reader deadline,
+  bounded runtime-probe output and invalid-version diagnostics.
+  Offline, reject Deno `2.2.9` and `02.02.9` with status 69 and the exact
+  minimum-version diagnostic. Accept `02.03.0` under its original directory
+  name and check major and minor components wider than a shell integer.
+  Hold the pipe open in a separate session after the probe exits successfully,
+  with SIGALRM initially ignored and blocked. Require the reader deadline,
   failure status 124, capture removal and a free lock while the writer
   is still alive. With inherited `allexport` and `noclobber`, check a
   valid help listing larger than one Linux environment string and smaller
