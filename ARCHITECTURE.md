@@ -1160,8 +1160,8 @@ and no trailing bytes. Only the reader uses the C locale for byte counting.
   replay plan; `resource-state` admits under those locks and checkpoints owned
   files only after confirmed shutdown. The engine reports a reservation
   failure for an invalid receipt or lock record (65), a record read failure,
-  missing registry or invalid lock identity (73). Lock conflicts keep their
-  own diagnostic and status 75.
+  a missing registry, or a failure to open or verify a resource lock (73).
+  Lock conflicts keep their own diagnostic and status 75.
 - `classify` validates the plan and selects `direct` only for representable
   direct HTTP(S) formats whose headers can be safely replayed. Its records
   and reservation keys use ASCII, while the progress plan uses UTF-8.

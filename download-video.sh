@@ -1225,6 +1225,7 @@ acquire_resource_reservations() {
             begin_signal_registration
             if ! exec {resource_fd}>>"${lock_path}"; then
                 finish_signal_registration
+                error "${reservation_error}"
                 return 73
             fi
             RESOURCE_LOCK_FDS+=("${resource_fd}")

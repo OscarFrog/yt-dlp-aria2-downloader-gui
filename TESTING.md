@@ -3186,7 +3186,10 @@ The automated suite checks, among other things:
   line before its LF. Require a refusal before locking, intact neighbour
   bytes and inode, and disposal of independently owned secrets. Require one
   reservation error for a short receipt, a dropped lock key or an unreadable
-  resource lock identity. Keep the historical lock diagnostic distinct. Send the
+  resource lock identity. As a non-root user, deny append access to an existing
+  resource lock after release. Require status 73, one final reservation error,
+  the same lock inode, unchanged checkpoints and a successful admission after
+  restoring access. Keep the historical lock diagnostic distinct. Send the
   receipt to `/dev/full` and inject a late close failure on each identity
   pin separately. Require one matching injection, the original error and
   no signed replay at its original path.

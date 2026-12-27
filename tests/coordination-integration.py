@@ -5435,6 +5435,23 @@ read() {
                                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.finish(self.launch(), 75)
         self.finish(owner, release=True)
+        if os.geteuid() != 0:
+            # Exercise the real append failure after the original owner has left.
+            lock = self.registries[0] / f"resource-{owner['state']['key']}.lock"
+            with lock.open('rb') as original:
+                saved = os.fstat(original.fileno())
+                before = {path: path.read_bytes() for path in self.checkpoints()}
+                lock.chmod(0o400)
+                try:
+                    rejected = self.launch()
+                    self.finish(rejected, 73)
+                    self.assertTrue(os.path.samestat(saved, lock.lstat()))
+                    self.assertEqual({path: path.read_bytes() for path in self.checkpoints()}, before)
+                    diagnostics = rejected['diagnostic'].read_text().splitlines()
+                    self.assertEqual(diagnostics.count(message), 1)
+                    self.assertEqual(diagnostics[-1], message)
+                finally:
+                    os.fchmod(original.fileno(), stat.S_IMODE(saved.st_mode))
         healthy = self.admitted(self.launch())
         self.finish(healthy, release=True)
 
