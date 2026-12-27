@@ -1150,6 +1150,7 @@ read_native_output_template() {
 
 acquire_resource_reservations() {
     local reservation_keys='' record lock_mode lock_key resource_fd lock_path registry
+    local reservation_error='unable to acquire the media resource reservation safely.'
     local pending_state="${PRIVATE_ARIA2_METADATA}/resources.json"
     local state_identity='' replay_identity=''
     local replay_output_template=''
@@ -1174,6 +1175,7 @@ acquire_resource_reservations() {
         PRIVATE_ARIA2_REPLAY_IDENTITY=${BASH_REMATCH[2]}
     else
         finish_signal_registration
+        error "${reservation_error}"
         return 65
     fi
     # shellcheck disable=SC2310 # Refuse either missing or replaced planner output.
@@ -1191,17 +1193,35 @@ acquire_resource_reservations() {
     reservation_keys=${reservation_keys#*$'\n'}
     # Frame the nonempty list once. A failed read in either registry
     # must never look like the end of a successfully consumed plan.
-    mapfile -t records <<<"${reservation_keys}" || return 73
-    ((${#records[@]} >= 2)) && [[ ${records[-1]} == . ]] || return 65
+    if ! mapfile -t records <<<"${reservation_keys}"; then
+        error "${reservation_error}"
+        return 73
+    fi
+    if ((${#records[@]} < 2)) || [[ ${records[-1]} != . ]]; then
+        error "${reservation_error}"
+        return 65
+    fi
     unset 'records[-1]'
-    ((${#RESOURCE_LOCK_ROOTS[@]} > 0)) || return 73
+    if ((${#RESOURCE_LOCK_ROOTS[@]} == 0)); then
+        error "${reservation_error}"
+        return 73
+    fi
     for registry in "${RESOURCE_LOCK_ROOTS[@]}"; do
         for record in "${records[@]}"; do
-            read -r lock_mode lock_key <<<"${record}" || return 73
-            [[ ${lock_mode} == shared || ${lock_mode} == exclusive ]] || return 65
-            [[ ${lock_key} =~ ^[0123456789abcdef]{64}$ ]] || return 65
+            if ! read -r lock_mode lock_key <<<"${record}"; then
+                error "${reservation_error}"
+                return 73
+            fi
+            if [[ ${lock_mode} != shared && ${lock_mode} != exclusive ]] \
+                || [[ ! ${lock_key} =~ ^[0123456789abcdef]{64}$ ]]; then
+                error "${reservation_error}"
+                return 65
+            fi
             lock_path="${registry}/resource-${lock_key}.lock"
-            [[ ! -L ${lock_path} && (! -e ${lock_path} || -f ${lock_path}) ]] || return 73
+            if [[ -L ${lock_path} || (-e ${lock_path} && ! -f ${lock_path}) ]]; then
+                error "${reservation_error}"
+                return 73
+            fi
             begin_signal_registration
             if ! exec {resource_fd}>>"${lock_path}"; then
                 finish_signal_registration
@@ -1212,6 +1232,7 @@ acquire_resource_reservations() {
                 || ! visible_identity=$(LC_ALL=C stat -c '%d:%i:%u' -- "${lock_path}") \
                 || [[ ${opened_identity} != "${visible_identity}" || ${opened_identity##*:} != "${EUID}" ]]; then
                 finish_signal_registration
+                error "${reservation_error}"
                 return 73
             fi
             status=0
@@ -1222,7 +1243,7 @@ acquire_resource_reservations() {
                     error 'media resources are currently reserved by another download; retry after it finishes.'
                     return 75
                 fi
-                error 'unable to acquire the media resource reservation safely.'
+                error "${reservation_error}"
                 return 73
             fi
             finish_signal_registration

@@ -398,6 +398,8 @@ La configuration personnelle et les plugins yt-dlp sont désactivés.
   présente une fenêtre de collision tardive avec d'autres programmes : il n'offre
   pas une garantie atomique de non-écrasement. La publication réseau/depuis un
   espace privé refuse les collisions tardives. [Détails](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/ARCHITECTURE.md#shared-destination-reservations).
+- Si le moteur ne peut pas vérifier les données ou les verrous de réservation,
+  il signale l’échec de la réservation avant le début du transfert.
 - Si l’auxiliaire est interrompu pendant la recherche des dossiers de
   métadonnées ou de verrous, le choix de l’espace de travail ou du
   mode de transfert, le contrôle de l’espace libre, la préparation

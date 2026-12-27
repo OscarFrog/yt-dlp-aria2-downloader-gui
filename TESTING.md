@@ -3175,7 +3175,9 @@ The automated suite checks, among other things:
   In coordination integration, occupy each resource-plan output before
   creation, replace each before registration and truncate the identity
   line before its LF. Require a refusal before locking, intact neighbour
-  bytes and inode, and disposal of independently owned secrets. Send the
+  bytes and inode, and disposal of independently owned secrets. Require one
+  reservation error for a short receipt, a dropped lock key or an unreadable
+  resource lock identity. Keep the historical lock diagnostic distinct. Send the
   receipt to `/dev/full` and inject a late close failure on each identity
   pin separately. Require one matching injection, the original error and
   no signed replay at its original path.

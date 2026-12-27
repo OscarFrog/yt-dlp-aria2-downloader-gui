@@ -374,6 +374,8 @@ and plugins are disabled.
   Local processing has a late-collision window with unrelated external writers;
   it is not an atomic no-overwrite guarantee. Network/private-workspace publication
   refuses late collisions. [Details](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/ARCHITECTURE.md#shared-destination-reservations).
+- If the engine cannot verify the reservation records or resource locks,
+  it reports the reservation failure before the transfer starts.
 - If the helper is interrupted while locating metadata or lock directories,
   choosing the workspace or transport,
   checking free space, building the aria2 plan or checking the native

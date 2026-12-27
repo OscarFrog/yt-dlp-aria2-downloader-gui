@@ -664,7 +664,7 @@ main "$@"
             ('classify', 'transport=direct\ntransfer_count=1\n\n', 65, 'unexpected output'),
             ('classify', 'transport=dir<NUL>ect\ntransfer_count=1\n', 65, 'unable to classify'),
             ('resource-plan', 'ow<NUL>ned 1:2 3:4\n.', 65, ''),
-            ('resource-plan', 'owned 1:2 3:4\n.\n', 65, ''),
+            ('resource-plan', 'owned 1:2 3:4\n.\n', 65, 'unable to acquire the media resource reservation safely.'),
             ('build', 'ow<NUL>ned 1:2 3:4\n.', 65, 'unable to build'),
             ('build', '<END-ERROR>', 65, 'unable to build'),
             ('build', '<COLLISION>', 1, 'destination already exists'),
@@ -681,7 +681,7 @@ main "$@"
             ('classify', 'TRANSPORT=native\ntransfer_count=1\n', 65, 'unexpected output'),
             ('classify', 'transport=native\nTRANSFER_COUNT=1\n', 65, 'unexpected output'),
             ('resource-plan', 'owned 1:2 3:4\n.', 73, 'private transfer plan or replay'),
-            ('resource-plan', 'OWNED 1:2 3:4\n.', 65, ''),
+            ('resource-plan', 'OWNED 1:2 3:4\n.', 65, 'unable to acquire the media resource reservation safely.'),
             ('build', 'owned 1:2 3:4\n.', 13, 'authenticate the private aria2 transfer files'),
             ('build', 'OWNED 1:2 3:4\n.', 65, 'invalid ownership receipt'),
         ):
@@ -4335,6 +4335,8 @@ exit 91
                             self.assertIn(b'unable to authenticate the private transfer', result.stderr)
                         elif case == 'short-receipt':
                             self.assertEqual(result.returncode, 65, result.stderr)
+                            message = b'Error: unable to acquire the media resource reservation safely.'
+                            self.assertEqual(result.stderr.splitlines().count(message), 1, result.stderr)
                             self.assertTrue((batch.parent / 'resources.json').is_file(), result.stderr)
                             self.assertEqual((batch.parent / 'resources.json').read_bytes(), b'unregistered')
                         else:
@@ -5320,6 +5322,7 @@ printf '%s\0' "${RESOURCE_LOCK_ROOTS[@]}" -- "$RESOURCE_LOCK_ROOT" "${RESOURCE_R
                 self.finish(owner, release=True)
 
     def test_unreadable_lock_identities_refuse_before_admission_and_preserve_owner(self):
+        message = 'Error: unable to acquire the media resource reservation safely.'
         # Return failure after consuming a real key. An ordinary EOF has no key.
         inject = r'''
 read() {
@@ -5341,7 +5344,9 @@ read() {
                 actor = self.launch(f'family-{index}.mp4')
                 process = actor['process']
                 output, _ = process.communicate(timeout=10)
-                self.assertEqual(actor['diagnostic'].read_bytes().splitlines().count(b'DROPPED_KEY'), 1)
+                diagnostics = actor['diagnostic'].read_text().splitlines()
+                self.assertEqual(diagnostics.count('DROPPED_KEY'), 1)
+                self.assertEqual(diagnostics.count(message), 1)
                 self.assertEqual((process.returncode, b'ADMITTED|' in output), (73, False))
                 self.assertEqual(self.checkpoints(), {})
 
@@ -5357,6 +5362,7 @@ read() {
                     diagnostics = rejected['diagnostic'].read_text().splitlines()
                     markers = [line for line in diagnostics if line.startswith('INJECTED_LOCK_STAT_FAILURE|')]
                     self.assertEqual(markers, [f'INJECTED_LOCK_STAT_FAILURE|{fault}|C'])
+                    self.assertEqual(diagnostics.count(message), int(kind == 'fine'))
                     self.assertEqual({path: path.read_bytes() for path in self.checkpoints()}, before)
                     self.assertIsNone(owner['process'].poll())
                     for registry in self.registries:
