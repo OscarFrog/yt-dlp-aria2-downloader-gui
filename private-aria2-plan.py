@@ -1203,8 +1203,10 @@ def resource_plan(args: argparse.Namespace) -> int:
     name_limit = min(os.pathconf(output, 'PC_NAME_MAX'), os.pathconf(final, 'PC_NAME_MAX'))
     if any(len(os.fsencode(name)) + 24 > name_limit for name in names):
         raise PlanError('planned component filename is too long for safe resource reservation', diagnostic_id="NAME_TOO_LONG")
+    # The alias is comparison data, never a path. NFKC can turn a literal
+    # ellipsis into leading dots or a fullwidth solidus into a slash.
     family = normalized_resource_name(destination.stem)
-    if not family or family.startswith('.') or '/' in family:
+    if not family:
         raise PlanError('invalid resource family')
     # Hierarchical intention locks: foo is exclusive, ancestors shared. Thus
     # foo and foo.f137 conflict even with different final extensions, while
@@ -1212,6 +1214,8 @@ def resource_plan(args: argparse.Namespace) -> int:
     families = ['.'.join(family.split('.')[:i]) for i in range(1, len(family.split('.')) + 1)]
     keys = []
     for prefix in families:
+        if not prefix:
+            continue  # A leading dot has no empty parent family.
         key = hashlib.sha256((str(expected) + '\0' + prefix).encode()).hexdigest()
         keys.append(('exclusive' if prefix == family else 'shared', key))
     request = Path(args.url_file)
@@ -1389,7 +1393,7 @@ def checked_resource_location(state: object) -> dict:
         except UnicodeError as exc:
             raise PlanError('invalid resource plan directory encoding') from exc
     family = state.get('family')
-    if not isinstance(family, str) or not family or family.startswith('.') or '/' in family:
+    if not isinstance(family, str) or not family:
         raise PlanError('invalid resource family')
     name = state.get('final_name')
     if not isinstance(name, str) or not name or name in ('.', '..') or '/' in name:

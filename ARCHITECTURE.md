@@ -567,6 +567,15 @@ aria2 staging, probe captures and random HLS remux temporaries belong only to
 the instance. Component names that exceed the supported filesystem budget are
 rejected before transfer. No false final file is created as a reservation.
 
+Use the literal basename for filesystem operations. NFKC can turn a leading
+ellipsis into three dots, a fullwidth solidus into a slash and ℅ into c/o.
+These are comparison characters in the alias. Only a nonempty family is
+required at this step. The literal basename still passes the component,
+parent and control-character checks. Skip the empty prefix before a leading
+dot. Previously supported families keep their lock keys and resume bindings.
+NFKC followed by case folding does not model every filesystem's equivalence
+rules, especially for Greek letters with multiple combining marks.
+
 Each dot-delimited ancestor family has a shared intention lock; the exact
 family has an exclusive lock. Thus `name` and `name.f137` conflict even when
 their final names differ, while `name.a` and `name.b` may coexist. Keys bind the

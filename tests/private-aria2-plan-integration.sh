@@ -4963,6 +4963,49 @@ for left, right in [('Film.mp4', 'Film.webm'), ('café.mp4', 'CAFE\u0301.webm'),
     assert next_owner is not None
     release(next_owner)
 
+# Only literal basenames become paths. A normalized alias can start with
+# dots or contain a slash even when the literal component contains neither.
+for stem, normalized in [('… et la suite', '... et la suite'), ('…', '...'),
+                         ('Chanson／Artiste', 'chanson/artiste'), ('Prix ℅ Dupont', 'prix c/o dupont'),
+                         ('.cache', '.cache'), ('La suite…', 'la suite...')]:
+    title = stem + ' [abc123]'
+    owner, locks = plan(title + '.mp4')
+    record = json.loads(Path(owner.state).read_text())
+    assert record['family'] == normalized + ' [abc123]'
+    assert record['final_name'] == title + '.mkv'
+    assert len(locks) == len({key for _, key in locks})
+    if stem == '.cache':
+        assert len(locks) == 1 and locks[0][0] == 'exclusive'
+    held = acquire(locks)
+    assert held is not None
+    try:
+        _, child_keys = plan(title + '.f137.webm', 'second')
+        assert acquire(child_keys) is None
+        state(owner, 'admit')
+        owner.ownership = owner.state
+        assert module.native_final_template(owner).endswith('/' + title + '.%(ext)s')
+        partial = output / (title + '.mp4.part')
+        partial.write_bytes(b'own transfer')
+        state(owner, 'save')
+        retry, same_keys = plan(title + '.mp4')
+        assert same_keys == locks
+        state(retry, 'admit')
+        assert partial.name in json.loads(Path(retry.state).read_text())['owned']
+        state(retry, 'save')
+        partial.write_bytes(b'changed elsewhere')
+        refused, _ = plan(title + '.mp4')
+        rejected(module.DestinationExistsError, state, refused, 'admit', diagnostic_id='DESTINATION_EXISTS')
+        assert partial.read_bytes() == b'changed elsewhere'
+    finally:
+        release(held)
+
+# Compatibility equivalents still contend for the same lock.
+for left, right in [('… test.mp4', '... test.webm'), ('A／B.mp4', 'a／b.webm'),
+                    ('Prix ℅ Dupont.mp4', 'Prix c／o Dupont.webm')]:
+    _, first_keys = plan(left)
+    _, second_keys = plan(right)
+    assert first_keys == second_keys
+
 # Admission budgets are UTF-8 bytes, including the 24-byte fragment/metadata
 # reserve. Only the filesystem limit is controlled; planning, component names,
 # private output and the frozen replay use the production implementations.
@@ -5378,6 +5421,9 @@ isolated_registry = root / "shape-registry"
 isolated_registry.mkdir(mode=0o700)
 for malformed in ([], {}, {**valid, "identity": [True, 1]}, {**valid, "final": 1},
                   {**valid, "family": None}, {**valid, "family": "."}, {**valid, "binding": []},
+                  {**valid, "family": ""}, {**valid, "family": ".", "final_name": "."},
+                  {**valid, "family": "..", "final_name": ".."},
+                  {**valid, "family": "a/b", "final_name": "a/b.mkv"},
                   {**valid, "final_name": "sub/shape.mkv"}, {**valid, "final_name": "other.mkv"},
                   {**valid, "transaction": None}, {**valid, "key": "../invalid"}):
     untrusted.write_text(json.dumps(malformed))

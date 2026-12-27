@@ -5458,6 +5458,12 @@ Introduce a partial component and a subtitle after admission of ordinary
 plans. Require a preflight refusal, no replacement of either file and a
 refusal in each registry on retry.
 
+Use the literal filename from the plan when reserving titles with a leading
+ellipsis, a fullwidth solidus, a care-of sign or a literal leading dot.
+Confirm the normalized family, conflicts with aliases and child tracks, the
+native output template, exact partial resume and refusal after a change.
+The original tests for invalid literal path components still apply.
+
 The remaining private-plan cases exercise
 Unicode/case aliases, different URLs and overlapping intermediate families,
 unchanged owned resumes, ambiguous legacy partials and active-record retention

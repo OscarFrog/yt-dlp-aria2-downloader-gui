@@ -360,6 +360,9 @@ and plugins are disabled.
 - If the helper selecting the transport, building the aria2 plan or checking
   the native destination is interrupted, the transfer does not start. The
   command exits with 129 for HUP, 130 for INT or 143 for TERM.
+- Titles such as `… et la suite` and `Chanson／Artiste` keep their original
+  characters when the download reserves a name. On Linux, a filename
+  starting with a literal dot can be hidden in your file manager.
 - If a partial file or subtitle appears or changes before the native transfer
   starts, the final check can stop the download. Inspect the existing files
   before trying again.

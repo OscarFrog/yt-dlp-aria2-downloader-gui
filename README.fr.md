@@ -379,6 +379,9 @@ La configuration personnelle et les plugins yt-dlp sont désactivés.
 - Si le programme qui choisit le mode de transfert, prépare le plan aria2
   ou vérifie la destination native est interrompu, le transfert ne démarre
   pas. La commande renvoie 129 pour HUP, 130 pour INT ou 143 pour TERM.
+- Les titres comme `… et la suite` et `Chanson／Artiste` conservent leurs
+  caractères lors de la réservation du nom. Sous Linux, le gestionnaire de
+  fichiers peut masquer un fichier dont le nom commence par un point.
 - Si un fichier partiel ou un sous-titre apparaît ou change avant le début
   du transfert natif, la dernière vérification peut arrêter le téléchargement.
   Examinez les fichiers existants avant de réessayer.
