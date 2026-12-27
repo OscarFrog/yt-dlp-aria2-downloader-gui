@@ -1095,7 +1095,7 @@ def create_backup_link(
         return ""
     if stat.S_ISDIR(source_stat.st_mode):
         raise LauncherError(
-            f"refusing to replace a directory at managed leaf {source_name}"
+            f"cannot back up {source_name} because it is a directory"
         )
 
     for _attempt in range(32):
@@ -1114,7 +1114,7 @@ def create_backup_link(
             continue
         except OSError as exc:
             raise LauncherError(
-                f"unable to preserve managed leaf {source_name} before publication {filesystem_error_code(exc)}"
+                f"unable to create a backup for {source_name} {filesystem_error_code(exc)}"
             ) from exc
         return backup_name
     raise LauncherError(f"unable to allocate a backup for managed leaf {source_name}")

@@ -517,6 +517,13 @@ def check_filesystem_diagnostics():
             (module.os, "link", 99999, module.create_backup_link, (descriptor, "icon", ".icon."), {}),
         )
         (existing / "icon-dir").mkdir(mode=0o700)
+        try:
+            module.create_backup_link(descriptor, "icon-dir", ".icon.")
+        except module.LauncherError as exc:
+            if str(exc) != "cannot back up icon-dir because it is a directory":
+                raise AssertionError("directory conflict must describe both install and uninstall") from exc
+        else:
+            raise AssertionError("accepted a directory as a managed file")
         for owner, operation, number, function, args, kwargs in cases:
             failure = OSError(number, "injected message", "injected filename")
             expected = f"errno={number}, code={errno.errorcode.get(number, 'UNKNOWN')}"
@@ -526,6 +533,8 @@ def check_filesystem_diagnostics():
                 except module.LauncherError as exc:
                     if exc.__cause__ is not failure or expected not in str(exc) or "injected" in str(exc):
                         raise AssertionError((function.__name__, expected, str(exc))) from exc
+                    if operation == "link" and str(exc) != f"unable to create a backup for icon ({expected})":
+                        raise AssertionError("misleading backup diagnostic") from exc
                 else:
                     raise AssertionError(f"{function.__name__} ignored {operation} failure")
             call.assert_called_once()
