@@ -3535,7 +3535,9 @@ The automated suite checks, among other things:
   files. Reject double separators before normalization.
   Point the default data directory at a temporary directory and write its
   physical path to the marker without an ownership record. Check that the
-  warning describes default cleanup and that the link remains. Record each
+  warning describes default cleanup. Verify the exact link target and
+  compare an unrelated file in the physical directory byte for byte,
+  including its final newline. Record each
   call to `cleanup_registered_data_home` in a test copy of the helper.
   Require exactly one call with the default path. A second visit can be
   silent after the first removal. Retain the distinct-directory assertion.

@@ -556,6 +556,7 @@ test_default_data_alias_diagnostic() {
 
     mkdir -p -- "${home}/.local" "${physical}/${APP_ID}/runtime/default"
     ln -s -- "${physical}" "${home}/.local/share"
+    printf '%s\n' original >"${physical}/independent.txt"
     printf '%s\n' "${physical}" >"${marker}"
     chmod 600 -- "${marker}"
     # A second visit can be silent once the first has removed the runtime.
@@ -573,7 +574,9 @@ test_default_data_alias_diagnostic() {
         'cleanup must not promise to preserve the default runtime'
     assert_absent "${physical}/${APP_ID}/runtime"
     assert_absent "${marker}"
-    assert_present "${home}/.local/share"
+    assert_link_target "${home}/.local/share" "${physical}" 'default data alias'
+    assert_file_text_lf "${physical}/independent.txt" original \
+        'independent file changed' 'cannot compare independent file'
 }
 
 test_multiline_marker_rejection() {
