@@ -1409,40 +1409,6 @@ download_group_is_current() {
     [[ ${current_start_time} == "${DOWNLOAD_WORKER_PGID_START_TIME}" ]]
 }
 
-# A zombie leader can retain live sibling threads and their shared FDs.
-process_threads_are_quiescent() {
-    local pid=$1 expected_start=$2 task_path task_observation
-    local tasks="" previous_tasks=""
-    local -a fields=() task_stat=() task_paths=()
-
-    for task_observation in 1 2; do
-        tasks=""
-        # A disappearing task list must veto cleanup even under failglob.
-        compgen -V task_paths -G "/proc/${pid}/task/[0-9]*" || return 1
-        for task_path in "${task_paths[@]}"; do
-            task_path+=/stat
-            if ! { mapfile -d '' -n 1 task_stat <"${task_path}"; } 2>/dev/null \
-                || [[ ${task_stat[0]-} != *$'\n' ]]; then
-                return 1
-            fi
-            IFS=' ' read -r -a fields <<<"${task_stat[0]##*) }" || return 1
-            ((${#fields[@]} > 19)) || return 1
-            [[ ${fields[19]} =~ ^[0123456789]+$ ]] || return 1
-            [[ ${fields[0]} == Z || ${fields[0]} == X ]] || return 1
-            tasks+="${task_path}:${fields[19]} "
-        done
-        [[ -n ${tasks} ]] || return 1
-        [[ ${task_observation} != 2 || ${tasks} == "${previous_tasks}" ]] || return 1
-        previous_tasks=${tasks}
-    done
-    if ! { mapfile -d '' -n 1 task_stat <"/proc/${pid}/stat"; } 2>/dev/null \
-        || [[ ${task_stat[0]-} != *$'\n' ]]; then
-        return 1
-    fi
-    IFS=' ' read -r -a fields <<<"${task_stat[0]##*) }" || return 1
-    [[ ${fields[19]:-} == "${expected_start}" ]]
-}
-
 download_group_has_live_member() {
     local process_path=''
     local -a process_stat=()
@@ -3602,7 +3568,7 @@ initialize_runtime_dependencies() {
     # shellcheck source=private-process-signals.sh
     source "${script_dir}/private-process-signals.sh" || exit 66
     # An older library can load successfully but lack the shutdown checks.
-    if ! declare -F process_group_is_absent >/dev/null; then
+    if ! declare -F process_group_is_absent process_threads_are_quiescent >/dev/null; then
         error 'process signal library is incomplete.'
         exit 66
     fi

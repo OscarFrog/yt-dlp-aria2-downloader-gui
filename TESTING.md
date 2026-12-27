@@ -2786,9 +2786,9 @@ The automated suite checks, among other things:
   authenticated target through a pidfd, then checks every thread's stopped
   state, identity and children in two stable inventories before leaf KILL or
   parent CONT;
-- both entry points must load the adjacent signal library. With the shared
-  group probe missing from a loadable copy, require status 66 and a diagnostic
-  before any media command runs;
+- both entry points must load the adjacent signal library. Remove the group
+  and thread checks one at a time from a loadable copy. Require status 66 and
+  a diagnostic before any media command runs;
 - the two shared signal helpers close a simulated pidfd once. Inject a close
   failure alone, after a denied delivery and during interruption. Check the
   original exception by identity, the secondary errno and the CONT attempt
@@ -2823,6 +2823,8 @@ The automated suite checks, among other things:
   sentinel and GUI to retain ownership. With `nocasematch` also set, verify
   the exact GUI marker in the leader and in a sibling separately. Reject a
   case-only change after witnessing its read, with no simulated delivery.
+  Exercise all six callers of the shared Bash thread check. Distinguish the PID
+  from its start ticks and compare a terminal task with an unreadable task list.
   Require each injected row to be consumed. Live members, changed inventories
   and read/parse/permission errors cannot authorize cleanup;
 - Zenity timeout and unexpected-error handling;
@@ -5085,9 +5087,9 @@ A held foreign stat descriptor produces real ESRCH after reaping: retirement mus
 refuse, resume the authenticated parent and leave its sibling/pipe alive until
 the test releases its own barrier after the verdict.
 Confirmed zombie-only state requires stable inventories of every
-thread. The timed supervisor and the embedded group and escalation predicates must reject
-a repeated nondecimal start tick on the leader or a sibling. The valid case
-must read both full inventories. A zombie leader alone is insufficient.
+thread. The timed supervisor and the embedded group and escalation predicates
+must reject a repeated nondecimal start tick on the leader or a sibling.
+The valid case must read both full inventories. A zombie leader alone is insufficient.
 Quiescence means no live consumer can
 use a descriptor, not that the application reaped every descendant. Production engine/GUI
 lost-authority checks require two complete, stable inventories and identity/state

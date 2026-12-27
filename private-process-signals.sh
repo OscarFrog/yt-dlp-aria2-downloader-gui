@@ -367,3 +367,37 @@ except (OSError, ValueError, IndexError):
 sys.exit(0)
 PY_GROUP_ABSENT
 }
+
+# A zombie leader can retain live sibling threads and their shared FDs.
+process_threads_are_quiescent() {
+    local pid=$1 expected_start=$2 task_path task_observation
+    local tasks="" previous_tasks=""
+    local -a fields=() task_stat=() task_paths=()
+
+    for task_observation in 1 2; do
+        tasks=""
+        # A disappearing task list must veto cleanup even under failglob.
+        compgen -V task_paths -G "/proc/${pid}/task/[0-9]*" || return 1
+        for task_path in "${task_paths[@]}"; do
+            task_path+=/stat
+            if ! { mapfile -d '' -n 1 task_stat <"${task_path}"; } 2>/dev/null \
+                || [[ ${task_stat[0]-} != *$'\n' ]]; then
+                return 1
+            fi
+            IFS=' ' read -r -a fields <<<"${task_stat[0]##*) }" || return 1
+            ((${#fields[@]} > 19)) || return 1
+            [[ ${fields[19]} =~ ^[0123456789]+$ ]] || return 1
+            [[ ${fields[0]} == Z || ${fields[0]} == X ]] || return 1
+            tasks+="${task_path}:${fields[19]} "
+        done
+        [[ -n ${tasks} ]] || return 1
+        [[ ${task_observation} != 2 || ${tasks} == "${previous_tasks}" ]] || return 1
+        previous_tasks=${tasks}
+    done
+    if ! { mapfile -d '' -n 1 task_stat <"/proc/${pid}/stat"; } 2>/dev/null \
+        || [[ ${task_stat[0]-} != *$'\n' ]]; then
+        return 1
+    fi
+    IFS=' ' read -r -a fields <<<"${task_stat[0]##*) }" || return 1
+    [[ ${fields[19]:-} == "${expected_start}" ]]
+}

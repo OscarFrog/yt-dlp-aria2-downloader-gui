@@ -4395,6 +4395,13 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                         self.assertIn(b'PermissionError: final procfs root denied', err)
                         self.assertFalse(final['live'], 'stale successful JSON was not the control')
 
+    def shell_function(self, source, name):
+        # The first unindented definition precedes any here-doc test doubles
+        # and skips the nested CLI sentinel.
+        opening = f'\n{name}() {{\n'
+        start = source.index(opening) + 1
+        return source[start:source.index('\n}\n', start) + 3]
+
     def test_engine_gui_detect_and_retire_zombie_main_thread(self):
         script = self.thread_fixture()
         real_iterdir, real_read = Path.iterdir, Path.read_text
@@ -4452,15 +4459,15 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
 
                         sibling_stat = live_pipe()
                         source = (PROJECT / filename).read_text(encoding='utf-8')
-                        start = source.index('process_threads_are_quiescent() {')
+                        library = (PROJECT / 'private-process-signals.sh').read_text(encoding='utf-8')
                         name = ('download_group_has_live_member' if filename == 'download-video.sh'
                                 else 'worker_group_has_live_member')
-                        end = source.index('\n}\n', source.index(name + '() {')) + 3
                         setup = (f'DOWNLOAD_SESSION_ID={consumer}; DOWNLOAD_WORKER_PGID={consumer}\n'
                                  if filename == 'download-video.sh' else f'WORKER_PGID={consumer}\n')
                         # A read refusal also returns zero. Limit the root inventory to this
                         # no-fork fixture and report the task that actually vetoed quiescence.
-                        probe = source[start:end]
+                        probe = (self.shell_function(library, 'process_threads_are_quiescent')
+                                 + self.shell_function(source, name))
                         glob, suffix = (('/proc/[1-9]*/stat', '/stat') if filename == 'download-video.sh'
                                         else ('/proc/[0-9]*', ''))
                         self.assertEqual(probe.count(glob), 1)
@@ -5293,6 +5300,17 @@ done
 '''
         cases = ('original', 'stale', 'missing', 'swapped')
         admissions = ''.join(f'{route} {case}\n' for route in ('children', 'marker', 'direct') for case in cases)
+        # The same zombie can release its session only with a complete task inventory.
+        terminal_member = r'''
+mkdir -p 900003/task/900003
+{
+    printf '900003 (member) Z 1 700001 700000'
+    printf ' 0%.0s' {1..15}
+    printf ' 67890\n'
+} >900003/stat
+ln 900003/stat 900003/task/900003/stat
+escalate_owned_process() { exit 94; }
+'''
         for filename, names, checks, expected_output in (
             ('download-video.sh', direct + ('recover_download_pgid', 'download_worker_is_current'), r'''
 discover() {
@@ -5669,6 +5687,33 @@ wait_for_download_exit 1
              monitor_retry, 'alive\nrender\ndrained\nrender\nrender\n'),
             ('tests/progress-monitor-integration.sh', ('process_is_running', 'process_directory_is_absent'),
              refused_monitor, 'alive\n'),
+            ('download-video.sh', ('process_threads_are_quiescent', 'signal_download_session_members'),
+             terminal_member + r'''
+REUSE_CURRENT_SESSION=true
+signal_owned_process() { printf 'send %s %s %s %s\n' "$@"; }
+signal_download_session_members TERM 700000
+mv 900003/task hidden
+printf 'unknown\n'
+signal_download_session_members TERM 700000
+''', 'unknown\nsend 900003 67890 700000 TERM\n'),
+            ('download-video-gui.sh', ('process_threads_are_quiescent', 'process_has_worker_group_identity',
+                                       'signal_worker_consumers_kill'), terminal_member + r'''
+WORKER_PGID=700000 WORKER_PID=''
+for state in terminal unknown; do
+    [[ $state == terminal ]] || mv 900003/task hidden
+    status=0
+    process_has_worker_group_identity 900003 67890 || status=$?
+    printf '%s %s\n' "$state" "$status"
+    (
+        # Isolate the consumer veto from the separate token and leader checks.
+        process_has_worker_group_identity() {
+            if [[ $1 == "$WORKER_PGID" ]]; then printf 'leader\n'; fi
+            return 1
+        }
+        signal_worker_consumers_kill
+    )
+done
+''', 'terminal 1\nleader\nunknown 0\n'),
             ('download-video.sh', direct + ('signal_download_session_members', 'signal_download_worker'), common + r'''
 REUSE_CURRENT_SESSION=false
 DOWNLOAD_WORKER_PGID=900010 DOWNLOAD_WORKER_PGID_START_TIME=12345
@@ -6024,7 +6069,7 @@ test_runner_pid_has_group_identity 900001 900001 '' 123 && exit 91
         ):
             with self.subTest(source=filename), tempfile.TemporaryDirectory(dir=self.root) as root:
                 source = (PROJECT / filename).read_text(encoding='utf-8')
-                if 'process_directory_is_absent' in names:
+                if 'process_directory_is_absent' in names or 'process_threads_are_quiescent' in names:
                     source += (PROJECT / 'private-process-signals.sh').read_text(encoding='utf-8')
                 program = r'''set -euo pipefail
 leader=''
@@ -6044,8 +6089,7 @@ for pid in 900001 900002; do
 done
 '''
                 for name in names:
-                    start = source.index(f'\n{name}() {{\n') + 1
-                    program += source[start:source.index('\n}\n', start) + 3].replace('/proc/', './')
+                    program += self.shell_function(source, name).replace('/proc/', './')
                 # A trap can inherit the temporary IFS of an interrupted read.
                 # Keep the mock call transcripts independent of that separator.
                 for setting in ('', 'IFS=', 'IFS=:'):
@@ -7143,14 +7187,11 @@ printf '%s %s\n' "$status" "$observed"
                        gui.index('worker_group_is_current() {')]
         identity += gui[gui.index('process_is_direct_child_of() {'):
                        gui.index('worker_group_has_identity_token() {')]
-        identity += gui[gui.index('process_threads_are_quiescent() {'):
-                        gui.index('worker_group_has_live_member() {')]
         signals = gui[gui.index('signal_worker_tree() {'):gui.index('wait_for_worker_exit() {')]
-        # Import only the read-only dependency. All delivery helpers remain doubles.
-        if 'process_directory_is_absent' in signals:
-            library = (PROJECT / 'private-process-signals.sh').read_text(encoding='utf-8')
-            start = library.index('process_directory_is_absent() {')
-            identity += library[start:library.index('\n}\n', start) + 3]
+        # Import only the read-only dependencies. All delivery helpers remain doubles.
+        library = (PROJECT / 'private-process-signals.sh').read_text(encoding='utf-8')
+        identity += self.shell_function(library, 'process_threads_are_quiescent')
+        identity += self.shell_function(library, 'process_directory_is_absent')
         program = (identity + signals).replace('/proc/', './') + r'''set -euo pipefail
 WORKER_PGID=515151
 group=515152
@@ -7376,12 +7417,12 @@ exit 143
         # No live process is created or signaled by the modeled state change.
         engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
         gui = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
-        engine_probe = engine[engine.index('process_threads_are_quiescent() {'):
-                              engine.index('download_group_is_absent() {')]
+        library = (PROJECT / 'private-process-signals.sh').read_text(encoding='utf-8')
+        threads = self.shell_function(library, 'process_threads_are_quiescent')
+        engine_probe = threads + self.shell_function(engine, 'download_group_has_live_member')
         engine_wait = engine[engine.index('wait_for_download_exit() {'):
                              engine.index('stop_download_worker() {')]
-        gui_probe = gui[gui.index('process_threads_are_quiescent() {'):
-                        gui.index('worker_group_is_absent() {')]
+        gui_probe = threads + self.shell_function(gui, 'worker_group_has_live_member')
         gui_wait = gui[gui.index('worker_group_may_be_alive() {'):
                        gui.index('process_is_running() {', gui.index('worker_group_may_be_alive() {'))]
         sentinel_marker = engine.index('            # Stay alive as the authenticated session leader')
@@ -7609,7 +7650,8 @@ printf '%s\n' "$status"
             bundle.mkdir()
             entry = bundle / filename
             shutil.copy2(PROJECT / filename, entry)
-            functions = 'signal_owned_process escalate_owned_process process_group_is_absent'
+            functions = ('signal_owned_process escalate_owned_process process_group_is_absent '
+                         'process_threads_are_quiescent')
             probe = '' if missing else f'\n    declare -f {functions} || exit 43\n    exit 42'
             source, count = re.subn(r'^    source "[^"]+/private-process-signals[.]sh" [|][|] exit 66$',
                                     lambda match: ('' if omit else match[0]) + probe,
@@ -7627,11 +7669,10 @@ printf '%s\n' "$status"
                 content = target.read_text(encoding='utf-8')
                 self.assertEqual(content.count(definition), 1)
                 target.write_text(content.replace(definition, 'unused_' + definition), encoding='utf-8')
-            for command in ('aria2c', 'ffmpeg', 'ffprobe'):
+            for command in ('aria2c', 'ffmpeg', 'ffprobe', 'zenity'):
                 stub = root / command
-                stub.write_text('#!/bin/sh\n: > "$HOME/media-command-invoked"\nexit 1\n')
+                stub.write_text('#!/bin/sh\n: > "$HOME/command-invoked"\nexit 1\n')
                 stub.chmod(0o700)
-            (root / 'zenity').symlink_to('/usr/bin/true')
             request = root / 'request'
             request.write_text('https://fixture.invalid/media\n')
             request.chmod(0o600)
@@ -7639,7 +7680,7 @@ printf '%s\n' "$status"
             result = subprocess.run([launcher, *args], cwd=root, stdin=subprocess.DEVNULL,
                                     env=dict(PATH=str(root) + os.pathsep + os.defpath, HOME=str(root),
                                              LC_ALL='C.UTF-8'), capture_output=True, encoding='utf-8', timeout=10)
-            self.assertFalse((root / 'media-command-invoked').exists(), 'A presence-only media command was invoked')
+            self.assertFalse((root / 'command-invoked').exists(), 'A presence-only command was invoked')
             if missing:
                 self.assertEqual(result.returncode, 66, result.stderr)
                 self.assertIn('Error: process signal library is incomplete.', result.stderr)
@@ -7648,10 +7689,12 @@ printf '%s\n' "$status"
                 self.assertNotIn('PY_SIGNAL_OWNED', result.stdout)
                 self.assertNotIn('PY_ESCALATE_OWNED', result.stdout)
                 self.assertNotIn('PY_GROUP_ABSENT', result.stdout)
+                self.assertNotIn('process_threads_are_quiescent', result.stdout)
             else:
                 self.assertEqual(result.returncode, 42, result.stderr)
                 self.assertIn("<<'PY_SIGNAL_OWNED'", result.stdout)
                 self.assertIn("<<'PY_GROUP_ABSENT'", result.stdout)
+                self.assertIn('process_threads_are_quiescent ()', result.stdout)
             return result.stdout
 
     def test_each_entry_point_requires_its_signal_library(self):
@@ -7659,7 +7702,9 @@ printf '%s\n' "$status"
             with self.subTest(target=filename):
                 self.assertIn("<<'PY_ESCALATE_OWNED'", self.loaded_signal_functions(filename))
                 self.loaded_signal_functions(filename, omit=True)
-                self.loaded_signal_functions(filename, missing='process_group_is_absent')
+                for name in ('process_group_is_absent', 'process_threads_are_quiescent'):
+                    with self.subTest(missing=name):
+                        self.loaded_signal_functions(filename, missing=name)
 
     def test_group_signal_requires_the_original_session_leader(self):
         source = self.loaded_signal_functions('download-video.sh')
