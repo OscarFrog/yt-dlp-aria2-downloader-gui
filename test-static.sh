@@ -3897,7 +3897,7 @@ test_static_release_contracts() {
         'exec >"${output_file}" 2>"${error_file}" || exit 70' \
         'exec_zenity "$@"' \
         $') &\n    ZENITY_PID=$!\n' \
-        'gui_child_is_running "${ZENITY_PID}" ZENITY_START_TIME' \
+        'gui_child_is_confirmed_running "${ZENITY_PID}" ZENITY_START_TIME' \
         'finish_signal_registration' \
         $'    wait "${ZENITY_PID}" || status=$?\n' \
         'resolve_script_dir() {'

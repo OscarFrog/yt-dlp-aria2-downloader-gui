@@ -2540,7 +2540,7 @@ ARTE_CATALOG_FILE="$1"
 identity="$3"
 if [[ $identity == pause-open ]]; then ARTE_CATALOG_FILE="$4.pending"; fi
 writer_path=''
-gui_child_is_running() {
+gui_child_is_confirmed_running() {
     [[ $1 == "$!" && $PROGRESS_CHANNEL_FD =~ ^[0-9]+$ ]] || exit 86
     writer_path=/proc/$BASHPID/fd/$PROGRESS_CHANNEL_FD
     [[ $writer_path -ef $PROGRESS_PIPE ]] || exit 87

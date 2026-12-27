@@ -671,7 +671,7 @@ run_zenity_capture() {
     ) &
     ZENITY_PID=$!
     # shellcheck disable=SC2310 # Missing launch identity revokes delivery only.
-    gui_child_is_running "${ZENITY_PID}" ZENITY_START_TIME || ZENITY_START_TIME=''
+    gui_child_is_confirmed_running "${ZENITY_PID}" ZENITY_START_TIME || ZENITY_START_TIME=''
     finish_signal_registration
 
     wait "${ZENITY_PID}" || status=$?
@@ -1267,8 +1267,10 @@ process_is_running() {
     return 0
 }
 
+# Success confirms a live main thread of this direct child. Failure also
+# covers uncertain identity and cannot establish that wait will return.
 # Optional outputs capture the launch generation or bind a later delivery.
-gui_child_is_running() {
+gui_child_is_confirmed_running() {
     (($# >= 1 && $# <= 3)) || return 2
     local pid=$1
     local -a stat_record=()
@@ -1308,13 +1310,14 @@ signal_gui_children() {
         # The pidfd helper rechecks start and session after opening the PID.
         # A refusal leaves the shutdown veto intact without a numeric retry.
         # shellcheck disable=SC2310 # Identity predicates may revoke delivery.
-        if gui_child_is_running "${pids[slot]}" current_start session_id \
+        if gui_child_is_confirmed_running "${pids[slot]}" current_start session_id \
             && [[ ${current_start} == "${starts[slot]}" ]]; then
             signal_owned_process "${pids[slot]}" "${current_start}" "${session_id}" "${signal_name}" || true
         fi
     done
 }
 
+# Return success while any child may still be running, including on uncertainty.
 gui_children_are_running() {
     local child_pid=''
     local -a stat_record=() fields=()
@@ -3429,12 +3432,12 @@ wait_for_arte_catalogue() {
     ) &
     ZENITY_PID=$!
     # shellcheck disable=SC2310 # Missing launch identity revokes delivery only.
-    gui_child_is_running "${ZENITY_PID}" ZENITY_START_TIME || ZENITY_START_TIME=''
+    gui_child_is_confirmed_running "${ZENITY_PID}" ZENITY_START_TIME || ZENITY_START_TIME=''
     finish_signal_registration
     printf '0\n' >&"${PROGRESS_CHANNEL_FD}"
     for ((attempt = 0; attempt < 9000; attempt++)); do
         # shellcheck disable=SC2310 # Child liveness is observed, never signaling authority.
-        if ! gui_child_is_running "${ZENITY_PID}"; then
+        if ! gui_child_is_confirmed_running "${ZENITY_PID}"; then
             break
         fi
         if [[ -f ${ARTE_CATALOG_FILE} && ! -L ${ARTE_CATALOG_FILE} ]]; then
@@ -3952,7 +3955,7 @@ run_progress_dialog() {
     ) &
     ZENITY_PID=$!
     # shellcheck disable=SC2310 # Missing launch identity revokes delivery only.
-    gui_child_is_running "${ZENITY_PID}" ZENITY_START_TIME || ZENITY_START_TIME=''
+    gui_child_is_confirmed_running "${ZENITY_PID}" ZENITY_START_TIME || ZENITY_START_TIME=''
     bash "${PROGRESS_MONITOR}" \
         "${LOG_FILE}" "${WORKER_PID}" "${RESULT_FILE}" \
         "${PROGRESS_PROFILE}" "${OUTPUT_DIR}" \
@@ -3961,7 +3964,7 @@ run_progress_dialog() {
         2>"${PROGRESS_MONITOR_ERROR_FILE}" &
     PROGRESS_MONITOR_PID=$!
     # shellcheck disable=SC2310 # Missing launch identity revokes delivery only.
-    gui_child_is_running "${PROGRESS_MONITOR_PID}" PROGRESS_MONITOR_START_TIME || PROGRESS_MONITOR_START_TIME=''
+    gui_child_is_confirmed_running "${PROGRESS_MONITOR_PID}" PROGRESS_MONITOR_START_TIME || PROGRESS_MONITOR_START_TIME=''
     if ! { exec {PROGRESS_CHANNEL_FD}>&-; } 2>/dev/null; then
         finish_signal_registration
         gui_stderr 'Error: unable to close the progress channel after launch.'

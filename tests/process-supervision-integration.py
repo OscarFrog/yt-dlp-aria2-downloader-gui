@@ -5734,7 +5734,7 @@ signal_download_session_members KILL 900010
                  'invalid ticks TERM\ninvalid ticks KILL\nchanged\n'
                  'group 0\nmember 900004\ngroup 75\nmember 900004\nmember 900005\ngroup 1\nmember 900004\n'),
             ('download-video-gui.sh', direct + ('worker_pid_is_current', 'wait_for_worker_exit',
-                                                'gui_child_is_running', 'signal_gui_children',
+                                                'gui_child_is_confirmed_running', 'signal_gui_children',
                                                 'process_threads_are_quiescent', 'process_directory_is_absent',
                                                 'gui_children_are_running', 'reap_gui_children', 'stop_gui_children'),
              common + r'''
@@ -5757,11 +5757,11 @@ write_gui_child() {
     } >"$1/stat"
 }
 write_gui_child 900001 "$BASHPID" 12345
-gui_child_is_running "$ZENITY_PID" ZENITY_START_TIME || exit 119
+gui_child_is_confirmed_running "$ZENITY_PID" ZENITY_START_TIME || exit 119
 signal_gui_children TERM
 PROGRESS_MONITOR_PID=900002
 write_gui_child 900002 "$BASHPID" 67890
-gui_child_is_running "$PROGRESS_MONITOR_PID" PROGRESS_MONITOR_START_TIME || exit 120
+gui_child_is_confirmed_running "$PROGRESS_MONITOR_PID" PROGRESS_MONITOR_START_TIME || exit 120
 signal_gui_children KILL
 write_gui_child 900001 "$BASHPID" 12346
 write_gui_child 900002 "$((BASHPID + 1))" 67890
