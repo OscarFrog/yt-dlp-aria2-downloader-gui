@@ -71,6 +71,10 @@ NO_REPLACE_UNSUPPORTED = frozenset(
 )
 
 
+class MachineOutputError(OSError):
+    """The helper could not deliver its reply to the calling process."""
+
+
 class PlanError(Exception):
     """Expected failure whose message contains only controlled diagnostic data."""
 
@@ -159,7 +163,7 @@ def diagnostic_errno(number: object) -> int | str:
 
 def render_diagnostic(identifier: str, message: str, *, severity: str = "Error",
                       errno_number: object = None, io_failure: bool = False,
-                      publication: tuple | None = None) -> None:
+                      publication: tuple | None = None, output_failure: bool = False) -> None:
     """Render controlled stderr data only; never select status or perform recovery."""
     if sys.stderr is None or getattr(sys.stderr, "closed", False) is True:
         return
@@ -177,7 +181,9 @@ def render_diagnostic(identifier: str, message: str, *, severity: str = "Error",
         fields.append("code=" + errno.errorcode.get(number, "UNKNOWN"))
     details = " (" + ", ".join(fields) + ")" if fields else ""
     print(f"{severity}: [{identifier}] {message}{details}", file=sys.stderr)
-    if io_failure or errno_number is not None:
+    if output_failure:
+        print("Cause: The helper could not write the result to standard output.", file=sys.stderr)
+    elif io_failure or errno_number is not None:
         causes = {
             errno.EIO: "The storage operation reported an input/output error.",
             errno.ESTALE: "The filesystem reported a stale handle; its visible state needs rechecking.",
@@ -191,7 +197,9 @@ def render_diagnostic(identifier: str, message: str, *, severity: str = "Error",
         }
         print("Cause: " + causes.get(number, "The cause of the operating-system failure is unknown."), file=sys.stderr)
     action = DIAGNOSTIC_ACTIONS[identifier]
-    if identifier in {"IO_ERROR", "PUB_IO"}:
+    if output_failure:
+        action = "Check the result channel and inspect existing files before retrying."
+    elif identifier in {"IO_ERROR", "PUB_IO"}:
         action = {
             errno.ENOSPC: "Check available space and quotas on the storage involved; use a location with sufficient capacity.",
             errno.EDQUOT: "Check the storage quota with its owner or choose another authorized location.",
@@ -220,9 +228,14 @@ def report_error(error: PlanError | OSError, command: str) -> None:
     """Keep useful controlled validation reasons, never raw OS exception data."""
     publication = getattr(error, "publication_diagnostic", None)
     uncertain = publication is not None and (publication[2] or publication[3])
+    output_failure = isinstance(error, MachineOutputError) and publication is None
     if isinstance(error, OSError):
         identifier = "PUB_UNCERTAIN" if uncertain else "PUB_IO" if publication is not None else "IO_ERROR"
-        message = "media publication failed" if publication is not None else "operating-system failure"
+        if output_failure:
+            message = ("components already published, result delivery failed"
+                       if command == "commit" else "result delivery failed")
+        else:
+            message = "media publication failed" if publication is not None else "operating-system failure"
         number = error.errno
     else:
         identifier = error.diagnostic_id
@@ -236,7 +249,7 @@ def report_error(error: PlanError | OSError, command: str) -> None:
     try:
         render_diagnostic(identifier, message, errno_number=number, io_failure=isinstance(error, OSError),
                           severity="Interrupted" if isinstance(error, PublicationInterrupted) else "Error",
-                          publication=publication)
+                          publication=publication, output_failure=output_failure)
     except OSError as secondary:
         error.add_note(f"Reporting this failure also failed (errno {diagnostic_errno(secondary.errno)}).")
 
@@ -421,15 +434,18 @@ def select_private_root(*, disk: bool = False, no_runtime: bool = False) -> Path
 
 def write_machine_output(payload: bytes) -> None:
     """Deliver the complete byte protocol or fail before reporting success."""
-    if sys.stdout is None:
-        raise OSError(errno.EBADF, "machine output is unavailable")
-    descriptor = sys.stdout.fileno()
+    if sys.stdout is None or sys.stdout.closed:
+        raise MachineOutputError(errno.EBADF, "machine output is unavailable")
     remaining = memoryview(payload)
-    while remaining:
-        written = os.write(descriptor, remaining)
-        if written <= 0:
-            raise OSError(errno.EIO, "machine output made no write progress")
-        remaining = remaining[written:]
+    try:
+        descriptor = sys.stdout.fileno()
+        while remaining:
+            written = os.write(descriptor, remaining)
+            if written <= 0:
+                raise OSError(errno.EIO, "machine output made no write progress")
+            remaining = remaining[written:]
+    except OSError as exc:
+        raise MachineOutputError(exc.errno, "result delivery failed") from exc
 
 
 def write_path_records(paths: Sequence[Path | str]) -> None:

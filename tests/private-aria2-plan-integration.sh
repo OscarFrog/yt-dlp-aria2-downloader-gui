@@ -5506,6 +5506,18 @@ for atomic in ('link', 'rename'):
     assert marker not in stderr and witness.read_bytes() == b'concurrent private-name media'
     assert file_snapshot(component) == component_before
 
+# Losing the receipt does not undo a completed component publication.
+witness.unlink()
+with open('/dev/full', 'wb', buffering=0) as sink:
+    failed = subprocess.run([sys.executable, '-IB', sys.argv[1], 'commit',
+                             '--manifest', str(private / 'manifest.json')],
+                            stdout=sink, stderr=subprocess.PIPE, timeout=10)
+assert failed.returncode == 70 and b'[IO_ERROR]' in failed.stderr, failed.stderr
+assert b'components already published' in failed.stderr and b'standard output' in failed.stderr
+assert b'Action: Check the result channel' in failed.stderr and b'ENOSPC' in failed.stderr
+assert marker.encode() not in failed.stderr and b'free space' not in failed.stderr
+assert not component.exists() and witness.read_bytes() == component_before[0]
+
 converted, _ = plan('converted.webm', mode='audio')
 state(converted, 'admit')
 final = output / 'converted.opus'
@@ -5811,6 +5823,7 @@ with open('/dev/full', 'wb', buffering=0) as sink:
     failed = subprocess.run([sys.executable, '-I', '-B', str(helper), 'progress-plan', '--plan', str(source)],
                             stdout=sink, stderr=subprocess.PIPE, timeout=10)
 assert failed.returncode == 70 and b'[IO_ERROR]' in failed.stderr and b'errno=28' in failed.stderr
+assert b'standard output' in failed.stderr and b'Action: Check the result channel' in failed.stderr
 assert b'PRIVATE_ARTE_TOKEN' not in failed.stderr and b'https://' not in failed.stderr
 # The plan reader exposes the same controlled CLI refusal for syntactically
 # invalid JSON and for a document the interpreter cannot represent.

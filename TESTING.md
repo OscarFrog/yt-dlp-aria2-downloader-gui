@@ -5348,6 +5348,12 @@ place. Test empty, truncated, NUL-containing and extra records, status 1
 with and without a reply, and other errors. Require 129, 130 and 143 to
 propagate unchanged. All other failures must stop the engine with 73.
 Check both the storage announcement and the actual directory contents.
+With a full or closed stdout, require `IO_ERROR` and the result-channel
+advice, retaining ENOSPC or EBADF. A directory open failure must still
+report the underlying inspection error. On `commit`, direct the receipt to
+`/dev/full` and verify the components were published, the advice identifies
+the failed reply and the private filename remains absent. Also check the
+reply to `progress-plan` and the separate `publish-media` case below.
 Compare the original silent check with `--print-verdict`, including a
 failed directory open and a failed output write. For `check-space`, verify the in-place
 bypass, success before transfer, and rejection before transfer with the

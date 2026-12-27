@@ -340,6 +340,29 @@ exit 86
                     self.assertEqual((result.returncode, result.stdout, result.stderr),
                                      (status, b'', f'Error: {message}\n'.encode()))
 
+    def test_machine_reply_failure_names_the_output_channel(self):
+        command = [sys.executable, '-IB', str(HELPER), 'media-local-safe',
+                   '--output-dir', '/dev/shm', '--print-verdict']
+        with open('/dev/full', 'wb', buffering=0) as full:
+            saturated = subprocess.run(command, stdout=full, stderr=subprocess.PIPE, timeout=10)
+        closed = subprocess.run(['bash', '-c', 'exec "$@" >&-', 'closed-stdout', *command],
+                                capture_output=True, timeout=10)
+        self.assertEqual(closed.stdout, b'')
+        for result, code in ((saturated, b'ENOSPC'), (closed, b'EBADF')):
+            with self.subTest(code=code):
+                self.assertEqual(result.returncode, 70)
+                self.assertIn(b'[IO_ERROR]', result.stderr)
+                self.assertIn(code, result.stderr)
+                self.assertIn(b'standard output', result.stderr)
+                self.assertIn(b'Action: Check the result channel', result.stderr)
+                self.assertNotIn(b'storage', result.stderr)
+                self.assertNotIn(b'free space', result.stderr)
+        failed = subprocess.run([*command[:5], '/dev/null', '--print-verdict'],
+                                capture_output=True, timeout=10)
+        self.assertEqual((failed.returncode, failed.stdout), (70, b''))
+        self.assertIn(b'operating-system failure', failed.stderr)
+        self.assertNotIn(b'result channel', failed.stderr)
+
     def test_explicit_storage_verdict_requires_a_successful_probe_and_write(self):
         def probe(directory, *, explicit=True, output=subprocess.PIPE):
             args = [sys.executable, '-IB', str(HELPER), 'media-local-safe', '--output-dir', directory]
