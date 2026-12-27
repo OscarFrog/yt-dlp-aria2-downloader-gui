@@ -160,7 +160,10 @@ decimal group, session and start fields. A truncated SID cannot exclude a
 member from the group. ESRCH or the kernel's transient reap tuple allows a
 single fresh read. Only a missing path establishes disappearance.
 Capture, exit observation and deadline failures retain priority over later
-group and wait errors. A failed wait still closes the capture pipe. Neither
+group and wait errors. A signal ending only the validator yields no verdict.
+The helper reports the signal number and keeps validation status 65
+(wrapper status 1). A positive exit code remains a validation failure.
+A failed wait still closes the capture pipe. Neither
 closing it nor reporting a warning establishes successful child reaping.
 This covers descendants retaining stdout or the directory FD in the validator
 session. A process that creates a separate session is outside this contract.

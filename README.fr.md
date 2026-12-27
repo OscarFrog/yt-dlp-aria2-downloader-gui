@@ -496,6 +496,10 @@ l’installation et la désinstallation s’arrêtent avant de modifier les droi
 du dossier du lanceur ou de nettoyer les anciens fichiers temporaires.
 Vérifiez cet élément avant de réessayer.
 
+Si un signal interrompt `desktop-file-validate`, l’installateur indique
+le numéro du signal et conserve le lanceur précédent. Réessayez lorsque
+le validateur peut terminer son travail.
+
 Conservez une copie de toute entrée `yt-dlp-aria2-downloader.desktop`
 personnalisée dans `$XDG_DATA_HOME/applications` (par défaut
 `~/.local/share/applications`). L’installateur portable remplace cette

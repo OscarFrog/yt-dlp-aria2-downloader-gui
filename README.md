@@ -464,6 +464,9 @@ If a regular file or directory occupies the launcher's `launch` link location,
 installation and removal stop before changing the launcher directory mode
 or clearing stale files. Check the conflicting item before retrying.
 
+If a signal stops `desktop-file-validate`, the installer reports the signal
+and leaves the previous launcher in place. Retry once the validator can finish.
+
 Save a copy of any custom `yt-dlp-aria2-downloader.desktop` entry under
 `$XDG_DATA_HOME/applications` (by default `~/.local/share/applications`).
 The portable installer replaces that entry and removes it on uninstall.

@@ -252,6 +252,28 @@ EOF_VALIDATE
         "${COPIED_PROJECT}/download-video-gui.sh" \
         'failed validation preserves the stable launcher link'
     assert_no_install_temporary_files 'temporary cleanup after failed validation'
+
+    # A signal affecting only the validator yields no desktop verdict.
+    cat >"${VALIDATION_MOCK_BIN}/desktop-file-validate" <<'EOF_VALIDATE_SIGNAL'
+#!/usr/bin/env bash
+kill -KILL "$$"
+EOF_VALIDATE_SIGNAL
+    assert_status 1 'a terminated validator prevents publication' \
+        env PATH="${VALIDATION_MOCK_BIN}:${PATH}" XDG_DATA_HOME="${DATA_HOME}" \
+        bash "${COPIED_PROJECT}/install-gui.sh" install
+    assert_text_contains "${ASSERT_OUTPUT}" 'desktop-file-validate was terminated by signal 9' \
+        'validator signal diagnostic'
+    assert_text_not_contains "${ASSERT_OUTPUT}" 'launcher failed validation' \
+        'a terminated validator supplied no verdict'
+    assert_text_contains "${ASSERT_OUTPUT}" 'previously installed launcher' \
+        'terminated validator preservation diagnostic'
+    cmp -s -- "${launcher_snapshot}" "${DESKTOP_FILE}" \
+        || fail 'Validator termination replaced the existing desktop entry.'
+    assert_link_target \
+        "${LAUNCHER_LINK}" \
+        "${COPIED_PROJECT}/download-video-gui.sh" \
+        'validator termination preserves the stable launcher link'
+    assert_no_install_temporary_files 'temporary cleanup after validator termination'
 }
 
 # The adjacent installed copy without the final LF is a valid but wrong source.

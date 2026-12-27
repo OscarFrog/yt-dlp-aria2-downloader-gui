@@ -1010,10 +1010,15 @@ def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
         return
 
     validator_output = b"".join(output_chunks).decode("utf-8", "replace")
-    report_diagnostic(
-        "Error: the generated desktop launcher failed validation "
-        f"(status {process.returncode})."
-    )
+    if process.returncode is not None and process.returncode < 0:
+        report_diagnostic(
+            f"Error: desktop-file-validate was terminated by signal {-process.returncode}."
+        )
+    else:
+        report_diagnostic(
+            "Error: the generated desktop launcher failed validation "
+            f"(status {process.returncode})."
+        )
     if validator_output:
         report_diagnostic(validator_output.rstrip("\n"))
     if output_truncated:

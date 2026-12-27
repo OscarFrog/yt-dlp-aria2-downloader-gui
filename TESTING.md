@@ -2873,7 +2873,10 @@ The automated suite checks, among other things:
   publication/removal fault must restore the prior three-leaf state, late root
   or executable-target replacement must reject success, lock/validator waits
   and validator output must remain bounded, and cleanup must retain the primary
-  failure diagnostic. The descriptor ownership fixture injects a late close
+  failure diagnostic. Compare validator exit 9 with a signal 9 that ends
+  only the validator. Require distinct diagnostics, wrapper status 1,
+  cleanup and preservation of the previously installed launcher.
+  The descriptor ownership fixture injects a late close
   error on the inspected inode only. Icon, executable and directory refusals
   and an interrupted target inspection must survive it even with closed stderr.
   A close error after successful inspection must still fail the operation.
