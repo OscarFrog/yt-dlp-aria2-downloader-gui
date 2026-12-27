@@ -579,6 +579,30 @@ test_default_data_alias_diagnostic() {
         'independent file changed' 'cannot compare independent file'
 }
 
+test_owned_default_data_alias() {
+    local home="${root}/home-owned-alias"
+    local physical="${root}/owned-alias"
+    local marker="${physical}/${APP_ID}/${MARKER}"
+
+    mkdir -p -- "${home}/.local" "${physical}/${APP_ID}/runtime/default"
+    ln -s -- "${physical}" "${home}/.local/share"
+    printf '%s\n' original >"${physical}/independent.txt"
+    printf '%s\n' "${physical}" >"${marker}"
+    chmod 600 -- "${marker}"
+    write_valid_sentinel "${physical}" "${home}"
+
+    # Both names are eligible. Check the final state independently of visit count.
+    assert_status_split 0 'a verified alias of the default data directory' \
+        bash "${HELPER}" --user-home "${home}"
+    assert_equals '' "${ASSERT_STDERR}" 'no warning for a verified default data alias'
+    assert_absent "${physical}/${APP_ID}/runtime"
+    assert_absent "${physical}/${APP_ID}/${SENTINEL}"
+    assert_absent "${marker}"
+    assert_link_target "${home}/.local/share" "${physical}" 'verified default data alias'
+    assert_file_text_lf "${physical}/independent.txt" original \
+        'independent file changed' 'cannot compare independent file'
+}
+
 test_multiline_marker_rejection() {
     local home="${root}/home-multiline"
     local default_data="${home}/.local/share"
@@ -1219,6 +1243,7 @@ main() {
     test_valid_custom_xdg_cleanup
     test_forged_marker_preservation
     test_default_data_alias_diagnostic
+    test_owned_default_data_alias
     test_multiline_marker_rejection
     test_symlinked_sentinel_rejection
     test_terminal_runtime_symlink

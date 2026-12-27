@@ -3540,7 +3540,11 @@ The automated suite checks, among other things:
   including its final newline. Record each
   call to `cleanup_registered_data_home` in a test copy of the helper.
   Require exactly one call with the default path. A second visit can be
-  silent after the first removal. Retain the distinct-directory assertion.
+  silent after the first removal. Repeat with a valid ownership record
+  for the physical directory. Both names are then eligible. Require
+  cleanup of the runtime, ownership record and marker without a warning
+  or damage to the link and unrelated file. Do not prescribe a visit
+  count in this case. Retain the distinct-directory assertion.
   Include a non-UTF-8 byte in both an allowed
   name and one with a control character. Check both UTF-8 line separators.
   Under `C` and `C.UTF-8`, a root containing
