@@ -2951,7 +2951,11 @@ The automated suite checks, among other things:
 - the installer probes each managed runtime once after updating. The fixture
   checks the channel passed to the mock update, the order of path requests
   and probes, the arguments, the neutral announcement and both displays of
-  the first lines for stable and nightly yt-dlp. A nonzero probe keeps
+  the first lines for stable and nightly yt-dlp. Fail each path request
+  both silently and after printing a path and a diagnostic. Check the
+  original status and diagnostic, the name of the affected runtime and
+  the exact requests up to the failure. Neither probe may run and no
+  version or success report may appear. A nonzero probe keeps
   its status even after printing a version. An empty first line fails with 65.
   In both cases require a diagnostic naming the failed runtime and no
   success report. After both managed probes

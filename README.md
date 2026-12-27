@@ -102,9 +102,10 @@ If RPM cannot confirm that the application and `ffmpeg` are installed or
 cannot query the `ffmpeg` vendor, the installer identifies the failed
 check and keeps RPM's exit status.
 
-If a version check for yt-dlp or Deno fails, the installer names the
-runtime and keeps the command's exit status. An empty first line after
-a successful command gives status 65.
+If a path lookup or version check fails for yt-dlp or Deno, the installer
+names the affected runtime and keeps the failed command's exit status.
+If a version command succeeds but its first line is empty, the installer
+exits with status 65.
 
 Before reporting success, the installer checks that the application,
 FFmpeg and aria2 each return a version. If a check fails or the first

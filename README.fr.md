@@ -105,9 +105,10 @@ Si RPM ne peut pas confirmer l’installation de l’application ou de
 `ffmpeg`, ou identifier le fournisseur de `ffmpeg`, l’installateur
 indique le contrôle en échec et conserve le code de sortie de RPM.
 
-Si la lecture de la version de yt-dlp ou de Deno échoue, l’installateur
-nomme le programme concerné et conserve le code de sortie de la commande.
-Si la commande réussit mais que la première ligne est vide, le code est 65.
+Si la recherche du chemin ou la lecture de la version échoue pour yt-dlp
+ou Deno, l’installateur nomme le programme concerné et conserve le code
+de sortie de la commande en échec. Si la commande de version réussit mais
+que la première ligne est vide, l’installateur renvoie le code 65.
 
 Avant d’annoncer la réussite de l’installation, l’installateur vérifie
 que l’application, FFmpeg et aria2 renvoient chacun une version. Si un

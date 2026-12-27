@@ -2191,6 +2191,11 @@ the failed check. A query failure alone cannot establish that the package
 is absent. A successful vendor query with an unexpected vendor still
 fails validation with 65.
 
+After updating the managed runtimes, request the yt-dlp path and then
+the Deno path before starting either version probe. If a request fails,
+name the runtime and return the manager's status even if it printed a
+path. Do not issue any remaining requests or run either probe.
+
 Before announcing installation success, require a successful version
 probe and a nonempty first line from the application, FFmpeg and aria2.
 A failed or empty result from these final checks stops the report with

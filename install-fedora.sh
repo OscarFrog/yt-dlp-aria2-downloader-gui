@@ -865,8 +865,16 @@ update_managed_runtimes() {
     printf 'Installing/updating verified yt-dlp and Deno runtimes for the current user...\n'
     "${runtime_manager}" update
 
-    managed_ytdlp=$("${runtime_manager}" path yt-dlp)
-    managed_deno=$("${runtime_manager}" path deno)
+    managed_ytdlp=$("${runtime_manager}" path yt-dlp) || {
+        probe_status=$?
+        error 'unable to locate the managed yt-dlp runtime.'
+        return "${probe_status}"
+    }
+    managed_deno=$("${runtime_manager}" path deno) || {
+        probe_status=$?
+        error 'unable to locate the managed Deno runtime.'
+        return "${probe_status}"
+    }
 
     # Report the same successful probes without launching either runtime again.
     detected_ytdlp=$(LC_ALL=C YTDLP_NO_PLUGINS=1 "${managed_ytdlp}" \

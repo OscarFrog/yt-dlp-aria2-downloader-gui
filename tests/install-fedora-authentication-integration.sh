@@ -953,19 +953,46 @@ if [[ $# == 1 && $1 == update ]]; then
 fi
 [[ $# == 2 && $1 == path ]] || exit 92
 printf 'path %s\n' "$2" >&3 || exit 92
+case ${FIXTURE_REPORT_MODE:?}:$2 in
+    missing-ytdlp-path:yt-dlp | missing-deno-path:deno) exit 1 ;;
+esac
 case $2 in
     yt-dlp) printf '%s\n' fixture_ytdlp ;;
     deno) printf '%s\n' fixture_deno ;;
     *) exit 92 ;;
 esac
+case ${FIXTURE_REPORT_MODE}:$2 in
+    failed-ytdlp-path:yt-dlp | failed-deno-path:deno)
+        printf 'fixture path error\n' >&2
+        if [[ $2 == yt-dlp ]]; then exit 23; fi
+        exit 73
+        ;;
+esac
 EOF_VERSION_MANAGER
     chmod 0700 -- "${root}/runtime-manager.sh"
-    for mode in success nightly failed-ytdlp failed-deno empty-ytdlp empty-deno \
+    for mode in success nightly missing-ytdlp-path missing-deno-path failed-ytdlp-path failed-deno-path \
+        failed-ytdlp failed-deno empty-ytdlp empty-deno \
         empty-application empty-ffmpeg empty-aria2 \
         failed-application failed-ffmpeg failed-aria2; do
         diagnostic=''
         case ${mode} in
             success | nightly) expected=0 ;;
+            missing-ytdlp-path | failed-ytdlp-path)
+                expected=1
+                diagnostic='Error: unable to locate the managed yt-dlp runtime.'
+                if [[ ${mode} == failed-ytdlp-path ]]; then
+                    expected=23
+                    diagnostic=$'fixture path error\n'"${diagnostic}"
+                fi
+                ;;
+            missing-deno-path | failed-deno-path)
+                expected=1
+                diagnostic='Error: unable to locate the managed Deno runtime.'
+                if [[ ${mode} == failed-deno-path ]]; then
+                    expected=73
+                    diagnostic=$'fixture path error\n'"${diagnostic}"
+                fi
+                ;;
             empty-ytdlp | failed-ytdlp)
                 expected=65
                 [[ ${mode} != failed-ytdlp ]] || expected=23
@@ -996,6 +1023,7 @@ EOF_VERSION_MANAGER
 source "$1"
 [[ ${PRIVATE_DIR} == "$2" ]] || exit 91
 mode=$3
+export FIXTURE_REPORT_MODE="${mode}"
 export YTDLP_ARIA2_YTDLP_CHANNEL=stable
 [[ ${mode} != nightly ]] || YTDLP_ARIA2_YTDLP_CHANNEL=nightly
 exec 3>"$2/calls"
@@ -1047,13 +1075,17 @@ report_fedora_installation 'RPM Fusion' "${ytdlp_version}" "${deno_version}"
 EOF_VERSION_REPORT
         expected_calls='update stable'
         [[ ${mode} != nightly ]] || expected_calls='update nightly'
-        expected_calls+=$'\npath yt-dlp\npath deno\nyt-dlp'
-        [[ ${mode} == *-ytdlp ]] || expected_calls+=$'\ndeno'
+        expected_calls+=$'\npath yt-dlp'
+        [[ ${mode} == *-ytdlp-path ]] || expected_calls+=$'\npath deno'
+        if [[ ${mode} != *-path ]]; then
+            expected_calls+=$'\nyt-dlp'
+            [[ ${mode} == *-ytdlp ]] || expected_calls+=$'\ndeno'
+        fi
         case ${mode} in
             success | nightly | *-aria2) expected_calls+=$'\napplication\nffmpeg\naria2' ;;
             *-ffmpeg) expected_calls+=$'\napplication\nffmpeg' ;;
             *-application) expected_calls+=$'\napplication' ;;
-            *-ytdlp | *-deno) : ;;
+            *-path | *-ytdlp | *-deno) : ;;
             *) test_error "Unknown probe sequence: ${mode}" ;;
         esac
         assert_equals "${expected_calls}" "$(<"${root}/calls")" "runtime update, path and probe order (${mode})"
@@ -1065,6 +1097,9 @@ EOF_VERSION_REPORT
             assert_text_contains "${ASSERT_STDOUT}" $'\n'"${reported_version}"$'\ndeno 2.0.0\n' 'initial runtime versions'
             assert_text_contains "${ASSERT_STDOUT}" "yt-dlp      : ${reported_version}"$'\nDeno        : deno 2.0.0' 'reported versions'
             assert_text_not_contains "${ASSERT_STDOUT}" 'engine details' 'Deno version first line only'
+        elif [[ ${mode} == *-path ]]; then
+            assert_equals 'Installing/updating verified yt-dlp and Deno runtimes for the current user...' \
+                "${ASSERT_STDOUT}" "no version or success after a failed path request (${mode})"
         elif [[ ${mode} == *-application || ${mode} == *-ffmpeg || ${mode} == *-aria2 ]]; then
             assert_text_contains "${ASSERT_STDOUT}" 'deno 2.0.0' 'both managed probes completed before the report'
             assert_text_not_contains "${ASSERT_STDOUT}" 'Installation completed successfully.' 'no incomplete version report'
