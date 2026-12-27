@@ -3530,6 +3530,9 @@ The automated suite checks, among other things:
   a looping parent. Require an explicit cleanup failure and preservation of
   the original directory on uncertainty. Both paths must close the held
   descriptor and retire the registration.
+  For an explicit rollback with a regular file at `previous`, check both
+  diagnostic lines, status 1, the file contents and the unchanged active
+  target. Keep the specific cause for a malformed link target as well.
   Force ENAMETOOLONG only on the rollback target during replay. Confirm its
   identity relative to the open component directory, status 1 from the failed
   inspection and intact link identities, targets and journal bytes. An

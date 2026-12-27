@@ -541,6 +541,11 @@ Si une version précédente vérifiée est disponible, réactivez celle du compo
 ./runtime-manager.sh rollback deno
 ```
 
+Si le gestionnaire ne peut pas utiliser le lien `previous`, consultez le message
+qui précède. Un fichier ordinaire à cet emplacement empêche le retour à la
+version précédente. Laissez ce fichier en place et vérifiez la version active
+avec `./runtime-manager.sh versions`.
+
 Après un retour réussi, les mises à jour du canal quitté ignorent les versions
 antérieures ou égales à celle que vous avez quittée. Vous pouvez changer de
 canal yt-dlp. Si vous revenez au canal initial tant que cette limite s’applique,

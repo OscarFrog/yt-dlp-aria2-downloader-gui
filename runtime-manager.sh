@@ -2130,7 +2130,7 @@ rollback_component() {
 
     read_runtime_link "${root}" previous previous_target "${rejection:-recover}" || {
         (($? != 3)) || return 3
-        error "invalid previous ${component} runtime target."
+        error "cannot use the previous ${component} runtime link."
         return 1
     }
     # Only a confirmed absence permits first-install recovery.

@@ -502,6 +502,10 @@ If a verified previous version is available, roll back the affected component:
 ./runtime-manager.sh rollback deno
 ```
 
+If rollback cannot use the `previous` link, check the preceding diagnostic.
+A regular file at that location prevents rollback. Leave it in place and
+check which version is active with `./runtime-manager.sh versions`.
+
 After a successful rollback, updates on the channel you left skip releases
 up to and including the version you left. You can switch yt-dlp channels.
 If you switch back while that limit still applies, the other channel's build

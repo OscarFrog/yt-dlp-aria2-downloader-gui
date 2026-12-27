@@ -3190,6 +3190,20 @@ test_invalid_rollback_targets() {
     grep -Fq 'no previous yt-dlp runtime is available.' <<<"${rollback_error}" \
         || fail 'missing previous rollback diagnostic is not canonical'
 
+    printf 'ordinary file\n' >"${ytdlp_root}/previous"
+    status=0
+    rollback_error=$(
+        "${runtime_env[@]}" "${RUNTIME_MANAGER}" rollback yt-dlp 2>&1
+    ) || status=$?
+    assert_equals 1 "${status}" 'rollback with an ordinary previous file'
+    expected_error="Error: runtime link path is not a symbolic link: ${ytdlp_root}/previous"
+    expected_error+=$'\nError: cannot use the previous yt-dlp runtime link.'
+    assert_equals "${expected_error}" "${rollback_error}" 'ordinary previous file diagnostic'
+    [[ -f ${ytdlp_root}/previous && ! -L ${ytdlp_root}/previous ]] || fail 'ordinary previous file replaced'
+    assert_file_text_lf "${ytdlp_root}/previous" 'ordinary file' 'previous file changed' 'cannot read previous file'
+    assert_link_target "${ytdlp_root}/current" 2026.07.04 'rollback refusal changed current'
+
+    rm -f -- "${ytdlp_root}/previous"
     ln -s ../escape "${ytdlp_root}/previous"
     status=0
     rollback_error=''
@@ -3198,8 +3212,9 @@ test_invalid_rollback_targets() {
     ) || status=$?
     [[ ${status} == 1 ]] \
         || fail "unsafe previous rollback returned ${status}, expected 1"
-    grep -Fq 'invalid previous yt-dlp runtime target.' <<<"${rollback_error}" \
-        || fail 'unsafe previous rollback diagnostic is not canonical'
+    expected_error="Error: runtime link has an unsafe target: ${ytdlp_root}/previous -> ../escape"
+    expected_error+=$'\nError: cannot use the previous yt-dlp runtime link.'
+    assert_equals "${expected_error}" "${rollback_error}" 'invalid previous target diagnostic'
 
     rm -f -- "${ytdlp_root}/previous"
     ln -s $'2026.08.20.123456\ninvalid' "${ytdlp_root}/previous"
@@ -3211,7 +3226,7 @@ test_invalid_rollback_targets() {
     [[ ${status} == 1 ]] \
         || fail "newline-bearing previous rollback returned ${status}, expected 1"
     expected_error="Error: runtime link has an unsafe target: ${ytdlp_root}/previous -> \$'2026.08.20.123456\\ninvalid'"
-    expected_error+=$'\nError: invalid previous yt-dlp runtime target.'
+    expected_error+=$'\nError: cannot use the previous yt-dlp runtime link.'
     assert_equals "${expected_error}" "${rollback_error}" \
         'rollback must quote the line break and report the failed validation'
 
@@ -3223,7 +3238,7 @@ test_invalid_rollback_targets() {
     ) || status=$?
     assert_equals 1 "${status}" 'rollback with a tab in a rejected target'
     expected_error="Error: runtime link has an unsafe target: ${ytdlp_root}/previous -> \$'invalid/\\tname'"
-    expected_error+=$'\nError: invalid previous yt-dlp runtime target.'
+    expected_error+=$'\nError: cannot use the previous yt-dlp runtime link.'
     assert_equals "${expected_error}" "${rollback_error}" 'rollback must quote the tab in the rejected target'
 
     rm -f -- "${ytdlp_root}/previous"

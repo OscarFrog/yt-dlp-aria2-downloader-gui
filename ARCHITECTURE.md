@@ -2212,6 +2212,8 @@ Each spelling occupies the same field and duplicates are invalid. An older
 journal cannot distinguish a pre-existing literal dash from absence.
 When no earlier target is usable, recovery removes only a symbolic link.
 An ordinary file at `previous` blocks replay and leaves the journal intact.
+Explicit rollback also refuses an ordinary file. It reports the type of the
+entry before identifying the unusable link and returns 1.
 When shell tests cannot find an activation link or the journal, recovery
 requires an explicit `ENOENT` result from a successful `lstat` probe before
 treating the name as absent. A lookup error stops recovery before cleanup.
