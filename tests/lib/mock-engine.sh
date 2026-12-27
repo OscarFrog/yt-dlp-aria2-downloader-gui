@@ -1755,7 +1755,7 @@ test_mock_engine_private_staging() {
     local replacement_identities replacement_status_code
     local successful_mutation_staging successful_mutation_variable
     local -a successful_mutation_cases=(input manifest)
-    local setgid_output_dir
+    local setgid_output_dir setgid_protocol
     local sticky_output_dir sticky_output_parent sticky_staging_leftover
     local staging_symlink_target symlink_candidate symlink_text
     local successful_mode successful_media
@@ -1783,24 +1783,41 @@ test_mock_engine_private_staging() {
 
     # A local setgid destination must keep its own mode while the private
     # transfer directory beneath it must be exactly 0700, including on cleanup.
-    setgid_output_dir="${TEST_ROOT}/setgid-output"
-    mkdir -- "${setgid_output_dir}"
-    chmod -- 2755 "${setgid_output_dir}"
-    assert_path_mode "${setgid_output_dir}" 2755 'setgid destination fixture'
-    prepare_argument_log 'private-staging-setgid-output'
-    assert_status 0 'setgid destination permits private staging' \
-        env MOCK_OUTPUT_DIR="${setgid_output_dir}" \
-        "${PROJECT_DIR}/download-video.sh" \
-        --output-dir "${setgid_output_dir}" \
-        --mode audio \
-        -- 'https://example.com/watch?v=setgid-output'
-    assert_text_not_contains "${ASSERT_OUTPUT}" 'requires local disk staging' \
-        'setgid alone does not redirect the transfer'
-    assert_path_mode "${setgid_output_dir}" 2755 'unchanged setgid destination'
-    owned_staging_leftover=$(find "${setgid_output_dir}" \
-        -mindepth 1 -maxdepth 1 -name '.yt-dlp-aria2.*' -print -quit)
-    [[ -z ${owned_staging_leftover} ]] \
-        || fail 'Setgid destination retained private staging.'
+    for setgid_protocol in http http_dash_segments; do
+        setgid_output_dir="${TEST_ROOT}/setgid-${setgid_protocol}"
+        mkdir -- "${setgid_output_dir}"
+        chmod -- 2755 "${setgid_output_dir}"
+        assert_path_mode "${setgid_output_dir}" 2755 'setgid destination fixture'
+        if [[ ${setgid_protocol} == http ]]; then
+            prepare_argument_log 'private-staging-setgid-output'
+        else
+            prepare_argument_log 'private-staging-setgid-native'
+            prepared_logs=$(capture_empty_mock_logs "${MOCK_ARIA2_ARG_LOG}") || exit "$?"
+        fi
+        assert_status 0 "setgid destination permits ${setgid_protocol} staging" \
+            env MOCK_OUTPUT_DIR="${setgid_output_dir}" MOCK_PLAN_PROTOCOL="${setgid_protocol}" \
+            "${PROJECT_DIR}/download-video.sh" \
+            --output-dir "${setgid_output_dir}" --mode audio \
+            -- 'https://example.com/watch?v=setgid-output'
+        if [[ ${setgid_protocol} == http ]]; then
+            [[ -s ${MOCK_ARIA2_ARG_LOG} ]] || fail 'Direct transfer did not use aria2.'
+        else
+            assert_mock_logs_stayed_empty "${prepared_logs}" \
+                'Native transfer unexpectedly used aria2.' "${MOCK_ARIA2_ARG_LOG}"
+        fi
+        successful_media="${setgid_output_dir}/Mock media [abc123].webm"
+        [[ ! -L ${successful_media} && -f ${successful_media} && -s ${successful_media} ]] \
+            || fail "No completed media for ${setgid_protocol} in the setgid destination."
+        assert_text_not_contains "${ASSERT_OUTPUT}" 'requires local disk staging' \
+            'setgid alone does not redirect the transfer'
+        assert_text_not_contains "${ASSERT_OUTPUT}" 'preserving ambiguous active private aria2 staging' \
+            'successful transfer cleans its staging directory'
+        assert_path_mode "${setgid_output_dir}" 2755 'unchanged setgid destination'
+        owned_staging_leftover=$(find "${setgid_output_dir}" \
+            -mindepth 1 -maxdepth 1 -name '.yt-dlp-aria2.*' -print -quit)
+        [[ -z ${owned_staging_leftover} ]] \
+            || fail 'Setgid destination retained private staging.'
+    done
 
     # Regression guard: active private staging cleanup must not follow a
     # pathname that has been replaced by a different filesystem object.
