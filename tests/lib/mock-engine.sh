@@ -2863,6 +2863,9 @@ for name, status in cases.items():
     else:
         result = subprocess.run(command, input=source + program, text=True, capture_output=True, timeout=10)
     assert result.returncode == status, (name, result.returncode, result.stderr)
+    if name in ('components', 'components-cancel'):
+        message = 'Error: Source component timing could not be verified; refusing publication.'
+        assert result.stderr.splitlines().count(message) == int(name == 'components'), name
     if name in ('collision', 'remux-partial', 'remux-empty', 'remux-prefix'):
         assert result.stderr.splitlines().count('remux reply ' + name) == 1, name
         assert result.stderr.splitlines().count('Error: invalid remux arguments.') == int(name != 'collision'), name

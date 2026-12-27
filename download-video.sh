@@ -4322,6 +4322,18 @@ configure_download_options() {
     fi
 }
 
+# Check immediately after supervision, before a later step can replace its status.
+check_track_command() {
+    if [[ ${SHUTDOWN_REQUESTED} == true ]]; then
+        exit "${REQUESTED_EXIT_STATUS:-143}"
+    fi
+    if ((DOWNLOAD_STATUS != 0)); then
+        preserve_validation_interrupt "${DOWNLOAD_STATUS}"
+        error "$1"
+        exit "${DOWNLOAD_STATUS}"
+    fi
+}
+
 # Catalogue, selection and execution are separate private documents. Only the
 # public catalogue crosses to the GUI; the engine enforces policy again when
 # freezing the actual transfer, including choices from an older session.
@@ -4340,10 +4352,7 @@ prepare_arte_selection() {
     run_supervised_command python3 -I -B "${PROCESS_SUPERVISOR}" \
         --timeout 180 --grace 2 -- python3 -I -B "${ARTE_TRACKS_HELPER}" catalogue \
         --plan "${PRIVATE_ARIA2_PLAN}" --output "${catalogue}"
-    if ((DOWNLOAD_STATUS != 0)); then
-        error 'track analysis failed; no media was downloaded.'
-        exit "${DOWNLOAD_STATUS}"
-    fi
+    check_track_command 'track analysis failed; no media was downloaded.'
     if [[ -n ${ARTE_CATALOG} ]]; then
         python3 -I -B "${ARTE_TRACKS_HELPER}" public \
             --catalogue "${catalogue}" --output "${ARTE_CATALOG}"
@@ -4376,10 +4385,7 @@ prepare_arte_selection() {
         --catalogue "${catalogue}" --selection "${ARTE_SELECTION}" \
         --output "${selected_plan}" --expectation "${ARTE_EXPECTATION}" \
         --options "${options}"
-    if ((DOWNLOAD_STATUS != 0)); then
-        error 'track selection could not be verified; no audio or video was downloaded.'
-        exit "${DOWNLOAD_STATUS}"
-    fi
+    check_track_command 'track selection could not be verified; no audio or video was downloaded.'
     register_arte_plan "${selected_plan}"
     python3 -I -B "${ARTE_TRACKS_HELPER}" verified-summary --plan "${selected_plan}" \
         --expectation "${ARTE_EXPECTATION}" --options "${options}" >"${arguments}"
@@ -4504,19 +4510,13 @@ prepare_arte_subtitles() {
         --abort-on-unavailable-fragments --sub-format vtt \
         --sub-langs "${subtitle_languages}" --output "${subtitle_template}" \
         --load-info-json "${PRIVATE_ARIA2_METADATA}/transfer-plan.json"
-    if ((DOWNLOAD_STATUS != 0)); then
-        error 'subtitle source acquisition failed; no video or audio was downloaded.'
-        exit "${DOWNLOAD_STATUS}"
-    fi
+    check_track_command 'subtitle source acquisition failed; no video or audio was downloaded.'
     print_human_line 'Checking subtitle text and timing before media download...'
     run_supervised_command python3 -I -B "${PROCESS_SUPERVISOR}" \
         --timeout 240 --grace 2 -- python3 -I -B "${ARTE_SUBTITLES_HELPER}" build \
         --expected "${ARTE_EXPECTATION}" --plan "${PRIVATE_ARIA2_PLAN}" \
         --directory "${subtitle_directory}" --output "${ARTE_SUBTITLE_REFERENCE}"
-    if ((DOWNLOAD_STATUS != 0)); then
-        error 'subtitle validation failed; no video or audio was downloaded.'
-        exit "${DOWNLOAD_STATUS}"
-    fi
+    check_track_command 'subtitle validation failed; no video or audio was downloaded.'
 }
 
 # Run the metadata-only PLAN pass and validate the transport classifier output.
@@ -4563,10 +4563,7 @@ plan_selected_transport() {
         run_supervised_command python3 -I -B "${PROCESS_SUPERVISOR}" \
             --timeout 180 --grace 2 -- python3 -I -B "${ARTE_TRACKS_HELPER}" audio-plan \
             --plan "${PRIVATE_ARIA2_PLAN}" --output "${PRIVATE_ARIA2_METADATA}/arte-plan.json"
-        if ((DOWNLOAD_STATUS != 0)); then
-            error 'unable to select an admissible audio track. No media was downloaded.'
-            exit "${DOWNLOAD_STATUS}"
-        fi
+        check_track_command 'unable to select an admissible audio track. No media was downloaded.'
         register_arte_plan "${PRIVATE_ARIA2_METADATA}/arte-plan.json"
     fi
     if [[ ${ARIA2_HTTPS_DIRECT_SAFE} == true ]]; then
@@ -4957,14 +4954,7 @@ execute_selected_transport() {
             --timeout 600 --grace 2 -- python3 -I -B "${ARTE_MEDIA_HELPER}" probe-components \
             --expected "${ARTE_EXPECTATION}" --plan "${PRIVATE_ARIA2_PLAN}" \
             --output "${ARTE_COMPONENT_RECORDS}"
-        if [[ ${SHUTDOWN_REQUESTED} == true ]]; then
-            exit "${REQUESTED_EXIT_STATUS:-143}"
-        fi
-        if ((DOWNLOAD_STATUS != 0)); then
-            preserve_validation_interrupt "${DOWNLOAD_STATUS}"
-            error 'Source component timing could not be verified; refusing publication.'
-            exit "${DOWNLOAD_STATUS}"
-        fi
+        check_track_command 'Source component timing could not be verified; refusing publication.'
     fi
     begin_signal_registration
     # shellcheck disable=SC2310 # Do not retry an ambiguous name in the EXIT trap.

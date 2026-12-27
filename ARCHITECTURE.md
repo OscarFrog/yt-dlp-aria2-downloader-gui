@@ -841,8 +841,11 @@ probe cannot establish a track mismatch. The media helper can also reach
 its own time limit and return 65. For ordinary source and remux failures,
 the engine identifies the affected stage and leaves the cause
 to the helper diagnostic. Source, remux and final checks still fail
-before publication. Component probe interruptions keep their
-status without a timing failure message.
+before publication. After track analysis, selection, subtitle acquisition
+or preparation, audio planning and component timing checks, the engine
+honors its own shutdown request first. A helper interruption (129, 130
+or 143) also ends the step without a generic failure message. Other
+failures retain the step diagnostic and the original status.
 
 When a track validation helper alone returns 129, 130 or 143, the
 engine preserves that interruption status before translating other

@@ -596,6 +596,33 @@ for phase, identifier, legacy in (
             assert identifier not in result.stderr, 'cancellation received new failure advice'
         assert 'Download completed successfully.' not in result.stderr, 'failure claimed success'
 
+catalogue = r'''
+PRIVATE_ARIA2_METADATA=$1
+PRIVATE_ARIA2_PLAN=$1/plan.json
+PROCESS_SUPERVISOR=unused
+ARTE_TRACKS_HELPER=unused
+MACHINE_PROGRESS=false
+fixture_status=$2
+fixture_request=$3
+run_supervised_command() {
+    [[ ${14} == catalogue ]] || exit 98
+    printf 'called\n'
+    DOWNLOAD_STATUS=$fixture_status
+    if [[ -n $fixture_request ]]; then
+        SHUTDOWN_REQUESTED=true
+        REQUESTED_EXIT_STATUS=$fixture_request
+    fi
+}
+python3() { exit 97; }
+prepare_arte_selection
+exit 99
+'''
+for worker, request, expected in ((65, '', 65), (129, '', 129), (143, '', 143), (0, 130, 130), (65, 130, 130)):
+    result = run(catalogue, worker, request)
+    assert result.stdout.splitlines()[-1:] == ['called'], result
+    assert result.returncode == expected, result
+    assert result.stderr == ('Error: track analysis failed; no media was downloaded.\n' if expected == 65 else ''), result
+
 media = root / 'retained.media'
 media.write_bytes(b'unchanged retained fixture')
 (root / 'path-record').write_text(str(media) + '\n')

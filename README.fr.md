@@ -403,6 +403,9 @@ La configuration personnelle et les plugins yt-dlp sont désactivés.
   du plan aria2 ou la vérification de la destination native, le transfert
   ne démarre pas. La commande renvoie 129 pour HUP, 130 pour INT ou 143
   pour TERM.
+- Si vous annulez pendant le choix des pistes, la préparation des sous-titres
+  ou le contrôle de synchronisation, le moteur conserve le code d’interruption
+  et n’affiche pas le message d’échec générique de cette étape.
 - Les titres comme `… et la suite` et `Chanson／Artiste` conservent leurs
   caractères lors de la réservation du nom. Sous Linux, le gestionnaire de
   fichiers peut masquer un fichier dont le nom commence par un point.

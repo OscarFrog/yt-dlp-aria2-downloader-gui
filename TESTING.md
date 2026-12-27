@@ -4120,6 +4120,10 @@ check. Verify that 23 and 65 report unconfirmed tracks and identify
 the affected stage. The media helper can return 65 on its own timeout.
 Keep the ordinary refusal reason for 23. Exercise 129, 130 and 143 with
 and without an engine cancellation request and require silent interruption.
+For catalogue preparation, check that a pending shutdown takes priority
+over both success and failure. Require the original diagnostic for a
+normal refusal and none for interruption. For the component timing probe,
+count the stage diagnostic once on refusal and never on cancellation.
 For track validation, interrupt the helper alone with HUP, INT and
 TERM in the source, remux, final and audio-only paths. Require the
 injection marker, child status, unchanged input, no publication and
