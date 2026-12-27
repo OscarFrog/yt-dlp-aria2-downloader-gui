@@ -442,7 +442,7 @@ lorsque vous signalez un problème.
 | `ENOSPC` / `EDQUOT` | Espace libre et quota sur l'espace local de travail et la destination. |
 | `PRIVATE_STORAGE` après création | Si le journal indique que l’identité du fichier n’a pas pu être confirmée, un fichier privé vide peut subsister. Vérifiez le stockage local avant de réessayer. |
 | Erreur d'accès ou de montage | Permissions, disponibilité du montage et identifiants ; préservez les permissions privées de l'espace de travail. |
-| Fichier existant ou média réservé | Conservez le fichier. Si un autre téléchargement est en cours, attendez son arrêt. Si l’enregistrement de l’état échoue, ce média peut rester réservé dans ce dossier (code 75), même sans fichier `.part`. Consultez le journal. Ne supprimez jamais les verrous pour contourner un refus. |
+| Fichier existant ou média réservé | Conservez le fichier. Si un autre téléchargement est en cours, attendez son arrêt. Si l’enregistrement de l’état échoue, ce média peut rester réservé dans ce dossier (code 75), même sans fichier `.part`. La reprise peut échouer. Consultez le journal. Si aucun transfert n’est actif, vous pouvez choisir un autre dossier. Ne supprimez jamais les verrous pour contourner un refus. |
 | `probe-timeout` | FFprobe ou le processus de vérification des pistes a pu dépasser le délai ou s’arrêter prématurément. Vérifiez l’emplacement indiqué pour le média et l’espace disponible avant de réessayer. |
 | Validation ou copie incertaine | Lisez le diagnostic précis. Le chemin de la source du remuxage indique son dernier emplacement connu. Vérifiez ce qui s’y trouve encore avant de réessayer. |
 

@@ -841,12 +841,21 @@ Missing source identity prevents the call. Missing identity or an ordinary
 helper refusal yields 73. Neither path publishes a success receipt.
 Local validation registers the actual final name for the checkpoint before
 sharing. Audio extraction can change the extension, so the reserved name
-alone cannot prevent a completed file from being resumed. If the validated
-name disappears from the local inventory, cleanup reports the failure and
-attempts to retire its own active records with no resume binding. The name
-still vetoes admission if it returns before the next admission. A new
-transaction replaces that history. A network workspace records the destination
-only after publication and receipt verification.
+alone cannot prevent a completed file from being resumed. A separate workspace
+records the actual destination name only after publication and receipt
+verification. On save, an ordinary file with that exact name can veto a
+future admission even if a mount maps its UID. A separate workspace save records no
+owned files or resume binding, even if the receipt was interrupted. All other entries retain the normal checks.
+Admission, native preflight and local saves still require matching ownership.
+
+When the completed name is missing from a successfully read and revalidated
+destination inventory, cleanup reports the failure and attempts to retire
+its own active records with no resume binding. The name still vetoes admission
+if it returns before the next admission. A new transaction replaces that
+history. A failed inventory cannot establish absence. If shutdown intervenes
+between publication and recording the name, an ambiguous entry can keep the
+reservation active and a later attempt can still return 75. A server may also
+report a different spelling of the name. No alias grants ownership.
 An engine shutdown request takes precedence. A numeric status alone
 cannot identify the sender or prove which signal was delivered.
 

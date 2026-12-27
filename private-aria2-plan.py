@@ -1317,7 +1317,8 @@ def in_resource_family(name: str, family: str) -> bool:
     return alias == family or alias.startswith(family + '.')
 
 
-def resource_snapshot(state: dict) -> dict:
+def resource_snapshot(state: dict, *, published_name: str | None = None) -> dict:
+    """List a family, allowing a published name only for a veto-only save."""
     final = Path(state['final'])
     expected = tuple(state['identity'])
     result = {}
@@ -1331,7 +1332,9 @@ def resource_snapshot(state: dict) -> dict:
             if not in_resource_family(name, state['family']):
                 continue
             info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+            # A separate destination can map the UID of a published file.
+            # Only the exact receipt name may be observed solely as a veto.
+            if not stat.S_ISREG(info.st_mode) or (info.st_uid != os.geteuid() and name != published_name):
                 raise DestinationExistsError('ambiguous pre-existing resource; preserved for inspection')
             result[name] = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
         if directory_identity(final) != expected:
@@ -1526,24 +1529,31 @@ def checkpoint_resources(
                         raise ResourceBusyError(RESOURCE_BUSY_MESSAGE)
         if state.get('incarnation') is not None and incarnation != state['incarnation']:
             raise PlanError('destination incarnation could not be revalidated; preserving its checkpoint')
-        snapshot = resource_snapshot(state)
         completed = getattr(args, 'completed_path', '')
-        binding = state['binding']
+        workspace_save = args.action == 'save' and state['output'] != state['final']
+        if workspace_save and completed:
+            # Observe this name only to veto it. Validate the full path after
+            # the inventory, before writing either record, as for local media.
+            snapshot = resource_snapshot(state, published_name=Path(completed).name)
+        else:
+            snapshot = resource_snapshot(state)
+        # A later local run must not adopt a workspace publication, even
+        # when shutdown interrupted receipt processing after the copy.
+        binding = None if workspace_save else state['binding']
         # A failed preflight may not even have written its revocation.
         # Only the inventory already accepted at admission can still resume.
         if args.action == 'save' and getattr(args, 'preflight_pending', False) and snapshot != state['owned']:
             binding = None
         if completed:
             completed = resolve_destination(completed, Path(state['final']), 'completed media').name
-            if completed not in snapshot:
-                if (args.action != 'save' or state['output'] != state['final']
-                        or not in_resource_family(completed, state['family'])):
-                    raise PlanError('completed media escaped its reserved family')
-                # The local file vanished after validation. Retire our active
-                # nonce with a name veto only, never positive resume evidence.
-                binding = None
-                failure = PlanError('completed media disappeared before checkpoint')
-        checkpoint = {'version': 2, 'binding': binding, 'owned': snapshot, 'completed': completed,
+        if completed and completed not in snapshot:
+            if args.action != 'save' or not in_resource_family(completed, state['family']):
+                raise PlanError('completed media escaped its reserved family')
+            # Only a successfully listed, revalidated destination proves absence.
+            binding = None
+            failure = PlanError('completed media disappeared before checkpoint')
+        checkpoint = {'version': 2, 'binding': binding, 'owned': {} if workspace_save else snapshot,
+                      'completed': completed,
                       'incarnation': state.get('incarnation'),
                       'transaction': state['transaction'],
                       'identity': state['identity'], 'family': state['family'], 'active': False}

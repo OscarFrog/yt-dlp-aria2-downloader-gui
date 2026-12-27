@@ -5514,6 +5514,100 @@ module.resource_state(argparse.Namespace(state=converted.state, registry=str(reg
                                         action='save', completed_path=str(final)))
 repeated, _ = plan('converted.webm', mode='audio')
 rejected(module.DestinationExistsError, state, repeated, 'admit')
+# A verified publication receipt can veto its exact name without granting
+# a resume, even when the final mount reports a mapped UID.
+def verify_publication_checkpoint(case):
+    common = case == 'local'
+    workspace = root / ('workspace-' + case)
+    workspace.mkdir(mode=0o700)
+    folder = root / ('published-' + case)
+    folder.mkdir(mode=0o700)
+    roots = [root / (case + suffix) for suffix in ('-first', '-second')]
+    for directory in roots:
+        directory.mkdir(mode=0o700)
+
+    def fresh():
+        return plan('shared.webm', mode='audio', directory=folder if common else workspace,
+                    final_directory=folder)[0]
+
+    def request(args, action, completed=''):
+        return module.resource_state(argparse.Namespace(
+            state=args.state, registry=list(map(str, roots)), action=action, completed_path=completed))
+
+    owner = fresh()
+    request(owner, 'admit')
+    media = folder / 'shared.opus'
+    if case == 'link':
+        media.symlink_to(workspace / 'absent')
+    elif case != 'moved':
+        media.write_bytes(b'published')
+    other = folder / 'shared.part'
+    if case == 'sidecar':
+        other.write_bytes(b'unrelated')
+    foreign = other if case == 'sidecar' else media
+    real_stat = os.stat
+    mapped = []
+
+    def look_up(name, *args, **kwargs):
+        info = real_stat(name, *args, **kwargs)
+        if (case not in ('moved', 'normal') and name == foreign.name and kwargs.get('dir_fd') is not None
+                and not kwargs.get('follow_symlinks', True)):
+            mapped.append(name)
+            fields = list(info)
+            fields[4] = os.geteuid() + 1
+            return os.stat_result(fields)
+        return info
+
+    copies = [next(directory.rglob('*.resume.json')) for directory in roots]
+    before = [path.read_bytes() for path in copies]
+    with patch.object(module.os, 'stat', look_up):
+        if case in ('local', 'sidecar', 'link', 'no-receipt'):
+            rejected(module.DestinationExistsError, request, owner, 'save',
+                     '' if case == 'no-receipt' else str(media), diagnostic_id='DESTINATION_EXISTS')
+            assert mapped and [path.read_bytes() for path in copies] == before
+            rejected(module.ResourceBusyError, request, fresh(), 'admit')
+            if case == 'sidecar':
+                assert other.read_bytes() == b'unrelated'
+            return
+        if case == 'moved':
+            expected_message = 'completed media disappeared before checkpoint'
+            try:
+                request(owner, 'save', str(media))
+            except module.PlanError as error:
+                assert error.diagnostic_id == 'PLAN_INVALID' and str(error) == expected_message
+            else:
+                raise AssertionError('missing publication must be reported')
+            media.write_bytes(b'returned')
+        else:
+            assert request(owner, 'save', str(media)) == 0
+            assert bool(mapped) == (case == 'mapped')
+        for path in copies:
+            saved = json.loads(path.read_bytes())
+            assert saved['active'] is False and saved['completed'] == media.name
+            assert saved['binding'] is None and saved['owned'] == {}
+        rejected(module.DestinationExistsError, request, fresh(), 'admit')
+        assert media.read_bytes() == (b'returned' if case == 'moved' else b'published')
+    media.unlink()
+    retry = fresh()
+    assert request(retry, 'admit') == 0
+    assert request(retry, 'save') == 0
+
+# An interrupted publication can leave converted audio without a receipt.
+# A later run using local processing must not adopt the published file.
+shared_output = root / 'published-without-receipt'
+shared_output.mkdir(mode=0o700)
+pending, _ = plan('lost.webm', mode='audio', final_directory=shared_output)
+state(pending, 'admit')
+published_audio = shared_output / 'lost.opus'
+published_audio.write_bytes(b'published before receipt')
+state(pending, 'save')
+local_retry, _ = plan('lost.webm', mode='audio', directory=shared_output)
+rejected(module.DestinationExistsError, state, local_retry, 'admit', diagnostic_id='DESTINATION_EXISTS')
+assert published_audio.read_bytes() == b'published before receipt'
+
+for publication_case in ('moved', 'mapped', 'normal', 'local', 'sidecar', 'link', 'no-receipt'):
+    verify_publication_checkpoint(publication_case)
+
 print('Resource families, alias exclusion, independent locks, uncertain-stop protection and authenticated resume passed.')
 PY_RESOURCES
 }

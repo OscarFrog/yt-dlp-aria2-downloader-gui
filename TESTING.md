@@ -5449,6 +5449,15 @@ format IDs remain refused; the tests do not silently normalize those IDs.
 Colon-bearing IDs are accepted literally, without claiming their filename
 portability on every SMB/Windows server.
 
+In the private-plan suite, save a verified publication from a separate
+workspace with a simulated mapped UID. Require a passive name veto with
+no ownership or binding in either registry. Repeat for a disappeared file,
+checking the error and the veto if it returns. A local file with another
+UID, a sidecar, a link or an ambiguous file without a receipt must still
+prevent saving. After interrupted receipt handling with an ordinary local
+UID, a later local run must not adopt the published audio as an input.
+These cases do not qualify a real CIFS mount.
+
 In the coordination suite, fail a read in the second registry and the
 subsequent save in the first. Keep the read error and cause, record the
 write error as a note and verify both records remain unchanged. After a
