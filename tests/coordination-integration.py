@@ -410,6 +410,7 @@ parse_arguments() {
         classify) plan_selected_transport; printf '%s %s\n' "$PRIVATE_TRANSPORT" "$PRIVATE_TRANSFER_COUNT" ;;
         resource-plan) acquire_resource_reservations ;;
         build) execute_selected_transport ;;
+        check-native-final) PRIVATE_TRANSPORT=native; execute_selected_transport ;;
         private-root) resolve_lock_root; [[ $OUTPUT_LOCK_ROOT == /tmp ]] || exit 94 ;;
         coordination-roots) resolve_coordination_roots; [[ $RESOURCE_LOCK_ROOT == /tmp ]] || exit 95 ;;
         *) exit 93 ;;
@@ -429,6 +430,8 @@ main "$@"
             ('private-root', '/tmp\n\n', 73, 'no safe local private directory'),
             ('coordination-roots', '/tmp\n', 0, ''),
             ('coordination-roots', '/t<NUL>mp\n', 73, 'unable to authenticate every historical'),
+            ('check-native-final', '/destination/audio.m4a', 65, 'unable to validate the native'),
+            ('check-native-final', '/destination/audio.m4a\nextra\n', 65, 'unable to validate the native'),
             ('classify', 'transport=direct\ntransfer_count=1', 65, 'unable to classify'),
             ('classify', 'transport=direct\ntransfer_count=1\n\n', 65, 'unexpected output'),
             ('classify', 'transport=dir<NUL>ect\ntransfer_count=1\n', 65, 'unable to classify'),

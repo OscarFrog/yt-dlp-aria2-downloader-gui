@@ -3133,7 +3133,8 @@ The automated suite checks, among other things:
   returning 129, 130 or 143 with an empty, partial or complete reply.
   Require the same status, no transfer and no ordinary error diagnostic.
   Check that 70 still maps to 65, and 1 still reports a collision only
-  for the builder and native check. Send TERM to the engine during a
+  for the builder and native check. Refuse an unterminated native template
+  or an extra line with 65. Send TERM to the engine during a
   simulated `build` returning 130 and require the engine's 143.
   After a simulated successful transfer, send HUP, INT and TERM separately
   to the real commit helper after it moves a component. Require the signal

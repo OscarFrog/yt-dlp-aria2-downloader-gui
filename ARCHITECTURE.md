@@ -1113,7 +1113,9 @@ and no trailing bytes. Only the reader uses the C locale for byte counting.
   and reservation keys use ASCII, while the progress plan uses UTF-8.
   The helper writes every byte before indicating success. Output failure
   returns 70 even if the private plan files were already written. The
-  engine maps a failed classification to status 65 before any transfer.
+  engine preserves interruption statuses 129, 130 and 143 from the
+  classifier and maps other classification failures to 65. All these
+  failures stop the engine before any transfer.
 - `check-native-final` refuses an existing ordinary-video MKV or planned native
   audio input filename (`--mode audio`) in the actual
   final directory using its recorded identity and an opened descriptor. On
