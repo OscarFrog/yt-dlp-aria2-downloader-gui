@@ -551,13 +551,21 @@ test_default_data_alias_diagnostic() {
     local home="${root}/home-data-alias"
     local physical="${root}/data-alias"
     local marker="${physical}/${APP_ID}/${MARKER}"
+    local traced="${root}/cleanup-alias.sh"
+    local visits="${root}/alias-visits"
 
     mkdir -p -- "${home}/.local" "${physical}/${APP_ID}/runtime/default"
     ln -s -- "${physical}" "${home}/.local/share"
     printf '%s\n' "${physical}" >"${marker}"
     chmod 600 -- "${marker}"
+    # A second visit can be silent once the first has removed the runtime.
+    # shellcheck disable=SC2016 # Record the argument in the helper, not the test.
+    sed '/^cleanup_registered_data_home() {$/a\    printf "%s\\n" "${1}" >&3 || exit 91' "${HELPER}" >"${traced}"
     assert_status_split 0 'a second name for the default data directory' \
-        bash "${HELPER}" --user-home "${home}"
+        bash "${traced}" --user-home "${home}" 3>"${visits}"
+    assert_file_text_lf "${visits}" "${home}/.local/share" \
+        'cleanup visits only the default directory and visits it once' \
+        'could not compare cleanup visits'
     assert_text_contains "${ASSERT_STDERR}" \
         'already covered by the default data directory' \
         'an alias of the default directory is handled there'

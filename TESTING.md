@@ -3532,8 +3532,10 @@ The automated suite checks, among other things:
   files. Reject double separators before normalization.
   Point the default data directory at a temporary directory and write its
   physical path to the marker without an ownership record. Check that the
-  warning describes default cleanup, that the normal cleanup applies once
-  and that the link remains. Retain the distinct-directory assertion.
+  warning describes default cleanup and that the link remains. Record each
+  call to `cleanup_registered_data_home` in a test copy of the helper.
+  Require exactly one call with the default path. A second visit can be
+  silent after the first removal. Retain the distinct-directory assertion.
   Include a non-UTF-8 byte in both an allowed
   name and one with a control character. Check both UTF-8 line separators.
   Under `C` and `C.UTF-8`, a root containing
