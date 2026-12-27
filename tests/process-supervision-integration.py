@@ -6272,10 +6272,12 @@ sys.exit(status)
         # The signal-zero witness is a zombie. The observer is a separate
         # visible row, so losing its identity must not prove group absence.
         leader, observer_dir = Path('/proc/101'), Path('/proc/102')
+        peer, vanished = Path('/proc/103'), Path('/proc/104')
         good = 'Z 1 101 101' + ' 0' * 15 + ' 14'
         foreign = 'R 0 0 0' + ' 0' * 15 + ' 15'
         for stage, replacement in (
                 ('valid', ''), ('sid-only', '102 101'), ('pgid-only', '101 102'),
+                ('reordered', ''),
                 ('first', foreign.replace('R 0 0 0', 'R 0 -1 -1')),
                 ('second', foreign.replace('R 0 0 0', 'R 0 1_2 0')), ('second', 'R 0 0 0'),
                 ('member', good.replace('101 101', '101 +101')),
@@ -6283,23 +6285,33 @@ sys.exit(status)
                 ('last', good.replace('101 101', '101 ?')),
                 ('last', good.replace('101 101', '102 102'))):
             with self.subTest(target=filename, stage=stage, row=replacement[:15]):
-                success = stage in ('valid', 'sid-only', 'pgid-only')
+                success = stage in ('valid', 'sid-only', 'pgid-only', 'reordered')
+                witnesses = (leader, peer) if stage == 'reordered' else (leader,)
                 member = good.replace('101 101', replacement) if success and replacement else good
                 foreign_reads, injected, checked = [], [], []
 
                 def entries(directory):
                     if directory == Path('/proc'):
-                        return [leader, observer_dir]
-                    self.assertEqual(directory, leader / 'task')
-                    return [directory / '101']
+                        # The missing row must not hide either witness. Order is immaterial.
+                        if stage == 'reordered' and not foreign_reads:
+                            return [vanished, leader, peer, observer_dir]
+                        return [*reversed(witnesses), observer_dir]
+                    self.assertIn(directory, [item / 'task' for item in witnesses])
+                    return [directory / directory.parent.name]
 
                 def read(path, **_kwargs):
+                    if stage == 'reordered' and path == vanished / 'stat':
+                        injected.append(path)
+                        raise FileNotFoundError(path)
                     if path == observer_dir / 'stat':
                         point = 'second' if foreign_reads else 'first'
                         foreign_reads.append(point)
                         row = foreign
                     else:
-                        self.assertIn(path, (leader / 'stat', leader / 'task/101/stat'))
+                        pid = path.parent.name
+                        process = Path('/proc') / pid
+                        self.assertIn(process, witnesses)
+                        self.assertIn(path, (process / 'stat', process / 'task' / pid / 'stat'))
                         point = 'last' if len(foreign_reads) == 2 else 'member'
                         row = member
                         if point == 'last':
@@ -6319,7 +6331,10 @@ sys.exit(status)
                 probe.assert_called_once_with(-101, 0)
                 if success:
                     self.assertEqual(foreign_reads, ['first', 'second'])
-                    self.assertIn(leader / 'task/101/stat', checked)
+                    if stage == 'reordered':
+                        self.assertEqual(injected, [vanished / 'stat'])
+                    for item in witnesses:
+                        self.assertIn(item / 'task' / item.name / 'stat', checked)
                 else:
                     self.assertEqual(injected, [(observer_dir if stage in ('first', 'second') else leader) / 'stat'])
                 self.assertIs(type(result.exception.code), int)

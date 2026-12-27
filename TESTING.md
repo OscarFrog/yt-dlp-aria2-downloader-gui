@@ -5067,6 +5067,9 @@ require two complete unchanged member inventories with no live member, then
 reap their own direct child retained through WNOWAIT. A child forked after
 the first `/proc` enumeration must be caught by the second complete inventory;
 rechecking only the already enumerated zombie PIDs is insufficient.
+For the engine and GUI predicates, let a directory entry disappear before
+the first two zombie witnesses are read. Reverse their order on the second
+pass and require revalidation of both identities before accepting the group.
 The timed-thread test uses its known consumer's pidfd as the independent stop
 oracle, not another global procfs scan. An unrelated process can exit between
 opening and reading its stat file: a real-kernel control requires this ESRCH to
