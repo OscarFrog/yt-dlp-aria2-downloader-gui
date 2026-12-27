@@ -31,9 +31,11 @@ Requires:       hicolor-icon-theme
 Requires(post): bash
 Requires(post): coreutils
 Requires(post): diffutils
+Requires(post): python3
 Requires(post): util-linux
 Requires(preun): bash
 Requires(preun): coreutils
+Requires(preun): python3
 Requires(preun): util-linux
 Suggests:       firefox
 

@@ -2217,7 +2217,10 @@ that tree:
   timed-out `getent` command contributes no records, even if it produced
   output. Warn once about that source when local records are available.
   Otherwise, the empty-list warning covers both sources. In both
-  automatic passes the dispatcher silently skips missing homes and directories
+  automatic passes the dispatcher uses Python to distinguish an absent
+  home from an inspection error. Declare Python for both `%post` and
+  `%preun` as well as for normal runtime use. The dispatcher silently
+  skips missing homes and directories
   owned by another UID before launching a worker. It warns on owner lookup
   failure or a path inspection error. An empty local and NSS account list
   also raises a warning. A worker stops at a missing HOME. Otherwise it must

@@ -4489,6 +4489,14 @@ test_static_packaging_signing_contracts() {
         "${SCRIPT_DIR}/packaging/rpm/yt-dlp-aria2-downloader-gui.spec" \
         'Requires(post): diffutils' \
         'RPM install migration declares the cmp provider as a scriptlet dependency'
+    assert_file_contains \
+        "${SCRIPT_DIR}/packaging/rpm/yt-dlp-aria2-downloader-gui.spec" \
+        'Requires(post): python3' \
+        'RPM migration declares Python for the missing home check'
+    assert_file_contains \
+        "${SCRIPT_DIR}/packaging/rpm/yt-dlp-aria2-downloader-gui.spec" \
+        'Requires(preun): python3' \
+        'RPM final erase declares Python for the missing home check'
     # shellcheck disable=SC2016 # Literal RPM scriptlet-source assertion.
     assert_file_contains \
         "${SCRIPT_DIR}/packaging/rpm/yt-dlp-aria2-downloader-gui.spec" \
