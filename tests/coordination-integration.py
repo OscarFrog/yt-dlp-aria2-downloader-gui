@@ -449,7 +449,12 @@ fi
 python3() {
     [[ $1 == -I && $2 == -B && $3 == helper ]] || exit 97
     case "$phase:$4:$#:${5-}" in
-        coordination:private-root:4:) printf '%s\n' "$PWD"; return ;;
+        coordination:private-root:4: | coordination-nul:private-root:4:) printf '%s\n' "$PWD"; return ;;
+        coordination-nul:coordination-roots:4:)
+            printf 'reached %s\n' "$phase" >&2
+            printf '%s\0\n' "$PWD" || exit 94
+            return "$helper_status"
+            ;;
         disk:media-local-safe:7:--output-dir) printf 'workspace\n'; return ;;
         metadata:private-root:4: | coordination:coordination-roots:4: | disk:private-root:5:--disk) ;;
         *) exit 96 ;;
@@ -461,8 +466,9 @@ python3() {
 prepare_output_directory
 exit 95
 '''
-        for phase in ('metadata', 'coordination', 'disk'):
-            for status in (1, 65, 70, 129, 130, 137, 143):
+        for phase in ('metadata', 'coordination', 'disk', 'coordination-nul'):
+            statuses = (143,) if phase == 'coordination-nul' else (1, 65, 70, 129, 130, 137, 143)
+            for status in statuses:
                 with self.subTest(phase=phase, status=status), tempfile.TemporaryDirectory() as work:
                     result = subprocess.run(['bash', '-s', '--', phase, str(status)], cwd=work, input=actor,
                                             text=True, capture_output=True, timeout=5)
@@ -586,7 +592,7 @@ main "$@"
         complete = '/destination/video.mp4\n'
         malformed = '/destination/vid<NUL>eo.mp4\n'
         for status, payload, expected in ((141, complete, 141), (141, malformed, 65),
-                                          (70, malformed, 70), (143, malformed, 143)):
+                                          (1, malformed, 1), (143, malformed, 143)):
             with self.subTest(profile='hls', status=status, payload=payload):
                 result = subprocess.run(['bash', '-s', '--', 'check-native-final', payload, str(status), 'no', 'hls'],
                                         input=actor, text=True, capture_output=True, timeout=5)
@@ -4841,6 +4847,7 @@ python3() {
             case $TEMPLATE_CASE in
                 first-relative) printf 'local.ts\n' ;;
                 first-truncated) printf '%s' "$OUTPUT_DIR/media.ts" ;;
+                first-nul-interrupted) printf '%s\0.ts\n' "$OUTPUT_DIR/media" || return 92; return 143 ;;
                 last-empty) return 0 ;;
                 last-split) printf '%s\nother\n' "$OUTPUT_DIR/media.ts" ;;
                 last-nul) printf '%s\0.ts\n' "$OUTPUT_DIR/media" ;;
@@ -4952,8 +4959,11 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
             'arte-selected': ('arte-plan.json', b'selected plan\n'),
             'arte-refused': ('arte-plan.json', None),
         }
-        invalid_templates = ('first-relative', 'first-truncated', 'last-empty',
-                             'last-split', 'last-nul', 'last-failure', 'last-nul-failure')
+        invalid_templates = {
+            'first-relative': 65, 'first-truncated': 65, 'first-nul-interrupted': 143,
+            'last-empty': 65, 'last-split': 65, 'last-nul': 65,
+            'last-failure': 70, 'last-nul-failure': 70,
+        }
         for case in ('failed', 'cleanup', 'normal', 'replaced', 'transfer', 'cancel', 'deferred', *replacements,
                      'cancel-owned', 'cancel-replaced', 'arte-truncated', 'arte-read', *invalid_templates):
             replace, payload = replacements.get(case, ('', b''))
@@ -4983,8 +4993,9 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
                         self.assertEqual(result.stderr.splitlines().count(b'Error: invalid transfer options.'), 1)
                     elif invalid:
                         self.assertEqual((root / 'template-receipt').read_bytes(), (case + '\n').encode())
-                        expected_status = 70 if case in ('last-failure', 'last-nul-failure') else 65
-                        self.assertEqual(result.returncode, expected_status)
+                        self.assertEqual(result.returncode, invalid_templates[case])
+                        if case == 'first-nul-interrupted':
+                            self.assertEqual(result.stderr, b'')
                         self.assertEqual(len(lines), int(case.startswith('last-')))
                         if lines:
                             self.assertEqual(Path(os.fsdecode(lines[0])).parent.parent, root / 'runtime')

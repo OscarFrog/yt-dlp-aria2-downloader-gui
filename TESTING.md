@@ -3161,7 +3161,7 @@ The automated suite checks, among other things:
   simulated `build` returning 130 and require the engine's 143.
   In the HLS video profile, check that the final native probe receives
   `--hls`. A simulated helper status of 141 must survive a complete reply
-  but become 65 when the reader rejects an embedded NUL. Keep 70 and 143
+  but become 65 when the reader rejects an embedded NUL. Keep 1 and 143
   even with the NUL. None of these failures may start a transfer.
   After a simulated successful transfer, send HUP, INT and TERM separately
   to the real commit helper after it moves a component. Require the signal
@@ -5457,7 +5457,8 @@ or a `..` component must give 65 with no verdict in explicit mode and
 remain a silent refusal with status 1 otherwise.
 For metadata, coordination and disk workspace roots, return a valid path
 with status 129, 130 or 143 and require the same exit without a storage
-diagnostic or any new entry. Check that 1, 65, 70 and 137 still give 73.
+diagnostic or any new entry. Repeat the coordination probe with an
+embedded NUL and status 143. Check that 1, 65, 70 and 137 still give 73.
 For `check-space`, verify the in-place
 bypass, success before transfer, and rejection before transfer with the
 same interrupt statuses or 73 for all other failures. An unsuccessful
@@ -5482,6 +5483,8 @@ Inject a relative or unterminated record on admission, then an empty,
 multiline or NUL-containing response at the last Firefox HLS preflight
 in separate runs. Require an injection receipt, status 65, no transfer and
 an empty private workspace. A failing helper retains its own HLS status.
+With a NUL in the reply, preserve 143 without a diagnostic at admission
+and 70 at the final probe. Check cleanup in both cases.
 The valid control checks both output arguments in the final transfer.
 The resource resume scenario verifies the exact non-ASCII template bytes
 with and without ownership under `ascii:ignore` and `utf-16` stdout settings.
