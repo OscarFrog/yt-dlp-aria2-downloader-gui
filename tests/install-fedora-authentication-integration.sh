@@ -1240,6 +1240,20 @@ test_installed_package_queries() {
             install_media_dependencies' bash "${library_copy}"
     assert_equals $'Replacing Fedora ffmpeg-free with RPM Fusion ffmpeg...\nswap-requested' "${ASSERT_STDOUT}" \
         'installed ffmpeg-free swap action'
+    # shellcheck disable=SC2016 # The child checks the complete argument list without running DNF.
+    assert_status_split 0 'absent ffmpeg-free requires all media dependencies' \
+        env PATH="${mock_bin}:/usr/bin:/bin" MOCK_FREE_INSTALLED=0 \
+        bash -c 'source "$1"
+            run_root() {
+                [[ $# == 11 && $1 == dnf && $2 == install && $3 == --assumeyes &&
+                    $4 == --allowerasing && $5 == ffmpeg && $6 == aria2 && $7 == python3 &&
+                    $8 == zenity && $9 == curl && ${10} == gnupg2 && ${11} == unzip ]] || exit 92
+                printf "%s\n" install-requested
+            }
+            install_media_dependencies' bash "${library_copy}"
+    assert_equals $'Installing RPM Fusion ffmpeg and required system dependencies...\ninstall-requested' \
+        "${ASSERT_STDOUT}" 'absent ffmpeg-free install action'
+    assert_equals '' "${ASSERT_STDERR}" 'no warning on the dependency install path'
     # shellcheck disable=SC2016 # Bind the result variable only in the fixture.
     assert_status_split 65 'remaining ffmpeg-free prevents success' \
         env PATH="${mock_bin}:/usr/bin:/bin" MOCK_FREE_INSTALLED=1 \

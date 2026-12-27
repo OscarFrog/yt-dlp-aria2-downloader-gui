@@ -82,10 +82,15 @@ replaces `ffmpeg-free` with the full `ffmpeg`, installs dependencies and prepare
 the verified per-user yt-dlp and Deno runtimes.
 
 The installer verifies the application RPM in isolation before enabling RPM
-Fusion. It imports the application signing key into the system database only
-after the media dependencies are ready. If installation stops, review the
-warnings and DNF history. Shared keys, repositories and package changes are
-not automatically undone. Keep the output stream open until the installer
+Fusion. If `ffmpeg-free` is installed, DNF first swaps it for `ffmpeg`.
+Otherwise DNF requests `ffmpeg` and six other dependencies together.
+The installer imports the application signing key only after that transaction
+succeeds. Installing the application RPM then resolves any remaining
+dependencies.
+
+If installation stops, review the warnings and DNF history. Shared keys,
+repositories and package changes are not automatically undone.
+Keep the output stream open until the installer
 exits. If a reader closes the pipe early, the installer can stop before
 printing its final warnings.
 If cleanup fails, a staging directory may remain in `/tmp`. Status 70 can

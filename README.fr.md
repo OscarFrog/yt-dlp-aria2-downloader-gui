@@ -83,10 +83,15 @@ remplace `ffmpeg-free` par le `ffmpeg` complet, installe les dépendances et
 prépare les runtimes yt-dlp et Deno vérifiés propres à l'utilisateur.
 
 L’installateur vérifie le RPM de l’application dans un trousseau isolé avant
-d’activer RPM Fusion. Il importe la clé de l’application dans la base système
-une fois les dépendances multimédias installées. En cas d’interruption,
-consultez les avertissements et l’historique DNF. Les changements apportés
-aux clés, dépôts et paquets partagés ne sont pas annulés automatiquement.
+d’activer RPM Fusion. Si `ffmpeg-free` est installé, DNF le remplace d’abord
+par `ffmpeg`. Sinon, DNF demande `ffmpeg` et six autres dépendances ensemble.
+L’installateur importe la clé de l’application seulement après la réussite
+de cette transaction. L’installation du RPM de l’application résout ensuite
+les dépendances restantes.
+
+En cas d’interruption, consultez les avertissements et l’historique DNF.
+Les changements apportés aux clés, dépôts et paquets partagés ne sont pas
+annulés automatiquement.
 Gardez le flux de sortie ouvert jusqu’à la fin de l’installation. Si le
 programme qui lit la sortie ferme le tube trop tôt, l’installateur peut
 s’arrêter avant d’afficher les derniers avertissements.

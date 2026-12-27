@@ -2975,6 +2975,8 @@ The automated suite checks, among other things:
   even after a plausible record, as well as truncated, empty, missing or
   duplicate records. Verify the exact pre- and post-transaction queries for
   `ffmpeg-free`, the swap request and refusal if that package remains.
+  If it is absent, check the exact DNF install options and all seven
+  package arguments without invoking DNF.
   For the application, ffmpeg and its vendor, fail each direct post-install
   query separately. Exercise both package failures with and without a
   diagnostic from RPM. Verify that the installer names the failed check,
