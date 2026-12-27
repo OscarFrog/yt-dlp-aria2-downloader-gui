@@ -1621,7 +1621,7 @@ def install_launcher(
                         cleanup_failures.append((f"{label} backup", cleanup_error))
 
                 for label, rollback_error in rollback_failures:
-                    report_diagnostic(f"Warning: unable to roll back the {label}: {rollback_error}.")
+                    report_diagnostic(f"Warning: unable to confirm rollback of the {label}: {rollback_error}.")
                 for label, cleanup_error in cleanup_failures:
                     report_diagnostic(f"Warning: unable to clean the {label}: {cleanup_error}.")
                 # Publication is already committed after final validation. Cleanup
@@ -1814,7 +1814,7 @@ def uninstall_launcher(
                         cleanup_failures.append((f"{label} backup", cleanup_error))
 
                 for label, rollback_error in rollback_failures:
-                    report_diagnostic(f"Warning: unable to roll back the {label}: {rollback_error}.")
+                    report_diagnostic(f"Warning: unable to confirm rollback of the {label}: {rollback_error}.")
                 for label, cleanup_error in cleanup_failures:
                     report_diagnostic(f"Warning: unable to clean the {label}: {cleanup_error}.")
                 # Removal is already committed after final validation. Cleanup

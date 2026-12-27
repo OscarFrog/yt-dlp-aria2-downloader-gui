@@ -2870,7 +2870,10 @@ The automated suite checks, among other things:
   the final state, including the absence of backup files.
   Inject a failure after the last removal and refuse all three restores.
   Require the original exception, reverse restoration order and all three
-  diagnostics. Check each surviving inode and its content or link target
+  diagnostics. Also raise an error after restoring the icon. Check the
+  warning about unconfirmed rollback, the original removal failure and
+  the restored launcher state. For the three failed restores, check each
+  surviving inode and its content or link target
   before and after the next removal, reinstallation and removal.
   With a relative HOME, check the resolved data path diagnostic when
   XDG_DATA_HOME is absent and when it is empty. Preserve status 1 with

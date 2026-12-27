@@ -517,8 +517,9 @@ entrée à l’installation et la retire à la désinstallation.
 Si le lanceur est incomplet, la désinstallation ne retire que les éléments
 qu’elle a pu sauvegarder. Une erreur de sauvegarde arrête le retrait.
 
-Si une modification du lanceur est interrompue ou si sa restauration échoue,
-recherchez les fichiers cachés `.*.recovery.*.backup` à côté de l’entrée de
+Après une interruption ou un avertissement sur la restauration, vérifiez
+les fichiers installés. La modification ou son annulation peut déjà être
+terminée. Recherchez les fichiers cachés `.*.recovery.*.backup` à côté de l’entrée de
 bureau, de l’icône ou du lien de lancement. Les exécutions suivantes de
 l’installateur conservent ces copies pour une récupération manuelle.
 

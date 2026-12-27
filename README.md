@@ -482,7 +482,8 @@ The portable installer replaces that entry and removes it on uninstall.
 If part of the launcher is already missing, uninstall removes only the
 components it could back up. A backup error stops removal.
 
-If a launcher change is interrupted or cannot be rolled back, look for hidden
+After an interruption or a rollback warning, check the installed files.
+The change or its reversal may already have completed. Look for hidden
 `.*.recovery.*.backup` files beside the desktop entry, icon or launcher link.
 Later installer runs preserve these copies for manual recovery.
 

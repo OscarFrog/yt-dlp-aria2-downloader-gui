@@ -112,7 +112,9 @@ link backups in each destination directory allow every already-attempted leaf
 publication or removal to roll back in reverse order when a later step fails.
 Each new backup uses `<prefix>recovery.<24 hex digits>.backup` from creation.
 The owning transaction removes it after commit or successful restoration.
-Later sweeps never claim it. If restoration or cleanup fails, or the process
+Later sweeps never claim it. A rollback warning means restoration could
+not be confirmed. A final check can fail after the original is back in
+place. If restoration or cleanup fails, or the process
 dies abruptly, a hidden copy may remain for manual recovery. Earlier
 `<prefix><24 hex digits>.backup` files carry no restoration status and
 remain subject to the historical cleanup rules.
@@ -148,6 +150,8 @@ uses `wait -f -p` for collection and restores shell options on return.
 The wrapper resumes an interrupted wait even if procfs was unreadable.
 Persistent observation failure can prevent cancellation, so the helper may finish normally while
 the wrapper preserves the requested signal status.
+A late signal can also leave the wrapper reporting 129, 130 or 143 after
+the helper has committed the transaction.
 The Python helper installs its own handlers for HUP, INT and TERM even
 when it inherits an ignored disposition, including an ignored HUP.
 The Python handler records the first request without

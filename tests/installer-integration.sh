@@ -1677,6 +1677,8 @@ if list(backups) != list(reversed(saved)) or any(map(os.path.lexists, originals)
     raise RuntimeError("rollback did not attempt all three removed leaves in reverse")
 if diagnostics.getvalue().count("injected restoration failure") != 3:
     raise RuntimeError("missing rollback diagnostics")
+if diagnostics.getvalue().count("unable to confirm rollback of the ") != 3:
+    raise RuntimeError("missing rollback confirmation warnings")
 check_recovery_copies()
 module.uninstall_launcher(str(recovery_home))
 check_recovery_copies()
@@ -1684,6 +1686,40 @@ module.install_launcher(str(recovery_home), str(new_target), str(new_icon))
 check_recovery_copies()
 module.uninstall_launcher(str(recovery_home))
 check_recovery_copies()
+
+
+# The restore may already have completed when its final check fails.
+late_home = test_root / "late-restore-error"
+module.install_launcher(str(late_home), str(old_target), str(old_icon))
+late_state = launcher_state(late_home)
+real_restore = module.restore_published_leaf
+
+
+def restore_then_fail(directory_fd: int, name: str, backup: str) -> None:
+    real_restore(directory_fd, name, backup)
+    if name == module.ICON_NAME:
+        raise OSError(errno.EIO, "injected after successful restore")
+
+
+diagnostics = io.StringIO()
+module.unlink_known_file = interrupt_after_removal
+module.restore_published_leaf = restore_then_fail
+try:
+    with contextlib.redirect_stderr(diagnostics):
+        module.uninstall_launcher(str(late_home))
+except OSError as error:
+    if error is not primary:
+        raise
+else:
+    raise RuntimeError("expected the original removal failure")
+finally:
+    module.restore_published_leaf = real_restore
+    module.unlink_known_file = real_unlink
+if launcher_state(late_home) != late_state:
+    raise RuntimeError("late restore error changed the previous launcher")
+if "unable to confirm rollback of the application icon" not in diagnostics.getvalue():
+    raise RuntimeError("late restore error was not described as an uncertain result")
+assert_no_private_artifacts(late_home)
 
 
 def expect_interrupted_install(
