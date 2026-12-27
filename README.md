@@ -358,8 +358,9 @@ and plugins are disabled.
   it is not an atomic no-overwrite guarantee. Network/private-workspace publication
   refuses late collisions. [Details](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/ARCHITECTURE.md#shared-destination-reservations).
 - If the helper is interrupted while choosing the workspace or transport,
-  building the aria2 plan or checking the native destination, the transfer
-  does not start. The command exits with 129 for HUP, 130 for INT or 143 for TERM.
+  checking free space, building the aria2 plan or checking the native
+  destination, the transfer does not start. The command exits with 129 for
+  HUP, 130 for INT or 143 for TERM.
 - Titles such as `… et la suite` and `Chanson／Artiste` keep their original
   characters when the download reserves a name. On Linux, a filename
   starting with a literal dot can be hidden in your file manager.

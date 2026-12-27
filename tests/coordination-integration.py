@@ -375,6 +375,50 @@ prepare_output_directory
                 else:
                     self.assertEqual(result.stderr, '')
 
+    def test_workspace_space_check_stops_before_transfer(self):
+        """An unsuccessful check or an interruption is not evidence that the disk is full."""
+        engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+        self.assertTrue(engine.endswith('main "$@"\n'))
+        actor = engine.removesuffix('main "$@"\n') + r'''
+parse_arguments() {
+    PRIVATE_ARIA2_HELPER=helper PRIVATE_ARIA2_PLAN=plan OUTPUT_DIR=work
+    MEDIA_WORKSPACE=$1 helper_status=$2
+}
+resolve_requested_url() { :; }
+validate_mode_selection() { :; }
+initialize_runtime_dependencies() { :; }
+prepare_output_directory() { :; }
+prepare_private_work_files() { :; }
+configure_download_options() { :; }
+plan_selected_transport() { :; }
+acquire_resource_reservations() { :; }
+python3() {
+    [[ $# == 8 && $1 == -I && $2 == -B && $3 == helper && $4 == check-space &&
+        $5 == --plan && $6 == plan && $7 == --output-dir && $8 == work ]] || exit 98
+    printf 'checked\n'
+    return "$helper_status"
+}
+configure_download_reporting() { :; }
+execute_selected_transport() { printf 'transfer\n'; }
+finalize_download() { :; }
+cleanup() { :; }
+main "$@"
+'''
+        for status in (0, 1, 2, 65, 70, 129, 130, 137, 143):
+            with self.subTest(status=status):
+                result = subprocess.run(['bash', '-s', '--', 'work', str(status)], input=actor,
+                                        text=True, capture_output=True, timeout=5)
+                expected = status if status in (0, 129, 130, 143) else 73
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertEqual(result.stdout, 'checked\n' if status else 'checked\ntransfer\n')
+                if expected == 73:
+                    self.assertIn('unable to confirm available space', result.stderr)
+                else:
+                    self.assertEqual(result.stderr, '')
+        local = subprocess.run(['bash', '-s', '--', '', '143'], input=actor,
+                               text=True, capture_output=True, timeout=5)
+        self.assertEqual((local.returncode, local.stdout, local.stderr), (0, 'transfer\n', ''))
+
     def test_interrupted_transport_helper_stops_before_transfer(self):
         """A valid-looking reply cannot override the helper or a pending engine stop."""
         engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')

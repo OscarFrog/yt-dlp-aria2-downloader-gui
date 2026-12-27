@@ -5345,7 +5345,10 @@ Exercise the engine's `media-local-safe` decision with a temporary
 destination. Check that 0 stays in place and only 1 allocates a separate
 workspace. Require 129, 130 and 143 to propagate unchanged and other
 unexpected statuses to stop with 73. Check both the storage announcement
-and the actual directory contents.
+and the actual directory contents. For `check-space`, verify the in-place
+bypass, success before transfer, and rejection before transfer with the
+same interrupt statuses or 73 for all other failures. An unsuccessful
+check alone must not produce a disk-full diagnosis.
 
 The private-plan suite exercises shared/exclusive ancestor reservations,
 including `tests/coordination-integration.py` against isolated copies of both

@@ -1369,7 +1369,10 @@ contract; `SHELL_STYLE.md`'s Bash banner does not apply.
 ext2/3/4/XFS/Btrfs/ZFS allowlist; metadata also permit tmpfs. Filesystem identity
 is checked on opened descriptors, not inferred from HOME/TMPDIR or a `cifs`
 name alone. The disk-space estimate is three times known component bytes plus
-64 MiB; unknown sizes and later ENOSPC remain explicit runtime limitations.
+64 MiB. Unknown sizes and later ENOSPC remain explicit runtime limitations.
+Before transfer in a separate workspace, `check-space` must return 0.
+The engine preserves 129, 130 and 143, maps other failures to 73 and
+leaves the specific insufficient-space diagnosis to the planner.
 The planner opens private JSON inputs and local media sources with
 `O_NONBLOCK` so a substituted FIFO cannot stall the open waiting for a writer.
 It checks the open descriptor for a regular file before reading any bytes.

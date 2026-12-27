@@ -5860,11 +5860,12 @@ main() {
     plan_selected_transport
     acquire_resource_reservations
     if [[ -n ${MEDIA_WORKSPACE} ]]; then
-        if ! python3 -I -B "${PRIVATE_ARIA2_HELPER}" check-space \
-            --plan "${PRIVATE_ARIA2_PLAN}" --output-dir "${OUTPUT_DIR}"; then
-            error 'the private local media disk cannot accommodate this download.'
+        python3 -I -B "${PRIVATE_ARIA2_HELPER}" check-space \
+            --plan "${PRIVATE_ARIA2_PLAN}" --output-dir "${OUTPUT_DIR}" || {
+            preserve_validation_interrupt "$?"
+            error 'unable to confirm available space for the local media workspace.'
             exit 73
-        fi
+        }
     fi
     if [[ ${ARTE_ENABLED} == true ]]; then
         prepare_arte_subtitles
