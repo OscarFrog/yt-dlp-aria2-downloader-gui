@@ -491,6 +491,10 @@ Pour un lanceur installé depuis une archive ZIP portable ou un checkout Git, ex
 ./install-gui.sh uninstall
 ```
 
+L’installateur portable doit pouvoir lire et traverser chaque dossier parent.
+En cas de refus `EACCES`, vérifiez l’accès au chemin indiqué. Le code `ENOSPC`
+signale un manque de place sur le système de fichiers.
+
 Si un fichier ordinaire ou un dossier occupe la place du lien `launch`,
 l’installation et la désinstallation s’arrêtent avant de modifier les droits
 du dossier du lanceur ou de nettoyer les anciens fichiers temporaires.

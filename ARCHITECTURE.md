@@ -83,7 +83,11 @@ The portable launcher manager requires the data root and managed directories to
 be owned by the current user and not writable by group or others, rejects the
 filesystem root, rejects data paths that are not valid UTF-8 desktop-entry
 input, and opens every `XDG_DATA_HOME` component with
-`O_DIRECTORY|O_NOFOLLOW`. Every ancestor, including the intermediate icon
+`O_RDONLY|O_DIRECTORY|O_NOFOLLOW`. Parents must be readable and searchable.
+Directory creation, opening and lock failures use a numeric errno and symbolic
+code when available. The same applies to asset opens and backup link failures.
+Do not include the underlying exception text in these diagnostics.
+Every ancestor, including the intermediate icon
 directories, must be owned by root or the current user; group/other write
 permission is accepted only with sticky protection. This ancestor exception
 does not relax the stricter ownership and mode checks on the data root and

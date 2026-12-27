@@ -199,6 +199,14 @@ def enable_immediate_shutdown_delivery() -> None:
     raise_pending_shutdown()
 
 
+def filesystem_error_code(error: OSError) -> str:
+    """Describe the OS error without printing exception text or extra paths."""
+    number = error.errno
+    if type(number) is not int:
+        return "(errno=unknown, code=UNKNOWN)"
+    return f"(errno={number}, code={errno.errorcode.get(number, 'UNKNOWN')})"
+
+
 def directory_open_flags() -> int:
     required_flags = ("O_CLOEXEC", "O_DIRECTORY", "O_NOFOLLOW")
 
@@ -272,7 +280,7 @@ def open_child_directory(
                 continue
             except OSError as exc:
                 raise LauncherError(
-                    f"unable to create installation directory: {display_path}"
+                    f"unable to create installation directory: {display_path} {filesystem_error_code(exc)}"
                 ) from exc
             continue
 
@@ -295,7 +303,7 @@ def open_child_directory(
                     f"refusing an unsafe installation directory: {display_path}"
                 ) from exc
             raise LauncherError(
-                f"unable to open installation directory: {display_path}"
+                f"unable to open installation directory: {display_path} {filesystem_error_code(exc)}"
             ) from exc
 
         try:
@@ -410,7 +418,7 @@ def lock_data_home(descriptor: int, display_path: str) -> None:
         except OSError as exc:
             if exc.errno not in {errno.EACCES, errno.EAGAIN}:
                 raise LauncherError(
-                    f"unable to lock the launcher data directory: {display_path}"
+                    f"unable to lock the launcher data directory: {display_path} {filesystem_error_code(exc)}"
                 ) from exc
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -574,7 +582,7 @@ def read_bounded_regular_file(path: str, label: str) -> bytes:
     try:
         descriptor = os.open(path, flags)
     except OSError as exc:
-        raise LauncherError(f"unable to open {label}") from exc
+        raise LauncherError(f"unable to open {label} {filesystem_error_code(exc)}") from exc
 
     with owned_descriptor(descriptor):
         source_stat = os.fstat(descriptor)
@@ -602,7 +610,7 @@ def read_icon_content(path: str) -> bytes:
     except FileNotFoundError:
         return EMBEDDED_ICON
     except OSError as exc:
-        raise LauncherError("unable to inspect icon source") from exc
+        raise LauncherError(f"unable to inspect icon source {filesystem_error_code(exc)}") from exc
 
     if stat.S_ISLNK(source_stat.st_mode) or not stat.S_ISREG(source_stat.st_mode):
         return EMBEDDED_ICON
@@ -628,7 +636,7 @@ def open_launcher_target(path: str) -> int:
     try:
         descriptor = os.open(path, flags)
     except OSError as exc:
-        raise LauncherError(f"launcher target is absent or unsafe: {path}") from exc
+        raise LauncherError(f"launcher target is absent or unsafe: {path} {filesystem_error_code(exc)}") from exc
 
     try:
         target_stat = os.fstat(descriptor)
@@ -1097,7 +1105,7 @@ def create_backup_link(
             continue
         except OSError as exc:
             raise LauncherError(
-                f"unable to preserve managed leaf {source_name} before publication"
+                f"unable to preserve managed leaf {source_name} before publication {filesystem_error_code(exc)}"
             ) from exc
         return backup_name
     raise LauncherError(f"unable to allocate a backup for managed leaf {source_name}")

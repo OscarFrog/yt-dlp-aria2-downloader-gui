@@ -468,11 +468,13 @@ test_installer_ancestor_directory_policy() {
         "${TEST_ROOT}/ancestor-directory-policy" \
         "${COPIED_PROJECT}/download-video-gui.sh" <<'PYTHON_ANCESTOR_POLICY'
 import contextlib
+import errno
 import importlib.util
 import io
 import os
 import pathlib
 import sys
+from unittest.mock import patch
 
 helper_path, test_root_raw, launcher_target = sys.argv[1:]
 test_root = pathlib.Path(test_root_raw)
@@ -487,6 +489,47 @@ case_count = 0
 foreign_uid = max(1, os.geteuid() + 1)
 ancestors = ("parent", "icons", "hicolor", "scalable")
 strict_leaves = ("data", "applications", "launcher", "apps")
+
+
+def check_filesystem_diagnostics():
+    existing = test_root / "existing"
+    existing.mkdir(mode=0o700)
+    leaf = existing / "icon"
+    leaf.write_bytes(b"fixture")
+    descriptor = os.open(existing, module.directory_open_flags())
+    try:
+        cases = (
+            (module.os, "mkdir", errno.ENOSPC, module.open_child_directory,
+             (descriptor, "new", str(existing / "new")), {"create": True}),
+            (module.os, "open", errno.EACCES, module.open_child_directory,
+             (descriptor, "icon-dir", str(existing / "icon-dir")), {"create": False}),
+            (module.fcntl, "flock", errno.ENOLCK, module.lock_data_home, (descriptor, str(existing)), {}),
+            (module.os, "open", errno.EIO, module.read_bounded_regular_file, (str(leaf), "icon"), {}),
+            (module.os, "stat", errno.ESTALE, module.read_icon_content, (str(leaf),), {}),
+            (module.os, "open", errno.EACCES, module.open_launcher_target, (str(leaf),), {}),
+            (module.os, "link", errno.EPERM, module.create_backup_link, (descriptor, "icon", ".icon."), {}),
+            (module.os, "link", 99999, module.create_backup_link, (descriptor, "icon", ".icon."), {}),
+        )
+        (existing / "icon-dir").mkdir(mode=0o700)
+        for owner, operation, number, function, args, kwargs in cases:
+            failure = OSError(number, "injected message", "injected filename")
+            expected = f"errno={number}, code={errno.errorcode.get(number, 'UNKNOWN')}"
+            with patch.object(owner, operation, side_effect=failure) as call:
+                try:
+                    function(*args, **kwargs)
+                except module.LauncherError as exc:
+                    if exc.__cause__ is not failure or expected not in str(exc) or "injected" in str(exc):
+                        raise AssertionError((function.__name__, expected, str(exc))) from exc
+                else:
+                    raise AssertionError(f"{function.__name__} ignored {operation} failure")
+            call.assert_called_once()
+        if leaf.read_bytes() != b"fixture" or {p.name for p in existing.iterdir()} != {"icon", "icon-dir"}:
+            raise AssertionError("an injected failure changed a launcher fixture")
+    finally:
+        os.close(descriptor)
+
+
+check_filesystem_diagnostics()
 
 
 def identity(path):

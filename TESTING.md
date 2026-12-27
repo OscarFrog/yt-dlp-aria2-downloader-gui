@@ -2876,6 +2876,10 @@ The automated suite checks, among other things:
   failure diagnostic. Compare validator exit 9 with a signal 9 that ends
   only the validator. Require distinct diagnostics, wrapper status 1,
   cleanup and preservation of the previously installed launcher.
+  Inject directory creation, open, lock, asset inspection and backup errors.
+  Verify the numeric and symbolic cause, including an unknown number.
+  Preserve the original exception without displaying its extra filename or
+  message and check that all original entries remain intact.
   The descriptor ownership fixture injects a late close
   error on the inspected inode only. Icon, executable and directory refusals
   and an interrupted target inspection must survive it even with closed stderr.
