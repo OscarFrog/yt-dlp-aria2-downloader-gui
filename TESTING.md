@@ -5358,6 +5358,9 @@ Compare the original silent check with `--print-verdict`, including a
 failed directory open and a failed output write. A relative or empty path
 or a `..` component must give 65 with no verdict in explicit mode and
 remain a silent refusal with status 1 otherwise.
+For metadata, coordination and disk workspace roots, return a valid path
+with status 129, 130 or 143 and require the same exit without a storage
+diagnostic or any new entry. Check that 1, 65, 70 and 137 still give 73.
 For `check-space`, verify the in-place
 bypass, success before transfer, and rejection before transfer with the
 same interrupt statuses or 73 for all other failures. An unsuccessful

@@ -964,10 +964,11 @@ resolve_lock_root() {
     # The shared Python allocator verifies the actual local filesystem and
     # owner-only access before any URL, cookie or subprocess temporary is written.
     # shellcheck disable=SC2310 # Capture checks both pipeline statuses.
-    if ! capture_aria2_reply candidate private-root "${root_options[@]}"; then
+    capture_aria2_reply candidate private-root "${root_options[@]}" || {
+        preserve_validation_interrupt "$?"
         error 'no safe local private directory is available for download metadata.'
         return 73
-    fi
+    }
     [[ ${candidate} == /* && -d ${candidate} && ! -L ${candidate} ]] || return 73
     printf -v "${output_variable}" '%s' "${candidate}"
 }
@@ -978,8 +979,12 @@ resolve_coordination_roots() {
     # One root can be valid after alias deduplication. Require the final
     # delimiter and a separate end marker before trusting a short read.
     # shellcheck disable=SC2310 # Capture checks both pipeline statuses.
-    if ! capture_aria2_reply candidates coordination-roots \
-        || ! mapfile -t RESOURCE_LOCK_ROOTS <<<"${candidates}"$'\n.' \
+    capture_aria2_reply candidates coordination-roots || {
+        preserve_validation_interrupt "$?"
+        error "${diagnostic}"
+        return 73
+    }
+    if ! mapfile -t RESOURCE_LOCK_ROOTS <<<"${candidates}"$'\n.' \
         || ((${#RESOURCE_LOCK_ROOTS[@]} < 2)) \
         || [[ ${RESOURCE_LOCK_ROOTS[-1]} != . ]]; then
         error "${diagnostic}"
@@ -3958,10 +3963,11 @@ prepare_output_directory() {
     else
         local media_root=''
         # shellcheck disable=SC2310 # An invalid disk-root reply forbids workspace creation.
-        if ! capture_aria2_reply media_root private-root --disk; then
+        capture_aria2_reply media_root private-root --disk || {
+            preserve_validation_interrupt "$?"
             error 'this destination requires a private local disk workspace, but none is usable.'
             exit 73
-        fi
+        }
         begin_signal_registration
         if ! MEDIA_WORKSPACE=$(mktemp -d --tmpdir="${media_root}" '.media-work.XXXXXXXX'); then
             finish_signal_registration

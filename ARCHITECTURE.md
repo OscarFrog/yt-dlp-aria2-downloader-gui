@@ -1375,6 +1375,10 @@ ext2/3/4/XFS/Btrfs/ZFS allowlist; metadata also permit tmpfs. Filesystem identit
 is checked on opened descriptors, not inferred from HOME/TMPDIR or a `cifs`
 name alone. The disk-space estimate is three times known component bytes plus
 64 MiB. Unknown sizes and later ENOSPC remain explicit runtime limitations.
+During setup, `private-root` (including `--disk`) and `coordination-roots`
+must complete successfully before any returned directory is used. The
+engine exits on helper interruptions (129, 130, 143) before the callers
+can translate an ordinary storage refusal to 73.
 Before transfer in a separate workspace, `check-space` must return 0.
 The engine preserves 129, 130 and 143, maps other failures to 73 and
 leaves the specific insufficient-space diagnosis to the planner.

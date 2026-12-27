@@ -437,6 +437,44 @@ prepare_output_directory
                 else:
                     self.assertEqual(result.stderr, '')
 
+    def test_interrupted_storage_roots_keep_the_helper_status(self):
+        """A usable path cannot override a failed metadata, coordination or disk probe."""
+        engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+        self.assertTrue(engine.endswith('main "$@"\n'))
+        actor = engine.removesuffix('main "$@"\n') + r'''
+PRIVATE_ARIA2_HELPER=helper OUTPUT_DIR=$PWD XDG_RUNTIME_DIR=$PWD phase=$1 helper_status=$2
+if [[ $phase == disk ]]; then
+    acquire_output_lock() { [[ $1 == "$PWD" ]] || exit 98; }
+fi
+python3() {
+    [[ $1 == -I && $2 == -B && $3 == helper ]] || exit 97
+    case "$phase:$4:$#:${5-}" in
+        coordination:private-root:4:) printf '%s\n' "$PWD"; return ;;
+        disk:media-local-safe:7:--output-dir) printf 'workspace\n'; return ;;
+        metadata:private-root:4: | coordination:coordination-roots:4: | disk:private-root:5:--disk) ;;
+        *) exit 96 ;;
+    esac
+    printf 'reached %s\n' "$phase" >&2
+    printf '%s\n' "$PWD"
+    return "$helper_status"
+}
+prepare_output_directory
+exit 95
+'''
+        for phase in ('metadata', 'coordination', 'disk'):
+            for status in (1, 65, 70, 129, 130, 137, 143):
+                with self.subTest(phase=phase, status=status), tempfile.TemporaryDirectory() as work:
+                    result = subprocess.run(['bash', '-s', '--', phase, str(status)], cwd=work, input=actor,
+                                            text=True, capture_output=True, timeout=5)
+                    expected = status if status in (129, 130, 143) else 73
+                    self.assertEqual((result.returncode, result.stdout), (expected, ''), result.stderr)
+                    marker = f'reached {phase}\n'
+                    if expected == 73:
+                        self.assertTrue(result.stderr.startswith(marker + 'Error: '), result.stderr)
+                    else:
+                        self.assertEqual(result.stderr, marker)
+                    self.assertEqual(list(Path(work).iterdir()), [])
+
     def test_workspace_space_check_stops_before_transfer(self):
         """An unsuccessful check or an interruption is not evidence that the disk is full."""
         engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
