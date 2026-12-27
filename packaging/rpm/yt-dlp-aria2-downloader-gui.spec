@@ -51,7 +51,8 @@ bash packaging/install-tree.sh "%{buildroot}" "%{version}" "%{_libexecdir}/yt-dl
 install -D -m 0644 LICENSE "%{buildroot}%{_licensedir}/%{name}/LICENSE"
 %check
 desktop-file-validate --no-hints "%{buildroot}%{_datadir}/applications/yt-dlp-aria2-downloader.desktop"
-test "$("%{buildroot}%{_bindir}/yt-dlp-aria2-downloader" --version)" = "yt-dlp-aria2-downloader version %{version}"
+packaged_version=$("%{buildroot}%{_bindir}/yt-dlp-aria2-downloader" --version) || exit $?
+test "$packaged_version" = "yt-dlp-aria2-downloader version %{version}"
 
 %post
 helper="%{_libexecdir}/yt-dlp-aria2-downloader/package-user-cleanup.sh"

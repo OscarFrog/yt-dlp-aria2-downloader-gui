@@ -2189,7 +2189,9 @@ preserves the original refusal status. The format-specific builders wrap
 that tree:
 
 - `packaging/rpm/build-rpm.sh` archives committed sources, builds the x86_64 RPM
-  through the spec, and validates the produced payload;
+  through the spec, and validates the produced payload. The RPM check phase
+  requires the staged command to exit successfully before comparing its
+  version output with the requested package version.
 - the RPM keeps `package-user-cleanup.sh` for two allowlisted lifecycle tasks:
   its install/upgrade scriptlet retires only exact historical project desktop
   entries that used the generic icon and would mask the system entry. The

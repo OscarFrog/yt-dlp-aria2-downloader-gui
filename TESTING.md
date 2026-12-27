@@ -2895,7 +2895,10 @@ The automated suite checks, among other things:
 - construct the native RPM with phase scripts confined to the private build
   workspace. Verify the extracted package license is a regular file matching
   the source bytes with mode `0644`. A failing install-tree command must stop
-  the RPM install phase before copying the license. As a separate manual
+  the RPM install phase before copying the license. The staging suite runs
+  the spec's check phase with a local command that reports the expected
+  version, reports a different version or prints the expected version and
+  exits with status 73. Only the first case may pass. As a separate manual
   check, stage into two fresh trees to test the final message, once with
   standard output open and once with it closed. Compare file contents,
   modes and link targets. The latter run must fail even when the trees

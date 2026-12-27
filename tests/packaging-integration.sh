@@ -131,6 +131,40 @@ RPM_PROBE
     done
 }
 
+test_rpm_version_check() {
+    local stage="${root}/rpm-version"
+    local spec="${PROJECT_DIR}/packaging/rpm/yt-dlp-aria2-downloader-gui.spec"
+    local probe="${stage}/usr/bin/yt-dlp-aria2-downloader"
+    local desktop='yt-dlp-aria2-downloader.desktop'
+
+    mkdir -p -- "${stage}/usr/bin" "${stage}/usr/share/applications"
+    cp -- "${PROJECT_DIR}/packaging/${desktop}" "${stage}/usr/share/applications/"
+    # Exercise the spec's check phase without requiring rpm-build in FULL.
+    # Only the numeric version is interpolated. The private root is the cwd.
+    sed -n '/^%check$/,/^%post$/{
+        /^%check$/d
+        /^%post$/d
+        s|%{buildroot}|.|g
+        s|%{_bindir}|/usr/bin|g
+        s|%{_datadir}|/usr/share|g
+        s|%{version}|'"${version}"'|g
+        p
+    }' "${spec}" >"${stage}/check.sh"
+    cat >"${probe}" <<'RPM_VERSION'
+#!/bin/sh
+[ "$#" -eq 1 ] && [ "$1" = --version ] || exit 98
+printf 'yt-dlp-aria2-downloader version %s\n' "${FIXTURE_VERSION}" || exit 99
+exit "${FIXTURE_STATUS}"
+RPM_VERSION
+    chmod 700 -- "${probe}"
+    assert_status 0 'RPM check accepts the expected version on success' \
+        env -C "${stage}" FIXTURE_VERSION="${version}" FIXTURE_STATUS=0 /bin/sh -e check.sh
+    assert_status 1 'RPM check rejects a different version on success' \
+        env -C "${stage}" FIXTURE_VERSION="${version}.0" FIXTURE_STATUS=0 /bin/sh -e check.sh
+    assert_status 73 'RPM check rejects correct output followed by failure' \
+        env -C "${stage}" FIXTURE_VERSION="${version}" FIXTURE_STATUS=73 /bin/sh -e check.sh
+}
+
 test_rejected_private_directories() {
     local invalid_private_dir=''
     local invalid_root=''
@@ -336,6 +370,7 @@ run_staging_checks() {
     trap 'exit 143' TERM
     test_rpm_build_target_refusal
     test_rpm_transaction_routing
+    test_rpm_version_check
     test_rejected_private_directories
     test_install_tree_source_identity
     test_alternate_private_directory
