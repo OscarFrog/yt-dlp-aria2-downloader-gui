@@ -137,7 +137,8 @@ Fedora 45 x86_64 for the managed runtimes, with:
 
 - Bash **5.3 or newer**, Python **3.15 or newer**, aria2 **1.37.0 or newer**;
 - FFmpeg and `ffprobe`, Zenity, CA certificates, curl, GnuPG and unzip;
-- GNU coreutils/grep, diffutils (`cmp`), findutils and util-linux (`setsid`, `flock`);
+- The `rpm` command for the architecture check, GNU coreutils/grep,
+  diffutils (`cmp`), findutils and util-linux (`setsid`, `flock`);
 - usable Linux pidfds, WNOWAIT and readable procfs process/thread information.
 
 The GUI needs the `locale` utility and an installed UTF-8 locale to display
@@ -194,7 +195,9 @@ From a ZIP or Git directory instead:
    has already been saved and the result is confirmed, the GUI can still show
    completion. In that case, any reported publication error takes precedence.
    After success, use
-   **Open folder**, **New download** or **Close**.
+   **Open folder**, **New download** or **Close**. Opening the folder requires
+   `xdg-open` from `xdg-utils` and a configured file manager. If the folder
+   does not open, the downloaded file stays in the selected directory.
 
 ### Authenticated YouTube HLS video
 

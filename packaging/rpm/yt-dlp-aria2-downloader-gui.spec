@@ -18,6 +18,7 @@ Requires:       coreutils
 Requires:       diffutils
 Requires:       findutils
 Requires:       grep
+Requires:       rpm
 Requires:       sed
 Requires:       util-linux
 Requires:       aria2 >= 1.37.0

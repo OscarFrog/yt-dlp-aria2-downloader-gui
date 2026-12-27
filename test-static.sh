@@ -5138,6 +5138,8 @@ test_static_runtime_regression_contracts() {
         'Python **3.15 ou plus récent**' 'French private-helper Python minimum'
     assert_file_contains "${SCRIPT_DIR}/packaging/rpm/yt-dlp-aria2-downloader-gui.spec" \
         'Requires:       aria2 >= 1.37.0' 'RPM minimum aria2 dependency'
+    assert_file_has_line "${SCRIPT_DIR}/packaging/rpm/yt-dlp-aria2-downloader-gui.spec" \
+        'Requires:       rpm' 'RPM declares the command used to check the platform'
     assert_file_contains "${SCRIPT_DIR}/install-gui.sh" \
         'private-launcher-manager.py' 'portable installer uses anchored Python helper'
     for launcher_helper_phase in \

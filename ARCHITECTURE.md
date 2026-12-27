@@ -2192,6 +2192,9 @@ that tree:
   through the spec, and validates the produced payload. The RPM check phase
   requires the staged command to exit successfully before comparing its
   version output with the requested package version.
+- the CLI, GUI and runtime manager use `rpm --eval` to check the architecture
+  at runtime. The package therefore requires `rpm` even though the version
+  check exits before platform initialization.
 - the RPM keeps `package-user-cleanup.sh` for two allowlisted lifecycle tasks:
   its install/upgrade scriptlet retires only exact historical project desktop
   entries that used the generic icon and would mask the system entry. The

@@ -2911,6 +2911,10 @@ The automated suite checks, among other things:
   the current directory and a competing package directory in `CDPATH`.
   The coordination suite verifies the install-tree refusal statuses 2, 66,
   69 and 127 with ordinary, closed, full and broken diagnostic streams;
+- the static suite checks the complete `Requires:       rpm` line for the
+  architecture check. After building, verify that `rpm -qp --requires`
+  lists `rpm` on its own line. The `rpmlib(...)` entries describe package
+  features and cannot satisfy this check.
 - Python is a declared scriptlet dependency for both RPM migration and
   final erase so the missing home check can run during either transaction.
 - Fedora RPM install/upgrade migration of every verified historical per-user
