@@ -227,6 +227,10 @@ test_alternate_private_directory() {
         "${alternate_root}/usr/bin/yt-dlp-aria2-downloader" \
         '../libexec/yt-dlp-aria2-downloader/download-video.sh' \
         'packaged CLI libexec symlink target'
+    assert_link_target \
+        "${alternate_root}/usr/bin/yt-dlp-aria2-downloader-gui" \
+        '../libexec/yt-dlp-aria2-downloader/download-video-gui.sh' \
+        'packaged GUI libexec symlink target'
     assert_packaged_executables \
         "${alternate_root}/usr/libexec/yt-dlp-aria2-downloader"
     assert_package_helper_behavior \
