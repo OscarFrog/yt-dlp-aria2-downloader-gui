@@ -779,7 +779,9 @@ os.execlp("head", "head", "-c", sys.argv[2])
         return 65
     fi
     if ((limiter_status != 0)); then
-        error "unable to capture bounded output from ${probe_name}."
+        if [[ ${RUNTIME_REQUESTED_EXIT_STATUS} != "${limiter_status}" ]]; then
+            error "unable to capture bounded output from ${probe_name}."
+        fi
         return 70
     fi
     return "${producer_status}"

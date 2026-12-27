@@ -500,6 +500,9 @@ If the active runtime fails validation, even because a probe times out,
 automatic recovery can restore the version you left. If another process
 keeps the probe output open, the reader stops waiting six seconds after
 the configured probe interval and the check fails.
+When you cancel a check, the manager keeps the interruption status.
+A matching interruption of the output reader no longer reports a separate
+capture error.
 Running the command again selects the previous verified version, which may
 have changed after an update. If rollback reports an error, check
 `./runtime-manager.sh versions` before retrying. The active version may

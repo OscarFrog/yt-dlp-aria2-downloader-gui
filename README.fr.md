@@ -541,6 +541,9 @@ de dépassement du délai d’une sonde, la récupération automatique peut
 rétablir la version quittée. Si un autre processus maintient la sortie de
 la sonde ouverte, le lecteur cesse d’attendre six secondes après le délai
 prévu pour la sonde et la vérification échoue.
+Si vous annulez une vérification, le gestionnaire conserve le code
+d’interruption. Si le lecteur de sortie reçoit le même code, le gestionnaire
+n’affiche pas d’erreur de capture supplémentaire.
 Relancer la commande sélectionne la version précédente vérifiée,
 qui peut avoir changé depuis une mise à jour. En cas d’erreur, vérifiez la
 version active avec `./runtime-manager.sh versions` avant de réessayer.

@@ -2332,7 +2332,10 @@ itself with `head`. Linux preserves this timer across exec. The reader gets
 the probe timeout plus six seconds for the producer's five-second shutdown
 grace and final output. On expiry the manager rejects the incomplete capture
 and preserves a nonzero producer status, otherwise reporting 124. It sends
-no signal to the detached writer. GnuPG key import and signature verification
+no signal to the detached writer. If the reader status matches the manager's
+pending shutdown status, the manager omits the generic capture error before
+returning the requested status. A different reader failure still produces
+its diagnostic. GnuPG key import and signature verification
 use this same bounded capture. Each must succeed with a complete text
 capture before installation can proceed. A rejected capture can leave its
 destination unchanged, so the manager clears the previous diagnostic before

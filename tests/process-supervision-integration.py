@@ -9467,6 +9467,39 @@ signal.pause()
         self.assertEqual((root / 'calls').read_text(encoding='ascii').splitlines(), [str(pid)])
         self.assertEqual(sorted(x.name for x in root.iterdir()), ['calls', 'ready', 'update.lock'])
 
+    def test_runtime_capture_distinguishes_reader_failure_from_shutdown(self):
+        source = (PROJECT / 'runtime-manager.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        manager = self.root / 'reader.sh'
+        manager.write_text(source.removesuffix('main "$@"\n') + r'''
+RUNTIME_ROOT=$1
+reader_status=$2
+requested_status=$3
+create_runtime_temporary() { mktemp "$@"; }
+exec_timed() { return 0; }
+exec_runtime_child() { return "$reader_status"; }
+run_child() { command "$@"; }
+retire_runtime_path() {
+    rm "$@" || return 1
+    if [[ -n $requested_status ]]; then
+        request_runtime_shutdown "$requested_status"
+    fi
+}
+capture_bounded_timed_output result fixture 1 true
+''', encoding='utf-8')
+        failure = b'Error: unable to capture bounded output from fixture.\n'
+        for reader, request, status, diagnostic in (
+            ('143', '143', 143, b''),
+            ('143', '', 70, failure),
+            ('1', '143', 143, failure),
+        ):
+            with self.subTest(reader=reader, request=request):
+                p = self.launch(['bash', str(manager), str(self.root), reader, request])
+                streams = p.communicate(timeout=5)
+                self.assertEqual(p.returncode, status)
+                self.assertEqual(streams, (b'', diagnostic))
+                self.assertEqual(list(self.root.glob('.runtime-probe.*')), [])
+
     def test_runtime_group_signal_waits_for_active_probe(self):
         import fcntl
 
@@ -9579,7 +9612,8 @@ while True:
                 self.assertFalse((root / 'work').exists())
                 self.assertEqual(list(root.glob('.runtime-probe.*')), [])
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                p.communicate(timeout=2)
+                _, diagnostic = p.communicate(timeout=2)
+                self.assertNotIn(b'unable to capture bounded output from yt-dlp runtime probe.', diagnostic)
 
     def test_runtime_probe_bounds_output_held_outside_its_session(self):
         import fcntl

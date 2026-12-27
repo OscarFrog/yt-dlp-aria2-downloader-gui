@@ -2748,7 +2748,10 @@ The automated suite checks, among other things:
   supervisor child, a held lock and accessible workspace until its last
   read. Check the manager's exact exit status, terminal probe and supervisor
   pidfds and absence of live consumers before pipe drain, released lock and
-  removal of the workspace and capture. Deliver TERM during successful
+  removal of the workspace and capture. A matching reader interruption must
+  not produce a generic capture failure. In a separate controlled pipeline,
+  keep that diagnostic for a reader failure without a shutdown request or
+  with a different status. Deliver TERM during successful
   capture allocation too. Require the injection, no probe launch, capture
   removal and status 143 through the manager's own traps. Separately send
   TERM to the private group between creation and publication of each probe
