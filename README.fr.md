@@ -517,6 +517,10 @@ Depuis un dossier ZIP/Git, téléchargez et préparez explicitement les runtimes
 ./runtime-manager.sh ensure
 ```
 
+Si le gestionnaire obtient le verrou de mise à jour sans pouvoir le vérifier,
+il s’arrête avec le code 73. Vérifiez l’accès au dossier des runtimes avant de
+réessayer. Laissez le fichier de verrouillage en place.
+
 Si la récupération automatique ne parvient pas à lire un lien de version,
 elle fait un second essai tant que le lien existe. Si la lecture échoue
 encore, vérifiez l’accès au répertoire des programmes et lancez

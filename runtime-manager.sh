@@ -583,7 +583,7 @@ acquire_runtime_lock() {
     fi
     if ! runtime_lock_identity_is_safe true; then
         release_runtime_lock
-        error 'the runtime update lock path changed during acquisition.'
+        error 'unable to verify the runtime update lock after acquisition.'
         return 73
     fi
     return 0

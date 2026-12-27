@@ -480,6 +480,10 @@ From a ZIP/Git directory, explicitly download and prepare missing runtimes with:
 ./runtime-manager.sh ensure
 ```
 
+If the manager takes the update lock but cannot verify it, it stops with
+status 73. Check access to the runtime directory before retrying. Leave the
+lock file in place.
+
 If automatic recovery cannot read a version link, it retries the read
 once while the link exists. If reading still fails, check access to the
 runtime directory and run `./runtime-manager.sh versions` before retrying.

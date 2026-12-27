@@ -3996,6 +3996,7 @@ tests = Path(sys.argv[1])
 source = (tests / "runtime-manager-hardening-integration.sh").read_text()
 initial = [
     "test_runtime_setting_bounds", "test_runtime_command_and_lock_errors",
+    "test_runtime_lock_after_acquisition",
     "test_xdg_data_home_hardening", "test_probe_shell_options",
     "test_bounded_runtime_probes",
     "test_oversized_deno_versions", "test_invalid_runtime_path",
@@ -4017,7 +4018,7 @@ expected_all = (initial + admission + rollback + recovery + invalid_active
 groups = {"validation": initial + admission + invalid_active,
           "rollback-admission": rollback, "recovery": recovery,
           "cache-identity": identity, "transactions": transactions}
-assert len(expected_all) == len(set(expected_all)) == 28
+assert len(expected_all) == len(set(expected_all)) == 29
 assert source.endswith('main "$@"\n')
 # Replace only test bodies at the final call site. Execute the real argument
 # parser, private initialization, dispatch and cleanup, with inert phases.

@@ -732,6 +732,55 @@ EOF_CHMOD_RACE
         'replacement lock path content'
 }
 
+test_runtime_lock_after_acquisition() {
+    local probe="${TEST_ROOT}/lock-check.sh" scenario='' status=0 original='' replacement=''
+    sed '$d' "${RUNTIME_MANAGER}" >"${probe}"
+    cat >>"${probe}" <<'EOF_LOCK_CHECK'
+LOCK_FILE=${PWD}/update.lock RUNTIME_LOCK_WAIT_SECONDS=1 scenario=$1
+exec 8<>update.lock 9<>next || exit 81
+# Intervene only once another open confirms the manager holds the lock.
+stat() {
+    local conflict=0
+    if [[ $# == 4 && $1 == -Lc && $2 == '%d:%i' && $4 == "${LOCK_FILE}" ]]; then
+        flock -xn -E 75 "${LOCK_FILE}" true || conflict=$?
+        if ((conflict == 75)); then
+            printf '%s\n' "${LOCK_FD}" >held || return 1
+            [[ ${scenario} == replaced ]] || return 1
+            mv -- update.lock original || return 1
+            mv -- next update.lock || return 1
+        fi
+    fi
+    command stat "$@"
+}
+recover_all_activation_transactions() { exit 82; }
+status=0
+ensure_runtime_locked || status=$?
+IFS= read -r descriptor <held || exit 83
+# Probe the original inode before shell exit could release a leaked lock.
+flock -xn 8 || exit 85
+[[ -z ${LOCK_FD} && ${descriptor} =~ ^[0-9]+$ && ! -L /proc/${BASHPID}/fd/${descriptor} ]] || exit 84
+[[ ! -L $2 && $2 -ef /proc/${BASHPID}/fd/8 && ! -L $3 && $3 -ef /proc/${BASHPID}/fd/9 ]] || exit 86
+exit "${status}"
+EOF_LOCK_CHECK
+    for scenario in metadata replaced; do
+        mkdir -- "${TEST_ROOT}/lock-${scenario}"
+        (
+            cd -- "${TEST_ROOT}/lock-${scenario}"
+            printf 'original\n' >update.lock
+            printf 'replacement\n' >next
+            original=update.lock replacement=next
+            if [[ ${scenario} == replaced ]]; then original=original replacement=update.lock; fi
+            bash "${probe}" "${scenario}" "${original}" "${replacement}" >out 2>err || status=$?
+            assert_equals 73 "${status}" "lock verification after acquisition (${scenario})"
+            [[ ! -s out ]] || fail "unexpected lock output (${scenario})"
+            assert_file_text_lf err $'Error: unable to verify the runtime update lock after acquisition.\nError: unable to acquire the runtime update lock.' \
+                'lock diagnostic' 'cannot read diagnostic'
+            assert_file_text_lf "${original}" original 'original changed' 'cannot read original'
+            assert_file_text_lf "${replacement}" replacement 'replacement changed' 'cannot read replacement'
+        )
+    done
+}
+
 test_xdg_data_home_hardening() {
     local canonical_data_home="${TEST_ROOT}/canonical-data"
     local dotdot_parent="${TEST_ROOT}/dotdot-parent"
@@ -3300,6 +3349,7 @@ main() {
     if [[ ${group} == all || ${group} == validation ]]; then
         test_runtime_setting_bounds
         test_runtime_command_and_lock_errors
+        test_runtime_lock_after_acquisition
         test_xdg_data_home_hardening
         test_probe_shell_options
         test_bounded_runtime_probes

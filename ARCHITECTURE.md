@@ -2237,7 +2237,10 @@ interpreting an absent link or journal. Later operations
 never follow the original XDG spelling again. Lock acquisition
 revalidates that the opened descriptor and the named mode-`0600` lock are the
 same inode before and after `flock`, and distinguishes ordinary contention from
-an operational locking failure. The manager disables inherited `noclobber`
+an operational locking failure. If the check after acquisition fails, the
+manager releases the lock and returns 73. The diagnostic reports a failed
+check because a failed metadata read alone cannot establish replacement.
+The manager disables inherited `noclobber`
 and `allexport` so it can write its private temporary files and avoid
 exporting large shell values. Probe buffers also drop inherited export
 attributes on local declaration. Runtime probe output is bounded before
