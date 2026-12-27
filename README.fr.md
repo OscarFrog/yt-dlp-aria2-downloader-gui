@@ -278,6 +278,10 @@ Les codes ISO équivalents, comme `bg` et `bul`, désignent la même langue.
 Le MKV final ne doit conserver ni chapitres, ni titre ou langue sur la piste vidéo, ni indicateurs de piste supplémentaires.
 Pour une piste audio sélectionnée comme **Undetermined language** (langue indéterminée), le MKV peut omettre la balise de langue. Le titre de la piste et son statut de piste par défaut sont toujours vérifiés.
 
+Si le terminal ne peut pas afficher le résumé des pistes, le téléchargement
+peut se poursuivre avec les pistes vérifiées. Des options de transfert
+invalides bloquent toujours le téléchargement.
+
 L’analyse des pistes peut suivre une redirection entre deux serveurs
 de métadonnées publiques. Chaque serveur reçoit son propre nom d’hôte.
 Avec un en-tête `Host` explicite, les redirections doivent conserver la même

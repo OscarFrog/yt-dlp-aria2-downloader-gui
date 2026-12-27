@@ -3354,6 +3354,9 @@ The automated suite checks, among other things:
   records and the valid transport pair. Also fail while assigning a duplicate
   transport. No failed read may authorize the next operation;
 - an in-memory subtitle catalogue and resume check covering explicit empty header tables, origin-bound inheritance, conflicting master scopes and refusal before native transfer of a subtitle requiring private headers;
+- Run `verified-summary` with an options file and stderr on `/dev/full`.
+  Require the exact six NUL-terminated fields and status 0 for a matching
+  selection. Change the selector and require empty stdout and status 65.
 - Run catalogue redirects through urllib with a synthetic HTTPS transport.
   Require the second destination's own Host and check reuse of the cached
   body. Accept an explicit Host within the same origin. On a change of

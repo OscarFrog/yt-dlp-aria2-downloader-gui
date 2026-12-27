@@ -1525,6 +1525,23 @@ class CatalogueTests(unittest.TestCase):
         self.assertEqual(fetch.total, 3)
         opened.assert_called_once()
 
+    def test_verified_summary_diagnostic_failure_keeps_the_native_handoff(self):
+        catalogue = self.catalogue()
+        selected, expected, options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
+        payload = ("\0".join(options["argv"]) + "\0").encode("utf-8")
+        with tempfile.TemporaryDirectory() as work, open("/dev/full", "wb", buffering=0) as full:
+            root = Path(work)
+            ARTE.write_json(root / "plan", selected)
+            ARTE.write_json(root / "expected", expected)
+            command = [sys.executable, "-IB", ROOT / "private-art-tracks.py", "verified-summary",
+                       "--plan", root / "plan", "--expectation", root / "expected", "--options"]
+            changed = dict(options, argv=["--format", "video+unselected", *options["argv"][2:]])
+            for name, vector, status, output in (("matching", options, 0, payload), ("changed", changed, 65, b"")):
+                with self.subTest(selector=name):
+                    ARTE.write_json(root / name, vector)
+                    result = subprocess.run([*command, root / name], stdout=subprocess.PIPE, stderr=full, timeout=5)
+                    self.assertEqual((result.returncode, result.stdout), (status, output))
+
     def test_verified_summary_reports_resolved_counts_without_private_sources(self):
         catalogue = self.catalogue()
         selected, expected, options = self.apply(catalogue, ARTE.choose(catalogue, "all"))

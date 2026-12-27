@@ -266,6 +266,9 @@ Equivalent ISO language codes such as `bg` and `bul` identify the same language.
 The final MKV must have no chapters, video title, video language tag or extra track flags.
 For audio selected as **Undetermined language**, the MKV may omit the language tag. The track title and default disposition are still verified.
 
+If the terminal cannot display the track summary, the download can still
+proceed with the verified tracks. Invalid transfer options still stop it.
+
 Track discovery can follow redirects between public metadata servers.
 Each server receives its own hostname. An explicit `Host` header still
 restricts redirects to the same origin (scheme, host and port).

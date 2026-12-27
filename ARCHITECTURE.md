@@ -1740,7 +1740,10 @@ of the vector. The maximum selection of 15 audio and 32 subtitle tracks
 uses 425 arguments, including 32 local subtitle paths.
 The media pass obtains its six arguments from the same process that verifies
 the selection summary. It checks the selector against the ordered components,
-writes the summary to stderr and reserves stdout for the arguments. Earlier
+validates the display fields and reserves stdout for the arguments. A write
+failure on stderr can lose the summary but cannot reject a valid argument
+vector or admit an invalid one. Without an options file the summary itself
+is the requested output on stdout. Earlier
 vectors asking yt-dlp to embed or convert subtitles are incompatible.
 The expected-result file
 binds the actual plan digest and source identities. `arte_selection` also

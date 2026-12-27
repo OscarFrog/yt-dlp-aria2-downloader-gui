@@ -1816,6 +1816,19 @@ def diagnostic_output():
         yield
 
 
+def verified_summary(plan: dict, expected: dict) -> str:
+    """Check all display fields before writing the summary or native arguments."""
+    validate_plan_provenance(plan, expected)
+    lines = [f"MKV selected: one video; {len(expected['audio'])} audio(s); {len(expected['subtitles'])} subtitle(s)"]
+    for kind in ("audio", "subtitles"):
+        lines.extend(text_value(item["title"], limit=256) for item in expected[kind])
+    for message in plan["arte_selection"]["selection"]["messages"]:
+        if message not in MESSAGE_TEXT:
+            raise ArteError("Selection messages are invalid")
+        lines.append(MESSAGE_TEXT[message])
+    return "\n".join(lines)
+
+
 def emit_native_options(options: dict, plan: dict | None = None) -> None:
     """Write only the media pass, bound to verified component order when supplied."""
     argv = options.get("argv")
@@ -1901,18 +1914,13 @@ def run_cli() -> int:
                 print(MESSAGE_TEXT[message])
         elif args.command == "verified-summary":
             plan, expected = read_json(args.plan), read_json(args.expectation)
-            validate_plan_provenance(plan, expected)
-            summary = sys.stderr if args.options is not None else sys.stdout
-            print("MKV selected: one video; " + str(len(expected["audio"])) + " audio(s); "
-                  + str(len(expected["subtitles"])) + " subtitle(s)", file=summary)
-            for kind in ("audio", "subtitles"):
-                for item in expected[kind]:
-                    print(text_value(item["title"], limit=256), file=summary)
-            for message in plan["arte_selection"]["selection"]["messages"]:
-                if message not in MESSAGE_TEXT:
-                    raise ArteError("Selection messages are invalid")
-                print(MESSAGE_TEXT[message], file=summary)
-            if args.options is not None:
+            summary = verified_summary(plan, expected)
+            if args.options is None:
+                print(summary)
+            else:
+                # The engine needs the argument vector even if stderr is full.
+                with suppress(OSError):
+                    print(summary, file=sys.stderr)
                 emit_native_options(read_json(args.options), plan)
         return 0
     except ArteError as error:
