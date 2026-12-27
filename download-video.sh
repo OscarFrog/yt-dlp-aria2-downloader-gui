@@ -5474,7 +5474,11 @@ remux_hls_result() {
     ffmpeg_status=${DOWNLOAD_STATUS}
     if ((ffmpeg_status != 0)); then
         emit_machine_postprocess error FFmpegVideoRemuxer
-        error "unable to remux the intermediate file into MKV (FFmpeg status ${ffmpeg_status})."
+        if [[ ${SHUTDOWN_REQUESTED} == true ]]; then
+            engine_stderr "Remux interrupted (exit status ${ffmpeg_status})."
+        else
+            error "unable to remux the intermediate file into MKV (FFmpeg status ${ffmpeg_status})."
+        fi
         engine_stderr "Last known remux source path (verify before use): ${hls_source_path}"
         exit "${ffmpeg_status}"
     fi

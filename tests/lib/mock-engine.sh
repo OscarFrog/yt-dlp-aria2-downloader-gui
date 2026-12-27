@@ -2660,7 +2660,7 @@ PROCESS_SUPERVISOR=fixture-supervisor
 ARTE_ENABLED=true
 MODE=video
 MACHINE_PROGRESS=false
-if [[ ${fixture_case} == remux-ffmpeg ]]; then MACHINE_PROGRESS=true; fi
+if [[ ${fixture_case} == remux-ffmpeg* ]]; then MACHINE_PROGRESS=true; fi
 YOUTUBE_HLS_FIREFOX=false
 REUSE_CURRENT_SESSION=false
 PRIVATE_TRANSPORT=native
@@ -2764,7 +2764,7 @@ run_supervised_command() {
             fi
             ;;
         *' ffprobe '*)
-            [[ ${fixture_case} == remux-ffmpeg && $# == 17 && $1 == python3 &&
+            [[ ${fixture_case} == remux-ffmpeg* && $# == 17 && $1 == python3 &&
                 $2 == -I && $3 == -B && $4 == fixture-supervisor &&
                 $5 == --timeout && $6 == 15 && $7 == --grace && $8 == 2 && $9 == -- &&
                 ${10} == ffprobe && ${11} == -v && ${12} == error &&
@@ -2773,12 +2773,21 @@ run_supervised_command() {
             printf '4.000000\n'
             ;;
         *' ffmpeg '*)
-            [[ ${fixture_case} == remux-ffmpeg && $# == 16 && $1 == ffmpeg &&
+            [[ ${fixture_case} == remux-ffmpeg* && $# == 16 && $1 == ffmpeg &&
                 ${11} == -i && ${12} == "${MEDIA_WORKSPACE}/Ring.mkv" &&
                 ${13} == -c && ${14} == copy && ${15} == -y &&
                 -n ${HLS_REMUX_TMP} && ${16} == "${HLS_REMUX_TMP}" && -f ${16} ]] || exit 90
             printf 'injected remux failure\n' >&2
-            DOWNLOAD_STATUS=9
+            case ${fixture_case} in
+                remux-ffmpeg) DOWNLOAD_STATUS=9 ;;
+                remux-ffmpeg-130) DOWNLOAD_STATUS=130 ;;
+                remux-ffmpeg-cancel)
+                    SHUTDOWN_REQUESTED=true
+                    REQUESTED_EXIT_STATUS=130
+                    DOWNLOAD_STATUS=130
+                    ;;
+                *) exit 89 ;;
+            esac
             ;;
         *) exit 96 ;;
     esac
@@ -2814,6 +2823,7 @@ def snapshot(directory):
 cases = {'components': 65, 'source': 65, 'components-cancel': 130, 'source-cancel': 143,
          'collision': 13, 'symlink': 13, 'remux-partial': 65, 'remux-empty': 65, 'remux-prefix': 65,
          'reaped-signal': 143, 'stale-planning-status': 143, 'remux-ffmpeg': 9,
+         'remux-ffmpeg-130': 130, 'remux-ffmpeg-cancel': 130,
          'partial-cancel': 130, 'success': 0, 'cleanup-refused': 0}
 for name, status in cases.items():
     case = root / name
@@ -2869,13 +2879,17 @@ for name, status in cases.items():
     if name in ('collision', 'remux-partial', 'remux-empty', 'remux-prefix'):
         assert result.stderr.splitlines().count('remux reply ' + name) == 1, name
         assert result.stderr.splitlines().count('Error: invalid remux arguments.') == int(name != 'collision'), name
-    if name == 'remux-ffmpeg':
+    if name.startswith('remux-ffmpeg'):
         assert result.stderr.splitlines().count('injected remux failure') == 1, name
         assert result.stdout.splitlines() == ['YTDLP_POSTPROCESS|started|FFmpegVideoRemuxer',
                                              'FFMPEG_PROGRESS_DURATION|4000000',
                                              'YTDLP_POSTPROCESS|error|FFmpegVideoRemuxer'], name
-        assert 'Error: unable to remux the intermediate file into MKV (FFmpeg status 9).' in result.stderr, name
-        assert f'Last known remux source path (verify before use): {media}/Ring.mkv\n' in result.stderr
+        cancelled = name == 'remux-ffmpeg-cancel'
+        lines = result.stderr.splitlines()
+        failure = f'Error: unable to remux the intermediate file into MKV (FFmpeg status {status}).'
+        assert lines.count(failure) == int(not cancelled), name
+        assert lines.count('Remux interrupted (exit status 130).') == int(cancelled), name
+        assert lines.count(f'Last known remux source path (verify before use): {media}/Ring.mkv') == 1, name
     if name == 'symlink':
         assert 'Error: the remux source is missing or unsafe.' in result.stderr, name
     assert not any(' HLS ' in line.split(': /', 1)[0] for line in result.stderr.splitlines()), name

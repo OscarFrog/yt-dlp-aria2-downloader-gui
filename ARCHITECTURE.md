@@ -1357,7 +1357,10 @@ This also applies to the temporary path record and HLS remux. An
 inconclusive lookup protects the corresponding workspace. The remux
 name, identity and open descriptor remain available for EXIT cleanup.
 Both the browser-assisted HLS and selected-track paths use the same MKV
-remux. A recovery hint gives the last known source path. A retained MKV
+remux. If the engine requests shutdown while supervising FFmpeg, the
+interruption message reports the engine's exit status. The same status
+from the tool alone does not establish a shutdown request. Both paths
+keep the error event and the last known source path. A retained MKV
 is reported as verified only after its identity is checked again.
 A failed move can still have renamed the file. If the location cannot be
 confirmed, the diagnostic gives the last known path and asks the user to

@@ -3362,8 +3362,11 @@ The automated suite checks, among other things:
   cause status 13. The complete reply must still reach the collision.
   With an admissible source, inject FFmpeg status 9 after checking the
   duration probe and remux arguments. Require the exact machine events,
-  the original status and a profile-neutral recovery hint. A missing file
-  must not be attributed to FFprobe before the probe runs.
+  the original status and a profile-neutral recovery hint. Compare status
+  130 with and without a shutdown request. Only the former reports an
+  interruption, and only the latter attributes that status to FFmpeg.
+  Require the last known source path exactly once in both cases. A missing
+  file must not be attributed to FFprobe before the probe runs.
   Verify preserved media, private metadata removal and no publication.
   Load the real signal library in the source-only recovery and diagnostic
   fixtures. A vanished process must allow both inventories to finish.
