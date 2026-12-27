@@ -3730,13 +3730,23 @@ assert not os.path.lexists(target)
 marker = "PRIVATE_WRITER_TOKEN"
 target = case_root / marker
 real_open = module.os.open
+real_fstat = module.os.fstat
 
-def denied_open(path, flags, *arguments, **keywords):
-    if str(path) == marker:
+def open_fixture(path, flags, *arguments, **keywords):
+    if str(path) == marker and phase == "create":
         raise OSError(errno.EACCES, marker, marker)
-    return real_open(path, flags, *arguments, **keywords)
+    fd = real_open(path, flags, *arguments, **keywords)
+    if str(path) == marker and phase == "metadata":
+        child.append(fd)
+    return fd
 
-for phase, expected_status in (("create", 65), ("encode", 65), ("sync", 70)):
+def metadata_fixture(fd):
+    if fd in child:
+        raise OSError(errno.EIO, marker, marker)
+    return real_fstat(fd)
+
+for phase, expected_status in (("create", 65), ("encode", 65), ("sync", 70), ("metadata", 65)):
+    child = []
     def write_fixture(_args):
         module.write_private_new(target, "\ud800" if phase == "encode" else "payload\n")
         return 0
@@ -3749,14 +3759,28 @@ for phase, expected_status in (("create", 65), ("encode", 65), ("sync", 70)):
 
     stdout, stderr = io.StringIO(), io.StringIO()
     with patch.object(module, "private_root", write_fixture), \
-            patch.object(module.os, "open", denied_open if phase == "create" else real_open), \
+            patch.object(module.os, "open", open_fixture), \
+            patch.object(module.os, "fstat", metadata_fixture), \
             patch.object(module.os, "fsync", sync_fixture):
         with patch.object(sys, "argv", [str(helper_path), "private-root"]), redirect_stdout(stdout), redirect_stderr(stderr):
             status = module.main()
     assert status == expected_status and not stdout.getvalue(), (phase, status)
     assert marker not in stderr.getvalue(), phase
     assert ("[IO_ERROR]" if phase == "sync" else "[PRIVATE_STORAGE]") in stderr.getvalue()
-    assert not os.path.lexists(target), phase
+    if phase == "metadata":
+        assert len(child) == 1
+        try:
+            real_fstat(child[0])
+        except OSError as error:
+            assert error.errno == errno.EBADF
+        else:
+            raise AssertionError("private writer retained an unverified descriptor")
+        assert target.read_bytes() == b""
+        assert "code=EIO" in stderr.getvalue()
+        assert "private file created but its identity could not be confirmed" in stderr.getvalue()
+    else:
+        assert "private file created" not in stderr.getvalue()
+        assert not os.path.lexists(target), phase
 PY_PRIVATE_IO
 
     # If a previously published destination is replaced before a later item

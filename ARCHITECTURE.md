@@ -1274,6 +1274,10 @@ period. The engine defers signal handling through registration and compares
 both identities with regular files before taking any lock. A collision or
 an incomplete identity line cannot authorize removal. A mismatched replay
 stays untouched. The initial state can later be replaced by checkpointing.
+If an exclusive open succeeds but the first metadata read on the new
+descriptor fails, the writer reports `PRIVATE_STORAGE` with the original
+error number and closes the descriptor. No payload was written. An empty
+private file can remain because its name alone cannot authorize removal.
 On output or state close failure the helper rolls back the signed replay
 by identity. A failure closing the last replay pin can leave private
 state without signed URLs in a preserved directory. Standalone callers without

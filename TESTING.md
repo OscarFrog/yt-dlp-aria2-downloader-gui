@@ -5372,6 +5372,10 @@ the remaining bytes exactly once after the complete file appears.
 The frozen replay scenario checks direct classification bytes and the
 engine's reservation handoff with CP037 stdout. The multitrack progress case
 requires a complete UTF-8 plan and a controlled status 70 on `/dev/full`.
+For private outputs, inject EIO on the first metadata read after creation.
+Require the distinct `PRIVATE_STORAGE` reason, EIO and status 65 with no
+output or private name in the diagnostic. Check that the descriptor closed
+and the file remained empty. An open refusal must not claim creation.
 For private JSON inputs, inject EIO while inspecting the opened descriptor.
 Require PRIVATE_STORAGE with the original errno before decoding and verify
 descriptor release. A lone stream close error uses the same diagnostic.

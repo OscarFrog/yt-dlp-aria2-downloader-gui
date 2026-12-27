@@ -434,6 +434,7 @@ lorsque vous signalez un problème.
 | `HLS_LIVE_UNSAFE` | Le HLS en direct ou incertain est refusé avant le transfert du média. Utilisez un enregistrement à la demande validé ; changer les cookies ne contourne pas cette protection. |
 | `TRANSPORT_UNSAFE` / `YTDLP_FFMPEG_REFUSED` | Un programme externe aurait besoin de l'URL privée. Choisissez la vidéo complète, un autre format ou une autre source. |
 | `ENOSPC` / `EDQUOT` | Espace libre et quota sur l'espace local de travail et la destination. |
+| `PRIVATE_STORAGE` après création | Si le journal indique que l’identité du fichier n’a pas pu être confirmée, un fichier privé vide peut subsister. Vérifiez le stockage local avant de réessayer. |
 | Erreur d'accès ou de montage | Permissions, disponibilité du montage et identifiants ; préservez les permissions privées de l'espace de travail. |
 | Fichier existant ou média réservé | Conservez le fichier ; attendez l'arrêt de l'autre téléchargement. Ne supprimez jamais les verrous pour contourner un refus. |
 | `probe-timeout` | FFprobe ou le processus de vérification des pistes a pu dépasser le délai ou s’arrêter prématurément. Vérifiez l’emplacement indiqué pour le média et l’espace disponible avant de réessayer. |

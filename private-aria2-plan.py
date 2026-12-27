@@ -762,7 +762,11 @@ def private_output(path: Path, payload: str, *, hold_identity: bool):
                 descriptor = os.open(path.name, flags, 0o600, dir_fd=parent_fd)
                 created = os.fstat(descriptor)
         except OSError as exc:
-            raise PlanError("unable to create private file", diagnostic_id="PRIVATE_STORAGE", errno_number=exc.errno) from exc
+            message = "unable to create private file"
+            if descriptor is not None and created is None:
+                # The name alone cannot authorize rollback of this empty file.
+                message = "private file created but its identity could not be confirmed"
+            raise PlanError(message, diagnostic_id="PRIVATE_STORAGE", errno_number=exc.errno) from exc
 
         if (not stat.S_ISREG(created.st_mode) or created.st_uid != os.geteuid()
                 or stat.S_IMODE(created.st_mode) != 0o600):
