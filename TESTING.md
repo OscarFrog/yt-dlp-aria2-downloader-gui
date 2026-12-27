@@ -2881,6 +2881,10 @@ The automated suite checks, among other things:
   refuse removal of its extra backup name. Require the original exception,
   unchanged launcher state, both names on the original inode and exactly
   one backup cleanup warning.
+  Refuse the final lookup of the icon backup after a rollback and after
+  a successful install or removal. Require one warning in each case.
+  Rollback preserves the initial error and consumes the backup. A committed
+  operation still reports success and retains the old icon backup.
   Fail the last publication, then refuse restoration of the icon or the
   launcher link in turn and cleanup of the extra desktop name. Check
   reverse order, both surviving backups (identity and content or link

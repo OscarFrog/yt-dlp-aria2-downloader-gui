@@ -1647,8 +1647,58 @@ for action in ("install", "uninstall"):
         identity, icon.with_name(surplus_errors[0].filename).lstat()
     ):
         raise RuntimeError(f"{action} did not retain the surplus backup after one attempt")
-    if diagnostics.getvalue() != f"Warning: unable to clean the application icon backup: {surplus_errors[0]}.\n":
+    if diagnostics.getvalue() != f"Warning: unable to confirm cleanup of the application icon backup: {surplus_errors[0]}.\n":
         raise RuntimeError(f"incorrect {action} backup warning: {diagnostics.getvalue()}")
+
+
+# A lookup failure cannot tell whether restoring the icon consumed its backup.
+for action in ("rollback", "install", "uninstall"):
+    data_home = test_root / f"backup-lookup-{action}"
+    module.install_launcher(str(data_home), str(old_target), str(old_icon))
+    state_before = launcher_state(data_home)
+    icon = data_home / "icons/hicolor/scalable/apps" / module.ICON_NAME
+    icon_directory, original_icon = icon.parent.stat(), icon.lstat()
+    original_stat = module.os.stat
+    lookup_errors: list[OSError] = []
+
+    def refuse_icon_backup_lookup(name, *, dir_fd=None, follow_symlinks=True):
+        if dir_fd is not None and name.endswith(".backup") and os.path.samestat(
+            os.fstat(dir_fd), icon_directory
+        ):
+            lookup_errors.append(OSError(errno.EACCES, "injected backup lookup failure", name))
+            raise lookup_errors[-1]
+        return original_stat(name, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    output, diagnostics = io.StringIO(), io.StringIO()
+    with (
+        patch.object(module.os, "stat", refuse_icon_backup_lookup),
+        contextlib.redirect_stdout(output),
+        contextlib.redirect_stderr(diagnostics),
+    ):
+        if action == "rollback":
+            fail_install_publication(data_home, new_target, new_icon, 3)
+        elif action == "install":
+            module.install_launcher(str(data_home), str(new_target), str(new_icon))
+        else:
+            module.uninstall_launcher(str(data_home))
+    if len(lookup_errors) != 1 or diagnostics.getvalue() != (
+        f"Warning: unable to confirm cleanup of the application icon backup: {lookup_errors[0]}.\n"
+    ):
+        raise RuntimeError(f"incorrect {action} lookup warning: {diagnostics.getvalue()}")
+    if action == "rollback":
+        if output.getvalue() or launcher_state(data_home) != state_before:
+            raise RuntimeError("backup lookup failure changed the rollback result")
+        assert_no_private_artifacts(data_home)
+        continue
+    success, expected_icon = (
+        ("Launcher installed: ", ("file", 0o644, new_icon.read_bytes()))
+        if action == "install" else ("Launcher removed: ", ("absent",))
+    )
+    if not output.getvalue().startswith(success) or path_state(icon) != expected_icon:
+        raise RuntimeError(f"backup lookup failure changed the committed {action}")
+    backup = icon.with_name(lookup_errors[0].filename)
+    if not os.path.samestat(original_icon, backup.lstat()) or path_state(backup) != state_before[2]:
+        raise RuntimeError(f"committed {action} lost the old icon backup")
 
 
 # A partial installation must only attempt to remove entries it backed up.
@@ -1818,7 +1868,7 @@ def check_mixed_install(failed_name: str, failed_label: str) -> None:
         raise RuntimeError(f"unexpected restore order: {restore_order}")
     if diagnostics.getvalue() != (
         f"Warning: unable to confirm rollback of the {failed_label}: {restore_error}.\n"
-        f"Warning: unable to clean the desktop entry backup: {cleanup_error}.\n"
+        f"Warning: unable to confirm cleanup of the desktop entry backup: {cleanup_error}.\n"
     ):
         raise RuntimeError(f"unexpected mixed warnings: {diagnostics.getvalue()}")
     for leaf, (identity, state) in original.items():

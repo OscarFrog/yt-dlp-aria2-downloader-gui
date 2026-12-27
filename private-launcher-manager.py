@@ -1428,7 +1428,7 @@ def cleanup_backups_and_report_failures(
     for label, rollback_error in rollback_failures:
         report_diagnostic(f"Warning: unable to confirm rollback of the {label}: {rollback_error}.")
     for label, cleanup_error in cleanup_failures:
-        report_diagnostic(f"Warning: unable to clean the {label}: {cleanup_error}.")
+        report_diagnostic(f"Warning: unable to confirm cleanup of the {label}: {cleanup_error}.")
 
 
 def install_launcher(
