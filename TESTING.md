@@ -3075,6 +3075,10 @@ The automated suite checks, among other things:
   Inject embedded NUL into all three replies, missing or surplus classifier LF
   and trailing LF after each receipt terminator. Require 65 before any file
   identity can be adopted. Keep the helper error when a read also fails.
+  Make the bounded read return 142 with a complete classification and
+  require status 65 before the second scan. A reservation reply of 65,534
+  bytes must reach the file checks. Reject 65,535 bytes because the
+  engine adds a final dot before the 65,536-byte read.
   Reject malformed private and coordination root replies with 73. Fail the
   shell's end marker after a successful build and require 65. Only the
   helper's actual collision may report an existing destination and exit 1.

@@ -597,16 +597,22 @@ python3() {
 get_path_identity() { return 1; }
 parse_arguments() {
     phase=$1 payload=$2
-    if [[ $payload == '<READ-EOF>' || $payload == '<READ-EXTRA>' || $payload == '<SHORT-EXTRA>' ]]; then
+    if [[ $payload == '<READ-TIMEOUT>' || $payload == '<READ-EOF>' ||
+        $payload == '<READ-EXTRA>' || $payload == '<SHORT-EXTRA>' ]]; then
         fault=$payload
         payload=$'transport=native\ntransfer_count=1\n'
-        if [[ $fault != '<READ-EOF>' ]]; then payload+=$'transport=direct\n'; fi
+        if [[ $fault == '<READ-EXTRA>' || $fault == '<SHORT-EXTRA>' ]]; then payload+=$'transport=direct\n'; fi
         exec 3>&2
         read() {
             local code=0
             builtin read "$@" || code=$?
-            # Leave the initial bounded capture intact. Only fail the second
-            # scan, at EOF or while returning the duplicate transport.
+            # A complete reply, including the final dot, cannot override a read error.
+            if [[ $fault == '<READ-TIMEOUT>' && ${!#} == reply_bytes ]]; then
+                [[ $code == 1 && $reply_bytes == "$payload." ]] || exit 97
+                printf 'capture read 142\n' >&3 || exit 96
+                return 142
+            fi
+            # The other faults target the second scan, after the bounded capture.
             if [[ ${!#} == classification_line &&
                 ( ( $fault == '<READ-EOF>' && $code == 1 ) ||
                   ( $fault != '<READ-EOF>' && $code == 0 && $classification_line == transport=direct ) ) ]]; then
@@ -619,6 +625,13 @@ parse_arguments() {
             fi
             return "$code"
         }
+    fi
+    if [[ $payload == '<MAX-REPLY>' || $payload == '<OVER-REPLY>' ]]; then
+        # The engine adds one byte before its bounded read.
+        header=$'owned 1:2 3:4\n'
+        size=65534
+        if [[ $payload == '<OVER-REPLY>' ]]; then size=65535; fi
+        printf -v payload '%s%*s\n.' "$header" "$((size - ${#header} - 2))" ''
     fi
     if [[ $payload == '<END-ERROR>' ]]; then
         payload=$'owned 1:2 3:4\n.'
@@ -672,6 +685,9 @@ main "$@"
             ('classify', 'transport=DIRECT\ntransfer_count=1\n', 65, 'an invalid transport'),
             ('classify', 'transport=\ntransport=direct\ntransfer_count=1\n', 65, 'an invalid transport'),
             ('classify', 'transport=native\ntransfer_count=1\ntransport=direct\n', 65, 'duplicate transports'),
+            ('resource-plan', '<MAX-REPLY>', 73, 'private transfer plan or replay'),
+            ('resource-plan', '<OVER-REPLY>', 65, ''),
+            ('classify', '<READ-TIMEOUT>', 65, 'unable to classify the selected download transport.'),
             ('classify', '<READ-EOF>', 65, 'unable to classify the selected download transport.'),
             ('classify', '<READ-EXTRA>', 65, 'unable to classify the selected download transport.'),
             ('classify', '<SHORT-EXTRA>', 65, 'unable to classify the selected download transport.'),
@@ -691,6 +707,8 @@ main "$@"
                 marker = f'injected {command}\n'
                 self.assertEqual(result.stderr.count(marker), 1)
                 self.assertEqual(result.stderr.count('end failed\n'), int(payload == '<END-ERROR>'))
+                if payload == '<READ-TIMEOUT>':
+                    self.assertEqual(result.stderr, marker + f'capture read 142\nError: {diagnostic}\n')
                 failed_read = payload in ('<READ-EOF>', '<READ-EXTRA>')
                 self.assertEqual(result.stderr.count('classification read 74\n'), int(failed_read))
                 self.assertEqual(result.stderr.count('classification read 1\n'), int(payload == '<SHORT-EXTRA>'))

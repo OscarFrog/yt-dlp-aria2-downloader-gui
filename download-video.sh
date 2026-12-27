@@ -1099,11 +1099,9 @@ capture_aria2_reply() {
             # Only the helper can report an existing destination with status 1.
             printf '.' || exit 65
         } | (
-            # Normal EOF leaves a short unterminated record. Success means
-            # NUL or the byte limit, both invalid before Bash can discard NUL.
-            if IFS= LC_ALL=C read -r -d '' -n 65536 reply_bytes; then
-                exit 65
-            elif (($? != 1)); then
+            # Accept only EOF (status 1). Success means NUL or the byte limit.
+            # Reject other read errors even if the buffer looks complete.
+            if IFS= LC_ALL=C read -r -d '' -n 65536 reply_bytes || (($? != 1)); then
                 exit 65
             fi
             printf '%s' "${reply_bytes}" || exit 65
