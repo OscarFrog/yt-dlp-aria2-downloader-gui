@@ -928,7 +928,8 @@ case $2 in
 esac
 EOF_VERSION_MANAGER
     chmod 0700 -- "${root}/runtime-manager.sh"
-    for mode in success nightly failed-ytdlp failed-deno empty-ytdlp empty-deno; do
+    for mode in success nightly failed-ytdlp failed-deno empty-ytdlp empty-deno \
+        empty-application empty-ffmpeg empty-aria2; do
         diagnostic=''
         case ${mode} in
             success | nightly) expected=0 ;;
@@ -941,6 +942,18 @@ EOF_VERSION_MANAGER
                 expected=65
                 diagnostic='Error: unable to read the managed Deno version.'
                 ;;
+            empty-application)
+                expected=65
+                diagnostic='Error: unable to read the installed application version.'
+                ;;
+            empty-ffmpeg)
+                expected=65
+                diagnostic='Error: unable to read the installed FFmpeg version.'
+                ;;
+            empty-aria2)
+                expected=65
+                diagnostic='Error: unable to read the installed aria2 version.'
+                ;;
             *) test_error "Unknown version probe case: ${mode}" ;;
         esac
         printf 'not started\n' >"${root}/calls"
@@ -952,9 +965,21 @@ mode=$3
 export YTDLP_ARIA2_YTDLP_CHANNEL=stable
 [[ ${mode} != nightly ]] || YTDLP_ARIA2_YTDLP_CHANNEL=nightly
 exec 3>"$2/calls"
-fixture_application() { printf 'fixture application\n'; }
-ffmpeg() { printf 'fixture ffmpeg\n'; }
-aria2c() { printf 'fixture aria2\n'; }
+fixture_application() {
+    [[ $mode == empty-application ]] && return 0
+    printf 'fixture application\n'
+}
+ffmpeg() {
+    if [[ $mode == empty-ffmpeg ]]; then
+        printf '\nother details\n'
+        return 0
+    fi
+    printf 'fixture ffmpeg\n'
+}
+aria2c() {
+    [[ $mode == empty-aria2 ]] && return 0
+    printf 'fixture aria2\n'
+}
 fixture_ytdlp() {
     printf 'yt-dlp\n' >&3
     [[ ${LC_ALL:-} == C && ${YTDLP_NO_PLUGINS:-} == 1 && $# == 4 && $1 == --ignore-config &&
@@ -993,6 +1018,9 @@ EOF_VERSION_REPORT
             assert_text_contains "${ASSERT_STDOUT}" $'\n'"${reported_version}"$'\ndeno 2.0.0\n' 'initial runtime versions'
             assert_text_contains "${ASSERT_STDOUT}" "yt-dlp      : ${reported_version}"$'\nDeno        : deno 2.0.0' 'reported versions'
             assert_text_not_contains "${ASSERT_STDOUT}" 'engine details' 'Deno version first line only'
+        elif [[ ${mode} == empty-application || ${mode} == empty-ffmpeg || ${mode} == empty-aria2 ]]; then
+            assert_text_contains "${ASSERT_STDOUT}" 'deno 2.0.0' 'both managed probes completed before the report'
+            assert_text_not_contains "${ASSERT_STDOUT}" 'Installation completed successfully.' 'no incomplete version report'
         else
             assert_text_not_contains "${ASSERT_STDOUT}" 'Installation completed successfully.' 'no premature success'
             assert_text_not_contains "${ASSERT_STDOUT}" 'deno 2.0.0' 'no failed or unprobed Deno version'

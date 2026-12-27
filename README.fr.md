@@ -86,6 +86,11 @@ avec le certificat attendu.
 Si la base RPM locale ne permet pas de déterminer si RPM Fusion Free ou
 `ffmpeg-free` est installé, l’installateur s’arrête et indique le contrôle en échec.
 
+Avant d’annoncer la réussite de l’installation, l’installateur vérifie
+que l’application, FFmpeg et aria2 renvoient chacun une version. Si un
+contrôle échoue ou si la première ligne est vide, il nomme le programme
+concerné et se termine avec le code 65.
+
 Avec le RPM, le lanceur et son icône sont installés automatiquement dans le menu des applications.
 **Ne lancez pas `install-gui.sh` après l’installation d’un paquet.**
 Pour remplacer une installation ZIP/Git, retirez d'abord son ancien lanceur

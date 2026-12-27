@@ -2169,6 +2169,11 @@ record can establish absence. Recheck `ffmpeg-free` after the transaction.
 Reject a query failure with 69 and an ambiguous reply with 65. This observes
 the local database at each decision, without assuming that it remains unchanged.
 
+Before announcing installation success, require a successful version
+probe and a nonempty first line from the application, FFmpeg and aria2.
+A failed or empty result from these final checks stops the report with
+status 65. Reuse the two managed runtime versions already obtained.
+
 The Fedora 45 RPM Fusion Free URL follows packaging revisions. Both the
 installed query and the staged file must identify exactly one
 `rpmfusion-free-release:0:45:noarch` (name, numeric epoch, version and

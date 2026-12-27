@@ -2945,7 +2945,10 @@ The automated suite checks, among other things:
   and probes, the arguments, the neutral announcement and both displays of
   the first lines for stable and nightly yt-dlp. A nonzero probe keeps
   its status even after printing a version. An empty first line fails with 65.
-  Neither case may print a success report.
+  Neither case may print a success report. After both managed probes
+  succeed, simulate an empty version from the application and aria2 and
+  an empty first line followed by details from FFmpeg. Each must return
+  65 and identify the failed check before printing any success message.
 - root-owned Fedora staging mutation tests that replace the original
   application and RPM Fusion key/package inputs immediately after copying, then
   prove that isolated verification, system key import, and DNF all consume only

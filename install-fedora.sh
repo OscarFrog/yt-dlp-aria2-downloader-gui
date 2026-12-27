@@ -884,19 +884,19 @@ report_fedora_installation() {
     local ffmpeg_version=''
     local aria2_version=''
 
-    application_version=$(/usr/bin/yt-dlp-aria2-downloader --version) || {
+    if ! application_version=$(/usr/bin/yt-dlp-aria2-downloader --version) || [[ -z ${application_version%%$'\n'*} ]]; then
         error 'unable to read the installed application version.'
         exit 65
-    }
-    ffmpeg_version=$(ffmpeg -version) || {
+    fi
+    if ! ffmpeg_version=$(ffmpeg -version) || [[ -z ${ffmpeg_version%%$'\n'*} ]]; then
         error 'unable to read the installed FFmpeg version.'
         exit 65
-    }
+    fi
     ffmpeg_version=${ffmpeg_version%%$'\n'*}
-    aria2_version=$(aria2c --version) || {
+    if ! aria2_version=$(aria2c --version) || [[ -z ${aria2_version%%$'\n'*} ]]; then
         error 'unable to read the installed aria2 version.'
         exit 65
-    }
+    fi
     aria2_version=${aria2_version%%$'\n'*}
 
     printf '\nInstallation completed successfully.\n'

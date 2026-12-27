@@ -13,6 +13,8 @@
 
 ### Application fixes
 
+- Stop the Fedora installer from reporting success when the version
+  returned by the application, FFmpeg or aria2 has an empty first line.
 - Give FFprobe an explicit interval end. FFprobe 9.0 can otherwise return no
   packet, which rejected complete media with `tail-inconsistent`.
 - Allow slow runtime downloads up to 30 minutes per file and stop a stalled
