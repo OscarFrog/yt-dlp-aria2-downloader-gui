@@ -796,7 +796,8 @@ for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
 source = (project / "download-video.sh").read_text(encoding="utf-8")
 entrypoint = 'main "$@"\n'
 assert source.endswith(entrypoint)
-absence_probe = source.split("<<'PY_GROUP_ABSENT'\n", 1)[1].split("\nPY_GROUP_ABSENT", 1)[0]
+library = (project / "private-process-signals.sh").read_text(encoding="utf-8")
+absence_probe = library.split("<<'PY_GROUP_ABSENT'\n", 1)[1].split("\nPY_GROUP_ABSENT", 1)[0]
 for outcome, expected_status in (
     (None, 1),
     (ProcessLookupError(errno.ESRCH, "fixture missing group"), 0),
@@ -813,7 +814,7 @@ for outcome, expected_status in (
             raise AssertionError("group absence probe did not return its status")
         probe.assert_called_once_with(-424242, 0)
 source_copy = root / "lost-leader-engine-functions.sh"
-source_copy.write_text(source[:-len(entrypoint)] + (project / "private-process-signals.sh").read_text(), encoding="utf-8")
+source_copy.write_text(source[:-len(entrypoint)] + library, encoding="utf-8")
 source_copy.chmod(0o600)
 
 # Adopt the deliberately orphaned descendant so cleanup can reap it directly.

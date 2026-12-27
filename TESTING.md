@@ -2006,7 +2006,9 @@ terminated orphan descendants instead of depending on the host or container's
 PID 1. This does not terminate live descendants or relax engine quiescence:
 after losing its leader, the engine requires two matching inventories of group
 and session members, with identity revalidation for zombie witnesses. Exercise
-both the engine and GUI after ESRCH. Require two complete scans for an empty
+both the engine and GUI wrappers with distinct group IDs. Check that each
+rejects malformed IDs before observation and forwards the exact probe status.
+After ESRCH the shared probe must perform two complete scans for an empty
 session and veto cleanup on a live member in another group, even on the second
 scan alone, or a read failure. Also reject an empty first scan followed by
 a single zombie, even when both scans find no live member. A positive probe
@@ -2784,6 +2786,9 @@ The automated suite checks, among other things:
   authenticated target through a pidfd, then checks every thread's stopped
   state, identity and children in two stable inventories before leaf KILL or
   parent CONT;
+- both entry points must load the adjacent signal library. With the shared
+  group probe missing from a loadable copy, require status 66 and a diagnostic
+  before any media command runs;
 - the two shared signal helpers close a simulated pidfd once. Inject a close
   failure alone, after a denied delivery and during interruption. Check the
   original exception by identity, the secondary errno and the CONT attempt
@@ -2810,8 +2815,8 @@ The automated suite checks, among other things:
   byte. A dangling symlink does not establish removal;
 - positive zombie-only quiescence without requiring an external reaper: after
   lost leader authority, two complete matching PGID/SID inventories and final
-  PID/start/state and membership revalidation are required. Exercise both
-  embedded predicates with a controlled signal-zero probe. Confirm a stable
+  PID/start/state and membership revalidation are required. Exercise the
+  shared group predicate with a controlled signal-zero probe. Confirm a stable
   witness by group or session alone, then reject short rows, signed, padded
   or separated IDs and a witness that changes membership at the last read.
   With `failglob` set, remove the task list before either scan. Require the engine,
@@ -5080,7 +5085,7 @@ A held foreign stat descriptor produces real ESRCH after reaping: retirement mus
 refuse, resume the authenticated parent and leave its sibling/pipe alive until
 the test releases its own barrier after the verdict.
 Confirmed zombie-only state requires stable inventories of every
-thread. The timed supervisor and the three embedded predicates must reject
+thread. The timed supervisor and the embedded group and escalation predicates must reject
 a repeated nondecimal start tick on the leader or a sibling. The valid case
 must read both full inventories. A zombie leader alone is insufficient.
 Quiescence means no live consumer can
@@ -5091,7 +5096,7 @@ require two complete unchanged member inventories with no live member, then
 reap their own direct child retained through WNOWAIT. A child forked after
 the first `/proc` enumeration must be caught by the second complete inventory;
 rechecking only the already enumerated zombie PIDs is insufficient.
-For the engine and GUI predicates, let a directory entry disappear before
+For the shared group predicate, let a directory entry disappear before
 the first two zombie witnesses are read. Reverse their order on the second
 pass and require revalidation of both identities before accepting the group.
 The timed-thread test uses its known consumer's pidfd as the independent stop

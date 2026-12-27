@@ -770,7 +770,10 @@ and thread start ticks must be decimal before they can identify a generation.
 A zombie thread leader remains active while
 any sibling thread can still use resources.
 
-The engine and GUI load `private-process-signals.sh` beside the physical entry point. It defines the identity-bound signal and escalation functions. Each caller owns its traps, grace periods and cleanup decisions.
+The engine and GUI load `private-process-signals.sh` beside the physical
+entry point. They share the checks for process directory and group absence
+and the identity-bound signal and escalation functions. Each caller validates
+its own group ID and owns its traps, grace periods and cleanup decisions.
 The engine, GUI and owning runtime manager save the incoming exit status
 and ignore HUP, INT and TERM before disarming EXIT. A later request at
 that boundary cannot skip worker retirement or lock release. During

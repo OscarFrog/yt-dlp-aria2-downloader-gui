@@ -5042,7 +5042,7 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                 self.assertEqual(len(reads), len(replies), 'admission did not confirm exactly once')
 
     def check_procfs_predicates(self, namespace):
-        # Compare behavior across the standalone supervisor and three embedded
+        # Compare behavior across the standalone supervisor and two embedded
         # predicates without granting authority to signal any modeled process.
         own = Path(f'/proc/{os.getpid()}')
         leader = Path('/proc/42001')
@@ -6078,11 +6078,9 @@ done
         predicates = []
         with self.subTest(source='private-process-supervisor.py'):
             self.check_procfs_predicates(vars(module))
-        for filename, marker in (('download-video.sh', 'PY_GROUP_ABSENT'),
-                                 ('download-video-gui.sh', 'PY_GUI_GROUP_ABSENT'),
-                                 ('private-process-signals.sh', 'PY_ESCALATE_OWNED')):
-            source = (PROJECT / filename).read_text(encoding='utf-8')
-            code = source.split(f"<<'{marker}'\n", 1)[1].split(f'\n{marker}', 1)[0]
+        filename = 'private-process-signals.sh'
+        for marker in ('PY_GROUP_ABSENT', 'PY_ESCALATE_OWNED'):
+            code = self.embedded_signal_probe(marker)
             namespace = self.process_predicates(code, f'{filename}:{marker}')
             with self.subTest(source=filename, predicate=marker):
                 self.check_procfs_predicates(namespace)
@@ -6340,19 +6338,50 @@ sys.exit(status)
                 self.assertIs(type(result.exception.code), int)
                 self.assertEqual(result.exception.code, 0 if success else 1)
 
-    def test_gui_group_absence_rechecks_session_after_esrch(self):
-        self.check_group_absence_after_esrch('download-video-gui.sh', 'PY_GUI_GROUP_ABSENT')
+    def embedded_signal_probe(self, marker):
+        source = (PROJECT / 'private-process-signals.sh').read_text(encoding='utf-8')
+        opening = f"<<'{marker}'\n"
+        self.assertEqual(source.count(opening), 1)
+        return source.split(opening, 1)[1].split(f'\n{marker}\n', 1)[0]
 
-    def test_engine_group_absence_rechecks_session_after_esrch(self):
-        self.check_group_absence_after_esrch('download-video.sh', 'PY_GROUP_ABSENT')
+    def test_group_absence_wrappers_forward_only_their_own_group_and_probe_status(self):
+        # Distinguish each PGID from both leader PIDs and the other wrapper's PGID.
+        checks = r'''
+WORKER_PGID=7310 DOWNLOAD_WORKER_PGID=7311 WORKER_PID=8017 DOWNLOAD_WORKER_PID=8018
+python3() {
+    printf 'probe %s %s\n' "$#" "$*"
+    cat >probe
+    return "$status"
+}
+for group in '' 0 12x 4242 65535; do
+    printf -v "$2" '%s' "$group"
+    for status in 0 1 127; do
+        result=0
+        "$1" || result=$?
+        printf 'status %s\n' "$result"
+    done
+done
+'''
+        expected = ['status 1'] * 9
+        for group in (4242, 65535):
+            for status in (0, 1, 127):
+                expected.extend([f'probe 4 -I -B - {group}', f'status {status}'])
+        for filename, wrapper, variable in (
+                ('download-video.sh', 'download_group_is_absent', 'DOWNLOAD_WORKER_PGID'),
+                ('download-video-gui.sh', 'worker_group_is_absent', 'WORKER_PGID')):
+            with self.subTest(target=wrapper), tempfile.TemporaryDirectory(dir=self.root) as work:
+                result = subprocess.run(['bash', '-s', '--', wrapper, variable], cwd=work,
+                                        input=self.source_without_main(filename) + checks,
+                                        text=True, capture_output=True, timeout=5)
+                self.assertEqual((result.returncode, result.stderr), (0, ''))
+                self.assertEqual(result.stdout.splitlines(), expected)
+                self.assertEqual((Path(work) / 'probe').read_text(), self.embedded_signal_probe('PY_GROUP_ABSENT') + '\n')
 
-    def check_group_absence_after_esrch(self, filename, marker):
+    def test_group_absence_rechecks_session_after_esrch(self):
         # The original PGID can disappear while another group in the same
         # session still owns a consumer. This fallback has no authenticated leader.
-        source = (PROJECT / filename).read_text(encoding='utf-8')
-        opening = "<<'" + marker + "'\n"
-        self.assertEqual(source.count(opening), 1)
-        code = compile(source.split(opening, 1)[1].split('\n' + marker, 1)[0], filename, 'exec')
+        filename = 'private-process-signals.sh'
+        code = compile(self.embedded_signal_probe('PY_GROUP_ABSENT'), filename, 'exec')
         observer_dir, member = Path('/proc/102'), Path('/proc/103')
         for case, error, status, scans in (
                 ('survivor', errno.ESRCH, 1, 1), ('late', errno.ESRCH, 1, 2),
@@ -6525,25 +6554,21 @@ os._exit(0)
                 os.kill(-process.pid, 0)
                 self.assertNotEqual(verdict, 0, 'group predicate accepted a live late-fork child')
 
-        for filename, marker in (('download-video.sh', 'PY_GROUP_ABSENT'),
-                                 ('download-video-gui.sh', 'PY_GUI_GROUP_ABSENT')):
-            source = (PROJECT / filename).read_text(encoding='utf-8')
-            opening = "<<'" + marker + "'\n"
-            self.assertEqual(source.count(opening), 1)
-            code = source.split(opening, 1)[1].split('\n' + marker, 1)[0]
-            self.check_group_census(code, filename)
-            guard = '    repeated = quiescent_members(number)\n'
-            witnesses = '    for path, start in zombies:\n'
-            self.assertEqual(code.count(guard), 1)
-            self.assertEqual(code.count(witnesses), 1)
-            start, end = code.index(guard), code.index(witnesses)
-            self.assertLess(start, end)
-            mutant = code[:start] + code[end:]
-            with self.subTest(target=filename, second_inventory=True):
-                assert_refuses_late_fork(code, filename, 2)
-            with self.subTest(target=filename, second_inventory=False):
-                with self.assertRaisesRegex(self.failureException, 'accepted a live late-fork child'):
-                    assert_refuses_late_fork(mutant, filename, 1)
+        filename = 'private-process-signals.sh'
+        code = self.embedded_signal_probe('PY_GROUP_ABSENT')
+        self.check_group_census(code, filename)
+        guard = '    repeated = quiescent_members(number)\n'
+        witnesses = '    for path, start in zombies:\n'
+        self.assertEqual(code.count(guard), 1)
+        self.assertEqual(code.count(witnesses), 1)
+        start, end = code.index(guard), code.index(witnesses)
+        self.assertLess(start, end)
+        mutant = code[:start] + code[end:]
+        with self.subTest(target=filename, second_inventory=True):
+            assert_refuses_late_fork(code, filename, 2)
+        with self.subTest(target=filename, second_inventory=False):
+            with self.assertRaisesRegex(self.failureException, 'accepted a live late-fork child'):
+                assert_refuses_late_fork(mutant, filename, 1)
 
         filename = 'private-process-supervisor.py'
         code = (PROJECT / filename).read_text()
@@ -7575,7 +7600,7 @@ printf '%s\n' "$status"
         source = (PROJECT / name).read_text(encoding='utf-8').removesuffix('main "$@"\n')
         return source + (PROJECT / 'private-process-signals.sh').read_text(encoding='utf-8')
 
-    def loaded_signal_functions(self, filename, *, omit=False):
+    def loaded_signal_functions(self, filename, *, omit=False, missing=None):
         # Observe the shell definitions in the real entry point before it can
         # prepare runtimes, create a download, or interact with the desktop.
         with tempfile.TemporaryDirectory(dir=self.root) as temporary:
@@ -7584,7 +7609,8 @@ printf '%s\n' "$status"
             bundle.mkdir()
             entry = bundle / filename
             shutil.copy2(PROJECT / filename, entry)
-            probe = '\n    declare -f signal_owned_process escalate_owned_process || exit 43\n    exit 42'
+            functions = 'signal_owned_process escalate_owned_process process_group_is_absent'
+            probe = '' if missing else f'\n    declare -f {functions} || exit 43\n    exit 42'
             source, count = re.subn(r'^    source "[^"]+/private-process-signals[.]sh" [|][|] exit 66$',
                                     lambda match: ('' if omit else match[0]) + probe,
                                     entry.read_text(encoding='utf-8'), flags=re.M)
@@ -7594,6 +7620,13 @@ printf '%s\n' "$status"
             launcher.symlink_to(entry)
             library = PROJECT / 'private-process-signals.sh'
             shutil.copy2(library, bundle / library.name)
+            if missing:
+                # The file still loads. Only the selected definition is unavailable.
+                target = bundle / library.name
+                definition = f'{missing}() {{'
+                content = target.read_text(encoding='utf-8')
+                self.assertEqual(content.count(definition), 1)
+                target.write_text(content.replace(definition, 'unused_' + definition), encoding='utf-8')
             for command in ('aria2c', 'ffmpeg', 'ffprobe'):
                 stub = root / command
                 stub.write_text('#!/bin/sh\n: > "$HOME/media-command-invoked"\nexit 1\n')
@@ -7607,13 +7640,18 @@ printf '%s\n' "$status"
                                     env=dict(PATH=str(root) + os.pathsep + os.defpath, HOME=str(root),
                                              LC_ALL='C.UTF-8'), capture_output=True, encoding='utf-8', timeout=10)
             self.assertFalse((root / 'media-command-invoked').exists(), 'A presence-only media command was invoked')
-            if omit:
+            if missing:
+                self.assertEqual(result.returncode, 66, result.stderr)
+                self.assertIn('Error: process signal library is incomplete.', result.stderr)
+            elif omit:
                 self.assertEqual(result.returncode, 43, result.stderr)
                 self.assertNotIn('PY_SIGNAL_OWNED', result.stdout)
                 self.assertNotIn('PY_ESCALATE_OWNED', result.stdout)
+                self.assertNotIn('PY_GROUP_ABSENT', result.stdout)
             else:
                 self.assertEqual(result.returncode, 42, result.stderr)
                 self.assertIn("<<'PY_SIGNAL_OWNED'", result.stdout)
+                self.assertIn("<<'PY_GROUP_ABSENT'", result.stdout)
             return result.stdout
 
     def test_each_entry_point_requires_its_signal_library(self):
@@ -7621,6 +7659,7 @@ printf '%s\n' "$status"
             with self.subTest(target=filename):
                 self.assertIn("<<'PY_ESCALATE_OWNED'", self.loaded_signal_functions(filename))
                 self.loaded_signal_functions(filename, omit=True)
+                self.loaded_signal_functions(filename, missing='process_group_is_absent')
 
     def test_group_signal_requires_the_original_session_leader(self):
         source = self.loaded_signal_functions('download-video.sh')

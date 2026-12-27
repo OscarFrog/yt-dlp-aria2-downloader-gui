@@ -3,7 +3,7 @@
 # ==============================================================================
 # Project     : yt-dlp-aria2-downloader-gui
 # File        : private-process-signals.sh
-# Purpose     : Signal and retire processes with authenticated kernel identities.
+# Purpose     : Observe process groups and signal verified process identities.
 # ==============================================================================
 
 # A failed procfs read can race with a normal exit. Only ENOENT on the
@@ -261,4 +261,109 @@ try:
 except (AttributeError, OSError, ValueError, IndexError, RecursionError):
     sys.exit(1)
 PY_ESCALATE_OWNED
+}
+
+# ESRCH permits empty inventories but does not prove session exit.
+# An incomplete observation vetoes cleanup. Signal zero grants no authority
+# to send a real signal to a possibly recycled group.
+process_group_is_absent() {
+    (($# == 1)) || return 1
+    python3 -I -B - "$1" <<'PY_GROUP_ABSENT'
+import os
+from pathlib import Path
+import sys
+
+def process_paths():
+    """An explicit directory scan must fail, rather than silently match nothing."""
+    paths = [entry / 'stat' for entry in Path('/proc').iterdir()
+             if entry.name.isdecimal()]
+    if Path(f'/proc/{os.getpid()}/stat') not in paths:
+        raise OSError('incomplete process inventory')
+    return paths
+
+
+def process_stat(path):
+    record = path.read_text(encoding='ascii', errors='surrogateescape', newline='')
+    if not record.startswith(f'{path.parent.name} (') or not record.endswith('\n'):
+        raise OSError('incomplete process identity')
+    return record.rsplit(') ', 1)[1].split()
+
+
+def process_quiescent(pid, start):
+    """A zombie thread-group leader can still have running sibling threads."""
+    previous = None
+    for attempt in (0, 1):
+        fields = process_stat(Path(f'/proc/{pid}/stat'))
+        if not fields[19].isdecimal() or fields[19] != str(start) or fields[0] not in ('Z', 'X'):
+            return False
+        tasks = set()
+        for task in Path(f'/proc/{pid}/task').iterdir():
+            row = process_stat(task / 'stat')
+            if row[0] not in ('Z', 'X') or not row[19].isdecimal():
+                return False
+            tasks.add((task.name, row[19]))
+        if not tasks or (attempt and tasks != previous):
+            return False
+        previous = tasks
+    return True
+
+
+def group_member(fields, number):
+    # Check both identities before matching either. A short row or an
+    # ambiguous foreign group cannot establish that cleanup is safe.
+    if len(fields) <= 19:
+        raise ValueError('incomplete process identity')
+    for identity in fields[2:4]:
+        if not identity.isdecimal() or (identity != '0' and identity.startswith('0')):
+            raise ValueError('invalid process group or session')
+    return str(number) in fields[2:4]
+
+
+def quiescent_members(number):
+    members = []
+    for path in process_paths():
+        try:
+            fields = process_stat(path)
+        except FileNotFoundError:
+            continue
+        if group_member(fields, number):
+            if not process_quiescent(path.parent.name, fields[19]):
+                sys.exit(1)
+            members.append((path, fields[19]))
+    return members
+
+
+number = int(sys.argv[1])
+# A missing process group can still have live members in other groups of this session.
+group_missing = False
+try:
+    os.kill(-number, 0)
+except ProcessLookupError:
+    group_missing = True
+except OSError:
+    sys.exit(1)
+# An orphaned zombie still makes kill(0) succeed, but owns no live descriptor
+# and cannot create a new child. Require a complete observation and revalidate
+# the positive zombie witnesses instead of waiting for an external reaper.
+try:
+    zombies = quiescent_members(number)
+    if not zombies and not group_missing:
+        sys.exit(1)
+    # A member can fork after the first /proc enumeration and then become a
+    # zombie. A second complete inventory must match before witnesses grant
+    # quiescence; checking only the previously enumerated PIDs misses that child.
+    repeated = quiescent_members(number)
+    if set(repeated) != set(zombies):
+        sys.exit(1)
+    for path, start in zombies:
+        try:
+            fields = process_stat(path)
+        except FileNotFoundError:
+            continue
+        if not group_member(fields, number) or fields[19] != start or not process_quiescent(path.parent.name, start):
+            sys.exit(1)
+except (OSError, ValueError, IndexError):
+    sys.exit(1)
+sys.exit(0)
+PY_GROUP_ABSENT
 }
