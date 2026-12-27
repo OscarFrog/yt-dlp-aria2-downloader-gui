@@ -87,6 +87,9 @@ input, and opens every `XDG_DATA_HOME` component with
 Directory creation, opening and lock failures use a numeric errno and symbolic
 code when available. The same applies to asset opens and backup link failures.
 Do not include the underlying exception text in these diagnostics.
+When a second open fails for lack of resources, I/O or access, report that
+the identity could not be confirmed. A missing entry or mismatched inode
+still produces the path-change diagnostic.
 Every ancestor, including the intermediate icon
 directories, must be owned by root or the current user; group/other write
 permission is accepted only with sticky protection. This ancestor exception

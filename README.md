@@ -462,7 +462,9 @@ For a launcher installed from a portable ZIP or Git checkout, run from its sourc
 
 The portable installer needs read and search permissions on every parent
 directory. If it reports `EACCES`, check access to the named path.
-`ENOSPC` indicates that the filesystem ran out of space.
+`ENOSPC` indicates that the filesystem ran out of space. If the installer
+cannot confirm a path during a second check, inspect the reported cause
+before retrying.
 
 If a regular file or directory occupies the launcher's `launch` link location,
 installation and removal stop before changing the launcher directory mode

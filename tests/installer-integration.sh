@@ -523,6 +523,34 @@ def check_filesystem_diagnostics():
                 else:
                     raise AssertionError(f"{function.__name__} ignored {operation} failure")
             call.assert_called_once()
+        # A failed second open provides no comparison with the original inode.
+        real_open = os.open
+        for function, args, affected, number in (
+            (module.validate_data_home_path_identity, (str(existing), descriptor), existing.name, errno.EMFILE),
+            (module.validate_directory_branch_identity,
+             (descriptor, str(existing), ("icon-dir",), None), "icon-dir", errno.EACCES),
+            (module.validate_launcher_target_identity, (str(leaf), descriptor), str(leaf), errno.EIO),
+        ):
+            failure = OSError(number, "injected message", "injected filename")
+
+            def reopen(path, *values, **options):
+                if path == affected:
+                    raise failure
+                return real_open(path, *values, **options)
+
+            with patch.object(module.os, "open", reopen):
+                try:
+                    function(*args)
+                except module.LauncherError as exc:
+                    expected = f"errno={number}, code={errno.errorcode[number]}"
+                    if not exc.__cause__ or exc.__cause__.__cause__ is not failure:
+                        raise AssertionError("lost reopen failure") from exc
+                    if expected not in str(exc) or "unable to confirm" not in str(exc):
+                        raise AssertionError("missing reinspection cause") from exc
+                    if "changed" in str(exc) or "injected" in str(exc):
+                        raise AssertionError("unverified replacement or raw exception") from exc
+                else:
+                    raise AssertionError("reinspection failure ignored")
         if leaf.read_bytes() != b"fixture" or {p.name for p in existing.iterdir()} != {"icon", "icon-dir"}:
             raise AssertionError("an injected failure changed a launcher fixture")
     finally:

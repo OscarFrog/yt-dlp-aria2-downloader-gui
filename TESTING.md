@@ -2880,6 +2880,9 @@ The automated suite checks, among other things:
   Verify the numeric and symbolic cause, including an unknown number.
   Preserve the original exception without displaying its extra filename or
   message and check that all original entries remain intact.
+  Fail a second open of the data home, a managed branch and the launcher
+  target. Require the system cause without claiming a replacement.
+  Keep the existing missing-target and changed-inode assertions.
   The descriptor ownership fixture injects a late close
   error on the inspected inode only. Icon, executable and directory refusals
   and an interrupted target inspection must survive it even with closed stderr.

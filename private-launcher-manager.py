@@ -488,12 +488,20 @@ def open_managed_directories(
     return data_fd, applications_fd, launcher_fd, icon_fd
 
 
+def reinspection_error(error: LauncherError, label: str, changed: str) -> LauncherError:
+    """Distinguish unavailable metadata from a confirmed path change."""
+    cause = error.__cause__
+    if isinstance(cause, OSError) and cause.errno not in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+        return LauncherError(f"unable to confirm {label} during the transaction {filesystem_error_code(cause)}")
+    return LauncherError(changed)
+
+
 def validate_data_home_path_identity(data_home: str, anchored_fd: int) -> None:
     try:
         current_fd = open_data_home(data_home, create=False)
     except LauncherError as exc:
-        raise LauncherError(
-            "XDG data home changed during the launcher transaction"
+        raise reinspection_error(
+            exc, "XDG data home", "XDG data home changed during the launcher transaction"
         ) from exc
     if current_fd is None:
         raise LauncherError("XDG data home changed during the launcher transaction")
@@ -518,9 +526,10 @@ def validate_directory_branch_identity(
             create=False,
         )
     except LauncherError as exc:
-        raise LauncherError(
-            "managed launcher directory changed during the transaction: "
-            + "/".join(components)
+        branch = "/".join(components)
+        raise reinspection_error(
+            exc, f"managed launcher directory {branch}",
+            f"managed launcher directory changed during the transaction: {branch}",
         ) from exc
 
     if current_fd is None:
@@ -656,8 +665,8 @@ def validate_launcher_target_identity(path: str, anchored_fd: int) -> None:
     try:
         current_fd = open_launcher_target(path)
     except LauncherError as exc:
-        raise LauncherError(
-            f"launcher target changed during the transaction: {path}"
+        raise reinspection_error(
+            exc, f"launcher target {path}", f"launcher target changed during the transaction: {path}"
         ) from exc
     with owned_descriptor(current_fd):
         if not os.path.samestat(os.fstat(anchored_fd), os.fstat(current_fd)):
