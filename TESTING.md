@@ -2920,6 +2920,9 @@ The automated suite checks, among other things:
   features and cannot satisfy this check.
 - Python is a declared scriptlet dependency for both RPM migration and
   final erase so the missing home check can run during either transaction.
+  Before installation, the lifecycle test reads dependency types from the
+  built RPM. It requires separate `python3 post` and `python3 preun` rows
+  and an ordinary `rpm manual` row, in addition to the two diffutils checks.
 - Fedora RPM install/upgrade migration of every verified historical per-user
   desktop schema that used `video-x-generic` and masks the system launcher:
   the three strict direct-Exec comment variants (including an exact 302-byte
