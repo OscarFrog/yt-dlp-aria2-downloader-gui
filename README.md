@@ -370,6 +370,9 @@ and plugins are disabled.
 - Native interrupted downloads can resume only when the site and saved ownership
   checks permit it. Cancelled wrapper-managed aria2 transfers and isolated network
   sessions discard partial state after confirmed shutdown; the next run starts afresh.
+- If the storage check fails to return a valid result, the download stops
+  before selecting a workspace. Check that the destination is accessible
+  and try again.
 - Network shares may need a private **local disk workspace**, with space for streams
   and merged/remuxed media as well as destination space. Unsupported storage is refused.
   If the final transfer succeeds but the engine cannot identify the file, check

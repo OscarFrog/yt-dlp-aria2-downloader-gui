@@ -258,7 +258,11 @@ python3() {
     [[ $# -ge 3 && $1 == -I && $2 == -B ]] || exit 98
     if [[ $3 == "${PRIVATE_ARIA2_HELPER}" ]]; then
         case ${4:-} in
-            media-local-safe) return 1 ;;
+            media-local-safe)
+                [[ $# == 7 && $5 == --output-dir && $7 == --print-verdict ]] || exit 98
+                printf 'workspace\n'
+                return 0
+                ;;
             private-root)
                 printf '%s\n' "${REGISTRATION_CASE_ROOT}/media-root"
                 return 0

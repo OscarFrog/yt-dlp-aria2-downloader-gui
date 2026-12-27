@@ -5342,10 +5342,14 @@ Check that a closed stdout does not redirect the help text to stderr.
 A missing required option must still return 2 with no standard output.
 
 Exercise the engine's `media-local-safe` decision with a temporary
-destination. Check that 0 stays in place and only 1 allocates a separate
-workspace. Require 129, 130 and 143 to propagate unchanged and other
-unexpected statuses to stop with 73. Check both the storage announcement
-and the actual directory contents. For `check-space`, verify the in-place
+destination. Only a complete `workspace` line under status 0 may allocate
+a separate directory. A complete `local` line under status 0 stays in
+place. Test empty, truncated, NUL-containing and extra records, status 1
+with and without a reply, and other errors. Require 129, 130 and 143 to
+propagate unchanged. All other failures must stop the engine with 73.
+Check both the storage announcement and the actual directory contents.
+Compare the original silent check with `--print-verdict`, including a
+failed directory open and a failed output write. For `check-space`, verify the in-place
 bypass, success before transfer, and rejection before transfer with the
 same interrupt statuses or 73 for all other failures. An unsuccessful
 check alone must not produce a disk-full diagnosis.

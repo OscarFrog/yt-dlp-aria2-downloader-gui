@@ -1083,7 +1083,7 @@ capture_aria2_reply() {
     local reply_bytes='' line_terminated
     case $1 in
         resource-plan | build) line_terminated=false ;;
-        private-root | coordination-roots | classify | check-native-final) line_terminated=true ;;
+        private-root | coordination-roots | classify | check-native-final | media-local-safe) line_terminated=true ;;
         *) return 2 ;;
     esac
     local -a statuses=()
@@ -1120,7 +1120,9 @@ capture_aria2_reply() {
         [[ ${reply_bytes} == *$'\n' ]] || return 65
         reply_bytes=${reply_bytes%$'\n'}
     fi
-    if [[ $1 == private-root ]]; then
+    if [[ $1 == media-local-safe ]]; then
+        [[ ${reply_bytes} == local || ${reply_bytes} == workspace ]] || return 65
+    elif [[ $1 == private-root ]]; then
         [[ ${reply_bytes} == /* && ${reply_bytes} != *$'\n'* && ${reply_bytes} != *$'\r'* ]] || return 65
     fi
     printf -v "${reply_variable}" '%s' "${reply_bytes}"
@@ -3898,7 +3900,7 @@ private_directory_chain_is_safe() {
 
 # Canonicalize and lock the destination before creating any transfer state.
 prepare_output_directory() {
-    local storage_status=0
+    local storage=''
     local opened_identity=''
     local literal_dollar='%(id&$|$)s'
     if [[ -z ${OUTPUT_DIR} ]]; then
@@ -3944,15 +3946,16 @@ prepare_output_directory() {
     readonly FINAL_OUTPUT_IDENTITY
     acquire_output_lock "${OUTPUT_DIR}"
 
-    if python3 -I -B "${PRIVATE_ARIA2_HELPER}" media-local-safe --output-dir "${OUTPUT_DIR}"; then
+    # Exit 1 alone can also mean the interpreter failed before inspection.
+    # shellcheck disable=SC2310 # Capture the helper status before selecting a workspace.
+    capture_aria2_reply storage media-local-safe --output-dir "${OUTPUT_DIR}" --print-verdict || {
+        preserve_validation_interrupt "$?"
+        error 'unable to select the media workspace.'
+        exit 73
+    }
+    if [[ ${storage} == local ]]; then
         report_abandoned_private_aria2_staging
     else
-        storage_status=$?
-        if ((storage_status != 1)); then
-            preserve_validation_interrupt "${storage_status}"
-            error 'unable to select the media workspace.'
-            exit 73
-        fi
         local media_root=''
         # shellcheck disable=SC2310 # An invalid disk-root reply forbids workspace creation.
         if ! capture_aria2_reply media_root private-root --disk; then

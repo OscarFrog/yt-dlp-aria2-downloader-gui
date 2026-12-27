@@ -391,6 +391,9 @@ La configuration personnelle et les plugins yt-dlp sont désactivés.
   preuves d'appartenance enregistrées le permettent. Après confirmation de l'arrêt,
   l'annulation des transferts aria2 gérés par le moteur et des sessions réseau
   isolées supprime les partiels ; la demande suivante recommence à zéro.
+- Si le contrôle du stockage ne fournit pas de réponse valide, le téléchargement
+  s’arrête avant le choix de l’espace de travail. Vérifiez que la destination
+  est accessible puis réessayez.
 - Une destination réseau peut nécessiter un **espace disque local privé**, capable
   de contenir les pistes et les médias assemblés/remuxés, en plus de l'espace de
   destination. Un stockage non pris en charge est refusé. Si le transfert final

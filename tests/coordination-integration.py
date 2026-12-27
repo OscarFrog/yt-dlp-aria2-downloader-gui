@@ -340,37 +340,69 @@ exit 86
                     self.assertEqual((result.returncode, result.stdout, result.stderr),
                                      (status, b'', f'Error: {message}\n'.encode()))
 
-    def test_only_storage_verdict_one_selects_a_private_workspace(self):
-        """A failed probe must not silently change where the engine looks for partial files."""
+    def test_explicit_storage_verdict_requires_a_successful_probe_and_write(self):
+        def probe(directory, *, explicit=True, output=subprocess.PIPE):
+            args = [sys.executable, '-IB', str(HELPER), 'media-local-safe', '--output-dir', directory]
+            if explicit:
+                args.append('--print-verdict')
+            return subprocess.run(args, stdin=subprocess.DEVNULL, stdout=output,
+                                  stderr=subprocess.PIPE, timeout=10)
+
+        for path, old_status, verdict in (('/dev/shm', 0, b'local\n'), ('/proc', 1, b'workspace\n')):
+            with self.subTest(path=path):
+                legacy = probe(path, explicit=False)
+                self.assertEqual((legacy.returncode, legacy.stdout, legacy.stderr), (old_status, b'', b''))
+                result = probe(path)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, verdict, b''))
+                with open('/dev/full', 'wb', buffering=0) as full:
+                    failed = probe(path, output=full)
+                    self.assertEqual(failed.returncode, 70, failed.stderr)
+                    self.assertIn(b'[IO_ERROR]', failed.stderr)
+        # A non-directory fails the actual open, independently of the temporary directory's mount.
+        self.assertEqual(probe('/dev/null', explicit=False).returncode, 1)
+        failed = probe('/dev/null')
+        self.assertEqual((failed.returncode, failed.stdout), (70, b''))
+        self.assertIn(b'[IO_ERROR]', failed.stderr)
+
+    def test_only_confirmed_workspace_verdict_selects_a_private_workspace(self):
+        """Neither an exit code nor a partial record can move a resumable partial file."""
         engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
         self.assertTrue(engine.endswith('main "$@"\n'))
         actor = engine.removesuffix('main "$@"\n') + r'''
-PRIVATE_ARIA2_HELPER=helper OUTPUT_DIR=$PWD MACHINE_PROGRESS=true helper_status=$1
+PRIVATE_ARIA2_HELPER=helper OUTPUT_DIR=$PWD MACHINE_PROGRESS=true helper_status=$1 payload=$2
 acquire_output_lock() { [[ $1 == "$PWD" ]] || exit 98; }
 report_abandoned_private_aria2_staging() { printf 'local\n'; }
 python3() {
-    [[ $# == 6 && $1 == -I && $2 == -B && $3 == helper && $4 == media-local-safe &&
-        $5 == --output-dir && $6 == "$PWD" ]] || exit 97
+    [[ $1 == -I && $2 == -B && $3 == helper ]] || exit 97
+    if [[ $4 == private-root && $# == 5 && $5 == --disk ]]; then
+        printf '%s\n' "$PWD"
+        return
+    fi
+    [[ $# == 7 && $4 == media-local-safe && $5 == --output-dir &&
+        $6 == "$PWD" && $7 == --print-verdict ]] || exit 96
+    printf '%b' "$payload" || exit 95
     return "$helper_status"
-}
-capture_aria2_reply() {
-    [[ $2 == private-root && $3 == --disk ]] || exit 96
-    printf -v "$1" '%s' "$PWD"
 }
 prepare_output_directory
 '''
-        for status in (0, 1, 2, 65, 70, 129, 130, 137, 143):
-            with self.subTest(status=status), tempfile.TemporaryDirectory() as work:
-                result = subprocess.run(['bash', '-s', '--', str(status)], cwd=work, input=actor,
+        cases = [(0, value) for value in ('local\n', 'workspace\n', '', 'work', 'local',
+                                          'workspace\n\n', 'other\n', 'local\r\n', r'local\0\n')]
+        cases.extend((status, 'workspace\n') for status in (1, 2, 65, 70, 129, 130, 137, 143))
+        cases.append((1, ''))
+        for status, payload in cases:
+            with self.subTest(status=status, payload=payload), tempfile.TemporaryDirectory() as work:
+                result = subprocess.run(['bash', '-s', '--', str(status), payload], cwd=work, input=actor,
                                         text=True, capture_output=True, timeout=5)
-                expected = status if status in (129, 130, 143) else 0 if status in (0, 1) else 73
+                local = not status and payload == 'local\n'
+                workspace = not status and payload == 'workspace\n'
+                expected = status if status in (129, 130, 143) else 0 if local or workspace else 73
                 self.assertEqual(result.returncode, expected, result.stderr)
-                output = {0: 'local\n', 1: 'YTDLP_STORAGE|local-disk\n'}.get(status, '')
+                output = 'local\n' if local else 'YTDLP_STORAGE|local-disk\n' if workspace else ''
                 self.assertEqual(result.stdout, output)
-                self.assertEqual(len(list(Path(work).iterdir())), int(status == 1))
+                self.assertEqual(len(list(Path(work).iterdir())), int(workspace))
                 if expected == 73:
                     self.assertIn('unable to select the media workspace', result.stderr)
-                elif status == 1:
+                elif workspace:
                     self.assertIn('requires local disk staging', result.stderr)
                 else:
                     self.assertEqual(result.stderr, '')

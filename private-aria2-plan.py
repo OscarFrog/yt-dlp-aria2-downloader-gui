@@ -463,8 +463,17 @@ def media_local_safe(args: argparse.Namespace) -> int:
     try:
         with directory_descriptor(Path(args.output_dir), trusted_chain=True) as descriptor:
             require_local_filesystem(descriptor)
-    except (OSError, PlanError):
-        return 1
+    except (OSError, PlanError) as exc:
+        if not getattr(args, "print_verdict", False):
+            return 1
+        if isinstance(exc, OSError):
+            raise
+        verdict = b"workspace\n"
+    else:
+        if not getattr(args, "print_verdict", False):
+            return 0
+        verdict = b"local\n"
+    write_machine_output(verdict)
     return 0
 
 
@@ -2671,6 +2680,7 @@ def create_parser() -> argparse.ArgumentParser:
 
     local = subparsers.add_parser("media-local-safe", help="check whether media may stay in the selected directory")
     local.add_argument("--output-dir", required=True)
+    local.add_argument("--print-verdict", action="store_true", help="write local or workspace on successful inspection")
     local.set_defaults(handler=media_local_safe)
 
     publish = subparsers.add_parser("publish-media", help="copy and atomically publish one completed local media file")
