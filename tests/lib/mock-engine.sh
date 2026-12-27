@@ -1735,6 +1735,25 @@ except OSError:
 PY_STAGING_FINGERPRINT
 }
 
+# The direct transfer uses one inline --dir and a generated name.
+assert_aria2_staging_argument() {
+    local LC_ALL=C
+    local argument count=0 prefix="--dir=$1/.yt-dlp-aria2."
+    shift
+    for argument in "$@"; do
+        case ${argument} in
+            --dir=*)
+                ((count += 1))
+                [[ ${argument} =~ ^"${prefix}"[A-Za-z0-9]{8}$ ]] \
+                    || fail 'Unexpected aria2 staging path.'
+                ;;
+            --dir | -d*) fail 'Unexpected alternate aria2 directory option.' ;;
+            *) ;;
+        esac
+    done
+    ((count == 1)) || fail 'Expected exactly one aria2 staging directory.'
+}
+
 test_mock_engine_private_staging() {
     local active_file_log active_file_pid active_file_plan active_file_replacement
     local active_file_result active_file_staging active_file_started
@@ -1780,8 +1799,7 @@ test_mock_engine_private_staging() {
         || test_error 'Cannot resolve the destination below the sticky parent.'
     read_arguments "${MOCK_ARIA2_ARG_LOG}" sticky_arguments
     assert_no_http_url_in_argv "${sticky_arguments[@]}"
-    assert_array_contains_prefix sticky_arguments "--dir=${sticky_directory}/.yt-dlp-aria2." \
-        'direct transfer used the destination below the sticky parent for staging'
+    assert_aria2_staging_argument "${sticky_directory}" "${sticky_arguments[@]}"
     sticky_staging_leftover=$(find "${sticky_output_dir}" \
         -mindepth 1 -maxdepth 1 -name '.yt-dlp-aria2.*' -print -quit) \
         || test_error 'Cannot check for staging below the sticky parent.'
@@ -1815,8 +1833,7 @@ test_mock_engine_private_staging() {
             assert_no_http_url_in_argv "${setgid_arguments[@]}"
             assert_array_contains_prefix setgid_arguments '--input-file=' \
                 'direct transfer used the private aria2 input'
-            assert_array_contains_prefix setgid_arguments "--dir=${setgid_directory}/.yt-dlp-aria2." \
-                'direct transfer used staging below the setgid destination'
+            assert_aria2_staging_argument "${setgid_directory}" "${setgid_arguments[@]}"
         else
             assert_mock_logs_stayed_empty "${prepared_logs}" \
                 'Native transfer unexpectedly used aria2.' "${MOCK_ARIA2_ARG_LOG}"
