@@ -2840,7 +2840,10 @@ The automated suite checks, among other things:
   status 70 and its diagnostic.
 - `.desktop` launcher installation through a stable private link, exact Exec
   escaping, restrictive-path handling, validation, permissions, reinstall, and
-  removal. Compare every byte of the stable link target after reinstall
+  removal. With a regular file in place of `launch`, require uninstall to
+  refuse with helper status 65 and wrapper status 1. Check the inode, mode
+  and contents of the conflicting file alone and with the desktop entry and icon.
+  Compare every byte of the stable link target after reinstall
   and failed validation. An adjacent source directory that differs only
   by a trailing LF must never supply the launcher or the GUI's private
   helpers. The fixture checks the installed link and stops at the first

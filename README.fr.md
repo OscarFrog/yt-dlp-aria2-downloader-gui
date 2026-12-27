@@ -491,6 +491,11 @@ Pour un lanceur installé depuis une archive ZIP portable ou un checkout Git, ex
 ./install-gui.sh uninstall
 ```
 
+Si un fichier ordinaire ou un dossier occupe la place du lien `launch`,
+la désinstallation s’arrête avant de retirer l’entrée de bureau ou l’icône.
+Vérifiez cet élément et déplacez-le à l’emplacement de votre choix avant
+de réessayer.
+
 Si une modification du lanceur est interrompue ou si sa restauration échoue,
 recherchez les fichiers cachés `.*.recovery.*.backup` à côté de l’entrée de
 bureau, de l’icône ou du lien de lancement. Les exécutions suivantes de

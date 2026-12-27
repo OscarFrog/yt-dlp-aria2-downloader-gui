@@ -1658,6 +1658,11 @@ def uninstall_launcher(
             validate_managed_path_identities(
                 data_home, data_fd, applications_fd, launcher_fd, icon_fd
             )
+            if launcher_fd is not None:
+                ensure_launcher_target_is_replaceable(
+                    launcher_fd,
+                    child_display_path(child_display_path(data_home, APP_ID), "launch"),
+                )
             remove_stale_artifacts(applications_fd, launcher_fd, icon_fd)
             raise_pending_shutdown()
             with defer_shutdown_interruptions():

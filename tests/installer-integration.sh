@@ -786,6 +786,45 @@ test_installer_uninstall_symlink_boundaries() {
     local scalable_data="${TEST_ROOT}/uninstall-scalable-link"
     local scalable_victim="${TEST_ROOT}/uninstall-scalable-victim"
 
+    assert_status 0 'uninstall preserves a regular file in place of the launcher link' \
+        python3 -I -B - "${COPIED_PROJECT}" "${TEST_ROOT}/uninstall-file" <<'PY_LAUNCHER_FILE'
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+project, root = map(Path, sys.argv[1:])
+app = "yt-dlp-aria2-downloader"
+
+
+def snapshot(data):
+    return {p.relative_to(data): (p.lstat().st_ino, p.lstat().st_mode, p.read_bytes())
+            for p in data.rglob("*") if not p.is_dir()}
+
+
+for complete in (False, True):
+    data = root / ("complete" if complete else "file-only")
+    entries = [data / app / "launch"]
+    if complete:
+        entries.extend([data / "applications" / f"{app}.desktop",
+                        data / "icons/hicolor/scalable/apps" / f"{app}.svg"])
+    for entry in entries:
+        entry.parent.mkdir(mode=0o700, parents=True)
+        entry.write_bytes(entry.name.encode())
+
+    before = snapshot(data)
+    for expected, command in (
+        (65, [sys.executable, "-IB", project / "private-launcher-manager.py", "uninstall", "--data-home", data]),
+        (1, ["bash", project / "install-gui.sh", "uninstall"]),
+    ):
+        result = subprocess.run(command, env={**os.environ, "XDG_DATA_HOME": str(data)},
+                                capture_output=True, timeout=15, check=False)
+        if result.returncode != expected or result.stdout or b"not a symbolic link" not in result.stderr:
+            raise AssertionError((expected, result.returncode, result.stdout, result.stderr))
+        if snapshot(data) != before:
+            raise AssertionError("uninstall changed files beside a conflicting launcher")
+PY_LAUNCHER_FILE
+
     mkdir -p -- \
         "${data_home_victim}/applications" \
         "${data_home_victim}/yt-dlp-aria2-downloader/.install.stale" \

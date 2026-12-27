@@ -460,6 +460,10 @@ For a launcher installed from a portable ZIP or Git checkout, run from its sourc
 ./install-gui.sh uninstall
 ```
 
+If a regular file or directory occupies the launcher's `launch` link location,
+uninstallation stops before removing the desktop entry or icon. Check the
+conflicting item and move it to a location of your choice before retrying.
+
 If a launcher change is interrupted or cannot be rolled back, look for hidden
 `.*.recovery.*.backup` files beside the desktop entry, icon or launcher link.
 Later installer runs preserve these copies for manual recovery.
