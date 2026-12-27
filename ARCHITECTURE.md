@@ -1426,6 +1426,14 @@ the fallback must never offer the raw live log.
 | Published media path | `publish-media` / engine | Require the selected directory and source basename byte for byte, followed by exactly one LF. A helper write failure returns 70 with `PUB_UNCERTAIN` at `result-record`. The engine rejects an inconsistent receipt with 73 before recording success. The destination can already exist. Preserve the local source and inspect the destination before retrying. |
 | Native final preflight | `check-native-final` / engine | One absolute yt-dlp output template plus LF, frozen basename with literal-template escaping; dynamic video extension, literal validated audio extension paired with the final format selector. Used as the last output option; nonzero status aborts before native download |
 
+When `classify`, `build` or the final `check-native-final` returns 129, 130
+or 143, the engine preserves that status even if only the helper received
+the signal. No reply from a failed helper authorizes a transfer. During
+`build` the engine handles its own deferred stop first. A destination
+collision still returns 1 for the builder and native preflight. Other
+helper failures at these three steps return 65, except that the Firefox HLS
+preflight passes through the helper status.
+
 The manifest producer emits `version` (integer 2), `output_dir` and
 `staging_dir` (absolute path strings), `output_identity` and `staging_identity`
 (two-element `[st_dev, st_ino]` arrays), and `items` (1–16 objects). Each item

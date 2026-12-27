@@ -291,6 +291,64 @@ exit 86
                     self.assertEqual((result.returncode, result.stdout, result.stderr),
                                      (status, b'', f'Error: {message}\n'.encode()))
 
+    def test_interrupted_transport_helper_stops_before_transfer(self):
+        """A valid-looking reply cannot override the helper or a pending engine stop."""
+        engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+        self.assertTrue(engine.endswith('main "$@"\n'))
+        actor = engine.removesuffix('main "$@"\n') + r'''
+python3() {
+    [[ $1 == -I && $2 == -B && $3 == helper && $4 == "$phase" ]] || return 92
+    [[ $phase != build || $SIGNAL_REGISTRATION_ACTIVE == true ]] || return 91
+    printf '%s\n' "$phase" >&2
+    printf '%s' "$payload" || return 93
+    if [[ $stop == yes ]]; then kill -TERM "$engine_pid" || return 94; fi
+    return "$helper_status"
+}
+run_supervised_ytdlp() {
+    [[ $phase == classify && " $* " == *' --skip-download '* ]] || exit 99
+    DOWNLOAD_STATUS=0
+}
+get_path_identity() { exit 95; }
+run_supervised_command() { exit 96; }
+parse_arguments() {
+    phase=$1 payload=$2 helper_status=$3 stop=$4 engine_pid=$BASHPID
+    PRIVATE_ARIA2_HELPER=helper PRIVATE_ARIA2_PLAN=/dev/null
+    MODE=audio MACHINE_PROGRESS=false YOUTUBE_HLS_FIREFOX=false
+    OUTPUT_DIR=. PRIVATE_TRANSPORT=direct YTDLP_BIN=unused YT_DLP_OPTIONS=()
+    case $phase in
+        classify) plan_selected_transport ;;
+        build) execute_selected_transport ;;
+        check-native-final) PRIVATE_TRANSPORT=native; execute_selected_transport ;;
+        *) exit 98 ;;
+    esac
+    exit 97
+}
+main "$@"
+'''
+        for command, frame, failure in (
+            ('classify', 'transport=direct\ntransfer_count=1\n', 'unable to classify'),
+            ('check-native-final', '/destination/audio.m4a\n', 'unable to validate'),
+            ('build', 'owned 1:2 3:4\n.', 'unable to build'),
+        ):
+            for status, payload in ((129, ''), (130, frame[:4]), (143, frame), (70, frame), (1, frame)):
+                with self.subTest(command=command, status=status):
+                    result = subprocess.run(['bash', '-s', '--', command, payload, str(status), 'no'],
+                                            input=actor, text=True, capture_output=True, timeout=5)
+                    collision = status == 1 and command != 'classify'
+                    expected = status if collision or status in (129, 130, 143) else 65
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    self.assertEqual(result.stdout, '')
+                    self.assertTrue(result.stderr.startswith(f'{command}\n'), result.stderr)
+                    if collision:
+                        self.assertIn('destination already exists', result.stderr)
+                    elif expected == 65:
+                        self.assertIn(failure, result.stderr)
+                    else:
+                        self.assertEqual(result.stderr, f'{command}\n')
+        pending = subprocess.run(['bash', '-s', '--', 'build', 'owned', '130', 'yes'],
+                                 input=actor, text=True, capture_output=True, timeout=5)
+        self.assertEqual((pending.returncode, pending.stdout, pending.stderr), (143, '', 'build\n'))
+
     def test_engine_protocol_tokens_ignore_inherited_case_matching(self):
         """A valid receipt must reach identity checks even in a case-folding parent."""
         engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')

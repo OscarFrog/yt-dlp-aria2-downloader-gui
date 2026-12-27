@@ -3129,6 +3129,12 @@ The automated suite checks, among other things:
   transfer statuses 0, 29 and 143 require engine exits 13, 29 and 143,
   respectively, the cleanup diagnostic, and only the untouched replacement
   and ownership marker in the metadata directory.
+  Simulate `classify`, `build` and the last ordinary `check-native-final`
+  returning 129, 130 or 143 with an empty, partial or complete reply.
+  Require the same status, no transfer and no ordinary error diagnostic.
+  Check that 70 still maps to 65, and 1 still reports a collision only
+  for the builder and native check. Send TERM to the engine during a
+  simulated `build` returning 130 and require the engine's 143.
   After a simulated successful transfer, send HUP, INT and TERM separately
   to the real commit helper after it moves a component. Require the signal
   marker, `PUB_INTERRUPTED`, rollback, metadata cleanup and engine status

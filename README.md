@@ -357,6 +357,9 @@ and plugins are disabled.
   Local processing has a late-collision window with unrelated external writers;
   it is not an atomic no-overwrite guarantee. Network/private-workspace publication
   refuses late collisions. [Details](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/ARCHITECTURE.md#shared-destination-reservations).
+- If the helper selecting the transport, building the aria2 plan or checking
+  the native destination is interrupted, the transfer does not start. The
+  command exits with 129 for HUP, 130 for INT or 143 for TERM.
 - Native interrupted downloads can resume only when the site and saved ownership
   checks permit it. Cancelled wrapper-managed aria2 transfers and isolated network
   sessions discard partial state after confirmed shutdown; the next run starts afresh.

@@ -2822,9 +2822,9 @@ report_abandoned_private_aria2_staging() {
     fi
 }
 
-# The engine and the validator can receive different signals. The engine's
-# own request takes precedence. Preserve child interruption statuses before
-# ordinary probe failures are translated into media-validation reasons.
+# The engine and a planning or validation helper can receive different
+# signals. Honour the engine's own request first, then preserve a helper
+# interruption before translating ordinary failures into diagnostics.
 preserve_validation_interrupt() {
     case $1 in
         129 | 130 | 143) exit "$1" ;;
@@ -4551,12 +4551,13 @@ plan_selected_transport() {
         classifier_security_options+=(--allow-https-direct)
     fi
     # shellcheck disable=SC2310 # Any helper or frame error forbids transport.
-    if ! capture_aria2_reply classification_output classify \
+    capture_aria2_reply classification_output classify \
         "${classifier_security_options[@]}" \
-        --plan "${PRIVATE_ARIA2_PLAN}"; then
+        --plan "${PRIVATE_ARIA2_PLAN}" || {
+        preserve_validation_interrupt "$?"
         error 'unable to classify the selected download transport.'
         exit 65
-    fi
+    }
     if [[ -z ${classification_output} ]]; then
         error 'the private transfer classifier returned no output.'
         exit 65
@@ -4750,6 +4751,7 @@ execute_selected_transport() {
             --manifest "${PRIVATE_ARIA2_MANIFEST}" || build_status=$?
         if ((build_status != 0)); then
             finish_signal_registration
+            preserve_validation_interrupt "${build_status}"
             if ((build_status == 1)); then
                 error 'final media destination already exists; refusing to overwrite it.'
                 exit "${build_status}"
@@ -4881,6 +4883,7 @@ execute_selected_transport() {
             error 'final media destination already exists; refusing to overwrite it.'
             exit 1
         elif ((native_preflight_status != 0)); then
+            preserve_validation_interrupt "${native_preflight_status}"
             error 'unable to validate the native media destination.'
             exit 65
         fi
