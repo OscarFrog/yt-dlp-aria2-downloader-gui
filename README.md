@@ -67,7 +67,9 @@ packages=(./*-1.fc45.x86_64.rpm)
 Run the installer from your own account, without prefixing it with `sudo`.
 It calls `sudo` for system operations. It refuses to start as root (exit 77),
 including for development RPMs. This keeps runtime installation and version
-checks under the account that will use the application.
+checks under the account that will use the application. After checking
+the platform, the installer checks for `sudo` before opening your RPM.
+If `sudo` is missing, the installer exits with status 127.
 
 Use the bootstrap rather than installing the RPM directly on a fresh Fedora
 system. It verifies the signatures, enables RPM Fusion Free when needed,
@@ -78,7 +80,9 @@ The installer verifies the application RPM in isolation before enabling RPM
 Fusion. It imports the application signing key into the system database only
 after the media dependencies are ready. If installation stops, review the
 warnings and DNF history. Shared keys, repositories and package changes are
-not automatically undone.
+not automatically undone. Keep the output stream open until the installer
+exits. If a reader closes the pipe early, the installer can stop before
+printing its final warnings.
 The RPM Fusion Free release package may change revision within Fedora 45.
 The installer checks its name, epoch, Fedora version and architecture. A
 downloaded package must also verify against the pinned signing certificate.

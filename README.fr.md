@@ -68,6 +68,8 @@ Lancez l’installateur depuis votre compte, sans le préfixer par `sudo`.
 Il appelle `sudo` pour les opérations système. Il refuse de démarrer sous
 root (code 77), y compris pour un RPM de développement. Les runtimes sont
 ainsi installés et vérifiés sous le compte qui utilisera l’application.
+Après avoir contrôlé la plateforme, l’installateur vérifie la présence de
+`sudo` avant d’ouvrir le RPM. Si `sudo` manque, il se termine avec le code 127.
 
 Utilisez le bootstrap plutôt qu'une installation directe du RPM sur une Fedora
 fraîche. Il vérifie les signatures, active RPM Fusion Free si nécessaire,
@@ -79,6 +81,9 @@ d’activer RPM Fusion. Il importe la clé de l’application dans la base syst�
 une fois les dépendances multimédias installées. En cas d’interruption,
 consultez les avertissements et l’historique DNF. Les changements apportés
 aux clés, dépôts et paquets partagés ne sont pas annulés automatiquement.
+Gardez le flux de sortie ouvert jusqu’à la fin de l’installation. Si le
+programme qui lit la sortie ferme le tube trop tôt, l’installateur peut
+s’arrêter avant d’afficher les derniers avertissements.
 La révision du paquet de configuration RPM Fusion Free peut évoluer sous
 Fedora 45. L’installateur vérifie le nom, l’époque RPM, la version de Fedora
 et l’architecture. La signature du paquet téléchargé doit aussi être validée

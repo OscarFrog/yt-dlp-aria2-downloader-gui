@@ -13,6 +13,7 @@
 
 ### Application fixes
 
+- Report a missing sudo command before resolving the Fedora RPM path.
 - Show Fedora installer usage when the development option is given
   alone or repeated in place of the package path.
 - Identify failed RPM queries for the application, FFmpeg and its vendor

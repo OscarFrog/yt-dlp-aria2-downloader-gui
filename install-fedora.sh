@@ -212,7 +212,7 @@ parse_fedora_arguments() {
 require_fedora_installer_commands() {
     local command_name=''
 
-    for command_name in awk chmod dnf install mkdir mktemp rm rpm rpmkeys realpath; do
+    for command_name in awk chmod dnf install mkdir mktemp rm rpm rpmkeys realpath sudo; do
         command -v "${command_name}" >/dev/null 2>&1 || {
             error "required installer command is absent: ${command_name}"
             exit 127

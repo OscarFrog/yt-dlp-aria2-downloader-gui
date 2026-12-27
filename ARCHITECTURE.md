@@ -2149,7 +2149,10 @@ HOME cannot substitute for a different process identity.
 After the account check, the installer expects a package path optionally
 preceded by `--allow-unsigned-dev`. The option alone or repeated in
 place of the path gives usage status 2 before platform detection. Other
-leading dashes in the path are preserved.
+leading dashes in the path are preserved. After platform detection,
+check sudo last among the required commands, before resolving the RPM
+path. A missing sudo at this stage returns 127. Keep the check at the
+point of use in case command availability changes.
 
 The standalone installer authenticates the staged signed application RPM
 against its isolated keyring before configuring RPM Fusion. The persistent

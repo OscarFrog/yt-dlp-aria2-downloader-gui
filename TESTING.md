@@ -2924,7 +2924,10 @@ The automated suite checks, among other things:
   Both diagnostics go to stderr with empty stdout. In the parser fixture,
   require usage status 2 for the development option alone and repeated
   without a package. Preserve paths beginning with a dash and paths
-  prefixed with `./` with or without the development option.
+  prefixed with `./` with or without the development option. After a
+  successful platform check, omit sudo from an isolated command path.
+  Expect 127 and the missing command diagnostic before path resolution
+  for both a present and an absent RPM fixture.
 - fail-closed rejection of an unsigned PR RPM by the production Fedora bootstrap,
   with unsigned installation permitted only through the explicit
   `--allow-unsigned-dev` development path;

@@ -1188,6 +1188,33 @@ EOF_FEDORA_ARGUMENTS
     done
 }
 
+test_missing_sudo() {
+    local library_copy=$1
+    local tools="${TEST_ROOT}/no-sudo"
+    local present="${TEST_ROOT}/present.rpm"
+    local name='' path=''
+
+    # Only command availability is under test. No executable can stage a package.
+    mkdir -- "${tools}"
+    for name in awk chmod dnf install mkdir mktemp rm rpm rpmkeys realpath; do
+        ln -s -- /usr/bin/false "${tools}/${name}"
+    done
+    : >"${present}"
+    for path in "${present}" "${TEST_ROOT}/missing.rpm"; do
+        assert_status_split 127 'missing sudo precedes RPM path resolution' \
+            bash -s -- "${library_copy}" "${tools}" "${path}" <<'EOF_MISSING_SUDO'
+source "$1"
+export PATH="$2"
+detect_supported_fedora() { printf -v "$1" '%s' 45; }
+initialize_fedora_paths() { exit 91; }
+install_fedora "$3"
+EOF_MISSING_SUDO
+        assert_equals 'Error: required installer command is absent: sudo' \
+            "${ASSERT_STDERR}" 'missing sudo diagnostic'
+        assert_equals '' "${ASSERT_STDOUT}" 'missing sudo prevents preparation'
+    done
+}
+
 test_installer_account() {
     local mock_bin=$1
     local expected=69 diagnostic='Error: installation requires Fedora 45 x86_64.'
@@ -1245,6 +1272,7 @@ main() {
     prepare_fixture "${library_copy}" "${mock_bin}"
     test_runtime_version_report "${library_copy}"
     test_fedora_arguments "${library_copy}"
+    test_missing_sudo "${library_copy}"
     test_required_package_queries "${library_copy}"
     test_installed_package_queries "${library_copy}" "${mock_bin}"
     # A terminal LF in a symlink target must not select its RPM sibling.
