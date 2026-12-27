@@ -5421,8 +5421,8 @@ exit "$2"
                                   b'Warning: command shutdown could not be confirmed; '
                                   b'preserving active temporary files.\n'
                                   b'Warning: retaining reservation descriptors until consumers stop.\n'),
-                ('resource-state', 75, b'Warning: resource ownership checkpoint failed; '
-                                       b'ambiguous media will not be resumed.\n'),
+                ('resource-state', 75, b'Warning: resource ownership checkpoint failed. '
+                                       b'This media may remain reserved in this folder.\n'),
                 ('cleanup-workspace', 73, b'Warning: local media workspace cleanup was incomplete: media\n'),
                 ('remux', 74, b'Warning: preserving a changed temporary MKV remux: output/foreign\n'),
                 ('descriptor', 76, b'Warning: unable to close the authenticated MKV remux descriptor.\n'),
@@ -5978,6 +5978,31 @@ exit 7
             self.assertEqual({path: snapshot(path) for path in self.checkpoints()}, before)
         finally:
             ambiguous.unlink()
+        # Registry reads precede the shared checkpoint. A later write to
+        # the first root must not replace the second root's read failure.
+        second = next(path for path in before if path.is_relative_to(self.registries[1]))
+        args.registry = [str(root) for root in self.registries]
+        original_read = plan.read_json
+        read_error = OSError(errno.EIO, 'fixture read failure')
+
+        def fail_second_read(path, label):
+            if path == second:
+                with mock.patch.object(plan.json, 'load', side_effect=read_error):
+                    return original_read(path, label)
+            return original_read(path, label)
+
+        with (mock.patch.object(plan, 'read_json', side_effect=fail_second_read),
+              mock.patch.object(plan, 'replace_private_json',
+                                side_effect=OSError(errno.ENOSPC, 'fixture write failure')) as publish):
+            with self.assertRaises(plan.PlanError) as failed:
+                plan.resource_state(args)
+        self.assertEqual((failed.exception.diagnostic_id, failed.exception.errno_number), ('PRIVATE_STORAGE', errno.EIO))
+        self.assertIs(failed.exception.__cause__, read_error)
+        self.assertIn(f'Further checkpoint failure (errno {errno.ENOSPC}).', failed.exception.__notes__)
+        publish.assert_called_once()
+        self.assertEqual(publish.call_args.args[0], primary)
+        self.assertEqual({path: snapshot(path) for path in self.checkpoints()}, before)
+
         failed_save = self.helper('resource-state', '--state', str(owner['state_path']), '--action', 'save',
                                   '--registry', str(self.registries[0]), '--registry', str(self.registries[1]),
                                   expected=70, save='primary')
@@ -6012,7 +6037,8 @@ exit 7
         self.assertEqual(snapshot(primary), primary_before)
         self.assertEqual({path: (path.stat().st_dev, path.stat().st_ino)
                           for path in self.registries}, registry_identities)
-        self.assertIn('checkpoint failed', owner['diagnostic'].read_text())
+        self.assertIn('This media may remain reserved in this folder.', owner['diagnostic'].read_text())
+        self.assertFalse((self.output / 'same-media.mp4.part').exists())
         self.finish(self.launch(), 75)
 
 

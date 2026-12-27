@@ -5449,7 +5449,13 @@ format IDs remain refused; the tests do not silently normalize those IDs.
 Colon-bearing IDs are accepted literally, without claiming their filename
 portability on every SMB/Windows server.
 
-In the coordination suite, fail the first state replacement during native
+In the coordination suite, fail a read in the second registry and the
+subsequent save in the first. Keep the read error and cause, record the
+write error as a note and verify both records remain unchanged. After a
+failed cleanup save, verify the warning and a later refusal with status 75
+even without a partial file.
+
+Fail the first state replacement during native
 preflight, both at admission and just before a native transfer. A new
 partial file must remain intact. Require two passive checkpoints without
 resume authority and refusal on retry. With an unchanged admitted partial,

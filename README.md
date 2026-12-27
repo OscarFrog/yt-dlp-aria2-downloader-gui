@@ -415,7 +415,7 @@ Include the application version and diagnostic identifier when reporting a probl
 | `ENOSPC` / `EDQUOT` | Free space and quota on both the local workspace and destination. |
 | `PRIVATE_STORAGE` after file creation | If the log says the file identity could not be confirmed, an empty private file may remain. Check local storage before retrying. |
 | Access or mount error | Permissions, mount availability and credentials; keep private workspace permissions private. |
-| Existing file or reserved media | Preserve the file; wait for the other download to stop. Never delete locks to bypass a refusal. |
+| Existing file or reserved media | Keep the file. If another download is running, wait for it to stop. If saving the checkpoint failed, this media may remain reserved in this folder (exit 75), even without a `.part` file. Check the log. Never delete locks to bypass a refusal. |
 | `probe-timeout` | FFprobe or the track verification process may have timed out or exited early. Check the reported media location and available storage before retrying. |
 | Validation or uncertain copy | Read the specific diagnostic. A remux source path is its last known location. Check what remains there before retrying. |
 

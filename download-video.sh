@@ -200,7 +200,7 @@ cleanup() {
             --state "${RESOURCE_STATE_FILE}" --registry "${RESOURCE_LOCK_ROOT}" \
             "${RESOURCE_REGISTRY_OPTIONS[@]}" \
             --completed-path "${RESOURCE_COMPLETED_PATH}" "${checkpoint_options[@]}"; then
-            engine_stderr 'Warning: resource ownership checkpoint failed; ambiguous media will not be resumed.'
+            engine_stderr 'Warning: resource ownership checkpoint failed. This media may remain reserved in this folder.'
         fi
     fi
     if [[ -n ${DOWNLOAD_PGID_FILE} ]]; then

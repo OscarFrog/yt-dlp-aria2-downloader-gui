@@ -650,6 +650,8 @@ failure opening or reading a registry determines the save diagnostic even if
 the shared inventory or a later write also fails. A note on the first failure
 identifies that secondary error without replacing the original cause. As with
 other cleanup failures, the engine warns and preserves its original exit status.
+A single remaining active checkpoint can still block a later request for the
+same media in that folder with 75, even if no partial file remains.
 No active or ambiguous historical record is moved or silently adopted. This coordinates
 new/old engines while their locks exist and leaves active records in both roots
 for checkpoint-aware older engines after a crash. It cannot repair two old
