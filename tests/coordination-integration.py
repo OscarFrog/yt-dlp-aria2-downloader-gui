@@ -2322,11 +2322,11 @@ exec_zenity() {
 validated_retained_log_path() { printf -v "$1" '%s' retained; }
 view_retained_log() { printf 'view\n'; }
 show_error_with_log() {
-    [[ $1 == 'Interface error' && $2 == 'The completion dialog timed out.' ]] || exit 82
+    [[ $1 == 'Interface error' && $2 == 'The file was saved, but the completion dialog timed out.' ]] || exit 82
     printf 'timeout\n'
 }
 show_zenity_error() {
-    [[ $ZENITY_STATUS == 70 && $1 == 'Zenity could not display the completion dialog.' ]] || exit 83
+    [[ $ZENITY_STATUS == 70 && $1 == 'The file was saved, but Zenity could not display the completion dialog.' ]] || exit 83
     [[ $ZENITY_ERROR == 'synthetic diagnostic' ]] || exit 84
     printf 'error\n'
 }

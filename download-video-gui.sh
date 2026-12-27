@@ -4263,10 +4263,10 @@ show_success_dialog() {
         5)
             show_error_with_log \
                 'Interface error' \
-                'The completion dialog timed out.'
+                'The file was saved, but the completion dialog timed out.'
             ;;
         *)
-            show_zenity_error 'Zenity could not display the completion dialog.'
+            show_zenity_error 'The file was saved, but Zenity could not display the completion dialog.'
             ;;
     esac
 }

@@ -424,6 +424,9 @@ Emplacements par défaut (les personnalisations XDG sont prises en charge) :
 Les journaux des exécutions réussies sont normalement supprimés. Les journaux
 conservés sont privés, expurgés des URL, limités à 8 Mio et supprimés après
 15 jours lors de la préparation d'une nouvelle session GUI.
+Si la fenêtre de fin tarde à répondre ou ne peut pas s’ouvrir après
+l’enregistrement du fichier, celui-ci reste dans le dossier de destination.
+L’interface peut conserver un journal pour cette erreur d’affichage.
 Pendant la découverte des métadonnées et les téléchargements, stderr de yt-dlp
 est remplacé par des diagnostics contrôlés : URL non prise en charge, certaines
 erreurs HTTP, format indisponible ou avis générique de confidentialité. Ces

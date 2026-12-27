@@ -313,6 +313,7 @@ test_mock_gui_progress_completion() {
     local new_download_bundle new_download_config new_download_marker
     local new_download_state new_download_tmp progress_check_status
     local renamed_gui
+    local media="${OUTPUT_DIR}/Mock media [abc123].webm"
     local -a completion_error_logs=() completion_timeout_logs=()
 
     # The mock waits for the extraction label before replaying a download
@@ -372,7 +373,7 @@ test_mock_gui_progress_completion() {
 
     # A timeout after successful publication must keep the live diagnostic
     # until it has been sanitized and offered through the shared View log UI.
-    rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
+    rm -f -- "${media}"
     completion_timeout_state="${TEST_ROOT}/completion-timeout-state"
     completion_timeout_log_dir="${completion_timeout_state}/yt-dlp-aria2-downloader"
     completion_timeout_question_log="${TEST_ROOT}/completion-timeout-question.bin"
@@ -384,8 +385,11 @@ test_mock_gui_progress_completion() {
         MOCK_COMPLETION_QUESTION_STATUS=5 \
         MOCK_QUESTION_ARGS_LOG="${completion_timeout_question_log}" \
         "${GUI_UNDER_TEST}"
+    [[ -f ${media} && ! -L ${media} ]] || fail 'The completion dialog timeout lost the published media.'
+    assert_file_text_lf "${media}" 'mock media payload' \
+        'The completion dialog timeout changed the published media.' 'Cannot compare the published media'
     assert_diagnostic_question "${completion_timeout_question_log}" \
-        'The completion dialog timed out.' \
+        'The file was saved, but the completion dialog timed out.' \
         'completion-timeout retained diagnostic'
     shopt -s nullglob
     completion_timeout_logs=("${completion_timeout_log_dir}"/download-*.log)
@@ -401,7 +405,7 @@ test_mock_gui_progress_completion() {
 
     # A technical failure of the completion dialog exposes its bounded Zenity
     # diagnostic and still retains the completed session log during EXIT cleanup.
-    rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
+    rm -f -- "${media}"
     completion_error_state="${TEST_ROOT}/completion-error-state"
     completion_error_log_dir="${completion_error_state}/yt-dlp-aria2-downloader"
     completion_error_question_log="${TEST_ROOT}/completion-error-question.bin"
@@ -414,8 +418,11 @@ test_mock_gui_progress_completion() {
         MOCK_COMPLETION_QUESTION_ERROR='Simulated completion dialog failure.' \
         MOCK_QUESTION_ARGS_LOG="${completion_error_question_log}" \
         "${GUI_UNDER_TEST}"
+    [[ -f ${media} && ! -L ${media} ]] || fail 'The completion dialog error lost the published media.'
+    assert_file_text_lf "${media}" 'mock media payload' \
+        'The completion dialog error changed the published media.' 'Cannot compare the published media'
     assert_diagnostic_question "${completion_error_question_log}" \
-        'Zenity could not display the completion dialog.' \
+        'The file was saved, but Zenity could not display the completion dialog.' \
         'completion-dialog technical diagnostic'
     assert_file_contains "${completion_error_question_log}" \
         'Select View log to inspect the private interface diagnostic.' \
@@ -434,7 +441,7 @@ test_mock_gui_progress_completion() {
 
     # New download re-execs the resolved source path. Exercise a deliberately
     # renamed installation and cancel the second lifecycle at its URL dialog.
-    rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
+    rm -f -- "${media}"
     new_download_bundle="${TEST_ROOT}/renamed-gui-bundle"
     new_download_config="${TEST_ROOT}/renamed-gui-config"
     new_download_marker="${TEST_ROOT}/renamed-gui-second-cycle"

@@ -2634,6 +2634,9 @@ The automated suite checks, among other things:
 - deletion of successful-download logs and retention of failure logs, with
   shared View log/Close actions for every interactive failure that has a safely
   sanitized diagnostic and fail-closed refusal to open the raw live log;
+- for completion dialog statuses 5 and 42, check the saved file type and
+  exact bytes, the success status and the diagnostic confirming the save.
+  Ignore any action printed by the failed dialog and check log retention.
 - preservation of the live log's path and inode while a real producer writes
   after an error snapshot and shutdown remains unconfirmed; the snapshot stays
   separate and sanitized, and confirmed cleanup removes the private session

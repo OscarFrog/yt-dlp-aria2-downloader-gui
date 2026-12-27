@@ -344,6 +344,9 @@ claiming post-return immutability.
    status or a technical failure into success. Completion actions require
    exact button labels even under inherited case-insensitive matching. Open
    folder requires status zero and an empty response.
+   Once the final path is confirmed, a timeout or technical failure of the
+   completion dialog leaves the download successful. The diagnostic tells
+   the user the file was saved. Ignore any button text from the failed dialog.
    The engine, GUI and progress monitor count the
    bytes read including actual LF separators and compare against the size of
    the regular record. A NUL silently skipped by Bash must invalidate the

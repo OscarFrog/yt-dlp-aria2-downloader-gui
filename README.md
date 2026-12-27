@@ -398,6 +398,9 @@ Default locations (XDG overrides are supported):
 
 Successful-run logs are normally removed. Retained logs are private, URL-redacted,
 limited to 8 MiB and removed after 15 days when a new GUI session is prepared.
+If the completion dialog times out or cannot open after the file has been
+saved, the file stays in the destination folder. The GUI may keep a log
+for the dialog error.
 During metadata discovery and downloads, yt-dlp stderr is replaced by controlled
 diagnostics: unsupported URL, selected HTTP errors, unavailable format, or a
 generic privacy notice. These categories report what yt-dlp says; they do not
