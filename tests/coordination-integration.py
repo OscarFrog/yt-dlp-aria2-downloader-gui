@@ -2203,16 +2203,21 @@ printf '%s\n' "$code" >receipt
 if [[ $code == missing ]]; then exit 0; fi
 exit "$code"
 '''
+        advice = 'Check the destination folder before retrying. The file may already be there.\n'
         for outcome, receipt, status, stdout in (
             ('0', '0', 0, 'result 0\n'),
             ('missing', 'missing', 1, 'The download worker exit status is unavailable.\n'),
-            ('42', '42', 1, 'stop\nThe progress monitor failed with status 42.\n'),
-            ('stalled', 'term', 1, 'stop\nCould not confirm progress monitor exit after the dialog closed.\n'),
+            ('42', '42', 1, 'stop\nThe progress monitor failed with status 42. ' + advice),
+            ('stalled', 'term', 1, 'stop\nCould not confirm progress monitor exit after the dialog closed. ' + advice),
         ):
             with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as work:
                 root = Path(work).resolve()
                 os.mkfifo(root / 'progress')
                 os.mkfifo(root / 'gate')
+                media = root / 'saved.mkv'
+                if outcome == '42':
+                    media.write_bytes(b'complete')
+                    (root / 'result').write_bytes(os.fsencode(media) + b'\n')
                 (root / 'monitor').write_text(monitor, encoding='utf-8')
                 completed = subprocess.run(
                     ['bash', '-s', '--', str(PROJECT / 'private-process-signals.sh'), outcome],
@@ -2221,6 +2226,10 @@ exit "$code"
                 self.assertEqual((root / 'dialog').read_bytes(), b'dialog\n')
                 self.assertEqual((root / 'receipt').read_bytes(), (receipt + '\n').encode())
                 self.assertEqual((root / 'released').exists(), outcome != 'stalled')
+                if outcome == '42':
+                    self.assertEqual(media.read_bytes(), b'complete')
+                else:
+                    self.assertFalse(media.exists())
                 self.assertEqual((completed.returncode, completed.stdout, completed.stderr), (status, stdout.encode(), b''))
                 self.assertEqual((root / 'monitor.err').read_bytes(), b'')
                 self.assertEqual((root / 'dialog.err').read_bytes(), b'')

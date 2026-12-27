@@ -193,8 +193,9 @@ From a ZIP or Git directory instead:
    reports a recognized value for each. **Cancel** requests a stop. If the file
    has already been saved and the result is confirmed, the GUI can still show
    completion. In that case, any reported publication error takes precedence.
-   After success, use
-   **Open folder**, **New download** or **Close**.
+   If the progress monitor fails, check the destination folder before
+   retrying. The file may already be there.
+   After success, use **Open folder**, **New download** or **Close**.
 
 ### Authenticated YouTube HLS video
 

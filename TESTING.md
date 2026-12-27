@@ -2339,6 +2339,9 @@ An uncertain stop must retain the worker for EXIT instead of opening a
 dialog. For an admitted FIFO, close it after 100 and make the
 dialog acknowledge EOF. Release the producer for natural statuses 0 and 42,
 then withhold release and require observed TERM and a technical failure.
+For status 42, supply a saved file and a result record. Leave both absent
+for the stalled monitor. In each failure case, require status 1 and advice
+to check the destination before retrying. Verify the saved bytes survive.
 The fixture's fallback exit must never stand in for observed shutdown.
 
 In the runtime dependency scenarios, use a private destination and verify

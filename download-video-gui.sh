@@ -4086,7 +4086,7 @@ run_progress_dialog() {
             'Progress monitor diagnostic:'
         show_error_with_log \
             'Download failed' \
-            "${monitor_failure}"
+            "${monitor_failure} Check the destination folder before retrying. The file may already be there."
         exit 1
     fi
 
