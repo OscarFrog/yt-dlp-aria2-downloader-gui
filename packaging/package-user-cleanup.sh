@@ -516,6 +516,9 @@ discover_cleanup_data_homes() {
         elif [[ ${candidate} != "${default_data}" ]]; then
             if custom_runtime_root_is_owned "${candidate}" "${home}"; then
                 discovered_data_homes+=("${candidate}")
+            elif [[ ${candidate} -ef ${default_data} ]]; then
+                # Both names refer to the entry already selected above.
+                warn 'custom runtime marker lacks a matching ownership sentinel; already covered by the default data directory'
             else
                 warn "custom runtime marker lacks a matching ownership sentinel; preserving: ${candidate}"
             fi

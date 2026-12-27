@@ -547,6 +547,27 @@ test_forged_marker_preservation() {
     assert_present "${foreign_data}/${APP_ID}/runtime/valuable/keep"
 }
 
+test_default_data_alias_diagnostic() {
+    local home="${root}/home-data-alias"
+    local physical="${root}/data-alias"
+    local marker="${physical}/${APP_ID}/${MARKER}"
+
+    mkdir -p -- "${home}/.local" "${physical}/${APP_ID}/runtime/default"
+    ln -s -- "${physical}" "${home}/.local/share"
+    printf '%s\n' "${physical}" >"${marker}"
+    chmod 600 -- "${marker}"
+    assert_status_split 0 'a second name for the default data directory' \
+        bash "${HELPER}" --user-home "${home}"
+    assert_text_contains "${ASSERT_STDERR}" \
+        'already covered by the default data directory' \
+        'an alias of the default directory is handled there'
+    assert_text_not_contains "${ASSERT_STDERR}" "preserving: ${physical}" \
+        'cleanup must not promise to preserve the default runtime'
+    assert_absent "${physical}/${APP_ID}/runtime"
+    assert_absent "${marker}"
+    assert_present "${home}/.local/share"
+}
+
 test_multiline_marker_rejection() {
     local home="${root}/home-multiline"
     local default_data="${home}/.local/share"
@@ -1156,6 +1177,7 @@ main() {
     test_launcher_migration_preserves_nonlegacy_candidates
     test_valid_custom_xdg_cleanup
     test_forged_marker_preservation
+    test_default_data_alias_diagnostic
     test_multiline_marker_rejection
     test_symlinked_sentinel_rejection
     test_terminal_runtime_symlink

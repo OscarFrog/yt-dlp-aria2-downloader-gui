@@ -2224,7 +2224,10 @@ that tree:
   UTF-8 line and paragraph separators even alongside other non-UTF-8 bytes.
   The caller's locale does not affect the decision. Usage text, warnings and
   removal notices are best effort. A broken output pipe must preserve the
-  helper's status and let independent cleanup continue;
+  helper's status and let independent cleanup continue. If an unverified
+  marker names the default data directory through another path, report
+  that the default selection already covers it. The identity comparison
+  changes only the diagnostic and never selects a directory for removal.
 
 The RPM jobs test install/remove/reinstall and an upgrade from the
 previous immutable release. Each workflow selects its own predecessor, then

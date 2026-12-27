@@ -483,6 +483,8 @@ La désinstallation finale du RPM tente de nettoyer les runtimes gérés vérifi
 et les anciens fichiers utilisateur reconnus. Les mises à niveau les préservent.
 Le nettoyage automatique ignore sans avertissement les répertoires personnels
 absents ou appartenant à un autre compte. Les échecs de nettoyage restent signalés.
+Si un chemin personnalisé et le chemin par défaut désignent le même
+répertoire de données, le nettoyage du répertoire par défaut s’applique.
 Le nettoyage des paquets conserve les liens des lanceurs portables.
 
 Pour un lanceur installé depuis une archive ZIP portable ou un checkout Git, exécutez depuis son dossier source :
