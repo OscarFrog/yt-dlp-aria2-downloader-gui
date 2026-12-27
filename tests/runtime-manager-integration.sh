@@ -913,6 +913,18 @@ fi
                 1, b'', b'Error: unable to inspect the current runtime link.\n'):
             raise AssertionError(('inconclusive link inspection', action, result.returncode, result.stderr))
 
+    # A missing active version requires looking up previous. An inconclusive
+    # lookup must stop automatic recovery before a fresh installation.
+    case = partial_case / 'unknown-previous'
+    case.mkdir()
+    (case / 'current').symlink_to('2.8.1')
+    result = subprocess.run(['bash', '-c', unavailable, 'bash', str(source), 'recover'],
+                            cwd=case, capture_output=True, timeout=5)
+    if (result.returncode != 1 or result.stdout
+            or b'Error: unable to inspect the previous runtime link.' not in result.stderr.splitlines()
+            or b'installing a fresh' in result.stderr):
+        raise AssertionError(('inconclusive previous lookup', result.returncode, result.stderr))
+
     def check_runtime_lookup(parent, expected_errno):
         for leaf in ('child', 'current', 'previous', '.activation-journal'):
             try:

@@ -3586,7 +3586,9 @@ The automated suite checks, among other things:
   without printing the temporary name. Interrupt reads of current and
   previous with partial output. One recovered read of current must keep
   the healthy version. An inconclusive second read must stop recovery
-  without rollback or bootstrap. Reject a directory at previous or at
+  without rollback or bootstrap. With a missing active version, refuse
+  bootstrap if the lookup cannot establish whether `previous` exists.
+  Reject a directory at previous or at
   the installed executable before allocating a download workspace.
   For both components, deny read access to a regular cached executable.
   When the running user cannot read it, require only the two latest-version

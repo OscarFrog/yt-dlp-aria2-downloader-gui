@@ -504,6 +504,8 @@ have changed after an update. If rollback reports an error, check
 `./runtime-manager.sh versions` before retrying. The active version may
 already have changed.
 
+If the manager cannot tell whether a previous version is available,
+automatic recovery stops before requesting a fresh installation.
 If activating a verified version fails, the manager can retry with the local
 file. It will not download that same version again during the command.
 If recovery fails, run `./runtime-manager.sh ensure` again. A new command

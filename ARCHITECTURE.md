@@ -2200,6 +2200,9 @@ An ordinary file at `previous` blocks replay and leaves the journal intact.
 When shell tests cannot find an activation link or the journal, recovery
 requires an explicit `ENOENT` result from a successful `lstat` probe before
 treating the name as absent. A lookup error stops recovery before cleanup.
+Automatic rollback uses the same lookup for `previous` before deciding
+whether a fresh installation is necessary. An inconclusive lookup stops
+that recovery attempt before it requests a new version.
 After restoring the links, recovery must remove the journal before it can
 report success. Once the journal is absent, cleanup of leftover staging
 entries is best effort. A directory matching a temporary name survives

@@ -544,6 +544,8 @@ qui peut avoir changé depuis une mise à jour. En cas d’erreur, vérifiez la
 version active avec `./runtime-manager.sh versions` avant de réessayer.
 La bascule a peut-être déjà eu lieu.
 
+Si le gestionnaire ne peut pas déterminer si une version précédente existe,
+la récupération automatique s’arrête avant de demander une nouvelle installation.
 Si l’activation d’une version vérifiée échoue, le gestionnaire peut réessayer
 avec le fichier local. Il ne téléchargera plus cette même version au cours
 de la commande. Si la récupération échoue, relancez `./runtime-manager.sh ensure`.

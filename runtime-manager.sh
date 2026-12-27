@@ -2126,19 +2126,18 @@ rollback_component() {
             ;;
     esac
 
-    [[ -L ${root}/previous ]] || {
-        # A first installation has no rollback target. Recovery can still
-        # bootstrap it, while an explicit rollback must report the absence.
-        if [[ ${rejection} == remember || -e ${root}/previous ]]; then
-            error "no previous ${component} runtime is available."
-        fi
-        return 1
-    }
     read_runtime_link "${root}" previous previous_target "${rejection:-recover}" || {
         (($? != 3)) || return 3
         error "invalid previous ${component} runtime target."
         return 1
     }
+    # Only a confirmed absence permits first-install recovery.
+    if [[ -z ${previous_target} ]]; then
+        if [[ ${rejection} == remember ]]; then
+            error "no previous ${component} runtime is available."
+        fi
+        return 1
+    fi
     if [[ ${rejection} == remember ]]; then
         read_runtime_link "${root}" current replaced_target || return 1
     fi
