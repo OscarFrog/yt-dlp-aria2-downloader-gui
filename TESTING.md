@@ -3510,6 +3510,9 @@ The automated suite checks, among other things:
   Keep earlier complete records and the other source, including an empty
   shell. Check a complete local last line without LF. No failed record
   or later line from the interrupted source may reach a worker.
+  For both automatic actions, have the fake getent return 2 or 124 after
+  producing a record. Require one warning, status zero and dispatch of
+  only the local record.
   Neither worker may enter its action after observing a missing home
   or uncertain owner. Empty passwd and NSS sources must produce a warning;
 - adversarial cleanup coverage for forged, multi-line, NUL-containing and oversized

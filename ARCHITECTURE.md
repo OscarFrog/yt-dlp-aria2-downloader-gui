@@ -2210,7 +2210,10 @@ that tree:
   byte coverage of the open regular file. NSS input always ends in LF.
   An empty read at status 1 is indistinguishable from EOF. Require
   all six separators and a successful field split even for an empty shell.
-  Keep earlier complete records and the independent source. In both
+  Keep earlier complete records and the independent source. A failed or
+  timed-out `getent` command contributes no records, even if it produced
+  output. Warn once about that source when local records are available.
+  Otherwise, the empty-list warning covers both sources. In both
   automatic passes the dispatcher silently skips missing homes and directories
   owned by another UID before launching a worker. It warns on owner lookup
   failure or a path inspection error. An empty local and NSS account list

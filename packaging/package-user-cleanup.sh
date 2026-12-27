@@ -753,6 +753,9 @@ enumerate_users() {
                 append_account_records records getent 2>/dev/null <<<"${getent_output}" \
                     || warn 'unable to finish reading getent account records'
             fi
+        elif ((${#records[@]} > 0)); then
+            # The empty-list case below already warns when both sources fail.
+            warn 'getent account enumeration failed or timed out'
         fi
     fi
 

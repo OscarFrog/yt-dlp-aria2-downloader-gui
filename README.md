@@ -449,7 +449,9 @@ sudo dnf remove yt-dlp-aria2-downloader-gui
 ```
 
 Final RPM removal attempts cleanup of verified managed runtimes and known legacy
-user files. Upgrades preserve them. Automatic cleanup quietly skips missing
+user files. Upgrades preserve them. Automatic cleanup covers only accounts
+listed by the system. If the account lookup fails or times out, cleanup
+warns and continues with available local records. It quietly skips missing
 home directories and homes owned by another account. Cleanup failures still
 produce warnings. If a custom data path and the default data path name the
 same directory, cleanup of the default directory still applies.

@@ -481,8 +481,11 @@ sudo dnf remove yt-dlp-aria2-downloader-gui
 
 La désinstallation finale du RPM tente de nettoyer les runtimes gérés vérifiés
 et les anciens fichiers utilisateur reconnus. Les mises à niveau les préservent.
-Le nettoyage automatique ignore sans avertissement les répertoires personnels
-absents ou appartenant à un autre compte. Les échecs de nettoyage restent signalés.
+Le nettoyage automatique concerne uniquement les comptes énumérés par le
+système. Si la recherche échoue ou dépasse le délai, il émet un avertissement
+et traite les comptes locaux disponibles. Il ignore sans avertissement les
+répertoires personnels absents ou appartenant à un autre compte. Les échecs
+de nettoyage restent signalés.
 Si un chemin personnalisé et le chemin par défaut désignent le même
 répertoire de données, le nettoyage du répertoire par défaut s’applique.
 Le nettoyage des paquets conserve les liens des lanceurs portables.

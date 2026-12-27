@@ -950,6 +950,36 @@ test_launcher_migration_account_selection() {
     assert_equals 'Warning: unable to enumerate users from /etc/passwd or getent; skipping all-user cleanup' \
         "${ASSERT_STDERR}" 'lack of account records is reported'
 
+    # A failed enumeration can produce a complete-looking record first.
+    # Neither a timeout nor a command failure should silence the local source.
+    for helper_mode in --user-home --user-home-migrate-launcher; do
+        for fault in 2 124; do
+            # shellcheck disable=SC2016 # Arguments belong to the isolated helper.
+            assert_status_split 0 "failed account enumeration (${helper_mode}, ${fault})" bash -c '
+                source "$1" || exit 78
+                fault=$2
+                mode=$3
+                getent() {
+                    printf "%s\n" "partial:x:1002:1012::/sample/partial:/bin/bash"
+                    return "$fault"
+                }
+                timeout() {
+                    [[ $# == 3 && $1 == 8s && $2 == getent && $3 == passwd ]] || exit 91
+                    shift
+                    "$@"
+                }
+                run_as_user() {
+                    [[ $# == 5 && $4 == "$mode" && $5 == enumerated ]] || exit 92
+                    printf "%s:%s:%s\n" "$1" "$2" "$3"
+                }
+                enumerate_users "$mode" <<<"local:x:1001:1011::/sample/local:/bin/bash"
+            ' bash "${account_copy}" "${fault}" "${helper_mode}"
+            assert_equals '1001:1011:/sample/local' "${ASSERT_STDOUT}" 'only the local record is used'
+            assert_equals 'Warning: getent account enumeration failed or timed out' \
+                "${ASSERT_STDERR}" 'the failed account source is reported once'
+        done
+    done
+
     # A failed line read can leave a service record ending just after HOME:.
     # A failed field split can leave all seven assignments looking valid.
     # Observe the injection and every dispatch, including the independent source.
