@@ -2921,7 +2921,10 @@ The automated suite checks, among other things:
 - invoke the Fedora bootstrap without arguments in both static jobs. A real
   or effective UID of zero must produce the account refusal (77) before
   parsing arguments. An ordinary account must receive package usage (2).
-  Both diagnostics go to stderr with empty stdout;
+  Both diagnostics go to stderr with empty stdout. In the parser fixture,
+  require usage status 2 for the development option alone and repeated
+  without a package. Preserve paths beginning with a dash and paths
+  prefixed with `./` with or without the development option.
 - fail-closed rejection of an unsigned PR RPM by the production Fedora bootstrap,
   with unsigned installation permitted only through the explicit
   `--allow-unsigned-dev` development path;

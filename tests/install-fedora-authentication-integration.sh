@@ -1161,6 +1161,33 @@ test_installed_package_queries() {
         'post-transaction ffmpeg-free diagnostic'
 }
 
+test_fedora_arguments() {
+    local library_copy=$1
+    local path=''
+    local -a arguments=(--allow-unsigned-dev)
+
+    while ((${#arguments[@]} <= 2)); do
+        # shellcheck disable=SC2016 # Parse in the child without starting the installer.
+        assert_status_split 2 'development option requires an RPM argument' \
+            bash -c 'source "$1"; shift; parse_fedora_arguments allow path "$@"' \
+            bash "${library_copy}" "${arguments[@]}"
+        assert_text_contains "${ASSERT_STDERR}" 'Usage:' 'missing development RPM usage'
+        assert_equals '' "${ASSERT_STDOUT}" 'missing development RPM produces no result'
+        arguments+=(--allow-unsigned-dev)
+    done
+    for path in -name.rpm ./-name.rpm ./--allow-unsigned-dev; do
+        assert_status_split 0 'a leading dash in a package path is preserved' \
+            bash -s -- "${library_copy}" "${path}" <<'EOF_FEDORA_ARGUMENTS'
+source "$1"
+parse_fedora_arguments allow path "$2"
+[[ $allow == false && $path == "$2" ]] || exit 91
+parse_fedora_arguments allow path --allow-unsigned-dev "$2"
+[[ $allow == true && $path == "$2" ]] || exit 92
+EOF_FEDORA_ARGUMENTS
+        assert_equals '' "${ASSERT_STDERR}" 'valid package path has no diagnostic'
+    done
+}
+
 test_installer_account() {
     local mock_bin=$1
     local expected=69 diagnostic='Error: installation requires Fedora 45 x86_64.'
@@ -1217,6 +1244,7 @@ main() {
     : >"${TEST_ROOT}/dnf.log"
     prepare_fixture "${library_copy}" "${mock_bin}"
     test_runtime_version_report "${library_copy}"
+    test_fedora_arguments "${library_copy}"
     test_required_package_queries "${library_copy}"
     test_installed_package_queries "${library_copy}" "${mock_bin}"
     # A terminal LF in a symlink target must not select its RPM sibling.

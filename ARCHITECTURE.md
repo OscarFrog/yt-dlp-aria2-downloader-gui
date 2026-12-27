@@ -2146,6 +2146,11 @@ installs. Only system operations go through sudo. The runtime manager,
 yt-dlp, Deno and all version probes run as the invoking user. A different
 HOME cannot substitute for a different process identity.
 
+After the account check, the installer expects a package path optionally
+preceded by `--allow-unsigned-dev`. The option alone or repeated in
+place of the path gives usage status 2 before platform detection. Other
+leading dashes in the path are preserved.
+
 The standalone installer authenticates the staged signed application RPM
 against its isolated keyring before configuring RPM Fusion. The persistent
 application key import runs immediately before the signed DNF transaction,

@@ -198,7 +198,7 @@ parse_fedora_arguments() {
         parsed_allow_unsigned_dev=true
         shift
     fi
-    if (($# != 1)); then
+    if (($# != 1)) || [[ $1 == '--allow-unsigned-dev' ]]; then
         # shellcheck disable=SC2310 # The usage text cannot replace the argument error.
         usage || :
         exit 2

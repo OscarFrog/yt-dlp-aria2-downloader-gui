@@ -13,6 +13,8 @@
 
 ### Application fixes
 
+- Show Fedora installer usage when the development option is given
+  alone or repeated in place of the package path.
 - Identify failed RPM queries for the application, FFmpeg and its vendor
   after installation while keeping the original command status.
 - Stop the Fedora installer from reporting success when the version
