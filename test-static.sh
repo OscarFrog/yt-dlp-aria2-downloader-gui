@@ -5325,7 +5325,7 @@ test_static_runtime_regression_contracts() {
         write_runtime_hardening_mocks \
         initialize_runtime_hardening_fixtures \
         test_runtime_setting_bounds \
-        test_oversized_deno_versions \
+        test_deno_version_bounds \
         test_invalid_runtime_path \
         test_mismatched_ytdlp_candidate \
         test_mismatched_deno_candidate \
