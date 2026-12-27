@@ -2181,6 +2181,9 @@ Fedora 45 x86_64 is the only officially supported platform. The graphical refere
 `packaging/install-tree.sh` assembles the shared payload from the physical
 parent of its packaging directory. A relative invocation must ignore
 `CDPATH` and preserve trailing newlines in the source directory name.
+Stage into a fresh tree with both public command names unoccupied. The
+final status message can fail after all payload files and links have been
+placed. Treat a nonzero result as a failed stage even in that case.
 The staging destination still rejects CR and LF. A diagnostic write failure
 preserves the original refusal status. The format-specific builders wrap
 that tree:
@@ -2219,8 +2222,11 @@ that tree:
   failure or a path inspection error. An empty local and NSS account list
   also raises a warning. A worker stops at a missing HOME. Otherwise it must
   establish ownership under its effective UID before entering either action.
-  Explicit single-home requests keep their diagnostics. Both modes
-  reject the placeholder homes `/nonexistent` and `/var/empty` even with a
+  Explicit single-home requests keep their diagnostics. After successful
+  argument and caller checks, a zero status from `--numeric-home` means
+  the dispatcher handled the request. A warning can still indicate a
+  skipped home or a failed worker. Both cleanup and migration reject
+  the placeholder homes `/nonexistent` and `/var/empty` even with a
   trailing slash. After validating HOME, single-home workers drop one final
   slash before building child paths, as in account enumeration. Repeated
   separators remain invalid. Cleanup rejects ASCII controls, UTF-8 C1 controls and the

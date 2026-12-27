@@ -2895,7 +2895,11 @@ The automated suite checks, among other things:
 - construct the native RPM with phase scripts confined to the private build
   workspace. Verify the extracted package license is a regular file matching
   the source bytes with mode `0644`. A failing install-tree command must stop
-  the RPM install phase before copying the license.
+  the RPM install phase before copying the license. As a separate manual
+  check, stage into two fresh trees to test the final message, once with
+  standard output open and once with it closed. Compare file contents,
+  modes and link targets. The latter run must fail even when the trees
+  match.
 - package install-tree layout, stable command symlinks, system desktop entry,
   dedicated hicolor icon, documentation permissions, positive inclusion of the
   native aria2 helper, and exclusion of tests, obsolete images, and the
