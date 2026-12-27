@@ -1415,6 +1415,21 @@ main() {
         bash -c 'source "$1"; initialize_fedora_paths "$2" resolved; [[ ${resolved} -ef $2 ]] && printf resolved' \
         bash "${library_copy}" "${path_case}/candidate.rpm"
     assert_equals resolved "${ASSERT_OUTPUT}" 'valid resolved RPM identity'
+    mkdir -- "${path_case}/directory.rpm"
+    ln -s -- directory.rpm "${path_case}/directory-link.rpm"
+    ln -s -- candidate.rpm "${path_case}/package-link.rpm"
+    # shellcheck disable=SC2016 # Resolve the fixture path in the child.
+    assert_status_split 64 'an RPM suffix on a directory does not make it a package' \
+        bash -c 'source "$1"; initialize_fedora_paths "$2" resolved' \
+        bash "${library_copy}" "${path_case}/directory-link.rpm"
+    assert_equals '' "${ASSERT_STDOUT}" 'no result for an RPM directory'
+    assert_text_contains "${ASSERT_STDERR}" 'Error: not an RPM file: ' 'RPM file type diagnostic'
+    assert_text_contains "${ASSERT_STDERR}" '/directory.rpm' 'name the resolved directory'
+    # shellcheck disable=SC2016 # Compare the resolved target in the child.
+    assert_status_split 0 'a link to a regular RPM file remains valid' \
+        bash -c 'source "$1"; initialize_fedora_paths "$2" resolved; [[ ${resolved} -ef $3 ]]' \
+        bash "${library_copy}" "${path_case}/package-link.rpm" "${path_case}/candidate.rpm"
+    assert_equals '' "${ASSERT_STDERR}" 'no diagnostic for a regular RPM target'
     test_staging_signal_registration "${library_copy}" "${mock_bin}"
 
     assert_status 0 'authenticated RPM Fusion bootstrap' \

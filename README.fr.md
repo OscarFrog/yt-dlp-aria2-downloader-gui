@@ -64,6 +64,12 @@ packages=(./*-1.fc45.x86_64.rpm)
 (( ${#packages[@]} == 1 )) && [[ -f ${packages[0]} ]] && bash ./install-fedora.sh "${packages[0]}"
 ```
 
+Si la dernière commande ne lance rien, vérifiez qu’un seul fichier du
+répertoire courant correspond à `*-1.fc45.x86_64.rpm`. L’installateur
+accepte un lien vers un fichier ordinaire dont le nom se termine par
+`.rpm`. Il refuse un dossier portant ce suffixe avant d’examiner le
+paquet (code 64).
+
 Lancez l’installateur depuis votre compte, sans le préfixer par `sudo`.
 Il appelle `sudo` pour les opérations système. Il refuse de démarrer sous
 root (code 77), y compris pour un RPM de développement. Les runtimes sont

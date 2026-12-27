@@ -241,7 +241,7 @@ initialize_fedora_paths() {
         exit 66
     fi
     resolved_rpm=${resolved_rpm%$'\n.'}
-    [[ ${resolved_rpm} == *.rpm ]] || {
+    [[ ${resolved_rpm} == *.rpm && -f ${resolved_rpm} ]] || {
         error "not an RPM file: ${resolved_rpm}"
         exit 64
     }

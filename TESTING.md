@@ -2929,7 +2929,10 @@ The automated suite checks, among other things:
   and sudo both unavailable, require the diagnostic naming realpath.
   After a successful platform check, omit only sudo from the command path.
   Expect 127 and the missing command diagnostic before path resolution
-  for both a present and an absent RPM fixture.
+  for both a present and an absent RPM fixture. After path resolution,
+  reject a link to a directory named `directory.rpm` with 64 and name
+  the target. Accept a link to a regular file ending in `.rpm` in the
+  same parent directory, whose name ends in a newline.
 - fail-closed rejection of an unsigned PR RPM by the production Fedora bootstrap,
   with unsigned installation permitted only through the explicit
   `--allow-unsigned-dev` development path;

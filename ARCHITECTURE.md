@@ -2152,7 +2152,10 @@ place of the path gives usage status 2 before platform detection. Other
 leading dashes in the path are preserved. After platform detection,
 check sudo last among the required commands, before resolving the RPM
 path. A missing sudo at this stage returns 127. Keep the check at the
-point of use in case command availability changes.
+point of use in case command availability changes. A path that cannot
+be resolved returns 66. Require the resolved target to be a regular file
+with a `.rpm` suffix before querying RPM. A directory with that suffix
+is a path error (64). A link to a regular RPM file remains valid.
 
 The standalone installer authenticates the staged signed application RPM
 against its isolated keyring before configuring RPM Fusion. The persistent

@@ -64,6 +64,11 @@ packages=(./*-1.fc45.x86_64.rpm)
 (( ${#packages[@]} == 1 )) && [[ -f ${packages[0]} ]] && bash ./install-fedora.sh "${packages[0]}"
 ```
 
+If the last command does nothing, check that exactly one file matches
+`*-1.fc45.x86_64.rpm` in the current directory. The installer accepts a
+link to a regular file ending in `.rpm`. It rejects a directory with
+that suffix before inspecting the package (exit 64).
+
 Run the installer from your own account, without prefixing it with `sudo`.
 It calls `sudo` for system operations. It refuses to start as root (exit 77),
 including for development RPMs. This keeps runtime installation and version
