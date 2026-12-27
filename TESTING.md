@@ -2947,8 +2947,10 @@ The automated suite checks, among other things:
   its status even after printing a version. An empty first line fails with 65.
   Neither case may print a success report. After both managed probes
   succeed, simulate an empty version from the application and aria2 and
-  an empty first line followed by details from FFmpeg. Each must return
-  65 and identify the failed check before printing any success message.
+  an empty first line followed by details from FFmpeg. Also make each
+  of the three commands fail after printing a version. Verify the exact
+  call order and stop at the first failed check with status 65 and a
+  diagnostic naming the program. No success message may be printed.
 - root-owned Fedora staging mutation tests that replace the original
   application and RPM Fusion key/package inputs immediately after copying, then
   prove that isolated verification, system key import, and DNF all consume only

@@ -929,7 +929,8 @@ esac
 EOF_VERSION_MANAGER
     chmod 0700 -- "${root}/runtime-manager.sh"
     for mode in success nightly failed-ytdlp failed-deno empty-ytdlp empty-deno \
-        empty-application empty-ffmpeg empty-aria2; do
+        empty-application empty-ffmpeg empty-aria2 \
+        failed-application failed-ffmpeg failed-aria2; do
         diagnostic=''
         case ${mode} in
             success | nightly) expected=0 ;;
@@ -942,15 +943,15 @@ EOF_VERSION_MANAGER
                 expected=65
                 diagnostic='Error: unable to read the managed Deno version.'
                 ;;
-            empty-application)
+            empty-application | failed-application)
                 expected=65
                 diagnostic='Error: unable to read the installed application version.'
                 ;;
-            empty-ffmpeg)
+            empty-ffmpeg | failed-ffmpeg)
                 expected=65
                 diagnostic='Error: unable to read the installed FFmpeg version.'
                 ;;
-            empty-aria2)
+            empty-aria2 | failed-aria2)
                 expected=65
                 diagnostic='Error: unable to read the installed aria2 version.'
                 ;;
@@ -966,19 +967,25 @@ export YTDLP_ARIA2_YTDLP_CHANNEL=stable
 [[ ${mode} != nightly ]] || YTDLP_ARIA2_YTDLP_CHANNEL=nightly
 exec 3>"$2/calls"
 fixture_application() {
+    printf 'application\n' >&3
     [[ $mode == empty-application ]] && return 0
     printf 'fixture application\n'
+    [[ ${mode} != failed-application ]] || return 23
 }
 ffmpeg() {
+    printf 'ffmpeg\n' >&3
     if [[ $mode == empty-ffmpeg ]]; then
         printf '\nother details\n'
         return 0
     fi
     printf 'fixture ffmpeg\n'
+    [[ ${mode} != failed-ffmpeg ]] || return 23
 }
 aria2c() {
+    printf 'aria2\n' >&3
     [[ $mode == empty-aria2 ]] && return 0
     printf 'fixture aria2\n'
+    [[ ${mode} != failed-aria2 ]] || return 23
 }
 fixture_ytdlp() {
     printf 'yt-dlp\n' >&3
@@ -1009,6 +1016,13 @@ EOF_VERSION_REPORT
         [[ ${mode} != nightly ]] || expected_calls='update nightly'
         expected_calls+=$'\npath yt-dlp\npath deno\nyt-dlp'
         [[ ${mode} == *-ytdlp ]] || expected_calls+=$'\ndeno'
+        case ${mode} in
+            success | nightly | *-aria2) expected_calls+=$'\napplication\nffmpeg\naria2' ;;
+            *-ffmpeg) expected_calls+=$'\napplication\nffmpeg' ;;
+            *-application) expected_calls+=$'\napplication' ;;
+            *-ytdlp | *-deno) : ;;
+            *) test_error "Unknown probe sequence: ${mode}" ;;
+        esac
         assert_equals "${expected_calls}" "$(<"${root}/calls")" "runtime update, path and probe order (${mode})"
         if [[ ${mode} == success || ${mode} == nightly ]]; then
             reported_version=2026.01.01
@@ -1018,7 +1032,7 @@ EOF_VERSION_REPORT
             assert_text_contains "${ASSERT_STDOUT}" $'\n'"${reported_version}"$'\ndeno 2.0.0\n' 'initial runtime versions'
             assert_text_contains "${ASSERT_STDOUT}" "yt-dlp      : ${reported_version}"$'\nDeno        : deno 2.0.0' 'reported versions'
             assert_text_not_contains "${ASSERT_STDOUT}" 'engine details' 'Deno version first line only'
-        elif [[ ${mode} == empty-application || ${mode} == empty-ffmpeg || ${mode} == empty-aria2 ]]; then
+        elif [[ ${mode} == *-application || ${mode} == *-ffmpeg || ${mode} == *-aria2 ]]; then
             assert_text_contains "${ASSERT_STDOUT}" 'deno 2.0.0' 'both managed probes completed before the report'
             assert_text_not_contains "${ASSERT_STDOUT}" 'Installation completed successfully.' 'no incomplete version report'
         else
