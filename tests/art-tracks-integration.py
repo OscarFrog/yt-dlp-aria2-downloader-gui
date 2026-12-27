@@ -1340,6 +1340,7 @@ class CatalogueTests(unittest.TestCase):
             (remote, {"Accept": "text/plain"}, True),
             (remote, {"Host": host}, False),
             (remote, {"X-Track": "fixture"}, False),
+            (local, {"X-Track": "fixture"}, True),
             (local, {"Host": host}, True),
         ):
             with self.subTest(target=target, fields=sorted(supplied)):
@@ -1349,6 +1350,7 @@ class CatalogueTests(unittest.TestCase):
                 def respond(_handler, request):
                     url = request.full_url
                     seen.append((url, request.get_header("Host"), request.get_header("Accept")))
+                    self.assertEqual(request.get_header("X-track"), supplied.get("X-Track"))
                     self.assertLessEqual(len(seen), 2)
                     self.assertIn(url, (MASTER, target))
                     body = io.BytesIO(b"" if url == MASTER else b"ok")
