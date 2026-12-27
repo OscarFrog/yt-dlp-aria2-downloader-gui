@@ -3709,6 +3709,9 @@ For the output, the source, the pre-remux baseline and the retained
 components, remove, add or rename a packet evidence key, then try non-object
 entries for each stream. Require an inventory refusal before comparing those
 clocks. Keep evidence in sync when removing a stream from a test fixture.
+Check the retained inventory once per validation and reuse the checked
+streams in video-then-audio order. Change a retained audio language and
+require a refusal before comparing clocks.
 For media validation, distinguish missing or unavailable stream origins from
 invalid ones at duration, packet probing and final comparison. Exercise flags
 and packet presence with Boolean and fractional impostors as well as integers.

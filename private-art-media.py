@@ -770,7 +770,8 @@ def probe_components(plan: dict, expected: dict) -> dict:
     return result
 
 
-def validate_component_records(records: dict, expected: dict, plan: dict) -> list[Path]:
+def validate_component_records(records: dict, expected: dict, plan: dict) -> tuple[list[Path], list[dict]]:
+    """Return the checked paths and streams in video-then-audio order."""
     paths = component_paths(plan, expected)
     if (not version_one(records) or records.get("plan_digest") != expected["plan_digest"]
             or records.get("selection_digest") != expected["selection_digest"]
@@ -779,8 +780,8 @@ def validate_component_records(records: dict, expected: dict, plan: dict) -> lis
     for path, entry, selected in zip(paths, records["files"], [expected["video"], *expected["audio"]]):
         if entry.get("path") != str(path) or entry.get("source_identity") != selected["source_identity"]:
             raise MediaError("Source timing provenance changed")
-    check_counts(records, expected, source=True)
-    return paths
+    video, audio, _ = check_counts(records, expected, source=True)
+    return paths, [*video, *audio]
 
 
 def matches_component_identity(saved: object, observed: list[int]) -> bool:
@@ -789,7 +790,7 @@ def matches_component_identity(saved: object, observed: list[int]) -> bool:
 
 
 def cleanup_components(records: dict, expected: dict, plan: dict) -> None:
-    paths = validate_component_records(records, expected, plan)
+    paths, _ = validate_component_records(records, expected, plan)
     parent = paths[0].parent
     descriptor = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
@@ -932,9 +933,8 @@ def validate_media(probe: dict, expected: dict, plan: dict, *, source: bool = Fa
     video, audio, subtitles = check_counts(probe, expected, source=source)
     evidence = checked_packet_evidence(probe)
     if components is not None:
-        validate_component_records(components, expected, plan)
-        original_video, original_audio, _ = check_counts(components, expected, source=True)
-        compare_clocks([*video, *audio], evidence, [*original_video, *original_audio], checked_packet_evidence(components))
+        _, original_streams = validate_component_records(components, expected, plan)
+        compare_clocks([*video, *audio], evidence, original_streams, checked_packet_evidence(components))
     video_duration = decimal_value(evidence[str(video[0]["index"])].get("duration"), positive=True)
     if video_duration is None:
         raise MediaError("Output has no usable video duration")

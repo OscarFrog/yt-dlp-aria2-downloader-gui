@@ -997,11 +997,38 @@ class MediaValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(MEDIA.MediaError, "packets end"):
             MEDIA.validate_media(self.probe, self.expected, {}, source=True)
 
+    def component_fixture(self, source: dict) -> list[Path]:
+        self.expected.update(plan_digest="1" * 64, selection_digest="2" * 64)
+        source.update(version=1, plan_digest=self.expected["plan_digest"],
+                      selection_digest=self.expected["selection_digest"], files=[])
+        paths = [Path("/private/video"), Path("/private/audio")]
+        tracks = [self.expected["video"], *self.expected["audio"]]
+        for index, (path, track) in enumerate(zip(paths, tracks, strict=True), 3):
+            track["source_identity"] = str(index) * 64
+            source["files"].append({"path": str(path), "source_identity": track["source_identity"]})
+        return paths
+
+    def test_retained_streams_are_checked_once_before_clock_comparison(self) -> None:
+        source = copy.deepcopy(self.probe)
+        self.remove_fixture_subtitle(source)
+        self.add_fixture_clocks(source, self.probe)
+        paths = self.component_fixture(source)
+        with (mock.patch.object(MEDIA, "component_paths", return_value=paths),
+              mock.patch.object(MEDIA, "check_counts", wraps=MEDIA.check_counts) as counts):
+            MEDIA.validate_media(self.probe, self.expected, {}, components=source)
+            self.assertEqual(sum(call.args[0] is source for call in counts.call_args_list), 1)
+            source["streams"][1]["tags"]["language"] = "deu"
+            with mock.patch.object(MEDIA, "compare_clocks") as compare:
+                with self.assertRaisesRegex(MEDIA.MediaError, "language differs"):
+                    MEDIA.validate_media(self.probe, self.expected, {}, components=source)
+                compare.assert_not_called()
+
     def test_packet_inventory_matches_every_stream_before_comparing_clocks(self) -> None:
         source = copy.deepcopy(self.probe)
         self.remove_fixture_subtitle(source)
         self.add_fixture_clocks(source, self.probe)
         MEDIA.validate_media(self.probe, self.expected, {}, baseline=source)
+        paths = self.component_fixture(source)
         for phase in ("output", "source", "baseline", "components"):
             original = self.probe if phase == "output" else source
             for index in original["packet_evidence"]:
@@ -1019,7 +1046,7 @@ class MediaValidationTests(unittest.TestCase):
                     with (self.subTest(phase=phase, index=index, fault=fault),
                           self.assertRaisesRegex(MEDIA.MediaError, "^Packet evidence does not match the stream inventory$")):
                         if phase == "components":
-                            with mock.patch.object(MEDIA, "validate_component_records", return_value=[]):
+                            with mock.patch.object(MEDIA, "component_paths", return_value=paths):
                                 MEDIA.validate_media(self.probe, self.expected, {}, components=probe)
                         elif phase == "baseline":
                             MEDIA.validate_media(self.probe, self.expected, {}, baseline=probe)
@@ -2081,7 +2108,7 @@ class MediaValidationTests(unittest.TestCase):
                                           "parent_identity": [parent.st_dev, parent.st_ino]})
             paths[1].unlink()
             paths[1].symlink_to(paths[0])
-            with mock.patch.object(MEDIA, "validate_component_records", return_value=paths):
+            with mock.patch.object(MEDIA, "validate_component_records", return_value=(paths, [])):
                 with self.assertRaisesRegex(MEDIA.MediaError, "identity changed"):
                     MEDIA.cleanup_components(records, self.expected, {})
             self.assertTrue(paths[0].is_file())
@@ -2097,7 +2124,7 @@ class MediaValidationTests(unittest.TestCase):
             parent = root.stat()
             records = {"files": [{"identity": MEDIA.file_identity(selected.stat()),
                                     "parent_identity": [parent.st_dev, parent.st_ino]}]}
-            with mock.patch.object(MEDIA, "validate_component_records", return_value=[selected]):
+            with mock.patch.object(MEDIA, "validate_component_records", return_value=([selected], [])):
                 for key, index, changed in (("identity", 2, True), ("identity", 2, 1.0),
                                             ("parent_identity", 0, float(parent.st_dev))):
                     with self.subTest(key=key, index=index, changed=changed):
@@ -2129,7 +2156,7 @@ class MediaValidationTests(unittest.TestCase):
                     def late_close(fd):
                         real_close(fd)
                         raise secondary
-                    with (mock.patch.object(MEDIA, "validate_component_records", return_value=[path]),
+                    with (mock.patch.object(MEDIA, "validate_component_records", return_value=([path], [])),
                           mock.patch.object(os, "close", side_effect=late_close) as closed,
                           mock.patch.object(os, "unlink", side_effect=primary if fault == "unlink" else os.unlink),
                           self.assertRaises((MEDIA.MediaError, OSError)) as caught):
