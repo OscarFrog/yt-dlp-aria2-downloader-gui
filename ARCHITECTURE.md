@@ -2191,6 +2191,9 @@ Before announcing installation success, require a successful version
 probe and a nonempty first line from the application, FFmpeg and aria2.
 A failed or empty result from these final checks stops the report with
 status 65. Reuse the two managed runtime versions already obtained.
+The earlier yt-dlp and Deno probes name the runtime on failure and
+preserve the command's status. A successful command with an empty first
+line produces the same diagnostic with status 65.
 
 The Fedora 45 RPM Fusion Free URL follows packaging revisions. Both the
 installed query and the staged file must identify exactly one

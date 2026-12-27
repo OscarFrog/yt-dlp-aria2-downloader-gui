@@ -71,8 +71,10 @@ checks under the account that will use the application.
 
 The installer needs `awk`, provided by Fedora’s `gawk` package. After
 checking the platform, it checks for the required commands, including
-`awk` and `sudo`, before opening your RPM. If a command is missing, it
-names the first one it cannot find and exits with status 127.
+`awk` and `sudo`, before opening your RPM. If a command in this list is
+missing, it names the first one it cannot find and exits with status 127.
+If `grep`, `uname` or `rpm` is missing during the earlier platform check,
+the installer cannot confirm the platform and exits with status 69.
 
 Use the bootstrap rather than installing the RPM directly on a fresh Fedora
 system. It verifies the signatures, enables RPM Fusion Free when needed,
@@ -95,6 +97,10 @@ If the local RPM database cannot establish whether RPM Fusion Free or
 If RPM cannot confirm that the application and `ffmpeg` are installed or
 cannot query the `ffmpeg` vendor, the installer identifies the failed
 check and keeps RPM's exit status.
+
+If a version check for yt-dlp or Deno fails, the installer names the
+runtime and keeps the command's exit status. An empty first line after
+a successful command gives status 65.
 
 Before reporting success, the installer checks that the application,
 FFmpeg and aria2 each return a version. If a check fails or the first

@@ -854,6 +854,7 @@ update_managed_runtimes() {
     local managed_ytdlp=''
     local managed_deno=''
     local detected_ytdlp='' detected_deno=''
+    local probe_status=0
 
     runtime_manager="${PRIVATE_DIR}/runtime-manager.sh"
     [[ -x ${runtime_manager} ]] || {
@@ -869,14 +870,22 @@ update_managed_runtimes() {
 
     # Report the same successful probes without launching either runtime again.
     detected_ytdlp=$(LC_ALL=C YTDLP_NO_PLUGINS=1 "${managed_ytdlp}" \
-        --ignore-config --no-plugin-dirs --no-update --version) || return "$?"
+        --ignore-config --no-plugin-dirs --no-update --version) || {
+        probe_status=$?
+        error 'unable to read the managed yt-dlp version.'
+        return "${probe_status}"
+    }
     detected_ytdlp=${detected_ytdlp%%$'\n'*}
     [[ -n ${detected_ytdlp} ]] || {
         error 'unable to read the managed yt-dlp version.'
         return 65
     }
     printf '%s\n' "${detected_ytdlp}"
-    detected_deno=$(LC_ALL=C "${managed_deno}" --version) || return "$?"
+    detected_deno=$(LC_ALL=C "${managed_deno}" --version) || {
+        probe_status=$?
+        error 'unable to read the managed Deno version.'
+        return "${probe_status}"
+    }
     detected_deno=${detected_deno%%$'\n'*}
     [[ -n ${detected_deno} ]] || {
         error 'unable to read the managed Deno version.'

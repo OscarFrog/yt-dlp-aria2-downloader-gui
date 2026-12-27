@@ -934,13 +934,14 @@ EOF_VERSION_MANAGER
         diagnostic=''
         case ${mode} in
             success | nightly) expected=0 ;;
-            failed-ytdlp | failed-deno) expected=23 ;;
-            empty-ytdlp)
+            empty-ytdlp | failed-ytdlp)
                 expected=65
+                [[ ${mode} != failed-ytdlp ]] || expected=23
                 diagnostic='Error: unable to read the managed yt-dlp version.'
                 ;;
-            empty-deno)
+            empty-deno | failed-deno)
                 expected=65
+                [[ ${mode} != failed-deno ]] || expected=23
                 diagnostic='Error: unable to read the managed Deno version.'
                 ;;
             empty-application | failed-application)

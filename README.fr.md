@@ -72,8 +72,10 @@ ainsi installés et vérifiés sous le compte qui utilisera l’application.
 L’installateur a besoin de la commande `awk`, fournie par le paquet
 `gawk` de Fedora. Après avoir contrôlé la plateforme, il vérifie la
 présence des commandes requises, dont `awk` et `sudo`, avant d’ouvrir
-le RPM. Il indique la première commande manquante et se termine alors
-avec le code 127.
+le RPM. Il indique la première commande manquante de cette liste et se
+termine alors avec le code 127. Si `grep`, `uname` ou `rpm` manque dès
+la détection de la plateforme, il ne peut pas la confirmer et se termine
+avec le code 69.
 
 Utilisez le bootstrap plutôt qu'une installation directe du RPM sur une Fedora
 fraîche. Il vérifie les signatures, active RPM Fusion Free si nécessaire,
@@ -98,6 +100,10 @@ Si la base RPM locale ne permet pas de déterminer si RPM Fusion Free ou
 Si RPM ne peut pas confirmer l’installation de l’application ou de
 `ffmpeg`, ou identifier le fournisseur de `ffmpeg`, l’installateur
 indique le contrôle en échec et conserve le code de sortie de RPM.
+
+Si la lecture de la version de yt-dlp ou de Deno échoue, l’installateur
+nomme le programme concerné et conserve le code de sortie de la commande.
+Si la commande réussit mais que la première ligne est vide, le code est 65.
 
 Avant d’annoncer la réussite de l’installation, l’installateur vérifie
 que l’application, FFmpeg et aria2 renvoient chacun une version. Si un
