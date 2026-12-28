@@ -12,6 +12,7 @@ It is deliberately non-executable; invoke it with python3.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from collections.abc import Mapping
 from contextlib import contextmanager, redirect_stderr, suppress
 import copy
@@ -161,7 +162,6 @@ class DiscoveredTrack(TypedDict):
     forced: NotRequired[bool]
     default: NotRequired[bool]
     quarantine_reason: NotRequired[str]
-    base: NotRequired[str]
     id: NotRequired[str]
     label: NotRequired[str]
 
@@ -1120,15 +1120,9 @@ def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict
     private_tracks: dict[str, dict[str, DiscoveredTrack]] = {"audio": {}, "subtitles": {}}
     public_tracks = {}
     for kind, items in (("audio", audio), ("subtitles", subtitles)):
-        counts = {}
-        for item in items:
-            base = item["language"]
-            if item["role"] == "forced":
-                base += "-forced"
-            counts[base] = counts.get(base, 0) + 1
-            item["base"] = base
-        for item in items:
-            key = item.pop("base")
+        bases = [item["language"] + ("-forced" if item["role"] == "forced" else "") for item in items]
+        counts = Counter(bases)
+        for item, key in zip(items, bases, strict=True):
             title = track_title(item["language"], item["role"], item.get("original", False))
             if counts[key] > 1:
                 suffix = item["source_identity"][:10]

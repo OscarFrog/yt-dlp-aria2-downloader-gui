@@ -589,6 +589,15 @@ class CatalogueTests(unittest.TestCase):
                                   "fr": [dict(source, url=BASE + "full.vtt")]}
         self.assertEqual(ARTE.choose(self.catalogue())["subtitles"], ["fr"])
 
+        # The full language tag and the forced suffix can generate the same key.
+        self.plan["subtitles"] = {"fr": [dict(source, forced=True),
+                                         dict(source, url=BASE + "full.vtt", language="fr-forced", forced=False)]}
+        tracks = self.catalogue()["_private"]["subtitles"]
+        self.assertEqual(len(tracks), 2)
+        for key, item in tracks.items():
+            self.assertEqual(key, "fr-forced-" + item["source_identity"][:10])
+            self.assertNotIn("base", item)
+
     def test_numeric_accessibility_flags_exclude_only_the_marked_resources(self):
         original = next(row for row in self.plan["formats"] if row.get("language") == "ja")
         translation = self.plan["subtitles"]["fr"][0]
