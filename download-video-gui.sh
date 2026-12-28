@@ -2643,9 +2643,7 @@ select_url() {
         return 2
     }
     entered_authority=${entered_url#*://}
-    entered_authority=${entered_authority%%/*}
-    entered_authority=${entered_authority%%\?*}
-    entered_authority=${entered_authority%%\#*}
+    entered_authority=${entered_authority%%[/?#]*}
     if [[ ${entered_authority} == *@* ]]; then
         show_error 'URLs containing user information are not accepted.'
         return 2
@@ -2664,9 +2662,7 @@ url_is_youtube() {
     local url_host=''
 
     url_authority=${requested_url#*://}
-    url_authority=${url_authority%%/*}
-    url_authority=${url_authority%%\?*}
-    url_authority=${url_authority%%\#*}
+    url_authority=${url_authority%%[/?#]*}
     [[ ${url_authority} != *@* ]] || return 1
 
     url_host=${url_authority%%:*}
@@ -2685,9 +2681,7 @@ url_is_arte() {
     (($# == 1)) || return 2
     local authority=${1#*://}
     local host=''
-    authority=${authority%%/*}
-    authority=${authority%%\?*}
-    authority=${authority%%\#*}
+    authority=${authority%%[/?#]*}
     [[ ${authority} != *@* ]] || return 1
     host=${authority%%:*}
     host=${host,,}

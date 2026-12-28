@@ -3369,9 +3369,7 @@ PY_PRIVATE_REQUEST
     fi
 
     url_authority=${URL#*://}
-    url_authority=${url_authority%%/*}
-    url_authority=${url_authority%%\?*}
-    url_authority=${url_authority%%\#*}
+    url_authority=${url_authority%%[/?#]*}
     if [[ ${url_authority} == *@* ]]; then
         error 'URLs containing user information are not accepted.'
         exit 2

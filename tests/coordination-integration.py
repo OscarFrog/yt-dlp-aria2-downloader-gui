@@ -807,6 +807,9 @@ echo accepted
         expected = 'https://media.invalid/été%20x'
         for name, value, gui_status, message, cli_message in (
             ('ordinary', expected, 0, 'accepted', ''),
+            ('path-at', 'https://media.invalid/@text', 0, 'accepted', ''),
+            ('query-at', 'https://media.invalid?x=@text', 0, 'accepted', ''),
+            ('fragment-at', 'https://media.invalid#x=@text', 0, 'accepted', ''),
             ('http', expected.replace('https:', 'http:'), 0, 'accepted', ''),
             ('scheme', expected.replace('https:', 'HTTPS:'), 2, 'syntax', syntax),
             ('padding', ' \u2003' + expected + ' ', 0, 'accepted', syntax),
@@ -824,7 +827,7 @@ echo accepted
                 ):
                     with self.subTest(case=name, language=language, gui=actor is dialog), \
                             tempfile.TemporaryDirectory() as work:
-                        accepted = value if name == 'http' else expected
+                        accepted = expected if name == 'padding' else value
                         script = f'expected={shlex.quote(accepted)}\npayload={shlex.quote(value)}\n' + actor
                         result = subprocess.run(['bash', '-s'], input=script.encode(), cwd=work, capture_output=True,
                                                 env=dict(os.environ, LC_ALL=language), timeout=5)
@@ -838,6 +841,10 @@ echo accepted
         actor = source.removesuffix('main "$@"\n') + r'''
 expected_locale=$LC_ALL
 LAST_PROFILE=video
+for separator in / '?' '#'; do
+    url_is_youtube "https://media.invalid${separator}x=.youtube.com" && exit 87
+    url_is_arte "https://media.invalid${separator}x=.arte.tv" && exit 88
+done
 unset reply
 run_zenity_capture() {
     [[ $1 == selected && $2 == --list && $3 == --radiolist ]] || exit 81
