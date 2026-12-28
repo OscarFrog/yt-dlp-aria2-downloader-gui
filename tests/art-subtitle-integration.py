@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import errno
+import hashlib
 import importlib.util
 import os
 import re
@@ -35,7 +36,7 @@ VTT = ("\ufeffWEBVTT\r\n\r\nSTYLE\r\n::cue(.unused) { color: red; }\r\n\r\n"
        "second\r\n00:00:47.000 --> 00:00:48.001\r\nChevauchement\r\n").encode()
 
 
-def sample_plan(*, with_subtitles=True):
+def sample_plan(*, with_subtitles=True, extra_subtitle=False):
     video = {"format_id": "video", "url": "https://example.invalid/video.m3u8", "ext": "mp4",
              "vcodec": "avc1", "acodec": "none", "protocol": "m3u8_native"}
     audio = {"format_id": "日本語", "url": "https://example.invalid/audio.m3u8", "ext": "mp4",
@@ -43,6 +44,8 @@ def sample_plan(*, with_subtitles=True):
     raw = {"id": "subtitles-test", "extractor_key": "ArteTV", "duration": 60,
            "formats": [video, audio], "subtitles": {"fr": [{"url": "https://example.invalid/full.vtt", "ext": "vtt", "protocol": "https"}]},
            "requested_downloads": [{"requested_formats": [video, audio], "filename": "/tmp/subtitles-test.mkv"}]}
+    if extra_subtitle:
+        raw["subtitles"]["de"] = [dict(raw["subtitles"]["fr"][0], url="https://example.invalid/de.vtt")]
     catalogue = TRACKS.build_catalogue(raw, lambda *_args: (_ for _ in ()).throw(AssertionError("unexpected network")))
     selection = TRACKS.choose(catalogue, "all") if with_subtitles else TRACKS.choose(catalogue, "custom", ["ja"], [])
     plan, expected, _options = TRACKS.apply_selection(raw, catalogue, selection)
@@ -811,8 +814,11 @@ else:
             SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg=self.fake_ffmpeg("empty-after-probe"))
 
     def test_original_vtt_is_retained_unchanged(self):
-        SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg=self.fake_ffmpeg("empty"))
+        reference = SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg=self.fake_ffmpeg("empty"))
         self.assertEqual((self.directory / "source.fr.vtt").read_bytes(), VTT)
+        digest = hashlib.sha256(VTT).hexdigest()
+        self.assertEqual(reference["tracks"][0]["source_sha256"], digest)
+        self.assertEqual(reference["tracks"][0]["raw_fragment_sha256"], [digest])
 
     def test_fifo_source_fails_without_blocking(self):
         path = self.directory / "fifo.vtt"
@@ -924,6 +930,8 @@ else:
         convert.assert_not_called()
         self.assertFalse(track["native_cues_exact"])
         self.assertEqual(track["conversion"], "controlled-srt")
+        self.assertEqual(track["source_sha256"], hashlib.sha256(native).hexdigest())
+        self.assertEqual(track["raw_fragment_sha256"], [hashlib.sha256(part).hexdigest() for part in (first, second)])
         self.assertEqual(SUBS.parse_srt(Path(track["path"]).read_bytes()), [
             {"start_ms": 1000, "end_ms": 2000, "text": "A"},
             {"start_ms": 6000, "end_ms": 7000, "text": "B"}])
@@ -1084,6 +1092,36 @@ else:
         self.assertEqual(failed_parents, {(fixture.st_dev, fixture.st_ino)})
         self.assertTrue(os.path.samestat(fixture, self.directory.stat(follow_symlinks=False)))
         self.assertNotIn("prepared.fr.srt", os.listdir(self.directory))
+
+    @mock.patch.object(SUBS, "ffmpeg_capability", return_value=False)
+    def test_total_limit_precedes_invalid_webvtt(self, _capability):
+        def check(total):
+            for limit, error in ((total - 1, "Original subtitle evidence exceeds the total byte limit"),
+                                 (total, "Source is not a WebVTT file")):
+                with self.subTest(total=total, limit=limit), mock.patch.object(SUBS, "MAX_TOTAL", limit):
+                    with self.assertRaisesRegex(SUBS.SubtitleError, f"^{error}$"):
+                        SUBS.build_reference(self.plan, self.expected, self.directory)
+
+        invalid = b"garbage"
+        (self.directory / "source.fr.vtt").write_bytes(invalid)
+        check(len(invalid))
+        self.prepare_hls([VTT, invalid], VTT, "#EXTM3U\n#EXTINF:5,\na.vtt\n#EXTINF:5,\nb.vtt\n#EXT-X-ENDLIST\n")
+        check(2 * len(VTT) + len(invalid))
+
+    def test_total_limit_carries_between_tracks(self):
+        plan, expected = sample_plan(extra_subtitle=True)
+        first, second = (track["id"] for track in expected["subtitles"])
+        pair = self.directory / "pair"
+        pair.mkdir(mode=0o700)
+        invalid = b"garbage"
+        SUBS.write_private_bytes(pair / f"source.{first}.vtt", VTT)
+        SUBS.write_private_bytes(pair / f"source.{second}.vtt", invalid)
+        with (mock.patch.object(SUBS, "ffmpeg_capability", return_value=False),
+              mock.patch.object(SUBS, "MAX_TOTAL", len(VTT) + len(invalid) - 1),
+              self.assertRaisesRegex(SUBS.SubtitleError, "^Original subtitle evidence exceeds the total byte limit$")):
+            SUBS.build_reference(plan, expected, pair)
+        self.assertTrue((pair / f"prepared.{first}.srt").is_file())
+        self.assertFalse((pair / f"prepared.{second}.srt").exists())
 
     def test_aggregate_byte_limit_is_checked_before_parsing_next_fragment(self):
         first = mapped_vtt("00:00:00.000", 0, "00:00:01.000", "00:00:02.000")

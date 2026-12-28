@@ -493,6 +493,7 @@ def build_reference(plan: dict, expected: dict, directory: Path, *, ffmpeg: str 
         total_bytes += len(native_bytes)
         if total_bytes > MAX_TOTAL:
             raise SubtitleError("Original subtitle evidence exceeds the total byte limit")
+        native_sha256 = hashlib.sha256(native_bytes).hexdigest()
         raw_hashes = []
         if source.get("protocol") in ("m3u8", "m3u8_native"):
             structure = playlist_structure(source.get("hls_media_playlist_data", ""))
@@ -530,10 +531,8 @@ def build_reference(plan: dict, expected: dict, directory: Path, *, ffmpeg: str 
         else:
             native = parse_webvtt(native_bytes)
             native_cues = native["cues"]
-            raw_hashes.append(hashlib.sha256(native_bytes).hexdigest())
+            raw_hashes.append(native_sha256)
             cues, timeline = normalize_fragments([native])
-        if total_bytes > MAX_TOTAL:
-            raise SubtitleError("Original subtitle evidence exceeds the total byte limit")
         if not cues:
             raise SubtitleError("Selected subtitle source is genuinely empty; select another track or disable subtitles")
         expected_cues = normalized_cues(cues)
@@ -578,7 +577,7 @@ def build_reference(plan: dict, expected: dict, directory: Path, *, ffmpeg: str 
                     or parse_srt(read_private_bytes(copied)) != expected_cues):
                 raise SubtitleError("FFmpeg cannot preserve repeated subtitle cues; select another track or disable subtitles")
         reference["tracks"].append({"id": key, "path": str(prepared), "sha256": hashlib.sha256(payload).hexdigest(),
-                                    "source_sha256": hashlib.sha256(native_bytes).hexdigest(), "raw_fragment_sha256": raw_hashes,
+                                    "source_sha256": native_sha256, "raw_fragment_sha256": raw_hashes,
                                     "source_identity": target["source_identity"], "cues": expected_cues,
                                     "source_cues": cues, "timeline": timeline, "native_cues_exact": native_exact,
                                     "conversion": conversion})
