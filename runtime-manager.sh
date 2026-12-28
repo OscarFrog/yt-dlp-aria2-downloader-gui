@@ -310,6 +310,7 @@ validate_runtime_path_chain() {
     local physical_path=''
     local current_path=''
     local component=''
+    local metadata=''
     local owner=''
     local root_owner=''
     local mode=''
@@ -345,13 +346,15 @@ validate_runtime_path_chain() {
             error "managed-runtime path component is not a safe directory: ${current_path}"
             return 73
         fi
-        if ! owner=$(LC_ALL=C stat -c '%u' -- "${current_path}" 2>/dev/null) \
-            || ! mode=$(LC_ALL=C stat -c '%a' -- "${current_path}" 2>/dev/null); then
+        if ! metadata=$(LC_ALL=C stat -c '%u:%a' -- "${current_path}" 2>/dev/null) \
+            || [[ ${metadata} != *:* ]]; then
             if [[ ${2:-required} != optional ]]; then
                 error 'unable to inspect managed-runtime directory ownership or permissions.'
             fi
             return 73
         fi
+        owner=${metadata%%:*}
+        mode=${metadata#*:}
         if [[ ${owner} != "${root_owner}" && ${owner} != "${EUID}" ]]; then
             error "managed-runtime path component has an unexpected owner: ${current_path}"
             return 73
