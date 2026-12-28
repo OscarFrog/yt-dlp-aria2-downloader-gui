@@ -1203,6 +1203,29 @@ else:
             SUBS.build_reference(self.plan, self.expected, self.directory)
         self.assertFalse((self.directory / "prepared.fr.srt").exists())
 
+    def test_fragment_inventory_requires_a_complete_count(self):
+        cue = b"WEBVTT\n\n00:01.000 --> 00:02.000\nA\n"
+        self.prepare_hls([cue], cue, "#EXTM3U\n#EXTINF:2,\na.vtt\n#EXT-X-ENDLIST\n")
+        fragment = self.directory / "source.fr.vtt.part-Frag1"
+        extra = fragment.with_name(fragment.name + ".part")
+        SUBS.write_private_bytes(extra, cue)
+
+        def interrupted():
+            yield fragment
+            yield extra
+            raise OSError(errno.EIO, "inventory interrupted")
+
+        mismatch = "Preserved subtitle fragments differ from the frozen playlist"
+        with mock.patch.object(SUBS, "ffmpeg_capability", return_value=False):
+            with self.assertRaisesRegex(SUBS.SubtitleError, mismatch):
+                SUBS.build_reference(self.plan, self.expected, self.directory)
+            with mock.patch.object(Path, "glob", return_value=iter(())), self.assertRaisesRegex(SUBS.SubtitleError, mismatch):
+                SUBS.build_reference(self.plan, self.expected, self.directory)
+            with mock.patch.object(Path, "glob", return_value=interrupted()), self.assertRaises(OSError) as caught:
+                SUBS.build_reference(self.plan, self.expected, self.directory)
+            self.assertEqual(caught.exception.errno, errno.EIO)
+        self.assertFalse((self.directory / "prepared.fr.srt").exists())
+
     def test_missing_raw_fragment_rejects_partial_source(self):
         first = mapped_vtt("00:00:00.000", 0, "00:00:01.000", "00:00:02.000")
         self.prepare_hls([first], first, "#EXTM3U\n#EXTINF:2,\na.vtt\n#EXTINF:2,\nb.vtt\n#EXT-X-ENDLIST\n")

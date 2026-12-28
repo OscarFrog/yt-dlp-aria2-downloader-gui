@@ -532,8 +532,8 @@ def build_reference(plan: dict, expected: dict, directory: Path, *, ffmpeg: str 
                 raise SubtitleError("Subtitle references an active STYLE class across fragments; standard SRT cannot preserve it")
             # Unplanned fragment files could otherwise hide an incomplete or
             # different native transfer under a superficially valid filename.
-            present = list(directory.glob(f"source.{key}.vtt.part-Frag*"))
-            if len(present) != fragment_count:
+            present_count = sum(1 for _ in directory.glob(f"source.{key}.vtt.part-Frag*"))
+            if present_count != fragment_count:
                 raise SubtitleError("Preserved subtitle fragments differ from the frozen playlist")
             cues, timeline = normalize_fragments(fragments, structure["discontinuities"])
             # HlsFD can join two cues when a fragment lacks a final LF.
