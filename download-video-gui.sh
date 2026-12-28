@@ -3416,18 +3416,16 @@ try:
         if (len(choices) > (15 if kind == 'audio' else 33) or len(choices) != len(set(choices))
                 or any(item not in available for item in choices)):
             raise ValueError('invalid or repeated choice ID')
-        if kind == 'audio':
-            if not choices:
-                raise ValueError('missing audio')
-            result = ['custom', '|'.join(choices)]
-        elif NONE_ID in choices and len(choices) > 1:
+        if kind == 'audio' and not choices:
+            raise ValueError('missing audio')
+        if kind == 'subtitles' and (not choices or choices == [NONE_ID]):
+            result = ['none', '']
+        elif kind == 'subtitles' and NONE_ID in choices:
             # A checkbox list has no live mutual exclusion. Return the complete
             # valid conflicting state for an inline retry; never infer intent.
-            result = ['conflict', '|'.join(choices)]
-        elif not choices or choices == [NONE_ID]:
-            result = ['none', '']
+            result = ['conflict', answer]
         else:
-            result = ['custom', '|'.join(choices)]
+            result = ['custom', answer]
     else:
         raise ValueError('invalid GUI operation')
     # 0xff cannot occur in UTF-8. A valid ID prefix is not a complete choice.
