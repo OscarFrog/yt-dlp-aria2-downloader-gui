@@ -1227,8 +1227,16 @@ class MediaValidationTests(unittest.TestCase):
             MEDIA.validate_media(self.probe, self.expected, {})
 
     def test_audio_duration_must_match_selected_source(self) -> None:
-        self.probe["packet_evidence"]["1"]["duration"] = "4"
-        with self.assertRaisesRegex(MEDIA.MediaError, "duration differs"):
+        for duration in ("4", "18.999"):
+            self.probe["packet_evidence"]["1"]["duration"] = duration
+            with self.subTest(duration=duration), self.assertRaisesRegex(
+                    MEDIA.MediaError, r"^Video or audio duration differs from its selected source\Z"):
+                MEDIA.validate_media(self.probe, self.expected, {})
+
+        # Exactly 1 s from the selected audio, but 1.5 s from the video.
+        self.expected["audio"][0]["duration"] = 20.5
+        self.probe["packet_evidence"]["1"].update(duration="21.5", target="20.5", end="21.5")
+        with self.assertRaisesRegex(MEDIA.MediaError, r"^Audio and video durations are inconsistent\Z"):
             MEDIA.validate_media(self.probe, self.expected, {})
 
         # A missing requested duration falls back to the measured video.
@@ -1262,6 +1270,7 @@ class MediaValidationTests(unittest.TestCase):
         for duration, requested, video_target, seek, target, wrong in (
                 (100, 99, "98", "95", "103", "102.02"),
                 (99, 100, "97.02", "95", "103", "103.001"),
+                (98, 100, "96.04", "95", "103", "103.001"),
                 (400, 400, "395", "395", "400", "397")):
             with self.subTest(duration=duration):
                 self.expected["video"]["duration"] = duration
