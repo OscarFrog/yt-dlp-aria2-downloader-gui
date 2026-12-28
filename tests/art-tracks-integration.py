@@ -1072,6 +1072,12 @@ class CatalogueTests(unittest.TestCase):
         self.assertEqual(len(request["subtitles"]), 5)
         self.assertEqual(len(expected["subtitles"]), 4)
         ARTE.validate_plan_provenance(selected, expected)
+        aliases = selected["arte_selection"]["subtitle_aliases"]
+        removed_id, = aliases
+        with mock.patch.dict(aliases, {removed_id: removed_id}):
+            updated = dict(expected, plan_digest=ARTE.canonical_digest(selected))
+            with self.assertRaisesRegex(ARTE.ArteError, "^Subtitle alias identity proof changed$"):
+                ARTE.validate_plan_provenance(selected, updated)
         selected["_arte_sources"]["subtitle_aliases"][0]["content_identity"] = "0" * 64
         expected["plan_digest"] = ARTE.canonical_digest(selected)
         with self.assertRaisesRegex(ARTE.ArteError, "identity proof changed"):
