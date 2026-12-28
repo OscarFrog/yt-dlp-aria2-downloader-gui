@@ -1181,6 +1181,30 @@ install_runtime_staged_file "${RUNTIME_ROOT}/candidate" \
     "${RUNTIME_ROOT}/.second.new" || exit 82
 remove_runtime_temporary staged || exit 83
 [[ ! -e ${RUNTIME_ROOT}/.second.new && ${install_calls} == 2 ]] || exit 84
+# EXIT would otherwise hide a stale registration after the last component.
+DENO_ROOT=${RUNTIME_ROOT}
+validate_deno() {
+    VALIDATED_DENO_VERSION=2.9.5
+    [[ $1 == *.new ]] || return 0
+    staged_copy=$1
+    case ${failure} in
+        probe) return 1 ;;
+        version) VALIDATED_DENO_VERSION=2.9.4 ;;
+    esac
+}
+mv() { [[ ${failure} != move ]] && command mv "$@"; }
+activate_version() { :; }
+for failure in probe version move success; do
+    staged_copy='' status=0
+    install_deno_candidate "${RUNTIME_ROOT}/candidate" 2.9.5 || status=$?
+    [[ -n ${staged_copy} && ! -e ${staged_copy} && ! -L ${staged_copy} &&
+        -z ${RUNTIME_TEMP_PATHS[staged]+x} ]] || exit 107
+    if [[ ${failure} == success ]]; then
+        [[ ${status} == 0 && -x ${DENO_ROOT}/2.9.5/deno ]] || exit 108
+    else
+        [[ ${status} == 1 && ! -e ${DENO_ROOT}/2.9.5/deno ]] || exit 109
+    fi
+done
 printf 'staging cleanup complete\n' || exit 100
 '''
     completed = subprocess.run(['bash','-c',partial_install,'bash',str(source),str(partial_case.resolve(strict=True))],
