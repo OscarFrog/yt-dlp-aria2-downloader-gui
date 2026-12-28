@@ -4800,14 +4800,15 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
         exited = SimpleNamespace(si_pid=pid, si_code=os.CLD_EXITED, si_status=37)
         killed = SimpleNamespace(si_pid=pid, si_code=os.CLD_KILLED, si_status=signal.SIGKILL)
         dumped = SimpleNamespace(si_pid=pid, si_code=os.CLD_DUMPED, si_status=signal.SIGABRT)
+        stopped = SimpleNamespace(si_pid=pid, si_code=os.CLD_STOPPED, si_status=signal.SIGSTOP)
         other = SimpleNamespace(si_pid=pid + 1, si_code=os.CLD_EXITED, si_status=0)
         for case, recovery, expected in (
                 ('exit', exited, 37), ('signal', killed, 137), ('dumped', dumped, 134),
-                ('wrong child', other, 69),
+                ('wrong child', other, 69), ('stopped', stopped, 69), ('no event', None, 69),
                 ('missing', None, 69), ('secondary', PermissionError(errno.EACCES, 'secondary'), 69),
                 ('cancel', exited, 143), ('cancel missing', None, 143)):
             handlers = {}
-            missing = recovery is None
+            missing = case in ('missing', 'cancel missing')
 
             def refuse(number, options):
                 self.assertEqual((number, options), (pid, 0))
