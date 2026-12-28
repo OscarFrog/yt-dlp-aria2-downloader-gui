@@ -1482,13 +1482,52 @@ retain_identical_runtime_file() {
     return 2
 }
 
+# Both components share one staging slot. Retire the copy registered by
+# this attempt on every exit so the other component can still update.
+install_runtime_candidate_file() {
+    local component=$1 candidate=$2 expected_version=$3 installed=$4
+    local version_dir=${installed%/*}
+    local staged="${version_dir}/.${installed##*/}.$$.new"
+    local staged_version=''
+    local retention_status=0
+
+    [[ ${component} == yt-dlp || ${component} == Deno ]] || return 1
+    if [[ -L ${version_dir} || (-e ${version_dir} && ! -d ${version_dir}) ]]; then
+        error "unsafe ${component} version directory: ${version_dir}"
+        return 1
+    fi
+    mkdir -p -- "${version_dir}" || return 1
+    chmod -- 00700 "${version_dir}" || return 1
+    retain_identical_runtime_file "${candidate}" "${installed}" || retention_status=$?
+    ((retention_status == 0)) && return 0
+    ((retention_status == 1)) || return 1
+
+    install_runtime_staged_file "${candidate}" "${staged}" || return 1
+    case ${component} in
+        yt-dlp) validate_ytdlp "${staged}" && staged_version=${VALIDATED_YTDLP_VERSION} ;;
+        Deno) validate_deno "${staged}" && staged_version=${VALIDATED_DENO_VERSION} ;;
+        *) false ;;
+    esac || {
+        remove_runtime_temporary staged || true
+        return 1
+    }
+    if [[ ${staged_version} != "${expected_version}" ]]; then
+        remove_runtime_temporary staged || true
+        error "staged ${component} runtime changed version during installation."
+        return 1
+    fi
+    mv -Tf -- "${staged}" "${installed}" || {
+        remove_runtime_temporary staged || true
+        return 1
+    }
+    remove_runtime_temporary staged || return 1
+}
+
 install_ytdlp_candidate() {
     local candidate=$1
     local expected_version=$2
     local version=''
-    local version_dir=''
-    local staged=''
-    local retention_status=0
+    local installed=''
 
     validate_ytdlp "${candidate}" || return 1
     version=${VALIDATED_YTDLP_VERSION}
@@ -1501,39 +1540,9 @@ install_ytdlp_candidate() {
         return 1
     }
 
-    version_dir="${YTDLP_ROOT}/${version}"
-    if [[ -L ${version_dir} || (-e ${version_dir} && ! -d ${version_dir}) ]]; then
-        error "unsafe yt-dlp version directory: ${version_dir}"
-        return 1
-    fi
-    mkdir -p -- "${version_dir}" || return 1
-    chmod -- 00700 "${version_dir}" || return 1
-    if retain_identical_runtime_file "${candidate}" "${version_dir}/${YTDLP_ASSET}"; then
-        retention_status=0
-    else
-        retention_status=$?
-    fi
-    if ((retention_status == 1)); then
-        staged="${version_dir}/.${YTDLP_ASSET}.$$.new"
-        install_runtime_staged_file "${candidate}" "${staged}" || return 1
-        validate_ytdlp "${staged}" || {
-            remove_runtime_temporary staged || true
-            return 1
-        }
-        if [[ ${VALIDATED_YTDLP_VERSION} != "${expected_version}" ]]; then
-            remove_runtime_temporary staged || true
-            error 'staged yt-dlp runtime changed version during installation.'
-            return 1
-        fi
-        mv -Tf -- "${staged}" "${version_dir}/${YTDLP_ASSET}" || {
-            remove_runtime_temporary staged || true
-            return 1
-        }
-        remove_runtime_temporary staged || return 1
-    elif ((retention_status != 0)); then
-        return 1
-    fi
-    validate_ytdlp "${version_dir}/${YTDLP_ASSET}" || return 1
+    installed="${YTDLP_ROOT}/${version}/${YTDLP_ASSET}"
+    install_runtime_candidate_file yt-dlp "${candidate}" "${expected_version}" "${installed}" || return 1
+    validate_ytdlp "${installed}" || return 1
     if [[ ${VALIDATED_YTDLP_VERSION} != "${expected_version}" ]]; then
         error 'installed yt-dlp runtime does not match its immutable version directory.'
         return 1
@@ -1548,9 +1557,7 @@ install_deno_candidate() {
     local candidate=$1
     local expected_version=$2
     local version=''
-    local version_dir=''
-    local staged=''
-    local retention_status=0
+    local installed=''
 
     validate_deno "${candidate}" || return 1
     version=${VALIDATED_DENO_VERSION}
@@ -1559,39 +1566,9 @@ install_deno_candidate() {
         return 1
     fi
 
-    version_dir="${DENO_ROOT}/${version}"
-    if [[ -L ${version_dir} || (-e ${version_dir} && ! -d ${version_dir}) ]]; then
-        error "unsafe Deno version directory: ${version_dir}"
-        return 1
-    fi
-    mkdir -p -- "${version_dir}" || return 1
-    chmod -- 00700 "${version_dir}" || return 1
-    if retain_identical_runtime_file "${candidate}" "${version_dir}/deno"; then
-        retention_status=0
-    else
-        retention_status=$?
-    fi
-    if ((retention_status == 1)); then
-        staged="${version_dir}/.deno.$$.new"
-        install_runtime_staged_file "${candidate}" "${staged}" || return 1
-        validate_deno "${staged}" || {
-            remove_runtime_temporary staged || true
-            return 1
-        }
-        if [[ ${VALIDATED_DENO_VERSION} != "${expected_version}" ]]; then
-            remove_runtime_temporary staged || true
-            error 'staged Deno runtime changed version during installation.'
-            return 1
-        fi
-        mv -Tf -- "${staged}" "${version_dir}/deno" || {
-            remove_runtime_temporary staged || true
-            return 1
-        }
-        remove_runtime_temporary staged || return 1
-    elif ((retention_status != 0)); then
-        return 1
-    fi
-    validate_deno "${version_dir}/deno" || return 1
+    installed="${DENO_ROOT}/${version}/deno"
+    install_runtime_candidate_file Deno "${candidate}" "${expected_version}" "${installed}" || return 1
+    validate_deno "${installed}" || return 1
     if [[ ${VALIDATED_DENO_VERSION} != "${expected_version}" ]]; then
         error 'installed Deno runtime does not match its immutable version directory.'
         return 1
