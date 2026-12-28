@@ -35,6 +35,7 @@ if SPEC is None or SPEC.loader is None:
 TRACKS = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(TRACKS)
 MAX_BYTES = 8 * 1024 * 1024
+MAX_LINE_CHARS = 65536
 MAX_CUES = 100000
 MAX_FRAGMENTS = TRACKS.MAX_SUBTITLE_FRAGMENTS
 MAX_TOTAL = 64 * 1024 * 1024
@@ -88,8 +89,13 @@ def normalized_input(payload: bytes | str) -> str:
     payload = payload.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     if "\0" in payload:
         raise SubtitleError("Subtitle contains an invalid zero byte")
-    if any(len(line) > 65536 for line in payload.split("\n")):
-        raise SubtitleError("Subtitle line exceeds the size limit")
+    # Start on a line boundary. The last LF in the window proves all skipped lines fit.
+    start = 0
+    while start + MAX_LINE_CHARS < len(payload):
+        end = payload.rfind("\n", start, start + MAX_LINE_CHARS + 1)
+        if end < 0:
+            raise SubtitleError("Subtitle line exceeds the size limit")
+        start = end + 1
     return payload
 
 

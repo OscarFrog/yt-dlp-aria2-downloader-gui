@@ -356,6 +356,21 @@ class ParserTests(unittest.TestCase):
             SUBS.parse_webvtt(bytearray(data))
         self.assertEqual(SUBS.parse_webvtt(VTT.replace(b"\r\n", b"\r")), SUBS.parse_webvtt(VTT))
 
+    def test_line_length_counts_characters_after_newline_conversion(self):
+        full = "y" * 65536
+        last = "x\n" + full + "\n" + full
+        for text in (last, "é" * 65536, full + "\r\nz", full + "\rz", "\n" * 200000):
+            for value in (text, text.encode()):
+                with self.subTest(kind=type(value).__name__, length=len(value)):
+                    self.assertEqual(SUBS.normalized_input(value), text.replace("\r\n", "\n").replace("\r", "\n"))
+        for text in (last + "z", full + "y\nx", "x\n" + full + "y\nz", "z" * 40000 + "\u2028" + "z" * 40000):
+            for value in (text, text.encode()):
+                with self.subTest(kind=type(value).__name__, length=len(value)):
+                    with self.assertRaisesRegex(SUBS.SubtitleError, r"^Subtitle line exceeds the size limit\Z"):
+                        SUBS.normalized_input(value)
+        with self.assertRaisesRegex(SUBS.SubtitleError, r"^Subtitle contains an invalid zero byte\Z"):
+            SUBS.normalized_input(last + "z\0")
+
     def test_byte_and_cue_bounds(self):
         text = "WEBVTT\n\nNOTE é"
         encoded = text.encode("utf-8")
