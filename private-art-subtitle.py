@@ -424,8 +424,10 @@ def ffmpeg_convert(binary: str, source: Path, destination: Path, *, copy_srt: bo
             raise SubtitleError("Conversion source is no longer a private regular file")
         flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
         with owned_descriptor(os.open(destination, flags, 0o600)) as output_fd:
-            input_options = ["-copyts", "-f", "srt"] if copy_srt else ["-f", "webvtt"]
-            codec = "copy" if copy_srt else "srt"
+            if copy_srt:
+                input_options, codec = ["-copyts", "-f", "srt"], "copy"
+            else:
+                input_options, codec = ["-f", "webvtt"], "srt"
             try:
                 result = subprocess.run([binary, "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file,pipe",
                                          *input_options, "-i", f"/proc/self/fd/{source_fd}", "-map", "0:s:0", "-c:s", codec,

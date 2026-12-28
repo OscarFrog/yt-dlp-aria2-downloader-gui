@@ -715,9 +715,15 @@ else:
                             self.assertIsInstance(caught.exception, SUBS.SubtitleError)
                             self.assertEqual(str(caught.exception), "Subtitle conversion exceeded its deadline")
                             timeout_run.assert_called_once()
-                            self.assertEqual("-copyts" in timeout_run.call_args.args[0], operation == "copy-timeout")
+                            source_fd, output_fd = owned
+                            mode = (["-copyts", "-f", "srt"] if operation == "copy-timeout" else ["-f", "webvtt"])
+                            codec = "copy" if operation == "copy-timeout" else "srt"
+                            self.assertEqual(timeout_run.call_args.args[0], [
+                                "/usr/bin/true", "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file,pipe",
+                                *mode, "-i", f"/proc/self/fd/{source_fd}", "-map", "0:s:0", "-c:s", codec,
+                                "-f", "srt", "-y", f"/proc/self/fd/{output_fd}",
+                            ])
                             self.assertEqual(timeout_run.call_args.kwargs["timeout"], 30)
-                            self.assertEqual(len(owned), 2)
                             self.assertEqual(timeout_run.call_args.kwargs["pass_fds"], tuple(owned))
                         elif operation in ("open-error", "conversion-error"):
                             self.assertEqual(caught.exception.errno, errno.EEXIST if operation == "open-error" else errno.ENOENT)
@@ -855,17 +861,24 @@ else:
         self.assertFalse(reference["ffmpeg_webvtt_capable"])
         self.assertEqual(len(reference["tracks"][0]["cues"]), 2)
 
+    def test_nonzero_conversion_rejects_candidate_before_preparation(self):
+        with mock.patch.object(SUBS, "ffmpeg_capability", return_value=True), \
+                self.assertRaisesRegex(SUBS.SubtitleError, "^FFmpeg subtitle conversion failed; no final media was published$"):
+            SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg="/usr/bin/false")
+        self.assertTrue((self.directory / "candidate.fr.srt").exists())
+        self.assertFalse((self.directory / "prepared.fr.srt").exists())
+
     def test_equal_display_intervals_require_lossless_srt_input(self):
         cue = b"00:01.500 --> 00:02.500\nRepeat\n\n"
         expected = {"start_ms": 1500, "end_ms": 2500, "text": "Repeat"}
         ordinary = cue + b"00:01.500 --> 00:02.500\nSecond\n\n00:03.000 --> 00:04.000\nRepeat\n\n"
-        for mode in ("ordinary", "preserved", "collapsed", "preserved-capable", "collapsed-capable"):
+        for mode in ("ordinary", "preserved", "collapsed", "preserved-capable", "collapsed-capable", "preserved-error"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory(dir=self.directory) as tmp:
                 root = Path(tmp)
                 payload = ordinary if mode == "ordinary" else cue * 2
                 SUBS.write_private_bytes(root / "source.fr.vtt", b"WEBVTT\n\n" + payload)
 
-                def copy_srt(argv, *, preserve=mode.startswith("preserved"), **kwargs):
+                def copy_srt(argv, *, preserve=mode.startswith("preserved"), status=int(mode == "preserved-error"), **kwargs):
                     source, destination = kwargs["pass_fds"]
                     self.assertIn("-copyts", argv)
                     self.assertEqual(argv[argv.index("-i") - 2:argv.index("-i") + 2],
@@ -876,11 +889,11 @@ else:
                     self.assertEqual(SUBS.parse_srt(data), [expected, expected])
                     result = data if preserve else data.split(b"\n\n", 1)[0] + b"\n\n"
                     Path(argv[-1]).write_bytes(result)
-                    return subprocess.CompletedProcess(argv, 0)
+                    return subprocess.CompletedProcess(argv, status)
 
                 with mock.patch.object(SUBS, "ffmpeg_capability", return_value=mode.endswith("-capable")), \
                         mock.patch.object(SUBS.subprocess, "run", side_effect=copy_srt) as run:
-                    if mode.startswith("collapsed"):
+                    if mode.startswith("collapsed") or mode == "preserved-error":
                         with self.assertRaisesRegex(SUBS.SubtitleError, "^FFmpeg cannot preserve repeated subtitle cues"):
                             SUBS.build_reference(self.plan, self.expected, root)
                     else:
