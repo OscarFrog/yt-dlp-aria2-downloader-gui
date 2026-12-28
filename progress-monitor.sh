@@ -622,16 +622,6 @@ format_download_message() {
     message=${text}
 }
 
-handle_plan() {
-    local _prefix=$1
-    local _media_id=$2
-    local combined_id=$3
-    local first_id=$4
-    local second_id=$5
-
-    set_plan "${combined_id}" "${first_id}" "${second_id}"
-}
-
 handle_v2_progress() {
     local _prefix=$1
     local _media_id=$2
@@ -918,7 +908,7 @@ process_line() {
             IFS='|' read -r -a fields <<<"${line}"
             ((${#fields[@]} <= 5)) || return 0
             while ((${#fields[@]} < 5)); do fields+=(''); done
-            handle_plan "${fields[@]:0:5}"
+            set_plan "${fields[@]:2:3}"
             ;;
         YTDLP_PLAN_V2\|*)
             IFS='|' read -r -a fields <<<"${line}"
