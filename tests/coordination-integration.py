@@ -4404,6 +4404,9 @@ class CheckpointVersionTests(unittest.TestCase):
         changed = older['incarnation']
         with mock.patch.dict(state, incarnation=None, binding=legacy['binding']):
             examine({roots[0] / legacy_name: legacy, roots[1] / name: active}, 'active', provider=changed)
+        # A completed name cannot mask an active owner of the next exact path.
+        examine({roots[0] / name: {**current, **completed},
+                 roots[1] / name: dict(active, identity=[7, 18])}, 'active')
         # A family conflict precedes revalidation. The exact-name check follows it.
         examine({roots[1] / name: dict(active, identity=[7, 18])}, 'changed', provider=changed)
         examine({roots[1] / name: active}, 'active', provider=changed)
