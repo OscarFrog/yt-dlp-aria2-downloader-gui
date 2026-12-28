@@ -1247,19 +1247,21 @@ def compare_clocks(streams: list[dict], evidence: dict, originals: list[dict], s
             raise MediaError("Source or output has no complete end-of-stream packet evidence")
         allowance = clock_tolerance(stream, previous)
         check_terminal_clocks(before, after, allowance)
-        for key in ("first_pts_time", "end"):
+        kind = stream.get("codec_type")
+        if kind not in ("video", "audio"):
+            kind = "media"
+        for key, boundary in (("first_pts_time", "beginning"), ("end", "end")):
             left, right = decimal_value(before.get(key)), decimal_value(after.get(key))
-            kind = stream.get("codec_type") if stream.get("codec_type") in ("video", "audio") else "media"
-            boundary = "beginning" if key == "first_pts_time" else "end"
             if left is None or right is None:
                 raise MediaError(f"Output {kind} {boundary} timestamp is unavailable")
-            if abs(left - right) > allowance:
+            drift = abs(left - right)
+            if drift > allowance:
                 if key == "end" and rounded_video_end(previous, stream, before, after):
                     continue
                 if key == "end" and aac_partial_terminal_frame(previous, stream, before, after, allowance):
                     continue
-                delta = abs(left - right) * 1000
-                difference = f"{delta:.3f}" if delta <= 1000000 else "more than 1000000"
+                delta_ms = drift * 1000
+                difference = f"{delta_ms:.3f}" if delta_ms <= 1000000 else "more than 1000000"
                 raise MediaError(f"Output {kind} timestamps changed at the {boundary} ({difference} ms difference from the source clock)")
         old = initial_packet_clocks(before)
         new = initial_packet_clocks(after)

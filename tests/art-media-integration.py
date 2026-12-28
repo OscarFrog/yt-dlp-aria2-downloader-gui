@@ -1937,7 +1937,7 @@ class MediaValidationTests(unittest.TestCase):
         output = dict(source, codec_name="hevc", time_base="1/500")
         before = {"first_pts_time": "0", "end": "10", "tail_complete": True,
                   "terminal_packet": {"pts": "9", "dts": "NaN"}, "head_timestamps": [{"pts": "0"}]}
-        after = dict(before, first_pts_time="0.002", end="10.003", tail_complete=False,
+        after = dict(before, first_pts_time=None, end=None, tail_complete=False,
                      terminal_packet={"pts": "9.002", "dts": "9.002"})
         # Repair one fault at a time. Fixing the invalid source DTS exposes the output DTS shift.
         for record, key, value, reason in (
@@ -1947,7 +1947,9 @@ class MediaValidationTests(unittest.TestCase):
                 (after["terminal_packet"], "pts", "9", "The terminal packet presentation timestamps changed or are unavailable"),
                 (before["terminal_packet"], "dts", "9", "Invalid terminal packet decode timestamp"),
                 (after["terminal_packet"], "dts", "9", "The terminal packet decode timestamps changed"),
+                (after, "first_pts_time", "0.002", "Output video beginning timestamp is unavailable"),
                 (after, "first_pts_time", "0", "Output video timestamps changed at the beginning (2.000 ms difference from the source clock)"),
+                (after, "end", "10.003", "Output video end timestamp is unavailable"),
                 (after, "end", "10", "Output video timestamps changed at the end (3.000 ms difference from the source clock)")):
             with (self.subTest(reason=reason),
                   mock.patch.object(MEDIA, "rounded_video_end", wraps=MEDIA.rounded_video_end) as video,
@@ -1955,7 +1957,8 @@ class MediaValidationTests(unittest.TestCase):
                 with self.assertRaises(MEDIA.MediaError) as failure:
                     MEDIA.compare_clocks([output], {"0": after}, [source], {"0": before})
                 self.assertEqual(str(failure.exception), reason)
-                self.assertEqual((video.call_count, aac.call_count), (1, 1) if key == "end" else (0, 0))
+                expected_calls = int(key == "end" and after["end"] is not None)
+                self.assertEqual((video.call_count, aac.call_count), (expected_calls, expected_calls))
             record[key] = value
         MEDIA.compare_clocks([output], {"0": after}, [source], {"0": before})
 
@@ -2033,11 +2036,15 @@ class MediaValidationTests(unittest.TestCase):
         stream = {"index": 0, "codec_type": "audio", "codec_name": "aac", "time_base": "1/1000"}
         before = {"0": {"first_pts_time": "5", "end": "96", "tail_complete": True,
                         "terminal_packet": {"pts": "95.98", "dts": "95.98"}}}
-        after = {"0": dict(before["0"], end="84.7")}
-        with self.assertRaises(MEDIA.MediaError) as failure:
-            MEDIA.compare_clocks([stream], after, [stream], before)
-        self.assertEqual(str(failure.exception),
-                         "Output audio timestamps changed at the end (11300.000 ms difference from the source clock)")
+        for kind, end, label, difference in (
+                ("audio", "84.7", "audio", "11300.000"),
+                (None, "1096", "media", "1000000.000"),
+                ([], "1096.0000001", "media", "more than 1000000")):
+            after = {"0": dict(before["0"], end=end)}
+            with self.subTest(end=end), self.assertRaises(MEDIA.MediaError) as failure:
+                MEDIA.compare_clocks([dict(stream, codec_type=kind)], after, [stream], before)
+            self.assertEqual(str(failure.exception),
+                             f"Output {label} timestamps changed at the end ({difference} ms difference from the source clock)")
 
     def test_terminal_presentation_clock_requires_measured_pts(self) -> None:
         original = dict(index=0, codec_type="audio", codec_name="aac", sample_rate="48000", time_base="1/48000")
