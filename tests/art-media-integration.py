@@ -2115,7 +2115,10 @@ class MediaValidationTests(unittest.TestCase):
                     with self.assertRaisesRegex(MEDIA.MediaError, "^Media probe returned an invalid packet array$"):
                         observe()
                     self.assertEqual(tool.call_count, 1 if window == "tail" else 2)
-        for empty in (b"{}", b'{"packets":[]}'):
+        with mock.patch.object(MEDIA, "run_media_tool", return_value=b"[]"):
+            with self.assertRaisesRegex(MEDIA.MediaError, r"^Media probe returned an invalid object\Z"):
+                observe()
+        for empty in (b"{}", b"\xef\xbb\xbf{}", b'{"packets":[]}'):
             with self.subTest(empty=empty), mock.patch.object(MEDIA, "run_media_tool", side_effect=[empty, valid]):
                 evidence = observe()
                 self.assertEqual(evidence["count"], 0)
@@ -2362,6 +2365,7 @@ class MediaValidationTests(unittest.TestCase):
             arguments = ["-show_streams", "fixture.mkv"]
             for key, duplicated in (
                 ("language", b'{"streams":[{"tags":{"language":"deu","language":"jpn"}}]}'),
+                ("truncated", b'{"streams":[{"a":1,"a":2}'),
                 ("tags", b'{"streams":[{"tags":{"language":"deu"},"tags":{"language":"jpn"}}]}'),
             ):
                 data.write_bytes(duplicated)

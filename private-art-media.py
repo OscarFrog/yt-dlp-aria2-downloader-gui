@@ -491,8 +491,8 @@ def run_media_tool(executable: str, arguments: list[str], *, limit: int = MAX_PR
 
 
 def run_probe(arguments: list[str], *, timeout: int = 15) -> dict:
-    payload = run_media_tool("ffprobe", [*arguments, "-of", "json"], timeout=timeout)
-    value = json.loads(payload, object_pairs_hook=media_object)
+    value = json.loads(run_media_tool("ffprobe", [*arguments, "-of", "json"], timeout=timeout),
+                       object_pairs_hook=media_object)
     if not isinstance(value, dict):
         raise MediaError("Media probe returned an invalid object")
     if "packets" in value and not isinstance(value["packets"], list):
