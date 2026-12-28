@@ -190,6 +190,16 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(first["settings"], {"align": "start", "position": "10%"})
         self.assertTrue(parsed["positioning_dropped"])
 
+    def test_webvtt_setting_preserves_the_full_value_and_limits_characters(self):
+        def parse(settings):
+            return SUBS.parse_webvtt(f"WEBVTT\n\n00:01.000 --> 00:02.000 {settings}\nX\n")["cues"][0]["settings"]
+
+        value = "1:" + "é" * 126
+        self.assertEqual(parse("line:" + value), {"line": value})
+        for invalid in ("line:1 line:2", "line", "line:", "line:" + value + "2"):
+            with self.subTest(settings=invalid), self.assertRaisesRegex(SUBS.SubtitleError, "cue settings are invalid"):
+                parse(invalid)
+
     def test_legal_overlapping_cues_are_preserved(self):
         cues = SUBS.parse_webvtt(VTT)["cues"]
         self.assertLess(cues[1]["start_ms"], cues[0]["end_ms"])
