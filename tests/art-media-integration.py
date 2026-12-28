@@ -2431,8 +2431,15 @@ class MediaValidationTests(unittest.TestCase):
                 MEDIA.read_private_json(data)
             data.chmod(0o600)
             self.assertEqual(MEDIA.read_private_json(data), {})
+            for payload in (b"[]", b"null"):
+                data.write_bytes(payload)
+                with self.subTest(payload=payload), self.assertRaisesRegex(
+                    MEDIA.MediaError, r"^Validation input must be a JSON object\Z"
+                ):
+                    MEDIA.read_private_json(data)
             arguments = ["-show_streams", "fixture.mkv"]
             for key, duplicated in (
+                ("array", b'[{"a":1,"a":2}]'),
                 ("language", b'{"streams":[{"tags":{"language":"deu","language":"jpn"}}]}'),
                 ("truncated", b'{"streams":[{"a":1,"a":2}'),
                 ("tags", b'{"streams":[{"tags":{"language":"deu"},"tags":{"language":"jpn"}}]}'),
