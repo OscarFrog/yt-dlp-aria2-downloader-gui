@@ -565,7 +565,6 @@ def build_reference(plan: dict, expected: dict, directory: Path, *, ffmpeg: str 
                 print("[SUBTITLE_VALIDATION] Native WebVTT transformed source cues; preserving every independently parsed raw cue in controlled SRT.", file=sys.stderr)
         candidate = directory / f"candidate.{key}.srt"
         prepared = directory / f"prepared.{key}.srt"
-        conversion = "controlled-srt"
         # WebVTT conversion can collapse identical packets or ignore the
         # HLS offset. Use the independent writer for both cases and keep the
         # stream-copy check below. Equal normalized cues are adjacent.
@@ -573,16 +572,16 @@ def build_reference(plan: dict, expected: dict, directory: Path, *, ffmpeg: str 
         if capable and native_exact and not repeated and timeline["first_offset_ticks"] == 0:
             if not ffmpeg_convert(ffmpeg, source_path, candidate):
                 raise SubtitleError("FFmpeg subtitle conversion failed; no final media was published")
-            candidate_bytes = read_private_bytes(candidate)
-            if parse_srt(candidate_bytes) != expected_cues:
+            srt_bytes = read_private_bytes(candidate)
+            if parse_srt(srt_bytes) != expected_cues:
                 raise SubtitleError("FFmpeg subtitle conversion is empty, partial or changed source text/timing despite its exit status")
-            write_private_bytes(prepared, candidate_bytes)
             conversion = "ffmpeg-validated"
         else:
-            controlled = serialize_srt(cues)
-            if parse_srt(controlled) != expected_cues:
+            srt_bytes = serialize_srt(cues)
+            if parse_srt(srt_bytes) != expected_cues:
                 raise SubtitleError("Controlled SRT conversion changed a source cue")
-            write_private_bytes(prepared, controlled)
+            conversion = "controlled-srt"
+        write_private_bytes(prepared, srt_bytes)
         payload = read_private_bytes(prepared)
         # The SRT demuxer can also drop repeated packets during stream copy.
         if repeated:

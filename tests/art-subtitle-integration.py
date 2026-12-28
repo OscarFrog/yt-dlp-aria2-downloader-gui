@@ -936,10 +936,19 @@ else:
     def test_real_source_comparison_is_required_even_after_capability_pass(self):
         with self.assertRaisesRegex(SUBS.SubtitleError, "empty, partial or changed"):
             SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg=self.fake_ffmpeg("capable-probe-only"))
+        self.assertFalse((self.directory / "prepared.fr.srt").exists())
 
     def test_capable_ffmpeg_returning_empty_real_conversion_is_fatal(self):
         with self.assertRaisesRegex(SUBS.SubtitleError, "empty, partial or changed"):
             SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg=self.fake_ffmpeg("empty-after-probe"))
+        self.assertFalse((self.directory / "prepared.fr.srt").exists())
+
+    def test_changed_controlled_srt_is_rejected_before_preparation(self):
+        with (mock.patch.object(SUBS, "ffmpeg_capability", return_value=False),
+              mock.patch.object(SUBS, "serialize_srt", return_value=b""),
+              self.assertRaisesRegex(SUBS.SubtitleError, "^Controlled SRT conversion changed a source cue$")):
+            SUBS.build_reference(self.plan, self.expected, self.directory)
+        self.assertFalse((self.directory / "prepared.fr.srt").exists())
 
     def test_original_vtt_is_retained_unchanged(self):
         reference = SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg=self.fake_ffmpeg("empty"))
@@ -1150,7 +1159,10 @@ else:
                 self.assertIs(track["native_cues_exact"], exact)
                 self.assertEqual(track["conversion"], "ffmpeg-validated" if exact and not ticks else "controlled-srt")
                 self.assertEqual(track["cues"], repeated if ticks else ordinary)
-                self.assertEqual(SUBS.parse_srt(Path(track["path"]).read_bytes()), track["cues"])
+                prepared = Path(track["path"]).read_bytes()
+                self.assertEqual(SUBS.parse_srt(prepared), track["cues"])
+                if exact and not ticks:
+                    self.assertEqual(prepared, (self.directory / "candidate.fr.srt").read_bytes())
                 if ticks or exact:
                     run.assert_called_once()
                     self.assertIs(run.call_args.kwargs.get("copy_srt", False), bool(ticks))
