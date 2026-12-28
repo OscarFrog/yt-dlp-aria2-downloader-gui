@@ -941,6 +941,45 @@ class CatalogueTests(unittest.TestCase):
         self.assertEqual([row["id"] for row in expected["audio"]], ["ja"])
         ARTE.validate_plan_provenance(selected, expected)
 
+    def test_alias_proof_preserves_the_first_refusal(self):
+        catalogue = self.coherent_alias_catalogue()
+        selected, expected, _ = self.apply(catalogue, ARTE.choose(catalogue, "all"))
+        # Replay reads independent objects even when the producer shared a track.
+        plan = json.loads(json.dumps(selected))
+        selection = plan["arte_selection"]["selection"]
+        removed, = plan["_arte_sources"]["subtitle_aliases"]
+        retained = plan["_arte_sources"]["subtitles"][0]
+        other = next(key for key in selection["subtitles"] if key != selection["default_subtitle"])
+        changes = (
+            (removed["source"], "http_headers", {"X-Test-Scope": "fixture"},
+             "Native subtitle transfer cannot confine private request headers; select another track"),
+            (selection, "audio_mode", "auto", "Resolved selection changed the requested audio or intent"),
+            (selection, "default_subtitle", other, "The resolved subtitles differ from the requested selection"),
+            (removed, "id", "other", "Subtitle aliases lack exact removed-source evidence"),
+            (removed, "language", "und", "Subtitle alias language is not reliably identified; analyse and select again"),
+            (removed["evidence"], "hearing_impaired", True, "An accessibility track is forbidden by engine policy"),
+            (removed, "content_identity", "0" * 64, "Subtitle alias identity proof changed"),
+            (retained, "quarantine_reason", "conflicting_language",
+             "Catalogue contains obsolete or unreliable subtitle choices; analyse again"),
+        )
+        absent = object()
+        originals = [row.get(key, absent) for row, key, _, _ in changes]
+        for row, key, value, _ in changes:
+            row[key] = value
+        for (row, key, _, message), original in zip(changes, originals, strict=True):
+            with self.subTest(message=message):
+                changed = dict(expected, selection_digest=ARTE.canonical_digest(selection),
+                               plan_digest=ARTE.canonical_digest(plan))
+                with self.assertRaises(ARTE.ArteError) as caught:
+                    ARTE.validate_plan_provenance(plan, changed)
+                self.assertEqual(str(caught.exception), message)
+            if original is absent:
+                del row[key]
+            else:
+                row[key] = original
+        self.assertEqual(plan, selected)
+        ARTE.validate_plan_provenance(plan, expected)
+
     def test_alias_proof_and_original_intent_are_bound(self):
         catalogue = self.coherent_alias_catalogue()
         request = ARTE.choose(catalogue, "all")
@@ -2566,6 +2605,22 @@ select_arte_tracks
                 with self.assertRaisesRegex(ARTE.ArteError, "^Requested track provenance changed$"):
                     ARTE.validate_plan_provenance(selected, altered)
 
+    def test_replay_checks_executed_audio_before_subtitles(self):
+        catalogue = self.catalogue()
+        plan, expected, _ = self.apply(catalogue, ARTE.choose(catalogue, "all"))
+        expected["subtitles"][0]["title"] = "Changed subtitle"
+        for change, error in (({"visual_impaired": True}, "An accessibility track is forbidden"),
+                              ({"url": BASE + "changed.m3u8"}, "Requested track provenance changed"),
+                              ({"duration": 20}, "Expected component duration changed")):
+            with self.subTest(change=change):
+                frozen = json.loads(json.dumps(plan))
+                for table in (frozen["formats"], frozen["requested_formats"],
+                              frozen["requested_downloads"][0]["requested_formats"]):
+                    table[-1].update(change)
+                updated = dict(expected, plan_digest=ARTE.canonical_digest(frozen))
+                with self.assertRaisesRegex(ARTE.ArteError, "^" + error):
+                    ARTE.validate_plan_provenance(frozen, updated)
+
     def test_selected_durations_and_replay_use_the_same_source(self):
         for label, delta, seconds in (("inherit", {}, 18), ("override", {"duration": 12}, 12),
                                       ("unknown", {"duration": None}, None),
@@ -2670,6 +2725,12 @@ select_arte_tracks
                 updated = dict(expected, plan_digest=ARTE.canonical_digest(changed))
                 with self.assertRaisesRegex(ARTE.ArteError, "^Requested track provenance changed$"):
                     ARTE.validate_plan_provenance(changed, updated)
+
+        one, reference, _ = self.apply(catalogue, ARTE.choose(catalogue, "custom", ["ja"], []))
+        one["_arte_sources"]["audio"].append(selected["_arte_sources"]["audio"][1])
+        reference["plan_digest"] = ARTE.canonical_digest(one)
+        with self.assertRaisesRegex(ARTE.ArteError, "^Track provenance count changed$"):
+            ARTE.validate_plan_provenance(one, reference)
 
     def test_consistent_digest_cannot_hide_missing_selected_subtitle(self):
         catalogue = self.catalogue()

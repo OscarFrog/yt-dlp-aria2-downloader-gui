@@ -1506,6 +1506,35 @@ def apply_selection(plan: dict, catalogue: dict, selection: dict, fetch=None) ->
     return result, expected, {"version": 1, "argv": args}
 
 
+def validate_resolved_selection(selection: dict, requested: dict, aliases: dict,
+                                selected_subtitles: list, removed: list) -> None:
+    """Check intent and alias proofs after validating source shapes, headers and playlists."""
+    preserved = ("version", "catalogue_id", "audio_mode", "subtitle_mode", "audio", "default_audio")
+    if any(selection.get(key) != requested.get(key) for key in preserved):
+        raise ArteError("Resolved selection changed the requested audio or intent")
+    requested_subtitles = requested.get("subtitles")
+    requested_default = requested.get("default_subtitle")
+    if (not isinstance(requested_subtitles, list) or len(requested_subtitles) > MAX_TRACKS
+            or any(not isinstance(key, str) for key in requested_subtitles)
+            or (requested_default is not None and not isinstance(requested_default, str))
+            or any(key not in requested_subtitles for key in aliases)
+            or selection.get("subtitles") != [key for key in requested_subtitles if key not in aliases]
+            or selection.get("default_subtitle") != aliases.get(requested_default, requested_default)):
+        raise ArteError("The resolved subtitles differ from the requested selection")
+    retained = {item["id"]: item for item in selected_subtitles}
+    if {item["id"] for item in removed} != set(aliases):
+        raise ArteError("Subtitle aliases lack exact removed-source evidence")
+    for entry in removed:
+        if subtitle_language_issue(entry):
+            raise ArteError("Subtitle alias language is not reliably identified; analyse and select again")
+        target = retained.get(aliases.get(entry.get("id")))
+        checked_role(entry, "subtitle")
+        if (not target or not re.fullmatch(WEBVTT_PROOF_PREFIX + r"[0-9a-f]{64}", str(entry.get("content_identity", "")))
+                or entry["content_identity"] != target.get("content_identity")
+                or source_identity(entry.get("source"), entry["evidence"]) != entry.get("source_identity")):
+            raise ArteError("Subtitle alias identity proof changed")
+
+
 def validate_plan_provenance(plan: dict, expected: dict) -> None:
     clean = {key: value for key, value in plan.items() if key != "_arte_expected"}
     if (not has_schema_version(expected, 1) or expected.get("policy") != POLICY
@@ -1550,30 +1579,7 @@ def validate_plan_provenance(plan: dict, expected: dict) -> None:
             if not isinstance(manifest, str):
                 raise ArteError("Native subtitle replay requires a frozen playlist")
             subtitle_segments(manifest)
-    preserved = ("version", "catalogue_id", "audio_mode", "subtitle_mode", "audio", "default_audio")
-    if any(selection.get(key) != requested.get(key) for key in preserved):
-        raise ArteError("Resolved selection changed the requested audio or intent")
-    requested_subtitles = requested.get("subtitles")
-    requested_default = requested.get("default_subtitle")
-    if (not isinstance(requested_subtitles, list) or len(requested_subtitles) > MAX_TRACKS
-            or any(not isinstance(key, str) for key in requested_subtitles)
-            or (requested_default is not None and not isinstance(requested_default, str))
-            or any(key not in requested_subtitles for key in aliases)
-            or selection.get("subtitles") != [key for key in requested_subtitles if key not in aliases]
-            or selection.get("default_subtitle") != aliases.get(requested_default, requested_default)):
-        raise ArteError("The resolved subtitles differ from the requested selection")
-    retained = {item["id"]: item for item in selected_subtitles}
-    if {item["id"] for item in removed} != set(aliases):
-        raise ArteError("Subtitle aliases lack exact removed-source evidence")
-    for entry in removed:
-        if subtitle_language_issue(entry):
-            raise ArteError("Subtitle alias language is not reliably identified; analyse and select again")
-        target = retained.get(aliases.get(entry.get("id")))
-        checked_role(entry, "subtitle")
-        if (not target or not re.fullmatch(WEBVTT_PROOF_PREFIX + r"[0-9a-f]{64}", str(entry.get("content_identity", "")))
-                or entry["content_identity"] != target.get("content_identity")
-                or source_identity(entry.get("source"), entry["evidence"]) != entry.get("source_identity")):
-            raise ArteError("Subtitle alias identity proof changed")
+    validate_resolved_selection(selection, requested, aliases, selected_subtitles, removed)
     # Revalidate both intent and resolved data even when a checkpoint has
     # internally consistent digests. In particular, none must never acquire a
     # nonempty track list, and an obsolete selection schema cannot be revived.
@@ -1628,6 +1634,13 @@ def validate_plan_provenance(plan: dict, expected: dict) -> None:
         # Check the actual handed-off table, including presence of an empty
         # mapping that prevents inheritance from the top-level replay.
         check_native_subtitle_headers(source)
+    validate_track_provenance(sources, expected, selected)
+
+
+def validate_track_provenance(sources: dict, expected: dict, selected: dict) -> None:
+    """Compare frozen audio and subtitle tracks with the expected and executed tracks."""
+    formats = selected["requested_formats"]
+    subtitles = selected.get("requested_subtitles", {})
     for kind in ("audio", "subtitles"):
         originals = sources.get(kind)
         targets = expected.get(kind)
