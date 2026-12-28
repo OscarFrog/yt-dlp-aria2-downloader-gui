@@ -533,11 +533,15 @@ def tolerance(duration: Decimal) -> Decimal:
     return min(Decimal(5), max(Decimal(1), duration / 50))
 
 
+def is_zero_disposition(value: object) -> bool:
+    return type(value) is int and value == 0
+
+
 def check_stream_role(stream: dict, kind: str) -> None:
     """Check incoming metadata before remux strips it and again after remux."""
     disposition = stream.get("disposition", {})
     if not isinstance(disposition, dict) or any(
-            type(disposition.get(key, 0)) is not int or disposition.get(key, 0) != 0
+            not is_zero_disposition(disposition.get(key, 0))
             for key in ("hearing_impaired", "visual_impaired", "descriptions", "captions")):
         raise MediaError("Output contains an excluded accessibility disposition")
     if excluded_track(stream, kind):
@@ -570,7 +574,7 @@ def content_streams(probe: dict) -> tuple[list[dict], list[dict], list[dict]]:
         if not isinstance(disposition, dict):
             raise MediaError("Output contains an invalid disposition")
         attached = disposition.get("attached_pic", 0)
-        if not isinstance(kind, str) or kind not in categories or type(attached) is not int or attached != 0:
+        if not isinstance(kind, str) or kind not in categories or not is_zero_disposition(attached):
             raise MediaError("Output contains an unexpected stream or attachment")
         if kind in ("audio", "subtitle"):
             check_stream_role(stream, kind)
@@ -986,7 +990,7 @@ def check_final_metadata(probe: dict, video: list[dict], audio: list[dict], subt
         for flag, value in stream.get("disposition", {}).items():
             if flag == "default" or (flag == "forced" and stream["codec_type"] != "video"):
                 continue
-            if type(value) is not int or value != 0:
+            if not is_zero_disposition(value):
                 raise MediaError("Output retains an unexpected stream disposition")
 
 

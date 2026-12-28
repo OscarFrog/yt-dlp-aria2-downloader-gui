@@ -1583,10 +1583,15 @@ class MediaValidationTests(unittest.TestCase):
     def test_audio_only_dispositions_and_titles_are_checked_before_publication(self) -> None:
         ordinary = {"codec_type": "audio", "disposition": {"visual_impaired": 0}, "tags": {"language": "fr-CA"}}
         MEDIA.check_audio_only({"streams": [ordinary]})
-        for extra in ({"disposition": {"visual_impaired": 1}}, {"tags": {"title": "Audiodescripción"}},
-                      {"tags": {"handler_name": "Klare Sprache"}}):
-            with self.subTest(extra=extra), self.assertRaisesRegex(MEDIA.MediaError, "excluded accessibility"):
-                MEDIA.check_audio_only({"streams": [{**ordinary, **extra}]})
+        for flag in ("hearing_impaired", "visual_impaired", "descriptions", "captions"):
+            for value in (1, False, 0.0, None):
+                with (self.subTest(flag=flag, value=value),
+                      self.assertRaisesRegex(MEDIA.MediaError, r"^Output contains an excluded accessibility disposition\Z")):
+                    MEDIA.check_audio_only({"streams": [dict(ordinary, disposition={flag: value})]})
+        for tags in ({"title": "Audiodescripción"}, {"handler_name": "Klare Sprache"}):
+            with (self.subTest(tags=tags),
+                  self.assertRaisesRegex(MEDIA.MediaError, r"^Output contains excluded accessibility metadata\Z")):
+                MEDIA.check_audio_only({"streams": [dict(ordinary, tags=tags)]})
         for streams in ([], [ordinary, ordinary], [{"codec_type": "audio"}]):
             with self.assertRaisesRegex(MEDIA.MediaError, "one independently identified audio"):
                 MEDIA.check_audio_only({"streams": streams})
