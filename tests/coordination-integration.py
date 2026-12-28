@@ -2820,6 +2820,7 @@ require_runtime() {
 capture_bounded_timed_output() {
     [[ $# == 8 && $1 == probe_output && $3 == 5 && $4 == /mock/yt-dlp &&
         $5 == --ignore-config && $6 == --no-plugin-dirs && $7 == --no-update && $8 == --version ]] || exit 81
+    [[ $LC_ALL == C && $YTDLP_NO_PLUGINS == 1 ]] || exit 84
     probe_output=2026.11.23
     return "$producer"
 }
@@ -2838,8 +2839,10 @@ case $1 in
     versions) dispatch_runtime_command versions ;;
     probe)
         reply=''
+        LC_ALL=C.UTF-8 YTDLP_NO_PLUGINS=0
         run_ytdlp_probe reply /mock/yt-dlp --version
         probe_rc=$?
+        [[ $LC_ALL == C.UTF-8 && $YTDLP_NO_PLUGINS == 0 ]] || exit 85
         if ((fault == 0)); then
             [[ $reply == 2026.11.23 ]] || exit 82
         else

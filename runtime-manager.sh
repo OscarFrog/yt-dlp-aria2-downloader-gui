@@ -808,18 +808,14 @@ run_ytdlp_probe() {
     local write_status=0
     shift 2
 
-    if LC_ALL=C YTDLP_NO_PLUGINS=1 \
+    LC_ALL=C YTDLP_NO_PLUGINS=1 \
         capture_bounded_timed_output probe_output 'yt-dlp runtime probe' \
         "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" \
         "${candidate}" \
         --ignore-config \
         --no-plugin-dirs \
         --no-update \
-        "$@"; then
-        probe_status=0
-    else
-        probe_status=$?
-    fi
+        "$@" || probe_status=$?
     printf -v "${probe_dest}" '%s' "${probe_output}" || write_status=$?
     ((probe_status == 0)) || return "${probe_status}"
     return "${write_status}"
