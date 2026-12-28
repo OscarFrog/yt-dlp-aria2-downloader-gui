@@ -2004,10 +2004,13 @@ class MediaValidationTests(unittest.TestCase):
         after["terminal_packet"].update(pts="2.669000", dts="2.544000", duration="0.041000")
         with self.subTest(case="rounded PTS and truncated duration"):
             MEDIA.compare_clocks([output], {"0": after}, [source], {"0": before})
+        with (mock.patch.dict(before["terminal_packet"], tied_pts=False),
+              mock.patch.dict(after["terminal_packet"], tied_pts=False)):
+            MEDIA.compare_clocks([output], {"0": after}, [source], {"0": before})
         for side in (0, 1):
-            for field, value in (("tied_pts", True), ("size", 7), ("data_hash", "SHA256:" + "c" * 64),
-                                 ("duration", None), ("dts", None)):
-                with self.subTest(side=side, field=field):
+            for field, value in (("tied_pts", True), ("tied_pts", None), ("tied_pts", 0), ("size", 7),
+                                 ("data_hash", "SHA256:" + "c" * 64), ("duration", None), ("dts", None)):
+                with self.subTest(side=side, field=field, value=value):
                     old, new = copy.deepcopy(before), copy.deepcopy(after)
                     (old, new)[side]["terminal_packet"][field] = value
                     with self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
