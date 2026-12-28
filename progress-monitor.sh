@@ -701,27 +701,6 @@ handle_v2_progress() {
     format_download_message "${key}" native "${percent}" "${speed}" "${eta}"
 }
 
-handle_legacy_progress() {
-    local percent_text=$1
-    local speed=$2
-    local eta=$3
-    local key
-    local percent
-
-    if [[ ${phase} == postprocessing || ${phase} == verifying ]]; then
-        return 0
-    fi
-    phase='downloading'
-    resolve_native_key ''
-    key=${RESOLVED_KEY}
-    [[ -n ${key} ]] || return 0
-    register_item "${key}"
-    sanitize_percent percent "${percent_text}"
-    # Legacy records have no byte counters.
-    update_stable_download_display "${key}" "${percent}" 0 0
-    format_download_message "${key}" native "${percent}" "${speed}" "${eta}"
-}
-
 handle_aria_plan() {
     local count_text=$1
     local slot weighted=false
@@ -914,7 +893,8 @@ process_line() {
             IFS='|' read -r -a fields <<<"${line}"
             ((${#fields[@]} <= 5)) || return 0
             while ((${#fields[@]} < 5)); do fields+=(''); done
-            handle_legacy_progress "${fields[@]:2:3}"
+            # Legacy records have no format ID or counters. Ignore their status, even finished.
+            handle_v2_progress '' '' 0 0 0 0 0 "${fields[@]:2:3}"
             ;;
         YTDLP_POSTPROCESS\|*)
             IFS='|' read -r -a fields <<<"${line}"

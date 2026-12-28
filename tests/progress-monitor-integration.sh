@@ -1975,6 +1975,10 @@ test_monitor_plan_limits() {
     done
     assert_monitor_plan "${worker}" aria-retained 6 'item 1/16 - 100% (aria2c)' \
         'ARIA2_PLAN|16' 'ARIA2_PLAN|17' "${aria}"
+
+    # A legacy percentage changes the caption but supplies no missing bytes.
+    assert_monitor_plan "${worker}" legacy-no-bytes 10 'the media - 100%' \
+        'ARIA2_PLAN|1' '[#a 10B/100B(10%)]' 'YTDLP_PROGRESS|finished|100%||'
 }
 
 test_monitor_multistream_unicode_plan() {
