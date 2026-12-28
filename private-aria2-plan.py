@@ -857,6 +857,24 @@ def write_private_new(path: Path, payload: str) -> None:
         pass
 
 
+def require_available_final_destination(
+    final_output: Path, final_name: str, expected_identity: tuple[int, int],
+) -> None:
+    """Check the final name in the recorded directory without reserving it."""
+    with directory_descriptor(final_output) as final_fd:
+        metadata = os.fstat(final_fd)
+        if (metadata.st_dev, metadata.st_ino) != expected_identity:
+            raise PlanError("final media destination changed before transfer")
+        try:
+            os.stat(final_name, dir_fd=final_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise DestinationExistsError("final media destination already exists")
+        if directory_identity(final_output) != expected_identity:
+            raise PlanError("final media destination changed during preflight")
+
+
 def build_plan(args: argparse.Namespace) -> int:
     output_dir = resolve_output_directory(args.output_dir)
     staging_dir = resolve_staging_directory(args.staging_dir, output_dir)
@@ -888,18 +906,7 @@ def build_plan(args: argparse.Namespace) -> int:
         # destination may differ from this plan's private processing workspace.
         final_name = root_destination.with_suffix(f".{final_extension}").name
         final_output = Path(final_output_dir)
-        with directory_descriptor(final_output) as final_fd:
-            final_metadata = os.fstat(final_fd)
-            if (final_metadata.st_dev, final_metadata.st_ino) != expected_identity:
-                raise PlanError("final media destination changed before transfer")
-            try:
-                os.stat(final_name, dir_fd=final_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                pass
-            else:
-                raise DestinationExistsError("final media destination already exists")
-            if directory_identity(final_output) != expected_identity:
-                raise PlanError("final media destination changed during preflight")
+        require_available_final_destination(final_output, final_name, expected_identity)
 
     requested_formats = root.get("requested_formats")
 
@@ -1733,18 +1740,7 @@ def native_final_template(args: argparse.Namespace) -> str:
     for candidate in inputs:
         if entry_present(candidate) and not owned_native_input(candidate, getattr(args, 'ownership', None)):
             raise DestinationExistsError('native input already exists without authorized ownership; preserved')
-    with directory_descriptor(final_output) as final_fd:
-        metadata = os.fstat(final_fd)
-        if (metadata.st_dev, metadata.st_ino) != expected_identity:
-            raise PlanError("final media destination changed before transfer")
-        try:
-            os.stat(final_name, dir_fd=final_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            pass
-        else:
-            raise DestinationExistsError("final media destination already exists")
-        if directory_identity(final_output) != expected_identity:
-            raise PlanError("final media destination changed during preflight")
+    require_available_final_destination(final_output, final_name, expected_identity)
 
     # Native extraction can refresh titles/IDs, including a live title's time.
     # Keep its basename bound to the checked plan. Video may choose component
