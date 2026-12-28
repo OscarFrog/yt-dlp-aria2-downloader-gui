@@ -296,6 +296,8 @@ class ParserTests(unittest.TestCase):
         active = VTT.replace(b"align:start position:10%", b"region:unused")
         with self.assertRaisesRegex(SUBS.SubtitleError, "active REGION"):
             SUBS.parse_webvtt(active)
+        with self.assertRaisesRegex(SUBS.SubtitleError, "^Subtitle cue settings are invalid or unsupported$"):
+            SUBS.parse_webvtt(active.replace(b"region:unused", b"region:unused line:"))
 
     def test_annotation_wrappers_preserve_display_text(self):
         parsed = SUBS.parse_webvtt(b"WEBVTT\n\n00:01.000 --> 00:02.000\n<v Speaker><lang ja><c.annotation>one &amp; two</c></lang></v>\n")

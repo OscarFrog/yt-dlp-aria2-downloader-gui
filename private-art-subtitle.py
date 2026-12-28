@@ -160,8 +160,8 @@ def cue_text(value: str, *, srt: bool = False) -> tuple[str, str, set[str]]:
 def parse_settings(value: str) -> dict:
     result = {}
     for item in value.split():
-        key, separator, content = item.partition(":")
-        if not separator or key not in SETTINGS or key in result or not content or len(content) > 128:
+        key, _, content = item.partition(":")
+        if not 1 <= len(content) <= 128 or key not in SETTINGS or key in result:
             raise SubtitleError("Subtitle cue settings are invalid or unsupported")
         result[key] = content
     return result
