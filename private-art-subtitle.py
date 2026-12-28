@@ -49,6 +49,10 @@ CUE_TIMING = re.compile(r"([^ \t]+)[ \t]+-->[ \t]+([^ \t]+)(?:[ \t]+(.*))?\Z")
 TAG = re.compile(r"<([^<>]*)>")
 CLASS_STYLE = re.compile(r"::cue\(\.(?P<class>[A-Za-z_][A-Za-z0-9_-]*)\)\s*\{[^{}]*\}\s*", re.S)
 SETTINGS = frozenset(("vertical", "line", "position", "size", "align", "region"))
+BUILTIN_COLOR_CLASSES = frozenset((
+    "white", "lime", "cyan", "red", "yellow", "magenta", "blue", "black",
+    "bg_white", "bg_lime", "bg_cyan", "bg_red", "bg_yellow", "bg_magenta", "bg_blue", "bg_black",
+))
 CUE_ORDER = itemgetter("start_ms", "end_ms", "text")
 
 
@@ -246,8 +250,7 @@ def parse_webvtt(payload: bytes | str, *, track_styles: set[str] | None = None,
                 track_styles.add(match["class"])
             position = match.end()
     # WebVTT also defines built-in color classes without an explicit STYLE.
-    if used_classes & {"white", "lime", "cyan", "red", "yellow", "magenta", "blue", "black",
-                       "bg_white", "bg_lime", "bg_cyan", "bg_red", "bg_yellow", "bg_magenta", "bg_blue", "bg_black"}:
+    if not used_classes.isdisjoint(BUILTIN_COLOR_CLASSES):
         raise SubtitleError("Subtitle uses an active color class; standard SRT cannot preserve it")
     if track_uses is not None:
         track_uses.update(used_classes)
