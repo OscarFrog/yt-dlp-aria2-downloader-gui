@@ -2954,23 +2954,21 @@ validate_arte_media_file() {
     local phase=${2:-final}
     local probe_file="${PRIVATE_ARIA2_METADATA}/arte-probe-${phase}.json"
     local -a validation_options=(--components "${ARTE_COMPONENT_RECORDS}")
-    local -a probe_options=()
+    local -a common_options=()
 
     if [[ ${phase} == source ]]; then
-        validation_options+=(--source)
-        probe_options+=(--source)
+        common_options+=(--source)
     else
         validation_options+=(--baseline "${PRIVATE_ARIA2_METADATA}/arte-probe-source.json")
         if [[ -n ${ARTE_SUBTITLE_REFERENCE} ]]; then
-            validation_options+=(--reference "${ARTE_SUBTITLE_REFERENCE}")
-            probe_options+=(--reference "${ARTE_SUBTITLE_REFERENCE}")
+            common_options+=(--reference "${ARTE_SUBTITLE_REFERENCE}")
         fi
     fi
     FINAL_MEDIA_VALIDATION_REASON=track-validation
     run_supervised_command python3 -I -B "${PROCESS_SUPERVISOR}" \
         --timeout 2400 --grace 2 -- python3 -I -B "${ARTE_MEDIA_HELPER}" probe \
         --expected "${ARTE_EXPECTATION}" --input "${media_path}" --output "${probe_file}" \
-        "${probe_options[@]}"
+        "${common_options[@]}"
     if [[ ${SHUTDOWN_REQUESTED} == true ]]; then
         exit "${REQUESTED_EXIT_STATUS:-143}"
     fi
@@ -2983,7 +2981,7 @@ validate_arte_media_file() {
     fi
     python3 -I -B "${ARTE_MEDIA_HELPER}" validate --expected "${ARTE_EXPECTATION}" \
         --plan "${PRIVATE_ARIA2_PLAN}" --probe "${probe_file}" \
-        "${validation_options[@]}" || {
+        "${validation_options[@]}" "${common_options[@]}" || {
         preserve_validation_interrupt "$?"
         return 1
     }
