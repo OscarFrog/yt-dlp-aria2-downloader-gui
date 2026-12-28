@@ -380,20 +380,17 @@ resolve_native_key() {
     format_id=${SANITIZED_IDENTIFIER}
 
     if [[ -n ${format_id} ]]; then
+        # Prefer an unfinished match, falling back to the first completed one.
         for index in "${!PLANNED_KEYS[@]}"; do
+            [[ ${PLANNED_FORMAT_IDS[index]} == "${format_id}" ]] || continue
             key=${PLANNED_KEYS[index]}
-            if [[ ${PLANNED_FORMAT_IDS[index]} == "${format_id}" ]] \
-                && ((${ITEM_PERCENT[${key}]:-0} < 100)); then
+            if ((${ITEM_PERCENT[${key}]:-0} < 100)); then
                 RESOLVED_KEY=${key}
                 return 0
             fi
+            RESOLVED_KEY=${RESOLVED_KEY:-${key}}
         done
-        for index in "${!PLANNED_KEYS[@]}"; do
-            if [[ ${PLANNED_FORMAT_IDS[index]} == "${format_id}" ]]; then
-                RESOLVED_KEY=${PLANNED_KEYS[index]}
-                return 0
-            fi
-        done
+        [[ -z ${RESOLVED_KEY} ]] || return 0
         for index in "${!NATIVE_FORMAT_IDS[@]}"; do
             if [[ ${NATIVE_FORMAT_IDS[index]} == "${format_id}" ]]; then
                 ((${ITEM_INDEX[${NATIVE_FORMAT_KEYS[index]}]:-0} > 0)) || return 0
@@ -445,21 +442,15 @@ resolve_aria_key() {
     # aria2c does not expose yt-dlp's format identifier. Associate each new GID
     # with the first planned stream that has not already been assigned to aria2c
     # and is not known to be complete through the native downloader.
+    # Keep the first free slot as a fallback if all free streams are complete.
     for candidate in "${PLANNED_KEYS[@]}"; do
-        if [[ -z ${ARIA_KEY_ASSIGNED[${candidate}]+x} ]] \
-            && ((${ITEM_PERCENT[${candidate}]:-0} < 100)); then
+        [[ -z ${ARIA_KEY_ASSIGNED[${candidate}]+x} ]] || continue
+        if ((${ITEM_PERCENT[${candidate}]:-0} < 100)); then
             key=${candidate}
             break
         fi
+        key=${key:-${candidate}}
     done
-    if [[ -z ${key} ]]; then
-        for candidate in "${PLANNED_KEYS[@]}"; do
-            if [[ -z ${ARIA_KEY_ASSIGNED[${candidate}]+x} ]]; then
-                key=${candidate}
-                break
-            fi
-        done
-    fi
     if [[ -z ${key} ]]; then
         [[ ${plan_kind} == none ]] || return 0
         key="gid:${gid}"
