@@ -111,9 +111,9 @@ class ParserTests(unittest.TestCase):
                                  "Subtitle identity must preserve clock changes and segment order")
 
     def test_hls_readers_retain_distinct_segment_limits(self):
-        def manifest(count):
+        def manifest(count, trailer=""):
             segments = (f"part-{index}.vtt\n" for index in range(count))
-            return "#EXTM3U\n" + "".join(segments) + "#EXT-X-ENDLIST\n"
+            return "#EXTM3U\n" + "".join(segments) + trailer + "#EXT-X-ENDLIST\n"
 
         seen = set()
 
@@ -127,14 +127,25 @@ class ParserTests(unittest.TestCase):
         self.assertTrue(seen == expected, "Expected every segment at the 128-segment limit")
         self.assertTrue(isinstance(identity, str) and re.fullmatch(r"[0-9a-f]{64}", identity),
                         "Expected a SHA-256 subtitle content identity")
-        source["hls_media_playlist_data"] = manifest(129)
+        alias_error = r"^Subtitle alias has an unsupported segment count\Z"
+        count_error = r"^Subtitle fragment count is unsupported\Z"
         fetch = mock.Mock(side_effect=AssertionError("unexpected segment request"))
-        with self.assertRaises(TRACKS.ArteError):
-            TRACKS.subtitle_content(source, fetch)
+        for count, reason in ((129, alias_error), (4096, alias_error), (4097, count_error)):
+            source["hls_media_playlist_data"] = manifest(count)
+            with self.subTest(count=count), self.assertRaisesRegex(TRACKS.ArteError, reason):
+                TRACKS.subtitle_content(source, fetch)
         self.assertFalse(fetch.called, "unexpected segment request")
-        self.assertEqual(SUBS.playlist_structure(manifest(4096))["count"], 4096)
-        with self.assertRaises(SUBS.SubtitleError):
+
+        limit = manifest(4095, "#EXT-X-DISCONTINUITY\nlast.vtt\n")
+        structure = SUBS.playlist_structure(limit)
+        self.assertEqual(structure["count"], 4096)
+        self.assertEqual(structure["discontinuities"], [False] * 4095 + [True])
+        self.assertEqual(TRACKS.subtitle_segments(limit)[-1], ("last.vtt", True))
+        with self.assertRaisesRegex(SUBS.SubtitleError, count_error):
             SUBS.playlist_structure(manifest(4097))
+        directive = r"^Subtitle playlist uses an unsupported encrypted, mapped, ranged or missing segment\Z"
+        with self.assertRaisesRegex(SUBS.SubtitleError, directive):
+            SUBS.playlist_structure(manifest(4097, "#EXT-X-GAP\nextra.vtt\n"))
 
     def test_hls_finiteness_and_refusals_precede_segment_reads(self):
         base = "https://example.invalid/private-marker/"
