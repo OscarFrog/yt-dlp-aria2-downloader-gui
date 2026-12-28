@@ -1809,6 +1809,8 @@ class MediaValidationTests(unittest.TestCase):
             ("changed comparable DTS", common, [*common[:2], (1001, 1100), common[3]], "Packet decode timestamps"),
             ("missing MKV DTS", repeated, [repeated[0], (1000, None), repeated[2], repeated[3]], None),
             ("optional leading output", border, extra, None),
+            ("complete shifted group before a distant surplus", [(0, -4), (1, 0), (10, 10)],
+             [(1, -4), (2, 0), (10, 10), (10, 10)], None),
             ("displaced output pairs", shifted, surplus, None),
             ("displaced source pairs", surplus, shifted, None),
             ("optional leading source", extra, border, None),
