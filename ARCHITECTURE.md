@@ -1561,9 +1561,9 @@ change the meaning of existing fields.
 The engine disables inherited Bash `nocasematch` on entry. Protocol keys,
 transport names and ownership receipts use literal case in every locale.
 The engine validates each classification field as it arrives. An empty
-transport fails immediately even if followed by a valid one. Shell capture
-removes trailing newlines before parsing classification output. Internal
-blank or unrecognized lines are errors.
+transport fails immediately even if followed by a valid one. The capture helper
+requires and removes exactly one final LF. The reader rejects every blank
+line, including one left by an extra final LF, and any unrecognized field.
 
 ### Track catalogue, selection and assembly
 

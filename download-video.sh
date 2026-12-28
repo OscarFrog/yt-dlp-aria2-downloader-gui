@@ -4284,53 +4284,14 @@ prepare_arte_subtitles() {
     check_track_command 'subtitle preparation did not complete. No video or audio was downloaded.'
 }
 
-# Run the metadata-only PLAN pass and validate the transport classifier output.
-plan_selected_transport() {
-    local plan_status plan_fd
+# Leave PRIVATE_TRANSPORT and PRIVATE_TRANSFER_COUNT mutable for the caller.
+read_transport_classification() {
     local classification_output=''
     local classification_line
     local classification_error=''
     local read_status=0 consumed=0
     local -a classifier_security_options=()
-    local -a plan_options=(
-        "${YT_DLP_OPTIONS[@]}" "${YT_DLP_MEDIA_OPTIONS[@]}"
-        --skip-download
-        --no-clean-info-json
-        --dump-single-json
-        # An extractor can request a test transfer of an uncertain format.
-        --ffmpeg-location "${PRIVATE_ARIA2_METADATA}"
-    )
 
-    if ! { exec {plan_fd}>"${PRIVATE_ARIA2_PLAN}"; } 2>/dev/null; then
-        error 'unable to open the private transfer plan.'
-        exit 13
-    fi
-    run_supervised_ytdlp \
-        "${YTDLP_BIN}" \
-        "${plan_options[@]}" \
-        --batch-file "${YTDLP_BATCH_FILE_TMP}" \
-        1>&"${plan_fd}" {plan_fd}>&-
-    close_supervised_capture "${plan_fd}"
-
-    plan_status=${DOWNLOAD_STATUS}
-    if ((plan_status != 0)); then
-        engine_stderr '' "Download failed during format planning with exit code ${plan_status}."
-        if [[ ${SHUTDOWN_REQUESTED} != true ]] \
-            && ((plan_status != 129 && plan_status != 130 && plan_status != 143)); then
-            engine_stderr '[ENGINE_PLAN] Format planning failed. The exit status alone does not distinguish access, network or format-selection problems. Review the diagnostic output before retrying.'
-        fi
-        exit "${plan_status}"
-    fi
-
-    if [[ ${ARTE_ENABLED} == true ]]; then
-        prepare_arte_selection
-    elif [[ ${ARTE_AUDIO_ONLY} == true ]]; then
-        run_supervised_command python3 -I -B "${PROCESS_SUPERVISOR}" \
-            --timeout 180 --grace 2 -- python3 -I -B "${ARTE_TRACKS_HELPER}" audio-plan \
-            --plan "${PRIVATE_ARIA2_PLAN}" --output "${PRIVATE_ARIA2_METADATA}/arte-plan.json"
-        check_track_command 'unable to select an admissible audio track. No media was downloaded.'
-        register_arte_plan "${PRIVATE_ARIA2_METADATA}/arte-plan.json"
-    fi
     if [[ ${ARIA2_HTTPS_DIRECT_SAFE} == true ]]; then
         classifier_security_options+=(--allow-https-direct)
     fi
@@ -4406,6 +4367,52 @@ plan_selected_transport() {
         error 'the private transfer classifier did not return a transfer count.'
         exit 65
     fi
+}
+
+# Run the metadata-only PLAN pass and validate the transport classifier output.
+plan_selected_transport() {
+    local plan_status plan_fd
+    local -a plan_options=(
+        "${YT_DLP_OPTIONS[@]}" "${YT_DLP_MEDIA_OPTIONS[@]}"
+        --skip-download
+        --no-clean-info-json
+        --dump-single-json
+        # An extractor can request a test transfer of an uncertain format.
+        --ffmpeg-location "${PRIVATE_ARIA2_METADATA}"
+    )
+
+    if ! { exec {plan_fd}>"${PRIVATE_ARIA2_PLAN}"; } 2>/dev/null; then
+        error 'unable to open the private transfer plan.'
+        exit 13
+    fi
+    run_supervised_ytdlp \
+        "${YTDLP_BIN}" \
+        "${plan_options[@]}" \
+        --batch-file "${YTDLP_BATCH_FILE_TMP}" \
+        1>&"${plan_fd}" {plan_fd}>&-
+    close_supervised_capture "${plan_fd}"
+
+    plan_status=${DOWNLOAD_STATUS}
+    if ((plan_status != 0)); then
+        engine_stderr '' "Download failed during format planning with exit code ${plan_status}."
+        if [[ ${SHUTDOWN_REQUESTED} != true ]] \
+            && ((plan_status != 129 && plan_status != 130 && plan_status != 143)); then
+            engine_stderr '[ENGINE_PLAN] Format planning failed. The exit status alone does not distinguish access, network or format-selection problems. Review the diagnostic output before retrying.'
+        fi
+        exit "${plan_status}"
+    fi
+
+    if [[ ${ARTE_ENABLED} == true ]]; then
+        prepare_arte_selection
+    elif [[ ${ARTE_AUDIO_ONLY} == true ]]; then
+        run_supervised_command python3 -I -B "${PROCESS_SUPERVISOR}" \
+            --timeout 180 --grace 2 -- python3 -I -B "${ARTE_TRACKS_HELPER}" audio-plan \
+            --plan "${PRIVATE_ARIA2_PLAN}" --output "${PRIVATE_ARIA2_METADATA}/arte-plan.json"
+        check_track_command 'unable to select an admissible audio track. No media was downloaded.'
+        register_arte_plan "${PRIVATE_ARIA2_METADATA}/arte-plan.json"
+    fi
+
+    read_transport_classification
 
     if [[ (${ARTE_ENABLED} == true || ${ARTE_AUDIO_ONLY} == true) &&
         ${PRIVATE_TRANSPORT} == direct ]]; then
