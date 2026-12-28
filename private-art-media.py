@@ -586,11 +586,12 @@ def checked_track_tags(stream: dict, selected: str, *, source: bool) -> dict:
     if len(reported) > 1:
         raise MediaError("Media metadata contains duplicate language tags")
     actual = reported[0] if reported else None
-    if source and (not reported or actual == "und"):
+    missing_or_und = not reported or (isinstance(actual, str) and len(actual) == 3 and actual.lower() == "und")
+    if source and missing_or_und:
         return tags
     if not source and stream["codec_type"] == "audio" and selected == "und":
         # Matroska can omit this tag for authenticated undetermined audio.
-        if reported and (not isinstance(actual, str) or actual.lower() != "und"):
+        if not missing_or_und:
             raise MediaError("Output audio language differs from the selected undetermined language")
     elif language(actual) != language(selected):
         raise MediaError("Output language differs from the selected source")

@@ -262,6 +262,7 @@ When assembling the selected tracks, the downloader compares packet timestamps w
 For fractional frame rates, it also checks the last video packet before accepting a small rounding difference in the end time.
 For a very short final AAC frame, it can also verify the encoder delay reported by both files.
 Conflicting decode times that prevent a reliable match stop publication of the MKV.
+The source audio can omit the language or mark it as unknown with `und` in any letter case.
 Duplicate language tags or a reported language that conflicts with the selection also stop publication.
 Final track and container tags must contain text and have unique names, even when capitalization differs.
 Equivalent ISO language codes such as `bg` and `bul` identify the same language.

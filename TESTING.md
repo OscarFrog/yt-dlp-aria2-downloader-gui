@@ -3815,8 +3815,10 @@ in raw probe and private input. In the final inventory, exercise duplicate
 titles, encoder names and durations with different key casing and both equal
 and conflicting values. Refuse non-text tag values even under allowed keys.
 Check that a rejected component record leaves both files intact. Distinguish
-an omitted source tag from null and keep final omissions specific to audio
-selected as `und`.
+an omitted source tag from null. Accept mixed-case `und` on source audio
+and the pre-remux baseline. For a known selected language, reject `und-Latn`
+on the source and reject `UND` on the final track. Keep final omissions
+specific to audio selected as `und`.
 
 The GUI selection fixture delays the reader until the parent has sent
 both progress records and closed the FIFO. Require 0, 100 and EOF in order.

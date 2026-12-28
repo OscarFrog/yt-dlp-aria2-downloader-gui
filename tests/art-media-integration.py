@@ -1369,12 +1369,16 @@ class MediaValidationTests(unittest.TestCase):
     def test_source_language_mismatch_cannot_be_relabelled(self) -> None:
         self.remove_fixture_subtitle(self.probe)
         audio = self.probe["streams"][1]
-        for tags in ({}, {"language": "und"}, {"LANGUAGE": "jpn"}, {"Language": "ja-JP"}):
+        for tags in ({}, {"language": "und"}, {"LANGUAGE": "UND"}, {"Language": "Und"},
+                     {"LANGUAGE": "jpn"}, {"Language": "ja-JP"}):
             with self.subTest(accepted=tags):
                 audio["tags"] = tags
                 MEDIA.validate_media(self.probe, self.expected, {}, source=True)
         for tags, reason in (({"language": "deu"}, "language differs"),
                              ({"LANGUAGE": "deu"}, "language differs"),
+                             ({"language": "und-Latn"}, "language differs"),
+                             ({"language": "UND-!"}, "Track language is invalid"),
+                             ({"language": "und", "Language": "UND"}, "duplicate language"),
                              ({"language": "jpn", "Language": "deu"}, "duplicate language"),
                              ({"language": None}, "Track language is missing"),
                              ([], "invalid track metadata")):
@@ -1386,6 +1390,11 @@ class MediaValidationTests(unittest.TestCase):
         audio["tags"] = {"LANGUAGE": "jpn"}
         MEDIA.validate_media(final, self.expected, {}, baseline=self.probe)
         audio["tags"] = {"LANGUAGE": "deu"}
+        with self.assertRaisesRegex(MEDIA.MediaError, "language differs"):
+            MEDIA.validate_media(final, self.expected, {}, baseline=self.probe)
+        audio["tags"] = {"LANGUAGE": "UND"}
+        MEDIA.validate_media(final, self.expected, {}, baseline=self.probe)
+        final["streams"][1]["tags"]["language"] = "UND"
         with self.assertRaisesRegex(MEDIA.MediaError, "language differs"):
             MEDIA.validate_media(final, self.expected, {}, baseline=self.probe)
 

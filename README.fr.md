@@ -275,6 +275,7 @@ Lors de l’assemblage des pistes sélectionnées, le téléchargeur compare les
 Pour les cadences fractionnaires, il vérifie aussi le dernier paquet vidéo avant d’accepter un léger écart d’arrondi à la fin.
 Si la dernière trame AAC est très courte, il peut aussi vérifier le délai d’encodage indiqué par les deux fichiers.
 Si des temps de décodage contradictoires empêchent une correspondance fiable, il interrompt la publication du MKV.
+La piste audio source peut omettre la langue ou la signaler comme inconnue avec le code `und`, en majuscules ou en minuscules.
 Une balise de langue en double ou une langue signalée en désaccord avec la sélection interrompt aussi la publication.
 Les balises des pistes et du conteneur final doivent contenir du texte et avoir des noms distincts, même si les majuscules diffèrent.
 Les codes ISO équivalents, comme `bg` et `bul`, désignent la même langue.

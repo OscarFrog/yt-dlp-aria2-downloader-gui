@@ -1864,10 +1864,12 @@ roles before publication, including stream dispositions and surviving titles.
 Reject repeated JSON keys in probes and private media inputs before one
 object can hide another. Read the stream language key case-insensitively
 and reject multiple spellings within one track.
-Source audio may omit the tag or report `und`. A reported language must
-otherwise agree with the selection, including in retained component records
+Source audio may omit the tag or report the complete code `und` in any
+letter case. This exception does not cover subtags such as `und-Latn`.
+Other tags must agree with the selection, including in retained component records
 and the pre-remux baseline. JSON null is not an omitted field.
-FFprobe omits the Matroska stream language for `und`.
+FFprobe can omit the Matroska stream language for lowercase `und` and
+retain other spellings such as `UND`.
 Final validation accepts its absence only for audio bound to that exact language
 by the authenticated selection. The engine reuses its authenticated temporary inode,
 remux supervision and no-overwrite publication machinery. The distinct final
