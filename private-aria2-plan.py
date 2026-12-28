@@ -721,23 +721,19 @@ def validate_headers(value: object) -> dict[str, str]:
         if not isinstance(raw_value, str):
             raise PlanError("HTTP header value must be a string")
 
-        header_value = raw_value
         reject_controls(
-            header_value,
+            raw_value,
             "HTTP header value",
             reject_whitespace=False,
         )
-        headers[raw_name] = header_value
+        headers[raw_name] = raw_value
 
     return headers
 
 
 def direct_headers_are_replay_safe(headers: dict[str, str]) -> bool:
-    normalized_names = [header_name.lower() for header_name in headers]
-    return len(normalized_names) == len(set(normalized_names)) and all(
-        header_name in DIRECT_REPLAY_SAFE_HEADERS
-        for header_name in normalized_names
-    )
+    normalized_names = {header_name.lower() for header_name in headers}
+    return len(normalized_names) == len(headers) and normalized_names <= DIRECT_REPLAY_SAFE_HEADERS
 
 
 def format_id_is_representable(value: object) -> TypeGuard[str]:
