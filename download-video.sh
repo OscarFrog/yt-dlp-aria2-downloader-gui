@@ -668,74 +668,37 @@ check_ytdlp_capabilities() {
         error 'incomplete yt-dlp capability listing.'
         return 1
     fi
-    for required_option in \
-        --cookies-from-browser \
-        --extractor-args \
-        --print \
-        --progress-template \
-        --progress-delta \
-        --print-to-file \
-        --parse-metadata \
-        --cookies \
-        --dump-single-json \
-        --load-info-json \
-        --no-clean-info-json \
-        --skip-download \
-        --ffmpeg-location \
-        --fixup \
-        --no-warnings \
-        --batch-file \
-        --socket-timeout \
-        --retries \
-        --fragment-retries \
-        --abort-on-unavailable-fragments \
-        --ignore-config \
-        --no-plugin-dirs \
-        --extractor-retries \
-        --retry-sleep \
-        --no-playlist \
-        --no-overwrites \
-        --no-post-overwrites \
-        --break-match-filters \
-        --embed-metadata \
-        --output \
-        --continue \
-        --downloader \
-        --concurrent-fragments \
-        --format \
-        --merge-output-format \
-        --remux-video \
-        --extract-audio \
-        --audio-format \
-        --audio-quality \
-        --newline \
-        --progress \
-        --color \
-        --no-update; do
+    local -a required_options=(
+        --cookies-from-browser --extractor-args
+        --print --progress-template --progress-delta --print-to-file
+        --parse-metadata --cookies --dump-single-json --load-info-json
+        --no-clean-info-json --skip-download --ffmpeg-location --fixup
+        --no-warnings --batch-file --socket-timeout
+        --retries --fragment-retries --abort-on-unavailable-fragments
+        --ignore-config --no-plugin-dirs --extractor-retries --retry-sleep
+        --no-playlist --no-overwrites --no-post-overwrites
+        --break-match-filters --embed-metadata --output --continue
+        --downloader --concurrent-fragments --format --merge-output-format
+        --remux-video --extract-audio --audio-format --audio-quality
+        --newline --progress --color --no-update
+    )
+    if [[ ${JS_RUNTIME_AVAILABLE} == true ]]; then
+        required_options+=(--js-runtimes)
+    fi
+    if [[ ${ARTE_ENABLED} == true ]]; then
+        required_options+=(
+            --audio-multistreams --write-subs --no-write-subs
+            --no-write-auto-subs --keep-fragments
+            --sub-format --sub-langs --convert-subs --postprocessor-args
+            --no-embed-metadata --no-embed-subs --keep-video
+        )
+    fi
+    for required_option in "${required_options[@]}"; do
         if [[ -z ${available[${required_option}]+present} ]]; then
             error "this yt-dlp build does not support ${required_option}."
             return 1
         fi
     done
-    if [[ ${JS_RUNTIME_AVAILABLE} == true ]]; then
-        required_option='--js-runtimes'
-        if [[ -z ${available[${required_option}]+present} ]]; then
-            error "this yt-dlp build does not support ${required_option}."
-            return 1
-        fi
-    fi
-    if [[ ${ARTE_ENABLED} == true ]]; then
-        for required_option in \
-            --audio-multistreams --write-subs --no-write-subs \
-            --no-write-auto-subs --keep-fragments \
-            --sub-format --sub-langs --convert-subs --postprocessor-args \
-            --no-embed-metadata --no-embed-subs --keep-video; do
-            if [[ -z ${available[${required_option}]+present} ]]; then
-                error "this yt-dlp build does not support ${required_option}."
-                return 1
-            fi
-        done
-    fi
 }
 
 check_aria2_runtime() {
