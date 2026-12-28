@@ -172,19 +172,6 @@ PY_PROGRESS_READER
     exit 74
 }
 
-postprocess_message() {
-    case ${1:-} in
-        *Merger*) printf '%s' 'Merging the video and audio streams...' ;;
-        *Remux*) printf '%s' 'Remuxing the media into an MKV container...' ;;
-        *ExtractAudio*) printf '%s' 'Extracting the native audio track...' ;;
-        MediaPublication) printf '%s' 'Copying the validated media to the destination...' ;;
-        *Metadata*) printf '%s' 'Writing media metadata...' ;;
-        *EmbedSubtitle*) printf '%s' 'Embedding subtitles...' ;;
-        *Fixup*) printf '%s' 'Repairing the downloaded media...' ;;
-        *) printf '%s' 'Finalizing the media file...' ;;
-    esac
-}
-
 bounded_advance() {
     local minimum=$1
     local maximum=$2
@@ -895,7 +882,16 @@ handle_postprocess() {
     if ((stable_percent < POSTPROCESS_START)); then
         stable_percent=${POSTPROCESS_START}
     fi
-    message=$(postprocess_message "${processor}")
+    case ${processor} in
+        *Merger*) message='Merging the video and audio streams...' ;;
+        *Remux*) message='Remuxing the media into an MKV container...' ;;
+        *ExtractAudio*) message='Extracting the native audio track...' ;;
+        MediaPublication) message='Copying the validated media to the destination...' ;;
+        *Metadata*) message='Writing media metadata...' ;;
+        *EmbedSubtitle*) message='Embedding subtitles...' ;;
+        *Fixup*) message='Repairing the downloaded media...' ;;
+        *) message='Finalizing the media file...' ;;
+    esac
 }
 
 process_line() {
