@@ -572,16 +572,18 @@ compare_versions() {
     fi
 }
 
-check_ytdlp_version() {
-    local yt_dlp_version=$1
+check_minimum_version() {
+    local tool=$1
+    local version=$2
+    local minimum=$3
 
-    compare_versions "${yt_dlp_version}" "${MIN_YT_DLP_VERSION}"
+    compare_versions "${version}" "${minimum}"
     if [[ ${VERSION_PARSE_VALID} != true ]]; then
-        error "unable to parse the yt-dlp version: ${yt_dlp_version:-unknown}."
+        error "unable to parse the ${tool} version: ${version:-unknown}."
         return 1
     fi
     if [[ ${VERSION_AT_LEAST} != true ]]; then
-        error "yt-dlp ${MIN_YT_DLP_VERSION} or later is required; found ${yt_dlp_version}."
+        error "${tool} ${minimum} or later is required; found ${version}."
         return 1
     fi
 }
@@ -610,7 +612,7 @@ check_ytdlp_runtime() {
         error 'unable to determine the yt-dlp version.'
         return 1
     fi
-    check_ytdlp_version "${yt_dlp_version%%$'\n'*}"
+    check_minimum_version yt-dlp "${yt_dlp_version%%$'\n'*}" "${MIN_YT_DLP_VERSION}"
 }
 
 check_deno_runtime() {
@@ -740,6 +742,7 @@ check_aria2_runtime() {
     local aria2_version
     local aria2_version_line
     local aria2_version_output
+    local version_status
 
     if ! aria2_version_output=$(LC_ALL=C aria2c --version 2>/dev/null); then
         error 'unable to determine the aria2c version.'
@@ -752,15 +755,10 @@ check_aria2_runtime() {
         return 1
     fi
     aria2_version=${BASH_REMATCH[1]}
-    compare_versions "${aria2_version}" "${MIN_ARIA2_VERSION}"
-    if [[ ${VERSION_PARSE_VALID} != true ]]; then
-        error "unable to parse the aria2c version: ${aria2_version}."
-        return 1
-    fi
-    if [[ ${VERSION_AT_LEAST} != true ]]; then
-        error "aria2c ${MIN_ARIA2_VERSION} or later is required; found ${aria2_version}."
-        return 1
-    fi
+    check_minimum_version aria2c "${aria2_version}" "${MIN_ARIA2_VERSION}"
+    # Conditional callers can reach this point even after a version refusal.
+    version_status=$?
+    ((version_status == 0)) || return "${version_status}"
 
     # aria2 1.37.x with GnuTLS predates upstream Extended Key Usage
     # certificate validation hardening. Keep the application functional by
@@ -874,7 +872,7 @@ check_env_capabilities() {
 
 check_runtime_compatibility() {
     if [[ ${MANAGED_RUNTIME_ATTESTED} == true ]]; then
-        check_ytdlp_version "${MANAGED_YTDLP_VERSION}"
+        check_minimum_version yt-dlp "${MANAGED_YTDLP_VERSION}" "${MIN_YT_DLP_VERSION}"
         check_deno_version "${MANAGED_DENO_VERSION}"
     else
         check_ytdlp_runtime

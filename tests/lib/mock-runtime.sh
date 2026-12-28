@@ -1025,16 +1025,18 @@ for version, backend, detector, status, expected in (
     ('1.38.0-PreView2', 'GnuTLS/fixture', 'ordinary', 0, 'false'),
     ('1.38.0-prefix', 'GnuTLS/fixture', 'ordinary', 0, 'true'),
     ('1.38.0-1.fc45', 'GnuTLS/fixture', 'ordinary', 0, 'true'),
-    ('1.37.0', 'GnuTLS/fixture', 'ordinary', 42, None),
+    ('1.37.0', 'GnuTLS/fixture', 'ordinary', 42, 'Error: unable to determine the aria2c version.'),
+    ('1.36.0', 'GnuTLS/fixture', 'ordinary', 0, 'Error: aria2c 1.37.0 or later is required; found 1.36.0.'),
+    ('invalid', 'GnuTLS/fixture', 'ordinary', 0, 'Error: unable to parse the aria2c version: invalid.'),
     ('1.37.0', 'GnuTLS/fixture', 'unavailable', 0, 'false'),
 ):
     result = subprocess.run(['bash', '-s', '--', version, backend, detector, str(status)],
                             input=script, capture_output=True, text=True, timeout=5)
     case = (version, backend, detector, status)
     assert result.stderr.count('version-probe\n') == 1, (case, result.stderr)
-    if expected is None:
+    if expected.startswith('Error:'):
         assert result.returncode == 1 and result.stdout == '', (case, result)
-        assert result.stderr == 'version-probe\nError: unable to determine the aria2c version.\n', (case, result.stderr)
+        assert result.stderr == f'version-probe\n{expected}\n', (case, result.stderr)
     else:
         assert (result.returncode, result.stdout) == (0, expected + '\n'), (case, result)
         permitted = {'version-probe\n'}
