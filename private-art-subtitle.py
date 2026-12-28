@@ -83,7 +83,7 @@ def normalized_input(payload: bytes | str) -> str:
             payload = payload.decode("utf-8-sig")
         except UnicodeError as error:
             raise SubtitleError("Subtitle is not UTF-8") from error
-    if not isinstance(payload, str) or len(payload.encode("utf-8")) > MAX_BYTES:
+    elif not isinstance(payload, str) or len(payload.encode("utf-8")) > MAX_BYTES:
         raise SubtitleError("Subtitle exceeds the size limit")
     payload = payload.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     if "\0" in payload:

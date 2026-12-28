@@ -329,6 +329,22 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(SUBS.parse_webvtt(b"WEBVTT\n\nNOTE no dialogue\n")["cues"], [])
         self.assertEqual(SUBS.parse_srt(b""), [])
 
+    def test_webvtt_input_encoding_and_raw_byte_limit(self):
+        bom = b"\xef\xbb\xbf"
+        data = "WEBVTT\n\nNOTE é".encode()
+        with mock.patch.object(SUBS, "MAX_BYTES", len(bom + data)):
+            self.assertEqual(SUBS.parse_webvtt(bom + data)["cues"], [])
+            with self.assertRaisesRegex(SUBS.SubtitleError, r"^Subtitle exceeds the size limit\Z"):
+                SUBS.parse_webvtt(bom + data + b"x")
+        self.assertEqual(SUBS.parse_webvtt(bom * 2 + data)["cues"], [])
+        with self.assertRaisesRegex(SUBS.SubtitleError, r"^Source is not a WebVTT file\Z"):
+            SUBS.parse_webvtt(bom * 3 + data)
+        with self.assertRaisesRegex(SUBS.SubtitleError, r"^Subtitle is not UTF-8\Z"):
+            SUBS.parse_webvtt(b"\xff")
+        with self.assertRaisesRegex(SUBS.SubtitleError, r"^Subtitle exceeds the size limit\Z"):
+            SUBS.parse_webvtt(bytearray(data))
+        self.assertEqual(SUBS.parse_webvtt(VTT.replace(b"\r\n", b"\r")), SUBS.parse_webvtt(VTT))
+
     def test_byte_and_cue_bounds(self):
         text = "WEBVTT\n\nNOTE é"
         encoded = text.encode("utf-8")
