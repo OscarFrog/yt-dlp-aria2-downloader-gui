@@ -573,26 +573,60 @@ class SubtitleReferenceTests(unittest.TestCase):
                 extraction.assert_called_once()
                 self.assertEqual(path.lstat.call_count, 2)
 
+    @contextmanager
+    def media_replies(self, chunks: list[bytes]) -> Iterator[tuple[mock.Mock, mock.Mock, mock.Mock]]:
+        child = mock.Mock(returncode=0)
+        child.wait.return_value = 0
+        selector = mock.Mock()
+        selector.get_map.side_effect = lambda: bool(chunks)
+        selector.select.return_value = [(mock.Mock(fd=7), MEDIA.selectors.EVENT_READ)]
+        with (mock.patch.object(MEDIA, "time") as clock,
+              mock.patch.object(MEDIA.subprocess, "Popen", return_value=child),
+              mock.patch.object(MEDIA.selectors, "DefaultSelector", return_value=selector),
+              mock.patch.object(MEDIA, "os") as system):
+            clock.monotonic.return_value = 0
+            system.read.side_effect = lambda fd, size: chunks.pop(0)
+            yield clock, selector, child
+        child.stdout.close.assert_called_once_with()
+
     def test_media_tool_output_does_not_restart_the_deadline(self) -> None:
         for seconds in (1, 15):
-            child = mock.Mock(returncode=0)
-            child.wait.return_value = 0
-            selector = mock.Mock()
             chunks = [b"x", b"y", b"z", b""]
-            selector.get_map.side_effect = lambda: bool(chunks)
-            selector.select.return_value = [(mock.Mock(fd=7), MEDIA.selectors.EVENT_READ)]
             # Every response arrives in less than a second. Only the total exceeds one second.
-            with (self.subTest(seconds=seconds), mock.patch.object(MEDIA, "time") as clock,
-                  mock.patch.object(MEDIA.subprocess, "Popen", return_value=child),
-                  mock.patch.object(MEDIA.selectors, "DefaultSelector", return_value=selector),
-                  mock.patch.object(MEDIA, "os") as system):
+            with self.subTest(seconds=seconds), self.media_replies(chunks) as (clock, _, _):
                 clock.monotonic.side_effect = lambda: (4 - len(chunks)) * 0.4
-                system.read.side_effect = lambda fd, size: chunks.pop(0)
                 if seconds == 1:
                     with self.assertRaisesRegex(MEDIA.MediaError, r"^Media probe timed out\Z"):
                         MEDIA.run_media_tool("ffprobe", [], timeout=seconds)
                 else:
                     self.assertEqual(MEDIA.run_media_tool("ffprobe", [], timeout=seconds), b"xyz")
+
+    def test_media_tool_limits_precede_more_reads(self) -> None:
+        with self.media_replies([b"x", b"y", b""]):
+            self.assertEqual(MEDIA.run_media_tool("ffprobe", [], limit=2), b"xy")
+        chunks = [b"x", b"yz", b""]
+        with self.media_replies(chunks), self.assertRaisesRegex(MEDIA.MediaError, r"^Media probe exceeds the size limit\Z"):
+            MEDIA.run_media_tool("ffprobe", [], limit=2)
+        self.assertEqual(chunks, [b""])
+
+        for early in (True, False):
+            chunks = [b"x", b""]
+            with self.subTest(early=early), self.media_replies(chunks) as (clock, selector, child):
+                # Eight full files fit. One byte in a ninth file crosses the budget at the deadline or after collection.
+                def metadata(index):
+                    size = 8 * 1024 * 1024 if index < 8 else int(early or child.wait.called)
+                    return mock.Mock(st_mode=MEDIA.stat.S_IFREG, st_size=0 if early and len(chunks) == 2 else size)
+
+                outputs = [mock.Mock(lstat=functools.partial(metadata, i)) for i in range(9)]
+                clock.monotonic.side_effect = lambda: int(early and len(chunks) < 2)
+                if early:
+                    selector.close.side_effect = OSError(errno.EIO, "fixture")
+                refusal = r"^Extracted subtitles exceed the total size limit\Z"
+                with self.assertRaisesRegex(MEDIA.MediaError, refusal) as caught:
+                    MEDIA.run_media_tool("ffmpeg", [], timeout=1, watched_outputs=outputs)
+                self.assertEqual(chunks, [b""] if early else [])
+                note = f"Media probe cleanup also failed during selector-close (errno {errno.EIO})."
+                self.assertEqual(getattr(caught.exception, "__notes__", []), [note] if early else [])
 
     def test_extraction_workspace_follows_launch_ownership(self) -> None:
         self.write_reference([self.entry])
