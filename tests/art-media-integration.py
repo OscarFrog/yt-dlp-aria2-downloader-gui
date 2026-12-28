@@ -2092,6 +2092,19 @@ class MediaValidationTests(unittest.TestCase):
                     with self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
                         MEDIA.compare_clocks([current], {"0": remux}, [original], {"0": reference})
 
+        # A preceding packet can end later than the packet with the last PTS.
+        for previous, pts, duration, boundary, outside in (
+                ("4.978", "4.999", "0.0005", "4.999", "4.998999"),
+                ("5.0005", "5.001", "0.0195", "5.021", "5.021001")):
+            with self.subTest(declared_end=boundary):
+                packets = [dict(tail[0], pts_time=t, dts_time=t, duration_time="0.021") for t in ("4.96", previous)]
+                packets.append(dict(tail[-1], pts_time=pts, dts_time=pts, duration_time=duration))
+                source = observe(original, packets, boundary)
+                MEDIA.compare_clocks([current], {"0": remux}, [original], {"0": source})
+                source["declared_end"] = outside
+                with self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
+                    MEDIA.compare_clocks([current], {"0": remux}, [original], {"0": source})
+
         # A partial frame must be uniquely identifiable. An earlier tie
         # disappears when a later maximum arrives, even in decode order.
         earlier = observe(original, [old[0], old[0], old[2], old[1]], "5.005")

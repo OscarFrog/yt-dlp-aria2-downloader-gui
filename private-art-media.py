@@ -1366,8 +1366,7 @@ def aac_partial_terminal_frame(original: dict, current: dict, before: dict, afte
         and abs(old_end - (old_pts + old_duration)) <= allowance
         and abs(new_end - (new_pts + new_duration)) <= allowance
         and abs(old_declared - old_end) <= allowance
-        and old_declared >= new_pts - allowance
-        and old_declared <= new_end + allowance
+        and new_pts - allowance <= old_declared <= new_end + allowance
         and any(abs(new_declared - endpoint) <= allowance for endpoint in declared)
     )
 
