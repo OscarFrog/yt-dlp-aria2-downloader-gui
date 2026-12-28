@@ -156,6 +156,7 @@ PUBLICATION_OPERATIONS = {
     "close-temporary": "closing the destination copy",
     "close-source": "closing the local source",
     "directory-sync": "saving the published name in the destination directory",
+    "directory-close": "closing the publication directories",
     "handler-restoration": "restoring publication signal handlers",
 }
 
@@ -2012,6 +2013,7 @@ def publish_media(args: argparse.Namespace) -> int:
     source_state = "unverified"
     publication_attempted = False
     published = False
+    directory_sync_returned = False
 
     def publication_error(error):
         # Diagnostic observations never authorize publication, retry or cleanup.
@@ -2233,9 +2235,14 @@ def publish_media(args: argparse.Namespace) -> int:
                 grant_media_read_access(output_fd, output / source.name, temporary_identity, local=False)
                 stage = "directory-sync"
                 sync_directory(output_fd)
+                directory_sync_returned = True
     except OSError as exc:
         # Exception text and filenames may contain private upstream data.
         # Preserve the errno/status contract while emitting only our stage.
+        # Only the two directory closes remain after sync. A deferred
+        # interruption alone does not mean that either close failed.
+        if directory_sync_returned:
+            stage = "directory-close"
         publication_failure = OSError(exc.errno, "media publication failed")
         raise publication_error(publication_failure) from exc
     except BaseException as exc:

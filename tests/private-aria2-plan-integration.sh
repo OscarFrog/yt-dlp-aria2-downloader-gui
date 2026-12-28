@@ -2720,6 +2720,32 @@ for stage in ("temporary-create", "close-temporary", "close-source"):
         unchanged(snapshots)
         assert (output / source.name).exists() == (stage != "temporary-create")
 
+# Both directory descriptors close after the last sync. Neither error
+# should be reported as a failure to synchronize the published name.
+for folder in ("destination", "source"):
+    source, output, args, snapshots = guarded_case(f"directory-close-{folder}")
+    target = (output if folder == "destination" else source.parent).stat()
+    failed = []
+
+    def fail_directory_close(descriptor):
+        selected = synced.called and os.path.samestat(os.fstat(descriptor), target)
+        real_close(descriptor)
+        if selected:
+            failed.append(descriptor)
+            raise OSError(errno.EIO, secret)
+
+    with patch.object(module, "sync_directory", wraps=module.sync_directory) as synced, \
+            patch.object(module.os, "close", fail_directory_close):
+        status, stdout, stderr = publish_result(args)
+    synced.assert_called_once()
+    assert len(failed) == 1 and status == 70 and not stdout
+    assert "[PUB_UNCERTAIN]" in stderr and "stage=directory-close" in stderr
+    assert "closing the publication directories" in stderr and f"errno={errno.EIO}," in stderr
+    assert "[TEMPORARY_PRESERVED]" not in stderr and secret not in stderr
+    unchanged(snapshots)
+    assert (output / source.name).read_bytes() == snapshots[0][1]
+    assert not list(output.glob(".yt-dlp-publish.*.partial"))
+
 # The fallback still lets the kernel arbitrate a name created after preflight.
 source, output, args, snapshots = guarded_case("link-late-collision")
 
@@ -2941,6 +2967,8 @@ for boundary in ("temporary-close", "source-close", "handler-restoration"):
             status, stdout, stderr = publish_result(args)
         assert delivered and status == 128 + number and not stdout
         assert "Interrupted: [PUB_INTERRUPTED]" in stderr and "Error:" not in stderr
+        if boundary == "handler-restoration":
+            assert "stage=directory-sync" in stderr
         assert "A destination result may already exist" in stderr
         assert "The local source passed the copy checks" in stderr
         assert all(signal.getsignal(sig) == handler for sig, handler in initial.items())

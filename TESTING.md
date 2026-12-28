@@ -6336,7 +6336,10 @@ Keep the original EACCES at `temporary-cleanup` even when reporting fails with E
 Inject EINVAL, ENOTSUP, EIO and EDQUOT when the destination directory is
 synchronized, separately from the fault matrix. The first two keep the
 publication. The others must fail at `directory-sync` with the published name
-and the local source intact.
+and the local source intact. After synchronization returns, fail the close
+of each publication directory separately. Check for `directory-close` with
+status 70, an empty receipt, intact files and no temporary-copy warning.
+An interruption alone during handler restoration keeps `directory-sync`.
 The Bash network group separately checks ENOSPC, a server-applied rename with
 lost acknowledgement, and TERM after rename through the complete engine,
 including retained source, absent result record and stopped consumers.
