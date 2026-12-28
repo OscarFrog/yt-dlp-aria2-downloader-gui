@@ -5848,6 +5848,24 @@ for slot in ZENITY_PID PROGRESS_MONITOR_PID; do
     done
     printf 'retained %s\n' "$slot"
 done
+# Unequal limits distinguish the last TERM probe from the first KILL probe.
+(
+    GUI_CHILD_TERM_ATTEMPTS=2 GUI_CHILD_KILL_ATTEMPTS=1 timer_status=74
+    signal_gui_children() { events+=" $1:$pauses"; }
+    gui_children_are_running() { ((++probes < finish)); }
+    wait() { events+=" wait:$1"; return 143; }
+    for finish in 2 3 4; do
+        ZENITY_PID=900001 PROGRESS_MONITOR_PID=''
+        events='' probes=0 pauses=0 recoveries=0 result=0
+        stop_gui_children || result=$?
+        [[ $pauses == "$recoveries" ]] || exit 121
+        case $finish in
+            2) [[ $result == 0 && $pauses == 1 && $events == ' TERM:0 wait:900001' ]] || exit 122 ;;
+            3) [[ $result == 0 && $pauses == 2 && $events == ' TERM:0 KILL:2 wait:900001' ]] || exit 123 ;;
+            4) [[ $result == 1 && $pauses == 3 && $events == ' TERM:0 KILL:2' ]] || exit 124 ;;
+        esac
+    done
+)
 WORKER_PGID='' WORKER_PGID_START_TIME='' WAITED_WORKER_STATUS=''
 for generation in '' 12345; do
     for timer_status in 0 74; do
