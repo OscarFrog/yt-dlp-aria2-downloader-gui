@@ -190,6 +190,23 @@ class DecimalValueTests(unittest.TestCase):
                 self.assertEqual(MEDIA.duration_from_stream({"duration": "3", "tags": {"DURATION": value}}),
                                  Decimal(3))
 
+    def test_duration_tag_precedence_and_start_validation(self) -> None:
+        duration = MEDIA.duration_from_stream
+        self.assertEqual(duration({"tags": {"duration": "00:01:00"}}), Decimal(60))
+        self.assertEqual(duration({"tags": {"DURATION": "00:00:02", "duration": "00:00:03"}}), Decimal(2))
+        for value in (None, "00::02"):
+            stream = {"tags": {"DURATION": value, "duration": "00:01:02"}, "start_time": "invalid"}
+            with self.subTest(value=value):
+                self.assertIsNone(duration(stream))
+                self.assertEqual(duration(dict(stream, duration="3")), Decimal(3))
+        # A well-formed endpoint needs a start before the duration limit can be checked.
+        with self.assertRaisesRegex(MEDIA.MediaError, r"^Stream start time is invalid\Z"):
+            duration({"tags": {"DURATION": "99999999999:00:00"}, "start_time": "invalid"})
+        self.assertIsNone(duration({"tags": {"DURATION": "00:00:20"}, "start_time": "21"}))
+        limit = "00:00:02".zfill(32)
+        self.assertEqual(duration({"tags": {"DURATION": limit}}), Decimal(2))
+        self.assertIsNone(duration({"tags": {"DURATION": "0" + limit}}))
+
     def test_time_base_decimal_fields_and_controlled_errors(self) -> None:
         ordinary = {"time_base": "1/1000"}
         for value in ("1/1000", "١/١٠٠٠", "１/１０００"):
