@@ -909,6 +909,38 @@ class CatalogueTests(unittest.TestCase):
         self.assertCountEqual([row["id"] for row in expected["subtitles"]], selection["subtitles"])
         ARTE.validate_plan_provenance(selected, expected)
 
+    def test_apply_freezes_selected_tracks_before_fetch(self):
+        catalogue = self.coherent_alias_catalogue()
+        request = ARTE.choose(catalogue, "all")
+        before = copy.deepcopy((self.plan, catalogue, request))
+        expected = self.apply(catalogue, request)
+        self.assertEqual((self.plan, catalogue, request), before)
+        self.fetch.calls.clear()
+
+        def fetch(*args):
+            if not self.fetch.calls:
+                audio = catalogue["_private"]["audio"]
+                for key in ("source", "evidence", "source_identity"):
+                    audio["ja"][key], audio["de"][key] = audio["de"][key], audio["ja"][key]
+                catalogue["_private"]["subtitles"]["fr"]["label"] = "Changed"
+            return self.fetch(*args)
+
+        self.assertEqual(ARTE.apply_selection(self.plan, catalogue, request, fetch), expected)
+        self.assertTrue(self.fetch.calls)
+
+    def test_apply_freezes_requested_audio_before_fetch(self):
+        catalogue = self.catalogue()
+        request = ARTE.choose(catalogue, "original-fr")
+
+        def fetch(*args):
+            request["audio"].append("de")
+            return self.fetch(*args)
+
+        selected, expected, _options = ARTE.apply_selection(self.plan, catalogue, request, fetch)
+        self.assertEqual(request["audio"], ["ja", "de"])
+        self.assertEqual([row["id"] for row in expected["audio"]], ["ja"])
+        ARTE.validate_plan_provenance(selected, expected)
+
     def test_alias_proof_and_original_intent_are_bound(self):
         catalogue = self.coherent_alias_catalogue()
         request = ARTE.choose(catalogue, "all")

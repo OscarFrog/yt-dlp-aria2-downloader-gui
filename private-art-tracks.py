@@ -1423,7 +1423,7 @@ def apply_selection(plan: dict, catalogue: dict, selection: dict, fetch=None) ->
             if (role != entry["role"]
                     or source_identity(entry["source"], entry["evidence"]) != entry["source_identity"]):
                 raise ArteError("Selected source is excluded or changed; analyse and select again")
-    resolved, selection, removed, aliases = resolve_subtitles(private, selection, fetch or Fetcher())
+    resolved, selection, removed, aliases = resolve_subtitles(private, requested_selection, fetch or Fetcher())
     private["subtitles"] = resolved
     root = selected_root(plan)
     original_formats = root.get("requested_formats")
