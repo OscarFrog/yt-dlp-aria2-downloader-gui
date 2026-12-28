@@ -2012,6 +2012,13 @@ class MediaValidationTests(unittest.TestCase):
                     (old, new)[side]["terminal_packet"][field] = value
                     with self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
                         MEDIA.compare_clocks([output], {"0": new}, [source], {"0": old})
+        # Missing packet durations are recorded as zero, not a measured truncation.
+        old = dict(before, end="2.670233", declared_end="2.670",
+                   terminal_packet=dict(before["terminal_packet"], duration="0.0009"))
+        new = dict(after, end="2.669", declared_end="2.6695",
+                   terminal_packet=dict(after["terminal_packet"], duration="0"))
+        with self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
+            MEDIA.compare_clocks([output], {"0": new}, [source], {"0": old})
         for field, value in (("end", "2.709041"), ("declared_end", "2.714"), ("declared_end", None)):
             with self.subTest(field=field, value=value), self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
                 MEDIA.compare_clocks([output], {"0": dict(after, **{field: value})}, [source], {"0": before})
@@ -2171,6 +2178,15 @@ class MediaValidationTests(unittest.TestCase):
             self.assertTrue(MEDIA.aac_partial_terminal_frame(original, current, before["0"], after["0"],
                                                             MEDIA.clock_tolerance(current, original)))
             MEDIA.compare_clocks([current], after, [original], before)
+        unknown = dict(before["0"], end="0.998458", declared_end="0.999",
+                       terminal_packet=dict(before["0"]["terminal_packet"], duration="0"))
+        with self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
+            MEDIA.compare_clocks([current], after, [original], {"0": unknown})
+        old = dict(before["0"], end="0.002", declared_end="0.002",
+                   terminal_packet=dict(before["0"]["terminal_packet"], pts="0.000458", dts="0.000458"))
+        new = dict(after["0"], end="0.023", declared_end="0.023",
+                   terminal_packet=dict(after["0"]["terminal_packet"], pts="0", dts="0"))
+        MEDIA.compare_clocks([current], {"0": new}, [original], {"0": old})
         for field, value in (("pts", "1.000458"), ("pts", "0.997"), ("dts", "1.000458"), ("dts", None), ("size", "49"),
                              ("data_hash", "SHA256:" + "b" * 64), ("duration", "1")):
             candidate = copy.deepcopy(after)
