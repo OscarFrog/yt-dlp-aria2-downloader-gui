@@ -207,6 +207,29 @@ def check_subtitle_identifiers(tracks: list) -> None:
         seen.add(key)
 
 
+def check_expected_tracks(tracks: list, kind: str) -> None:
+    """Check each track before validating subtitle identifiers and default counts."""
+    allowed_roles = {"main"} if kind == "audio" else {"full", "forced"}
+    for track in tracks:
+        if not isinstance(track, dict):
+            raise MediaError("Expected track is invalid")
+        language(track.get("language"))
+        title = track.get("title")
+        if (not isinstance(title, str) or not 1 <= len(title) <= 256
+                or any(ord(char) < 32 or ord(char) == 127 for char in title)):
+            raise MediaError("Track title is invalid")
+        if type(track.get("default")) is not bool:
+            raise MediaError("Default disposition is invalid")
+        role = track.get("role")
+        if not isinstance(role, str) or role not in allowed_roles or excluded_track(track, kind):
+            raise MediaError("Selection contains an excluded or unknown track role; select the tracks again")
+        if kind == "audio" and track.get("forced", False) is not False:
+            raise MediaError("Forced audio disposition is invalid")
+        if kind == "subtitle" and (type(track.get("forced")) is not bool
+                                   or track["forced"] != (role == "forced")):
+            raise MediaError("Forced subtitle disposition is invalid")
+
+
 def checked_expected(expected: dict) -> None:
     if not version_one(expected) or expected.get("policy") != track_validator().POLICY:
         raise MediaError("Selection policy changed; select the tracks again")
@@ -217,26 +240,8 @@ def checked_expected(expected: dict) -> None:
             or not 1 <= len(audio) <= 15 or not isinstance(subtitles, list)
             or len(subtitles) > 32):
         raise MediaError("Expected track inventory is invalid")
-    for kind, tracks in (("audio", audio), ("subtitle", subtitles)):
-        for track in tracks:
-            if not isinstance(track, dict):
-                raise MediaError("Expected track is invalid")
-            language(track.get("language"))
-            title = track.get("title")
-            if (not isinstance(title, str) or not 1 <= len(title) <= 256
-                    or any(ord(char) < 32 or ord(char) == 127 for char in title)):
-                raise MediaError("Track title is invalid")
-            if type(track.get("default")) is not bool:
-                raise MediaError("Default disposition is invalid")
-            allowed_roles = {"main"} if kind == "audio" else {"full", "forced"}
-            role = track.get("role")
-            if not isinstance(role, str) or role not in allowed_roles or excluded_track(track, kind):
-                raise MediaError("Selection contains an excluded or unknown track role; select the tracks again")
-            if kind == "audio" and track.get("forced", False) is not False:
-                raise MediaError("Forced audio disposition is invalid")
-            if kind == "subtitle" and (type(track.get("forced")) is not bool
-                                       or track["forced"] != (role == "forced")):
-                raise MediaError("Forced subtitle disposition is invalid")
+    check_expected_tracks(audio, "audio")
+    check_expected_tracks(subtitles, "subtitle")
     check_subtitle_identifiers(subtitles)
     if sum(track["default"] for track in audio) != 1:
         raise MediaError("Selection requires exactly one default audio")

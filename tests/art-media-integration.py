@@ -1389,6 +1389,35 @@ class MediaValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(MEDIA.MediaError, "language differs"):
             MEDIA.validate_media(final, self.expected, {}, baseline=self.probe)
 
+    def test_expected_track_errors_precede_identifiers_and_default_counts(self) -> None:
+        audio = self.expected["audio"][0]
+        subtitles = self.expected["subtitles"]
+        second = subtitles[0].copy()
+        audio.update(language=None, title="", default=1, role="full", forced=0)
+        subtitles[0].update(role="main", forced=True)
+        subtitles.append(None)
+        role_error = "Selection contains an excluded or unknown track role; select the tracks again"
+        # Repair only the first fault after each refusal.
+        for record, key, value, reason in (
+                (audio, "language", "ja", "Track language is missing or invalid"),
+                (audio, "title", "Japanese", "Track title is invalid"),
+                (audio, "default", False, "Default disposition is invalid"),
+                (audio, "role", "main", role_error),
+                (audio, "forced", False, "Forced audio disposition is invalid"),
+                (subtitles[0], "role", "full", role_error),
+                (subtitles[0], "forced", 0, "Forced subtitle disposition is invalid"),
+                (subtitles[0], "forced", False, "Forced subtitle disposition is invalid"),
+                (subtitles, 1, second, "Expected track is invalid"),
+                (second, "id", "fr-alt", "Selection contains an invalid or repeated subtitle identifier"),
+                (audio, "default", True, "Selection requires exactly one default audio"),
+                (second, "default", False, "Selection contains several default subtitles")):
+            with self.subTest(key=key, repair=value, reason=reason):
+                with self.assertRaises(MEDIA.MediaError) as caught:
+                    MEDIA.checked_expected(self.expected)
+                self.assertEqual(str(caught.exception), reason)
+            record[key] = value
+        MEDIA.checked_expected(self.expected)
+
     def test_track_role_containers_receive_the_standard_refusal(self) -> None:
         reason = "Selection contains an excluded or unknown track role; select the tracks again"
         for kind in ("audio", "subtitles"):
