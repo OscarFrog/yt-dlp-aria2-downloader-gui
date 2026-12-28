@@ -1962,6 +1962,10 @@ test_monitor_plan_limits() {
     assert_monitor_plan "${worker}" v2-retained 50 'item 2/2 - 100%' \
         'YTDLP_PLAN_V2|2|a|q' "${overflow}" "${finished}"
 
+    # Repeated legacy IDs fill both slots, then fall back to the first completed one.
+    assert_monitor_plan "${worker}" native-repeated 100 'item 1/2 - 100%' \
+        'YTDLP_PLAN|m|q+q|q|q' "${finished}" "${finished}00:00" "${finished}"
+
     # Without a valid aria2 plan the video profile reserves two slots.
     assert_monitor_plan "${worker}" aria-one 100 'the media - 100% (aria2c)' 'ARIA2_PLAN|1' "${aria}"
     assert_monitor_plan "${worker}" aria-sixteen 6 'item 1/16 - 100% (aria2c)' 'ARIA2_PLAN|16' "${aria}"
