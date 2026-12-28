@@ -5533,6 +5533,26 @@ for number in (errno.EIO, errno.ENOSPC, errno.EINVAL, errno.ENOSYS, errno.EOPNOT
     assert reason in stderr and f'errno={number},' in stderr and marker not in stderr
     assert file_snapshot(component) == component_before and not os.path.lexists(witness)
 
+# A filesystem can remove the staging name before reporting an I/O error.
+# Rollback must restore the same component, even though its ctime changes.
+real_unlink = Path.unlink
+
+
+def remove_then_fail(path, *, missing_ok=False):
+    real_unlink(path, missing_ok=missing_ok)
+    if path == component:
+        raise OSError(errno.EIO, marker)
+
+
+with patch.object(Path, 'unlink', remove_then_fail):
+    status, stdout, stderr = publish([sys.argv[1], 'commit', '--manifest', str(private / 'manifest.json')])
+assert status == 70 and not stdout and '[IO_ERROR]' in stderr
+assert f'errno={errno.EIO},' in stderr and marker not in stderr
+assert not os.path.lexists(witness)
+restored = file_snapshot(component)
+assert restored[0] == component_before[0] and restored[1][:2] == component_before[1][:2]
+component_before = restored
+
 witness.write_bytes(b'new private-name collision')
 before = file_snapshot(witness)
 status, stdout, stderr = publish([sys.argv[1], 'commit', '--manifest', str(private / 'manifest.json')])

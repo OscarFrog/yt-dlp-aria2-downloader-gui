@@ -1210,9 +1210,12 @@ and no trailing bytes. Only the reader uses the C locale for byte counting.
   emulation is used. In `publish_without_overwrite`, the source inspection
   immediately before linking, the link and its no-replace fallback can
   raise validation errors (status 65) with the failing operation's errno.
-  A source unlink failure that escapes rollback as an OS error yields 70.
-  The engine maps both to 65 and preserves collision and interruption
-  statuses separately.
+  If removing the staging name fails, the helper keeps the published name
+  for rollback unless both names still identify the original component.
+  A source unlink error returns 70 after successful rollback. Incomplete
+  rollback returns 65 even when a collision or interruption triggered it.
+  The engine maps both 65 and 70 to 65 and preserves any collision or
+  interruption status the helper returns.
 
 Private plans, manifests, and staging directories must belong to the effective
 user. Commit rejects duplicate staging sources before publishing any component,
