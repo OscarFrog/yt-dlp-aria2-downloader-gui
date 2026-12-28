@@ -32,7 +32,7 @@ if source.count(needle) != 1:
     raise SystemExit("expected one deferred-signal registration in the engine fixture")
 # A marker published inside the INT trap becomes visible before that trap
 # returns. A second INT during the external mv can arrive before the
-# handler is ready to run again. Both registration polling loops run this probe
+# handler is ready to run again. The shared registration loop runs this probe
 # only after the first handler has returned, retaining the same two-INT test.
 acknowledgement = r'''        if [[ -n ${DEFERRED_SIGNAL_STATUS} &&
             -n ${MOCK_DEFERRED_SIGNAL_RETURNED_MARKER:-} &&
@@ -45,8 +45,13 @@ acknowledgement = r'''        if [[ -n ${DEFERRED_SIGNAL_STATUS} &&
         fi
 '''
 registration_poll = "    for ((attempt = 0; attempt < 500; attempt++)); do\n"
-if source.count(registration_poll) != 2:
-    raise SystemExit("expected both engine registration polling loops")
+waiter = "wait_for_download_registration"
+body = source.partition(f"\n{waiter}() {{\n")[2].partition("\n}\n")[0]
+if source.count(registration_poll) != 1 or registration_poll not in body:
+    raise SystemExit("expected one shared engine registration polling loop")
+calls = [line.strip() for line in source.splitlines() if line.strip().startswith(f"if {waiter} ")]
+if calls != [f"if {waiter} ready; then", f"if {waiter} pgid; then"]:
+    raise SystemExit("expected both engine registration modes in launch order")
 source = source.replace(registration_poll, registration_poll + acknowledgement)
 # Only the private pre-env fixture enables this bounded, builtin-only trace.
 # Never record argv, environment contents, or private authentication tokens.

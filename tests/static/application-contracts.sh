@@ -165,7 +165,7 @@ test_static_application_contracts() {
         '--default-signal=INT' \
         'CLI workers restore the inherited SIGINT disposition'
     assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
-        'wait_for_download_ready' \
+        'wait_for_download_registration ready' \
         'CLI reused-session worker has a post-env readiness barrier'
     # shellcheck disable=SC2016
     assert_file_contains "${SCRIPT_DIR}/download-video.sh" \

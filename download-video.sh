@@ -1725,41 +1725,23 @@ signal_download_worker() {
     return 0
 }
 
-wait_for_download_pgid() {
-    local attempt
-
-    for ((attempt = 0; attempt < 500; attempt++)); do
-        if [[ ${REGISTRATION_ESCALATION_REQUESTED} == true ]]; then
-            signal_download_worker KILL
-            return 1
-        fi
-        # shellcheck disable=SC2310 # Predicate success means the PGID is ready.
-        if recover_download_pgid; then
-            return 0
-        fi
-        # shellcheck disable=SC2310 # Failure means the recorded launch is gone.
-        if [[ -n ${DOWNLOAD_WORKER_PID} ]] \
-            && ! process_is_running "${DOWNLOAD_WORKER_PID}" "${DOWNLOAD_WORKER_START_TIME}"; then
-            return 1
-        fi
-        # A predicate cannot rely on errexit. Do not spend all registration
-        # attempts in a tight loop if the primary timer fails.
-        sleep 0.01 || python3 -I -S -B -c "import time; time.sleep(0.01)" || return 1
-    done
-
-    return 1
-}
-
-wait_for_download_ready() {
+wait_for_download_registration() {
+    local registration_mode=${1-}
     local attempt
     local candidate=''
 
+    [[ $# == 1 && (${registration_mode} == pgid || ${registration_mode} == ready) ]] || return 1
     for ((attempt = 0; attempt < 500; attempt++)); do
         if [[ ${REGISTRATION_ESCALATION_REQUESTED} == true ]]; then
             signal_download_worker KILL
             return 1
         fi
-        if [[ -n ${DOWNLOAD_READY_FILE} && -f ${DOWNLOAD_READY_FILE} ]] \
+        if [[ ${registration_mode} == pgid ]]; then
+            # shellcheck disable=SC2310 # Predicate success means the PGID is ready.
+            if recover_download_pgid; then
+                return 0
+            fi
+        elif [[ -n ${DOWNLOAD_READY_FILE} && -f ${DOWNLOAD_READY_FILE} ]] \
             && { IFS= read -r candidate <"${DOWNLOAD_READY_FILE}"; } 2>/dev/null \
             && [[ ${candidate} == "${DOWNLOAD_WORKER_PID}" ]]; then
             return 0
@@ -1769,6 +1751,8 @@ wait_for_download_ready() {
             && ! process_is_running "${DOWNLOAD_WORKER_PID}" "${DOWNLOAD_WORKER_START_TIME}"; then
             return 1
         fi
+        # A predicate cannot rely on errexit. Do not spend all registration
+        # attempts in a tight loop if the primary timer fails.
         sleep 0.01 || python3 -I -S -B -c "import time; time.sleep(0.01)" || return 1
     done
 
@@ -1987,7 +1971,7 @@ run_supervised_command() {
         # Keep signals deferred until env has restored their default disposition
         # and the post-env wrapper has atomically published its readiness.
         # shellcheck disable=SC2310
-        if wait_for_download_ready; then
+        if wait_for_download_registration ready; then
             registration_ready=true
             cleanup_download_registration_files
         fi
@@ -2164,7 +2148,7 @@ except OSError:
         # Holding the registration critical section until then prevents an
         # inherited ignored SIGINT from consuming the first shutdown request.
         # shellcheck disable=SC2310
-        if wait_for_download_pgid; then
+        if wait_for_download_registration pgid; then
             registration_ready=true
             cleanup_download_registration_files
         fi

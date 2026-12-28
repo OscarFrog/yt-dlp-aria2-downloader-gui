@@ -4316,7 +4316,8 @@ test_mock_signal_cli_pgid_discovery_race() {
             readonly PRIVATE_ARIA2_HELPER=${MOCK_PRIVATE_ARIA2_HELPER}
             trap cleanup EXIT
             resolve_lock_root
-            wait_for_download_pgid() {
+            wait_for_download_registration() {
+                [[ $# == 1 && $1 == pgid ]] || exit 92
                 local attempt
                 for ((attempt = 0; attempt < 100; attempt++)); do
                     if recover_download_pgid; then
