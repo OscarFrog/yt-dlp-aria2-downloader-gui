@@ -1829,6 +1829,12 @@ class MediaValidationTests(unittest.TestCase):
              [(0, 0), (1, 5), (2, 2), (5, 5)], "cannot be attributed"),
             ("distant forced DTS independent of the edge", [(0, 0), (1, 1), (5, 5), (10, 5), (11, 9), (20, 20)],
              [(0, 0), (1, 1), (2, 2), (5, 5), (10, 5), (11, 9), (20, 20)], None),
+            ("upper ambiguity boundary", [(0, 0), (1, 2), (5, 5)],
+             [(0, 0), (1, 1), (2, 2), (5, 5)], "cannot be attributed"),
+            ("lower ambiguity boundary", [(0, 0), (1, 1), (5, 5)],
+             [(0, 0), (1, 2), (2, 2), (5, 5)], "cannot be attributed"),
+            ("expired maximum decode timestamp", [(0, 2), (1, 1), (5, 5)],
+             [(0, 1), (1, 1), (2, 0), (5, 5)], None),
             ("no shared packet", [(0, 0)], [(3, 3)], "Source packet timestamps"),
         )
 
