@@ -577,8 +577,19 @@ calculate_download_percent() {
 }
 
 update_stable_download_display() {
+    local key=$1 percent=$2 downloaded=$3 total=$4
     local global_percent
     local candidate
+
+    if ((percent >= 0 && percent > ${ITEM_PERCENT[${key}]:-0})); then
+        ITEM_PERCENT[${key}]=${percent}
+    fi
+    if ((downloaded > ${ITEM_DOWNLOADED[${key}]:-0})); then
+        ITEM_DOWNLOADED[${key}]=${downloaded}
+    fi
+    if ((total > 0)); then
+        ITEM_TOTAL[${key}]=${total}
+    fi
 
     calculate_download_percent global_percent
     candidate=$((DOWNLOAD_START + global_percent * (DOWNLOAD_END - DOWNLOAD_START) / 100))
@@ -719,17 +730,7 @@ handle_v2_progress() {
     if ((percent > 100)); then
         percent=100
     fi
-    if ((percent >= 0 && percent > ${ITEM_PERCENT[${key}]:-0})); then
-        ITEM_PERCENT[${key}]=${percent}
-    fi
-    if ((downloaded > ${ITEM_DOWNLOADED[${key}]:-0})); then
-        ITEM_DOWNLOADED[${key}]=${downloaded}
-    fi
-    if ((total > 0)); then
-        ITEM_TOTAL[${key}]=${total}
-    fi
-
-    update_stable_download_display
+    update_stable_download_display "${key}" "${percent}" "${downloaded}" "${total}"
     format_download_message "${key}" native "${percent}" "${speed}" "${eta}"
 }
 
@@ -751,10 +752,8 @@ handle_legacy_progress() {
     [[ -n ${key} ]] || return 0
     register_item "${key}"
     sanitize_percent percent "${percent_text}"
-    if ((percent >= 0 && percent > ${ITEM_PERCENT[${key}]:-0})); then
-        ITEM_PERCENT[${key}]=${percent}
-    fi
-    update_stable_download_display
+    # Legacy records have no byte counters.
+    update_stable_download_display "${key}" "${percent}" 0 0
     format_download_message "${key}" native "${percent}" "${speed}" "${eta}"
 }
 
@@ -820,15 +819,6 @@ handle_aria_progress() {
     if ((percent > 100)); then
         percent=100
     fi
-    if ((percent >= 0 && percent > ${ITEM_PERCENT[${key}]:-0})); then
-        ITEM_PERCENT[${key}]=${percent}
-    fi
-    if ((downloaded > ${ITEM_DOWNLOADED[${key}]:-0})); then
-        ITEM_DOWNLOADED[${key}]=${downloaded}
-    fi
-    if ((total > 0)); then
-        ITEM_TOTAL[${key}]=${total}
-    fi
 
     # Strip the console frame and optional following status blocks. A stray
     # bracket or arbitrary suffix inside a field must reach the validator.
@@ -845,7 +835,7 @@ handle_aria_progress() {
         eta=${line##* ETA:}
     fi
 
-    update_stable_download_display
+    update_stable_download_display "${key}" "${percent}" "${downloaded}" "${total}"
     format_download_message "${key}" aria2 "${percent}" "${speed}" "${eta}"
 }
 
