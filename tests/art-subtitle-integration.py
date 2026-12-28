@@ -203,6 +203,19 @@ class ParserTests(unittest.TestCase):
             {"start_ms": 47000, "end_ms": 48001, "text": "Chevauchement"},
         ])
 
+    def test_srt_number_and_timing_leave_the_remaining_text_intact(self):
+        timing = "00:00:01,000 --> 00:00:02,000"
+        raw = f"٢\n{timing}\n42\nA\u2028B\n\n00:00:03,000 --> 00:00:04,000"
+        self.assertEqual(SUBS.parse_srt(raw), [
+            {"start_ms": 1000, "end_ms": 2000, "text": "42\nA\u2028B"},
+            {"start_ms": 3000, "end_ms": 4000, "text": ""},
+        ])
+        with self.assertRaisesRegex(SUBS.SubtitleError, r"^SRT cue has no timing\Z"):
+            SUBS.parse_srt("1")
+        for block in ("1\n ", f"1\n2\n{timing}"):
+            with self.subTest(block=block), self.assertRaisesRegex(SUBS.SubtitleError, r"^SRT cue timing is malformed\Z"):
+                SUBS.parse_srt(block)
+
     def test_srt_order_keeps_equal_cues_and_their_markup(self):
         same = "00:00:02,000 --> 00:00:03,000"
         raw = ("00:00:02,000 --> 00:00:04,000\n0\n\n"
@@ -337,7 +350,7 @@ class ParserTests(unittest.TestCase):
 
         cue, = parse("00:01.000")
         self.assertEqual((cue["start_ms"], cue["end_ms"], cue["text"]), (1000, 2000, "Épisode ٢"))
-        for start in ("００:00:01.000", "0０:01.000", "00:0１.000", "00:01.٠٠٠"):
+        for start in ("00:01,000", "００:00:01.000", "0０:01.000", "00:0１.000", "00:01.٠٠٠"):
             with self.subTest(start=start), self.assertRaisesRegex(SUBS.SubtitleError, r"^Subtitle timestamp is invalid\Z"):
                 parse(start)
         mapped = mapped_vtt("00:00.000", 90000, "00:01.000", "00:02.000", "Épisode ٢").decode()

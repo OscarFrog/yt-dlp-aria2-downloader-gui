@@ -44,7 +44,7 @@ MPEGTS_WRAP = 1 << 33
 # A space-only line inside a cue belongs to its text. Stop before the
 # next nonblank line so indentation and cue identifiers stay intact.
 BLOCK_SEPARATOR = re.compile(r"\n\n(?:[ \t\n]*\n)?")
-TIMESTAMP = re.compile(r"(?:(\d{2,4}):)?([0-5]\d):([0-5]\d)([.,])(\d{3})\Z")
+TIMESTAMP = re.compile(r"(?:(\d{2,4}):)?([0-5]\d):([0-5]\d)([.,])(\d{3})\Z", re.ASCII)
 CUE_TIMING = re.compile(r"([^ \t]+)[ \t]+-->[ \t]+([^ \t]+)(?:[ \t]+(.*))?\Z")
 TAG = re.compile(r"<([^<>]*)>")
 CLASS_STYLE = re.compile(r"::cue\(\.(?P<class>[A-Za-z_][A-Za-z0-9_-]*)\)\s*\{[^{}]*\}\s*", re.S)
@@ -62,7 +62,7 @@ class JoinedTimingError(SubtitleError):
 
 def timestamp_ms(value: str, *, srt: bool = False) -> int:
     match = TIMESTAMP.fullmatch(value)
-    if match is None or not value.isascii() or (not srt and match[4] != "."):
+    if match is None or (not srt and match[4] != "."):
         raise SubtitleError("Subtitle timestamp is invalid")
     return ((int(match[1] or 0) * 60 + int(match[2])) * 60 + int(match[3])) * 1000 + int(match[5])
 
@@ -269,7 +269,7 @@ def parse_srt(payload: bytes | str) -> list[dict]:
     for block in BLOCK_SEPARATOR.split(value.rstrip("\n")):
         if not block.strip():
             continue
-        lines = block.split("\n")
+        lines = block.split("\n", 2)
         if re.fullmatch(r"\d{1,9}", lines[0].strip()):
             lines.pop(0)
         if not lines:
