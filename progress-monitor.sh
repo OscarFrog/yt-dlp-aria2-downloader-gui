@@ -785,6 +785,10 @@ handle_aria_progress() {
         fi
     fi
 
+    # Read every field from the first GID only. Leave stray brackets inside
+    # a field for its validator.
+    line=${line%%'] ['*}
+    line=${line%']'}
     if [[ ${line} =~ [[:space:]]([^/[:space:]]+)/([^()[:space:]]+)\(([0-9]{1,3})%\) ]]; then
         downloaded_text=${BASH_REMATCH[1]}
         total_text=${BASH_REMATCH[2]}
@@ -799,10 +803,6 @@ handle_aria_progress() {
         percent=100
     fi
 
-    # Strip the console frame and optional following status blocks. A stray
-    # bracket or arbitrary suffix inside a field must reach the validator.
-    line=${line%%'] ['*}
-    line=${line%']'}
     if [[ ${line} == *' DL:'* ]]; then
         speed=${line##* DL:}
     elif [[ ${line} == *' SPD:'* ]]; then

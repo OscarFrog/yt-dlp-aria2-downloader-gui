@@ -1665,7 +1665,7 @@ ESTIMATES
     # Keep one component at zero. The other can contribute at most its
     # own size, including after size revisions and counterless completion.
     for variant in revised finished percent native-overrun aria-overrun \
-        aria-unplanned aria-partial aria-late-plan aria-unplanned-pair; do
+        aria-unplanned aria-partial aria-late-plan aria-unplanned-pair aria-next-block; do
         caption='# Downloading item 1/2 - 100%'
         case ${variant} in
             revised | finished | percent)
@@ -1712,6 +1712,12 @@ ESTIMATES
                 caption+=' (aria2c)'
                 printf '%s\n' '[#a 99B/100B(99%)]' 'ARIA2_PLAN|2' '[#a 100B/100B(100%)]' >"${dir}/log"
                 ;;
+            aria-next-block)
+                # A following GID cannot supply a missing percentage for this item.
+                expected=0
+                caption='# Downloading item 1/2 - size unknown (aria2c) - 1MiB'
+                printf '%s\n' '[#a 4MiB/0B CN:8 DL:1MiB] [#b (98%) DL:9B]' >"${dir}/log"
+                ;;
             aria-unplanned-pair)
                 expected=10
                 caption='# Downloading item 2/2 - 100% (aria2c)'
@@ -1728,7 +1734,7 @@ ESTIMATES
         fi
         ((weighted_cases += 1))
     done
-    assert_equals 9 "${weighted_cases}" 'all byte-weighting variants are exercised'
+    assert_equals 10 "${weighted_cases}" 'all byte-weighting variants are exercised'
     ((${#mismatches[@]} == 0)) || fail "byte weighting (actual/expected): ${mismatches[*]}"
 }
 
@@ -1757,6 +1763,8 @@ test_monitor_display_fields() {
             printf '[#abc 1B/4B(25%%) DL:2.50MiB ETA:%s]\n%s - 2.50MiB - %s remaining\n' \
                 "${eta}" "${aria}" "${eta}" || exit
         done
+        # A later size pair cannot override the first GID's explicit percentage.
+        printf '[#abc (25%%) DL:2MiB ETA:4s] [#def 3B/4B(75%%) DL:9B]\n%s - 2MiB - 4s remaining\n' "${aria}" || exit
         printf '[#abc 1B/4B(25%%) SPD:0B]\n%s - 0B\n' "${aria}" || exit
         for suffix in 'SYNTH_PRIVATE' 'https://example.invalid/private' 'arbitrary text' \
             $'\t' $'\033[31m' "${oversized}" ']private' ' private'; do
@@ -1784,7 +1792,7 @@ test_monitor_display_fields() {
         cmp -- "${dir}/expected" "${dir}/out" || fail 'unexpected public progress fields'
         [[ ! -s ${dir}/err ]] || fail 'a rejected progress field generated a diagnostic'
     done <"${dir}/matrix"
-    assert_equals 52 "${cases}" 'all display-field input/output pairs are exercised'
+    assert_equals 53 "${cases}" 'all display-field input/output pairs are exercised'
 }
 
 test_monitor_failure_and_input_hardening() {
