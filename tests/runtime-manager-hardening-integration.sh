@@ -1104,7 +1104,8 @@ test_deno_version_bounds() {
     # Strip leading zeros only for the minimum check. The installed version
     # must still match its directory, even at the exact minimum.
     # The last two versions also exceed Bash's fixed-width arithmetic.
-    for version in 2.2.9 02.02.9 02.03.0 18446744073709551618.0.0 2.18446744073709551618.0; do
+    for version in 0.9.9 01.9.9 2.0.0 2.2.9 2.02.9 02.02.9 2.3.0 02.03.0 \
+        18446744073709551618.0.0 2.18446744073709551618.0; do
         make_deno "${deno_root}/${version}/deno" "${version}"
         rm -f -- "${deno_root}/current"
         ln -s -- "${version}" "${deno_root}/current"
@@ -1112,7 +1113,7 @@ test_deno_version_bounds() {
         MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" \
             "${RUNTIME_MANAGER}" require >"${diagnostic_file}" 2>&1 || status=$?
         case ${version} in
-            2.2.9 | 02.02.9)
+            0.9.9 | 01.9.9 | 2.0.0 | 2.2.9 | 2.02.9 | 02.02.9)
                 assert_equals 69 "${status}" "obsolete Deno ${version} is rejected"
                 assert_file_has_line "${diagnostic_file}" \
                     'Error: Deno runtime validation failed: Deno 2.3.0 or later is required.' \

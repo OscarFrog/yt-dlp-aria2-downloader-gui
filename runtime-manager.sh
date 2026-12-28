@@ -1395,16 +1395,11 @@ validate_deno() {
         return 1
     fi
 
-    if [[ ! ${version} =~ ^([0-9]+)\.([0-9]+)\.[0-9]+ ]]; then
+    if [[ ! ${version} =~ ^0*([0-9]+)\.0*([0-9]+)\.[0-9]+ ]]; then
         return 1
     fi
     major=${BASH_REMATCH[1]}
     minor=${BASH_REMATCH[2]}
-
-    [[ ${major} =~ ^0*([0-9]+)$ ]] || return 1
-    major=${BASH_REMATCH[1]}
-    [[ ${minor} =~ ^0*([0-9]+)$ ]] || return 1
-    minor=${BASH_REMATCH[1]}
 
     # Below 2.3.0 are 0.x, 1.x and 2.0 through 2.2. Match whole normalized
     # components so even very long decimal strings need no integer conversion.
