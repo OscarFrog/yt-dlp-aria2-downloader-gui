@@ -37,7 +37,7 @@ HELPER = PROJECT / 'private-aria2-plan.py'
 HELPER_SHIM = '''import errno, importlib.util, json, os, sys
 from pathlib import Path
 sys.dont_write_bytecode = True
-spec = importlib.util.spec_from_file_location('production', sys.argv.pop(1))
+spec = importlib.util.spec_from_file_location('production', os.environ['COORDINATION_HELPER'])
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 root = Path(os.environ['COORDINATION_FIXTURE'])
@@ -133,7 +133,7 @@ raise SystemExit(m.main())
 
 ACTOR = '''#!/usr/bin/env bash
 source "${COORDINATION_FIXTURE}/engine-functions.sh"
-PRIVATE_ARIA2_HELPER="${COORDINATION_FIXTURE}/helper-wrapper.py"
+PRIVATE_ARIA2_HELPER="${COORDINATION_FIXTURE}/helper.py"
 OUTPUT_DIR=${COORDINATION_OUTPUT}
 MODE=video
 MACHINE_PROGRESS=false
@@ -4408,14 +4408,8 @@ class CoordinationTests(unittest.TestCase):
         self.assertTrue(source.endswith('main "$@"\n'))
         (self.root / 'engine-functions.sh').write_text(source[:-len('main "$@"\n')])
         (self.root / 'helper.py').write_text(HELPER_SHIM)
-        # Python starts the import shim with the real helper as its first arg;
-        # the engine's public Python helper interface is otherwise unchanged.
-        (self.root / 'helper-wrapper.py').write_text(
-            'import os, sys\n'
-            f'os.execv(sys.executable, [sys.executable, "-I", "-B", {str(self.root / "helper.py")!r}, '
-            f'{str(HELPER)!r}, *sys.argv[1:]])\n')
         (self.root / 'actor.sh').write_text(ACTOR)
-        self.env = dict(os.environ, COORDINATION_FIXTURE=str(self.root),
+        self.env = dict(os.environ, COORDINATION_FIXTURE=str(self.root), COORDINATION_HELPER=str(HELPER),
                         COORDINATION_READ_CASE='',
                         HOME=str(self.root / 'home'), XDG_RUNTIME_DIR=str(self.root / 'runtime'),
                         PYTHONDONTWRITEBYTECODE='1', YTDLP_ARIA2_SUPERVISED_SESSION='false')
@@ -4615,7 +4609,7 @@ fi
     def test_input_cleanup_preserves_transfer_status(self):
         actor = r'''
 source "$COORDINATION_FIXTURE/engine-functions.sh"
-PRIVATE_ARIA2_HELPER="$COORDINATION_FIXTURE/helper-wrapper.py"
+PRIVATE_ARIA2_HELPER="$COORDINATION_FIXTURE/helper.py"
 OUTPUT_DIR=$PWD/output
 OUTPUT_LOCK_ROOT=$PWD/runtime
 RESULT_FILE=''
@@ -4818,7 +4812,7 @@ fi
     def test_batch_cleanup_requires_an_owned_file(self):
         actor = r'''
 source "$COORDINATION_FIXTURE/engine-functions.sh"
-PRIVATE_ARIA2_HELPER="$COORDINATION_FIXTURE/helper-wrapper.py"
+PRIVATE_ARIA2_HELPER="$COORDINATION_FIXTURE/helper.py"
 OUTPUT_DIR=$PWD/output
 OUTPUT_LOCK_ROOT=$PWD/runtime
 RESULT_FILE=''
@@ -5108,7 +5102,7 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
     def test_result_file_checks_the_resolved_parent_before_allocation(self):
         actor = r'''
 source "$COORDINATION_FIXTURE/engine-functions.sh"
-PRIVATE_ARIA2_HELPER="$COORDINATION_FIXTURE/helper-wrapper.py"
+PRIVATE_ARIA2_HELPER="$COORDINATION_FIXTURE/helper.py"
 OUTPUT_DIR=$PWD/output
 OUTPUT_LOCK_ROOT=$PWD/runtime
 RESULT_FILE=$PWD/alias/receipt
@@ -5200,7 +5194,7 @@ printf 'parent %s\nidentity %s\nlocale %s\n' "$RESULT_FILE_PARENT" "$RESULT_FILE
         # Verify the same root list at the consumer, before any lock is opened.
         actor = r'''
 source "$COORDINATION_FIXTURE/engine-functions.sh"
-PRIVATE_ARIA2_HELPER="$COORDINATION_FIXTURE/helper-wrapper.py"
+PRIVATE_ARIA2_HELPER="$COORDINATION_FIXTURE/helper.py"
 mapfile() {
     if [[ ${2:-} != RESOURCE_LOCK_ROOTS ]]; then
         builtin mapfile "$@"
@@ -5254,13 +5248,13 @@ printf '%s\0' "${RESOURCE_LOCK_ROOTS[@]}" -- "$RESOURCE_LOCK_ROOT" "${RESOURCE_R
         for encoding in ('utf-8', 'ascii:ignore', 'utf-16'):
             for action, expected in (('private-root', [runtime / leaf]), ('coordination-roots', self.registries)):
                 with self.subTest(encoding=encoding, action=action):
-                    result = subprocess.run([sys.executable, '-B', str(self.root / 'helper.py'), str(HELPER), action],
+                    result = subprocess.run([sys.executable, '-B', str(self.root / 'helper.py'), action],
                                             env=dict(self.env, XDG_RUNTIME_DIR=str(runtime), PYTHONIOENCODING=encoding),
                                             capture_output=True, timeout=10)
                     self.assertEqual((result.returncode, result.stderr), (0, b''))
                     self.assertTrue(all(path.is_dir() for path in expected))
                     self.assertEqual(result.stdout, b''.join(os.fsencode(path) + b'\n' for path in expected))
-        command = [sys.executable, '-B', str(self.root / 'helper.py'), str(HELPER)]
+        command = [sys.executable, '-B', str(self.root / 'helper.py')]
         refused = subprocess.run([*command, 'coordination-roots'],
                                  env=dict(self.env, COORDINATION_PROBE_FAILURE='fallback'),
                                  capture_output=True, timeout=10)
@@ -5351,7 +5345,7 @@ printf '%s\0' "${RESOURCE_LOCK_ROOTS[@]}" -- "$RESOURCE_LOCK_ROOT" "${RESOURCE_R
         return registry / (key + '.lock')
 
     def helper(self, *arguments, expected=0, save=''):
-        result = subprocess.run([sys.executable, '-B', str(self.root / 'helper-wrapper.py'), *arguments],
+        result = subprocess.run([sys.executable, '-I', '-B', str(self.root / 'helper.py'), *arguments],
                                 env=dict(self.env, COORDINATION_SAVE_FAILURE=save),
                                 capture_output=True, timeout=10)
         self.assertEqual(result.returncode, expected, result.stderr.decode())
