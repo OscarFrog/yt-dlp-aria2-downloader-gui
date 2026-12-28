@@ -2281,13 +2281,26 @@ class MediaValidationTests(unittest.TestCase):
                 replies.append((stream["index"], r"%\+0*5(?:\.0+)?", {"packets": head}))
             return fixture_probe(Path("fixture"), *replies)
 
-        with samples([empty, valid], [empty, valid]):
+        dts_only = {"dts_time": "0.00", "size": "40"}
+        head = [empty, valid, dts_only, dict(valid, pts_time="0.0", dts_time="0"), dict(valid, pts_time="0")]
+        with samples([empty, valid], head):
             evidence = MEDIA.stream_evidence(Path("fixture"), stream, {}, Decimal("1"))
         self.assertEqual(evidence["count"], 1)
-        self.assertEqual(evidence["first_pts_time"], "1")
-        self.assertEqual(evidence["head_timestamps"], [{"pts": "1", "dts": "1"}])
+        self.assertEqual((evidence["first_pts_time"], evidence["first_dts_time"]), ("0.0", "0.00"))
+        self.assertEqual(evidence["head_timestamps"], [{"pts": "1", "dts": "1"}, {"pts": "0.0", "dts": "0"},
+                                                       {"pts": "0", "dts": "1"}])
         self.assertEqual(evidence["terminal_packet"]["size"], "40")
         self.assertEqual((evidence["nominal_packet_duration"], evidence["duration_packet_count"]), (None, 0))
+
+        for dts, refusal in (("0", "no initial packet timestamp"), ("invalid", "Invalid packet decode timestamp")):
+            with (self.subTest(dts=dts), samples([valid], [dict(dts_only, dts_time=dts)]),
+                  self.assertRaisesRegex(MEDIA.MediaError, refusal)):
+                MEDIA.stream_evidence(Path("fixture"), stream, {}, Decimal("1"))
+
+        zero = dict(valid, pts_time="0", dts_time="-0.04", duration_time="0.04")
+        with samples([zero], [valid]):
+            packet = MEDIA.stream_evidence(Path("fixture"), stream, {}, Decimal("1"))
+        self.assertEqual((packet["end"], packet["count"], packet["duration_packet_count"]), ("0.04", 1, 1))
 
         # Only timed payloads with positive durations contribute to the upper median.
         tail = [dict(valid, duration_time="0.020"), dict(empty, duration_time="5"),

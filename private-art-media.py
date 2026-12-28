@@ -708,10 +708,11 @@ def stream_evidence(path: Path, stream: dict, selected: dict, video_duration: De
         dts = packet_dts(packet)
         if dts is not None and (first_dts is None or dts < first_dts):
             first_dts = dts
-        if pts is not None:
-            if first_pts is None or pts < first_pts:
-                first_pts = pts
-            clocks.append({"pts": str(pts), "dts": str(dts) if dts is not None else None})
+        if pts is None:
+            continue
+        if first_pts is None or pts < first_pts:
+            first_pts = pts
+        clocks.append({"pts": str(pts), "dts": str(dts) if dts is not None else None})
     if first_pts is None:
         raise MediaError("Stream has no initial packet timestamp")
     evidence["first_pts_time"] = str(first_pts)
