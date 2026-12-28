@@ -2945,6 +2945,8 @@ select_arte_tracks
             self.catalogue()
 
     def test_resource_replay_has_exact_selected_sources(self):
+        self.plan["requested_downloads"][0]["requested_formats"][0].update(
+            webpage_url=BASE + "page", original_url=BASE + "original")
         catalogue = self.catalogue()
         plan, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
         replay = copy.deepcopy(plan)
