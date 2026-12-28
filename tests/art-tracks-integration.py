@@ -2637,6 +2637,10 @@ select_arte_tracks
         self.assertEqual(source.count(start), 1)
         program, end, _ = source.split(start, 1)[1].partition("\nPY_ARTE_GUI\n")
         self.assertTrue(end)
+        labels, = [ast.literal_eval(node.value) for node in ast.parse(program).body
+                   if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+                   and node.targets[0].id == "messages"]
+        self.assertEqual(labels.keys(), ARTE.MESSAGE_TEXT.keys())
         catalogue = ARTE.public_catalogue(self.catalogue())
         selection = ARTE.choose(catalogue)
         self.assertEqual((selection["audio"], selection["subtitles"]), (["ja"], ["fr"]))

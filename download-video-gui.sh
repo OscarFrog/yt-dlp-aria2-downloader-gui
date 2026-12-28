@@ -3395,10 +3395,8 @@ try:
     for rows in groups.values():
         if len(rows) > 32 or any(not row['label'] for row in rows):
             raise ValueError('invalid checklist rows')
-    notices = selected['messages']
-    if len(notices) > 8:
-        raise ValueError('too many selection messages')
     if sys.argv[2] == 'rows':
+        notices = selected['messages']
         result = ['|'.join(selected['audio']), '|'.join(selected['subtitles']), selected['default_audio'],
                   selected['default_subtitle'] or '', '\n'.join(messages[item] for item in notices)]
         for kind, rows in groups.items():
