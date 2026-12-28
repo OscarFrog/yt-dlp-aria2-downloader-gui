@@ -3730,6 +3730,29 @@ with patch.object(os, "fdopen", text_output):
         raise AssertionError("private output accepted a failed write")
 assert not target.exists()
 
+# Close the stream before translating an encoding failure to PlanError.
+# Its cleanup note belongs to the original Unicode error.
+class FailingClose(io.TextIOWrapper):
+    def close(self):
+        super().close()
+        raise OSError(errno.EIO, "injected stream close failure")
+
+
+def fail_after_close(fd, mode, *, encoding, newline, closefd):
+    return FailingClose(io.FileIO(fd, mode, closefd=closefd), encoding=encoding, newline=newline)
+
+
+with patch.object(os, "fdopen", fail_after_close):
+    try:
+        module.write_private_new(target, "\ud800")
+    except module.PlanError as error:
+        assert error.diagnostic_id == "PRIVATE_STORAGE" and isinstance(error.__cause__, UnicodeEncodeError)
+        notes = getattr(error.__cause__, "__notes__", [])
+        assert notes == [f"Private stream cleanup also failed (errno {errno.EIO})."]
+    else:
+        raise AssertionError("private output accepted an encoding error")
+assert not os.path.lexists(target)
+
 # Close the authenticated parent after exclusive creation and optionally replace
 # the new directory entry. Cleanup must release the child and preserve a replacement.
 for replace_entry in (False, True):
