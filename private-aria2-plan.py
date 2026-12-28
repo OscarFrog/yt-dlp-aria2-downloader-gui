@@ -1860,11 +1860,7 @@ def path_matches_identity(path: Path, identity: tuple[int, int]) -> bool:
         path_stat = path.lstat()
     except FileNotFoundError:
         return False
-
-    return (
-        stat.S_ISREG(path_stat.st_mode)
-        and (path_stat.st_dev, path_stat.st_ino) == identity
-    )
+    return same_inode(path_stat, identity)
 
 
 def directory_identity(path: Path) -> tuple[int, int]:

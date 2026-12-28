@@ -3512,9 +3512,19 @@ spec.loader.exec_module(module)
 source = case_root / "source"
 destination = case_root / "destination"
 source.write_text("payload\n", encoding="utf-8")
-original_identity = (source.lstat().st_dev, source.lstat().st_ino)
-moved = []
+original = source.lstat()
+original_identity = (original.st_dev, original.st_ino)
 real_match = module.path_matches_identity
+
+# Even a matching device and inode must describe a regular file.
+link = case_root / "source-link"
+link.symlink_to(source)
+for entry in (link, case_root):
+    info = entry.lstat()
+    assert not real_match(entry, (info.st_dev, info.st_ino))
+assert not real_match(link, original_identity)
+
+moved = []
 post_link_error = OSError("injected post-link verification failure")
 raised = False
 
