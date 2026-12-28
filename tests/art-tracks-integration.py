@@ -657,12 +657,13 @@ class CatalogueTests(unittest.TestCase):
                 main = runpy.run_path(str(ROOT / helper))["main"]
                 output = mock.Mock(spec=io.TextIOWrapper)
                 output.fileno.return_value = 1
-                for stream in (output, None):
+                prefix = payload.rindex(b"\0", 0, -1) + 1
+                for stream, written in ((output, 1), (output, prefix), (None, None)):
                     errors = io.StringIO()
-                    with (self.subTest(helper=helper, sink="short" if stream is not None else "absent"),
+                    with (self.subTest(helper=helper, written=written),
                           mock.patch.object(sys, "argv", list(map(os.fspath, cmd[2:]))),
                           contextlib.redirect_stdout(stream), contextlib.redirect_stderr(errors),
-                          mock.patch.object(os, "write", return_value=1) as writer):
+                          mock.patch.object(os, "write", return_value=written) as writer):
                         previous = os.umask(0o077)
                         try:
                             self.assertEqual(main(), 65)
