@@ -1197,9 +1197,19 @@ def validate_catalogue(catalogue: dict) -> None:
         raise ArteError("Has no admissible audio")
 
 
+def original_ids(entries: list[dict]) -> list[str]:
+    """Return original main audio IDs in the order of the supplied tracks."""
+    return [item["id"] for item in entries if item["role"] == "main" and item.get("original") is True]
+
+
+def full_french_ids(entries: list[dict]) -> list[str]:
+    """Return full French subtitle IDs, including regional language variants."""
+    return [item["id"] for item in entries if item["language"].partition("-")[0] == "fr" and item["role"] == "full"]
+
+
 def preferred_audio(entries: list[dict]) -> dict:
     """Choose deterministically using track-local original/default evidence."""
-    originals = [item["id"] for item in entries if item["role"] == "main" and item.get("original") is True]
+    originals = original_ids(entries)
     original = originals[0] if len(originals) == 1 else None
     return min(entries, key=lambda item: (item["role"] != "main", item["id"] != original,
                                           item["language"].partition("-")[0] != "fr", not item.get("default", False),
@@ -1222,8 +1232,8 @@ def choose(catalogue: dict, preset: str | None = None, audios=None, subtitles=No
         audio_mode, subtitle_mode = "all", "all"
     elif preset == "original-fr":
         audio_mode, subtitle_mode = "custom", "custom"
-        audios = [item["id"] for item in catalogue["audio"] if item.get("original") is True and item["role"] == "main"]
-        subtitles = [item["id"] for item in catalogue["subtitles"] if item["language"].partition("-")[0] == "fr" and item["role"] == "full"]
+        audios = original_ids(catalogue["audio"])
+        subtitles = full_french_ids(catalogue["subtitles"])
         if len(audios) != 1 or len(subtitles) != 1:
             raise ArteError("Original audio and full French subtitles are unavailable or ambiguous; forced subtitles are not a replacement")
     elif preset == "custom":
@@ -1238,13 +1248,13 @@ def choose(catalogue: dict, preset: str | None = None, audios=None, subtitles=No
     if audio_mode == "all":
         audios = [item["id"] for item in catalogue["audio"]]
     elif audio_mode == "auto":
-        originals = [item for item in catalogue["audio"] if item["role"] == "main" and item.get("original") is True]
+        originals = original_ids(catalogue["audio"])
         if len(originals) != 1:
             messages.append("original_audio_ambiguous" if originals else "original_audio_unknown")
         audios = [preferred_audio(catalogue["audio"])["id"]]
     audios = list(audios or [])
     selected_audio = [item for item in catalogue["audio"] if item["id"] in audios]
-    originals = [item["id"] for item in selected_audio if item["role"] == "main" and item.get("original") is True]
+    originals = original_ids(selected_audio)
     if len(originals) == 1:
         default_audio = originals[0]
     elif selected_audio and default_audio not in audios:
@@ -1260,9 +1270,9 @@ def choose(catalogue: dict, preset: str | None = None, audios=None, subtitles=No
         if base in ("und", "mul", "zxx") or primary.get("language_reliable") is False:
             messages.append("audio_language_unknown")
         elif base != "fr":
-            full_french = [item for item in catalogue["subtitles"] if item["language"].partition("-")[0] == "fr" and item["role"] == "full"]
+            full_french = full_french_ids(catalogue["subtitles"])
             if len(full_french) == 1:
-                subtitles = [full_french[0]["id"]]
+                subtitles = full_french
             else:
                 messages.append("french_full_ambiguous" if full_french else "french_full_unavailable")
     subtitles = list(subtitles or [])

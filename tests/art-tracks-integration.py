@@ -195,6 +195,22 @@ class CatalogueTests(unittest.TestCase):
         self.assertEqual((choice["audio"], choice["subtitles"]), (["ja"], ["fr"]))
         self.assertEqual(choice["messages"], [])
 
+    def test_regional_full_french_is_shared_by_preset_and_automatic_selection(self):
+        catalogue = self.catalogue()
+        full = next(item for item in catalogue["subtitles"] if item["id"] == "fr")
+        full.update(language="fr-ca", id="regional")
+        for preset in (None, "original-fr"):
+            with self.subTest(preset=preset):
+                choice = ARTE.choose(catalogue, preset)
+                self.assertEqual(choice["subtitles"], ["regional"])
+                self.assertEqual(choice["default_subtitle"], "regional")
+        catalogue["subtitles"].append(dict(full, language="fr", id="other"))
+        choice = ARTE.choose(catalogue)
+        self.assertEqual(choice["subtitles"], [])
+        self.assertIn("french_full_ambiguous", choice["messages"])
+        with self.assertRaisesRegex(ARTE.ArteError, "^Original audio and full French subtitles are unavailable or ambiguous"):
+            ARTE.choose(catalogue, "original-fr")
+
     def test_automatic_french_original_needs_no_subtitles(self):
         catalogue = self.catalogue()
         for item in catalogue["audio"]:
@@ -367,6 +383,25 @@ class CatalogueTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(first["audio"], ["fr"])
         self.assertIn("original_audio_ambiguous", first["messages"])
+
+    def test_only_selected_originals_can_override_the_requested_default(self):
+        catalogue = self.catalogue()
+        for item in catalogue["audio"]:
+            item["original"] = item["language"] in ("ja", "de")
+        for tracks, requested, expected in ((["de", "fr"], "fr", "de"),
+                                            (["ja", "de", "fr"], "fr", "fr"),
+                                            (["ja", "de", "fr"], "de", "de")):
+            with self.subTest(tracks=tracks, requested=requested):
+                choice = ARTE.choose(catalogue, audio_mode="custom", audios=tracks, default_audio=requested)
+                self.assertEqual(choice["default_audio"], expected)
+
+    def test_original_french_preset_refuses_ambiguous_audio(self):
+        catalogue = self.catalogue()
+        self.assertEqual(ARTE.choose(catalogue, "original-fr")["audio"], ["ja"])
+        for item in catalogue["audio"]:
+            item["original"] = item["language"] in ("ja", "de")
+        with self.assertRaisesRegex(ARTE.ArteError, "^Original audio and full French subtitles are unavailable or ambiguous"):
+            ARTE.choose(catalogue, "original-fr")
 
     def test_ambiguous_original_tie_break_ignores_display_order(self):
         formats = [
