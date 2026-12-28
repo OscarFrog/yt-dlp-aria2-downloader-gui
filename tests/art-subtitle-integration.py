@@ -364,6 +364,28 @@ class ParserTests(unittest.TestCase):
             with self.subTest(token=token), self.assertRaisesRegex(SUBS.SubtitleError, r"^Subtitle timestamp is invalid\Z"):
                 SUBS.parse_srt(srt.replace(token, invalid))
 
+    def test_srt_hour_boundaries(self):
+        for ms, text in ((359_999_999, "99:59:59,999"), (360_000_000, "100:00:00,000"),
+                         (3_599_999_999, "999:59:59,999"), (3_600_000_000, "1000:00:00,000"),
+                         (35_996_400_000, "9999:00:00,000")):
+            with self.subTest(ms=ms):
+                self.assertEqual(SUBS.timestamp_string(ms), text)
+                self.assertEqual(SUBS.timestamp_ms(text, srt=True), ms)
+        self.assertEqual(SUBS.timestamp_ms("9999:59:59,999", srt=True), 35_999_999_999)
+        for ms in (-1, 35_996_400_001):
+            with self.subTest(ms=ms), self.assertRaisesRegex(SUBS.SubtitleError, r"^Subtitle time is outside the supported range\Z"):
+                SUBS.timestamp_string(ms)
+
+    def test_controlled_srt_limit_applies_after_mapping(self):
+        def serialize(ticks):
+            source = mapped_vtt("00:00:00.000", ticks, "9998:59:59.999", "9999:00:00.000")
+            cues, _ = SUBS.normalize_fragments([SUBS.parse_webvtt(source)])
+            return SUBS.serialize_srt(cues)
+
+        self.assertIn(b"9998:59:59,999 --> 9999:00:00,000", serialize(44))
+        with self.assertRaisesRegex(SUBS.SubtitleError, r"^Subtitle time is outside the supported range\Z"):
+            serialize(45)
+
     def test_webvtt_requires_ascii_digits_only_in_timestamps(self):
         def parse(start):
             return SUBS.parse_webvtt(f"WEBVTT\n\n{start} --> 00:02.000\nÉpisode ٢\n")["cues"]
@@ -871,14 +893,27 @@ else:
     def test_equal_display_intervals_require_lossless_srt_input(self):
         cue = b"00:01.500 --> 00:02.500\nRepeat\n\n"
         expected = {"start_ms": 1500, "end_ms": 2500, "text": "Repeat"}
-        ordinary = cue + b"00:01.500 --> 00:02.500\nSecond\n\n00:03.000 --> 00:04.000\nRepeat\n\n"
-        for mode in ("ordinary", "preserved", "collapsed", "preserved-capable", "collapsed-capable", "preserved-error"):
+        second = cue.replace(b"Repeat", b"Second")
+        ordinary = cue + second + b"00:03.000 --> 00:04.000\nRepeat\n\n"
+        separated = b"first\n" + cue + second + b"last\n" + cue
+        modes = ("ordinary", "preserved", "collapsed", "preserved-capable", "collapsed-capable",
+                 "preserved-error", "preserved-separated-capable")
+        for mode in modes:
             with self.subTest(mode=mode), tempfile.TemporaryDirectory(dir=self.directory) as tmp:
                 root = Path(tmp)
-                payload = ordinary if mode == "ordinary" else cue * 2
+                if mode == "ordinary":
+                    payload = ordinary
+                    wanted = [expected, dict(expected, text="Second"), dict(expected, start_ms=3000, end_ms=4000)]
+                elif mode == "preserved-separated-capable":
+                    payload = separated
+                    wanted = [expected, expected, dict(expected, text="Second")]
+                else:
+                    payload = cue * 2
+                    wanted = [expected, expected]
                 SUBS.write_private_bytes(root / "source.fr.vtt", b"WEBVTT\n\n" + payload)
 
-                def copy_srt(argv, *, preserve=mode.startswith("preserved"), status=int(mode == "preserved-error"), **kwargs):
+                def copy_srt(argv, *, preserve=mode.startswith("preserved"), status=int(mode == "preserved-error"),
+                             cues=wanted, **kwargs):
                     source, destination = kwargs["pass_fds"]
                     self.assertIn("-copyts", argv)
                     self.assertEqual(argv[argv.index("-i") - 2:argv.index("-i") + 2],
@@ -886,7 +921,7 @@ else:
                     self.assertEqual(argv[argv.index("-c:s") + 1], "copy")
                     self.assertEqual(argv[-1], f"/proc/self/fd/{destination}")
                     data = Path(argv[argv.index("-i") + 1]).read_bytes()
-                    self.assertEqual(SUBS.parse_srt(data), [expected, expected])
+                    self.assertEqual(SUBS.parse_srt(data), cues)
                     result = data if preserve else data.split(b"\n\n", 1)[0] + b"\n\n"
                     Path(argv[-1]).write_bytes(result)
                     return subprocess.CompletedProcess(argv, status)
@@ -898,8 +933,6 @@ else:
                             SUBS.build_reference(self.plan, self.expected, root)
                     else:
                         reference = SUBS.build_reference(self.plan, self.expected, root)
-                        wanted = ([expected, dict(expected, text="Second"), dict(expected, start_ms=3000, end_ms=4000)]
-                                  if mode == "ordinary" else [expected, expected])
                         self.assertEqual(reference["tracks"][0]["cues"], wanted)
                         self.assertEqual(reference["tracks"][0]["conversion"], "controlled-srt")
                     self.assertEqual(run.call_count, int(mode != "ordinary"))
