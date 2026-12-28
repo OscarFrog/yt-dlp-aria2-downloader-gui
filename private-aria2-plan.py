@@ -1083,6 +1083,41 @@ def resource_record_name(state: dict) -> str:
     return key + '.resume.json'
 
 
+def component_passes_hls_check(plan: dict, selected: dict, item: dict) -> bool:
+    """Require evidence of a recording for HLS, independently for each component."""
+    protocol = item.get('protocol')
+    if isinstance(protocol, str) and protocol:
+        if not {'m3u8', 'm3u8_native'}.intersection(protocol.split('+')):
+            return True
+        hls = True
+    else:
+        # Without a protocol even a URL without a manifest suffix needs the live check.
+        url = item.get('url')
+        try:
+            hls = isinstance(url, str) and urlsplit(url).path.lower().endswith('.m3u8')
+        except ValueError:
+            hls = False
+
+    # Replay keeps the root as well as the selected fields. An override must
+    # never hide a live or malformed flag elsewhere. JSON 0 is not false.
+    non_live = False
+    for metadata in (plan, selected, item):
+        live = metadata.get('is_live')
+        status = metadata.get('live_status')
+        if live is not None and live is not False:
+            return False
+        if status is not None and status not in ('not_live', 'was_live', 'post_live'):
+            return False
+        if live is False or status is not None:
+            non_live = True
+
+    if not hls or non_live:
+        return True
+    # Generic VOD extraction may report only a finite duration.
+    duration = item.get('duration', selected.get('duration', plan.get('duration')))
+    return type(duration) in (int, float) and 0 < duration < math.inf
+
+
 def require_private_hls_transport(plan: dict, selected: dict) -> None:
     """Refuse live HLS before yt-dlp can delegate its private URLs to FFmpeg."""
     requested_formats = selected.get('requested_formats')
@@ -1098,39 +1133,8 @@ def require_private_hls_transport(plan: dict, selected: dict) -> None:
                                      item.get('requested_downloads') is not None)
             for item in formats):
         raise PlanError('selected components must not contain nested downloads or formats')
-    # The replay keeps the original root and copies selected format fields.
-    # Inspect both representations: an override in requested_downloads must not
-    # hide live state that yt-dlp restores from the root or a selected component.
     for item in formats:
-        unsafe_live = False
-        non_live = False
-        for metadata in (plan, selected, item):
-            live = metadata.get('is_live')
-            status = metadata.get('live_status')
-            if live is not None and type(live) is not bool:
-                unsafe_live = True
-            if live is True or (status is not None and status not in
-                                ('not_live', 'was_live', 'post_live')):
-                unsafe_live = True
-            if live is False or status in ('not_live', 'was_live', 'post_live'):
-                non_live = True
-        protocol = item.get('protocol')
-        unknown_protocol = not isinstance(protocol, str) or not protocol
-        hls = (not unknown_protocol and
-               bool({'m3u8', 'm3u8_native'} & set(protocol.split('+'))))
-        if unknown_protocol:
-            url = item.get('url')
-            if isinstance(url, str):
-                try:
-                    hls = urlsplit(url).path.lower().endswith('.m3u8')
-                except ValueError:
-                    pass
-        # Generic VOD extraction can omit both live flags but supply its finite
-        # duration. This compatibility case never overrides a live/invalid flag,
-        # and a sibling format's non-live flag cannot authorize this component.
-        duration = item.get('duration', selected.get('duration', plan.get('duration')))
-        finite_vod = (type(duration) in (int, float) and 0 < duration < math.inf)
-        if (unsafe_live and (hls or unknown_protocol)) or (hls and not (non_live or finite_vod)):
+        if not component_passes_hls_check(plan, selected, item):
             raise PlanError(
                 'Live or uncertain HLS cannot be transferred privately; '
                 'FFmpeg may expose URLs or authentication in process arguments. '

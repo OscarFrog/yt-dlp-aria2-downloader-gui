@@ -352,6 +352,8 @@ reject('live-empty-protocol', lambda p: delta(p).update(protocol='', is_live=Tru
 reject('live-malformed-protocol', lambda p: delta(p).update(protocol=12, is_live=True))
 reject('direct-vod-must-not-authorize-unknown-hls', lambda p: (
     components(p), delta(p)['requested_formats'][0].update(is_live=False)))
+reject('hls-vod-must-not-authorize-other-hls', lambda p: (
+    components(p), delta(p)['requested_formats'][0].update(protocol='m3u8_native', is_live=False)))
 reject('native-early-return-must-not-hide-live', lambda p: (
     components(p).update(is_live=True), delta(p)['requested_formats'][0].update(format_id='invalid/id')))
 
