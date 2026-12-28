@@ -1377,9 +1377,10 @@ def clock_tolerance(current: dict, original: dict) -> Decimal:
         if len(fields) != 2 or any(len(part) > 12 or not part.isdecimal() for part in fields):
             raise MediaError("Stream time base is unavailable")
         numerator, denominator = map(Decimal, fields)
-        if numerator <= 0 or denominator <= 0 or numerator / denominator > Decimal("0.001"):
+        if (numerator <= 0 or denominator <= 0
+                or (tick := numerator / denominator) > Decimal("0.001")):
             raise MediaError("Stream time base is too coarse for millisecond verification")
-        ticks.append(numerator / denominator)
+        ticks.append(tick)
     # Endpoint calculation can quantize PTS and packet duration separately.
     # Separate evidence is required for a combined change beyond this bound.
     return max(ticks)

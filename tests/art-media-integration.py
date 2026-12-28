@@ -217,6 +217,12 @@ class DecimalValueTests(unittest.TestCase):
                 with self.subTest(value=value, first=first):
                     with self.assertRaisesRegex(MEDIA.MediaError, r"^Stream time base is (?:unavailable|too coarse for millisecond verification)$"):
                         MEDIA.clock_tolerance(first, second)
+        self.assertEqual(MEDIA.clock_tolerance({"time_base": "1/90000"}, {"time_base": "1/000000002000"}),
+                         Decimal("0.0005"))
+        with self.assertRaisesRegex(MEDIA.MediaError, r"^Stream time base is too coarse for millisecond verification\Z"):
+            MEDIA.clock_tolerance({"time_base": "1/0"}, {})
+        with self.assertRaisesRegex(MEDIA.MediaError, r"^Stream time base is unavailable\Z"):
+            MEDIA.clock_tolerance({}, {"time_base": "1/0"})
 
     def test_extreme_exponents_are_controlled_refusals(self) -> None:
         for value in ("1e999999999", "-1e999999999", "NaN", "sNaN", "Infinity", "-Infinity"):
