@@ -255,8 +255,14 @@ def parse_webvtt(payload: bytes | str, *, track_styles: set[str] | None = None,
             "positioning_dropped": any(cue["settings"] for cue in cues)}
 
 
-def normalized_cues(cues: list[dict]) -> list[dict]:
-    result = [{key: cue[key] for key in ("start_ms", "end_ms", "text")} for cue in cues]
+def normalized_cues(cues: list[dict], *, offset_ms: int = 0) -> list[dict]:
+    result: list[dict] = []
+    for cue in cues:
+        start_ms, end_ms = cue["start_ms"], cue["end_ms"]
+        if offset_ms:
+            start_ms += offset_ms
+            end_ms += offset_ms
+        result.append({"start_ms": start_ms, "end_ms": end_ms, "text": cue["text"]})
     result.sort(key=CUE_ORDER)
     return result
 
@@ -547,11 +553,7 @@ def build_reference(plan: dict, expected: dict, directory: Path, *, ffmpeg: str 
         # each segment's original map independently. A native dedup/hinge
         # transformation never becomes the independent source reference.
         offset_ms = (timeline["first_offset_ticks"] + 45) // 90
-        native_exact = sorted(
-            ({"start_ms": cue["start_ms"] + offset_ms, "end_ms": cue["end_ms"] + offset_ms,
-              "text": cue["text"]} for cue in native_cues),
-            key=CUE_ORDER,
-        ) == expected_cues
+        native_exact = normalized_cues(native_cues, offset_ms=offset_ms) == expected_cues
         if not native_exact:
             with TRACKS.diagnostic_output(), suppress(OSError):
                 print("[SUBTITLE_VALIDATION] Native WebVTT transformed source cues; preserving every independently parsed raw cue in controlled SRT.", file=sys.stderr)
