@@ -1514,6 +1514,32 @@ def resource_state(args: argparse.Namespace) -> int:
     return 0
 
 
+def matches_resume_checkpoint(previous: dict, state: dict, snapshot: dict) -> bool:
+    """Check one passive record. Other records can still veto resumption."""
+    version = previous.get('version')
+    if type(version) is not int or version not in (1, 2):
+        return False
+    if (previous.get('active') is not False or
+            previous.get('identity') != state['identity'] or
+            previous.get('family') != state['family']):
+        return False
+
+    recorded = previous.get('incarnation')
+    if recorded is None:
+        # Without a directory incarnation, the record must match the original
+        # media binding. Newer plans keep that value in a separate field.
+        expected = state.get('legacy_binding') if state.get('incarnation') is not None else state['binding']
+    elif version == 2 and valid_directory_incarnation(recorded) and recorded == state.get('incarnation'):
+        expected = state['binding']
+    else:
+        return False
+
+    if expected is None or previous.get('binding') != expected:
+        return False
+    owned = previous.get('owned')
+    return valid_resource_inventory(owned) and owned == snapshot
+
+
 def checkpoint_resources(
     args: argparse.Namespace, state_path: Path, state: dict,
     registries: list[tuple[Path, Path]],
@@ -1601,39 +1627,19 @@ def checkpoint_resources(
                 if not previous and legacy_record != record:
                     previous = read_resource_record(legacy_record)
                 previous_records.append(previous)
-            # A legacy passive checkpoint still proves ownership only through its
-            # complete original request/media/format binding and unchanged files.
-            # Migration writes a separate current record; it never deletes the old
-            # record or uses legacy metadata to dismiss an uncertain active owner.
+            # Examine every selected record, even after finding a match.
+            # Migration writes a separate current record and keeps the old one.
             resumable = False
             for previous in previous_records:
-                version = previous.get('version')
-                if type(version) is not int or version not in (1, 2):
-                    continue
-                if (previous.get('active') is not False or
-                        previous.get('identity') != state['identity'] or
-                        previous.get('family') != state['family']):
-                    continue
-                recorded = previous.get('incarnation')
-                if recorded is None:
-                    # Only a plan without an incarnation already has the
-                    # original binding in its current binding field.
-                    expected_binding = (state.get('legacy_binding') if state.get('incarnation') is not None
-                                        else state['binding'])
-                elif version == 2 and valid_directory_incarnation(recorded) and recorded == state.get('incarnation'):
-                    expected_binding = state['binding']
-                else:
-                    continue
-                if (expected_binding is not None and previous.get('binding') == expected_binding and
-                        valid_resource_inventory(previous.get('owned')) and
-                        previous.get('owned') == snapshot):
+                if matches_resume_checkpoint(previous, state, snapshot):
                     resumable = True
+                completed_name = previous.get('completed')
+                if isinstance(completed_name, str):
+                    completed_names.add(completed_name)
             # A .part name is no proof. Only this protocol's previous quiescent
             # checkpoint, media/request/format binding and unchanged file identities can
             # authorize a local native resumption. Network workspaces still restart.
             final_alias = normalized_resource_name(state['final_name'])
-            completed_names.update(item['completed'] for item in previous_records
-                                   if isinstance(item.get('completed'), str))
             for name in snapshot:
                 if (normalized_resource_name(name) == final_alias or
                         name in completed_names):

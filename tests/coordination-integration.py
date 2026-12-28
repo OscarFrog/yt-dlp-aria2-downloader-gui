@@ -4364,6 +4364,17 @@ class CheckpointVersionTests(unittest.TestCase):
         for kind, fields in (('active', {'active': True}), ('completed', {'completed': 'film.webm.part'})):
             with self.subTest(veto=kind):
                 examine({roots[0] / name: current, roots[1] / name: dict(current, version=3, **fields)}, kind)
+        # Either passive history can establish the match. A record without
+        # a matching binding can still veto a completed name in either order.
+        for matching, other in (roots, roots[::-1]):
+            with self.subTest(matching=matching):
+                different = dict(current, binding=None)
+                records = {matching / name: current, other / name: different}
+                examine(records, 'admit')
+                # A conflicting identity skips the inventory-wide check,
+                # but the completed name at the selected path still counts.
+                different.update(identity=[7, 18], completed='film.webm.part')
+                examine(records, 'completed')
         # A change in handle availability can leave both histories in one
         # registry. Neither name may hide a completed file in the other.
         completed = {'completed': 'film.webm.part'}
