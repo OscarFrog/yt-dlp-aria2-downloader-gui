@@ -7452,6 +7452,12 @@ write_state() {
     # targeted generation field can veto these otherwise identical scans.
     printf '%s %s\n' "$row" "${5-12345}" >"$FIXTURE_ROOT/$1/stat"
     printf '%s %s\n' "$row" "${6-12345}" >"$FIXTURE_ROOT/$1/task/$1/stat"
+    if [[ ${scenario-} == short-task && $2 == Z ]]; then
+        # Both tasks are terminal. Only the sibling's final LF is missing.
+        mkdir "$FIXTURE_ROOT/$1/task/900000004" || exit 97
+        printf '900000004 %s 12346' "${row#* }" >"$FIXTURE_ROOT/$1/task/900000004/stat" || exit 98
+        printf '%s' "$scenario" >injected || exit 99
+    fi
 }
 write_state "$$" S
 write_state 900000001 S
@@ -7592,7 +7598,7 @@ printf '%s\n' "$status"
         }
         for label, (probe, suffix, retained, released) in cases.items():
             self.assertEqual(probe.count('for observation in 1 2; do'), 1)
-            faults = ('split', 'task-split', 'leader-split', 'short', 'member-ticks', 'task-ticks',
+            faults = ('split', 'task-split', 'leader-split', 'short', 'short-task', 'member-ticks', 'task-ticks',
                       'bad-sid', 'negative-sid', 'padded-sid', 'double-zero-sid', 'missing-tasks', 'lost-tasks')
             foreign = ('foreign', 'foreign-zero', 'foreign-ticks', 'foreign-zero-ticks')
             lookups = ('open-loop', 'open-gone', 'read-loop', 'read-gone')
