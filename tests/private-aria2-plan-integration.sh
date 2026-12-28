@@ -5451,11 +5451,15 @@ for encoding, options in [('ascii:ignore', ['--ownership', legitimate.state]), (
 assert json.loads(Path(legitimate.state).read_text())['binding'] is not None
 partial = output / 'legitimate-été.mp4.part'
 partial.write_bytes(b'legitimate partial')
+# Distinguish the saved modification time from the inode change time.
+os.utime(partial, ns=(0, 1_000_000_000))
 state(legitimate, 'save')
 retry, _ = plan('legitimate-été.mp4')
 state(retry, 'admit')
 state(retry, 'save')
-assert partial.read_bytes() == b'legitimate partial'
+content, metadata = file_snapshot(partial)
+assert content == b'legitimate partial'
+assert json.loads(Path(retry.state).read_text())['owned'] == {partial.name: list(metadata)}
 
 # Full media IDs can differ beyond the output template's 64-byte truncation.
 # The same request, filename and formats must not adopt another media's bytes.
