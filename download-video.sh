@@ -736,15 +736,13 @@ check_aria2_runtime() {
 
 check_aria2_capabilities() {
     local aria2_help
-    local required_option
-    local required_status
-    local netrc_status=0
+    local option option_status
 
     if ! aria2_help=$(LC_ALL=C aria2c --help=#all 2>&1); then
         error 'unable to inspect aria2c capabilities.'
         return 1
     fi
-    for required_option in \
+    for option in \
         --file-allocation \
         --no-conf \
         --input-file \
@@ -757,38 +755,32 @@ check_aria2_capabilities() {
         --truncate-console-readout \
         --summary-interval \
         --show-console-readout \
-        --stderr; do
+        --stderr \
+        --no-netrc; do
+        # Only the last switch is optional. Reset its flag just before probing it.
+        if [[ ${option} == --no-netrc ]]; then
+            ARIA2_SUPPORTS_NO_NETRC=false
+        fi
         # A failed redirection is not grep's own no-match verdict.
-        required_status=0
+        option_status=0
         {
             LC_ALL=C grep -Eq -- \
-                "^[[:space:]]*(-[^,[:space:]]+,[[:space:]]+)?${required_option}([=[:space:]]|\[|$)" \
-                || required_status=$?
-        } <<<"${aria2_help}" || required_status=2
-        case ${required_status} in
-            0) continue ;;
-            1) error "this aria2c build does not support ${required_option}." ;;
-            *) error "unable to inspect the aria2c ${required_option} capability." ;;
-        esac
-        return 1
-    done
-
-    ARIA2_SUPPORTS_NO_NETRC=false
-    # Only grep's own no-match status means an optional feature is absent.
-    # A failed here-string can also return 1 before grep ever runs.
-    {
-        LC_ALL=C grep -Eq -- \
-            '^[[:space:]]*(-[^,[:space:]]+,[[:space:]]+)?--no-netrc([=[:space:]]|\[|$)' \
-            || netrc_status=$?
-    } <<<"${aria2_help}" || netrc_status=2
-    case ${netrc_status} in
-        0) ARIA2_SUPPORTS_NO_NETRC=true ;;
-        1) ;;
-        *)
-            error 'unable to inspect the aria2c --no-netrc capability.'
+                "^[[:space:]]*(-[^,[:space:]]+,[[:space:]]+)?${option}([=[:space:]]|\[|$)" \
+                || option_status=$?
+        } <<<"${aria2_help}" || option_status=2
+        if ((option_status > 1)); then
+            error "unable to inspect the aria2c ${option} capability."
             return 1
-            ;;
-    esac
+        fi
+        if [[ ${option} == --no-netrc ]]; then
+            if ((option_status == 0)); then
+                ARIA2_SUPPORTS_NO_NETRC=true
+            fi
+        elif ((option_status == 1)); then
+            error "this aria2c build does not support ${option}."
+            return 1
+        fi
+    done
 }
 
 check_setsid_capabilities() {
