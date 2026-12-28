@@ -4358,6 +4358,7 @@ class CheckpointVersionTests(unittest.TestCase):
                 plan.owned_native_input(Path('/fixture/media/film.webm.part'), str(state_path))
         with mock.patch.dict(state):
             del state['legacy_binding']
+            examine({roots[0] / legacy_name: dict(legacy, binding=None)}, 'ambiguous')
             examine({roots[0] / legacy_name: dict(legacy, version=2, binding=state['binding'])}, 'ambiguous')
             with mock.patch.dict(state, incarnation=None, binding=legacy['binding']):
                 examine({roots[0] / legacy_name: legacy}, 'admit', target=legacy_name, provider=None)
@@ -4368,12 +4369,12 @@ class CheckpointVersionTests(unittest.TestCase):
         # a matching binding can still veto a completed name in either order.
         for matching, other in (roots, roots[::-1]):
             with self.subTest(matching=matching):
-                different = dict(current, binding=None)
-                records = {matching / name: current, other / name: different}
-                examine(records, 'admit')
                 # A conflicting identity skips the inventory-wide check,
                 # but the completed name at the selected path still counts.
-                different.update(identity=[7, 18], completed='film.webm.part')
+                different = dict(current, identity=[7, 18], binding=None)
+                records = {matching / name: current, other / name: different}
+                examine(records, 'admit')
+                different['completed'] = 'film.webm.part'
                 examine(records, 'completed')
         # A change in handle availability can leave both histories in one
         # registry. Neither name may hide a completed file in the other.
@@ -5622,13 +5623,21 @@ read() {
         owner = self.admitted(self.launch())
         self.finish(owner, release=True)
         self.assertEqual(probes.read_bytes(), b'native\n')
-        record = next(path for path in self.checkpoints() if path.is_relative_to(self.registries[1]))
-        record.write_text('{invalid JSON')
-        rejected = self.launch()
-        self.finish(rejected, 65)
-        self.assertIn('resource ownership', rejected['diagnostic'].read_text())
-        self.assertEqual(record.read_text(), '{invalid JSON')
-        self.assertEqual(probes.read_bytes(), b'native\n')
+        records = self.checkpoints()
+        primary, = (path for path in records if path.is_relative_to(self.registries[0]))
+        fallback, = (path for path in records if path.is_relative_to(self.registries[1]))
+        fallback.write_text('{invalid JSON')
+        # An active first record must not hide an unreadable second inventory.
+        for active in (False, True):
+            with self.subTest(active=active):
+                payload = json.dumps(dict(records[primary], active=active))
+                primary.write_text(payload)
+                rejected = self.launch()
+                self.finish(rejected, 65)
+                self.assertIn('resource ownership', rejected['diagnostic'].read_text())
+                self.assertEqual(primary.read_text(), payload)
+                self.assertEqual(fallback.read_text(), '{invalid JSON')
+                self.assertEqual(probes.read_bytes(), b'native\n')
 
     def test_failed_preflight_cannot_claim_new_files_at_cleanup(self):
         for phase in ('fail', 'last'):

@@ -1540,6 +1540,41 @@ def matches_resume_checkpoint(previous: dict, state: dict, snapshot: dict) -> bo
     return valid_resource_inventory(owned) and owned == snapshot
 
 
+def check_reservation_inventory(
+    state: dict, registries: list[tuple[Path, Path]], incarnation: DirectoryIncarnation | None,
+) -> set[str]:
+    """Reject conflicting reservations and collect names that veto resumption."""
+    # An unconfirmed stop may leave an active reservation after lock release.
+    # Read every registry before reporting a conflict. An unreadable
+    # inventory must not be mistaken for an ordinary busy resource.
+    checkpoints = []
+    for registry, _ in registries:
+        with directory_descriptor(registry, trusted_chain=True) as descriptor:
+            require_private_directory_descriptor(descriptor)
+            names = os.listdir(descriptor)
+        checkpoints.extend(read_resource_record(registry / name, missing_ok=False)
+                           for name in names if name.endswith('.resume.json'))
+
+    completed_names: set[str] = set()
+    target = state['family']
+    for other in checkpoints:
+        if other.get('identity') != state['identity']:
+            continue
+        if (incarnation == state.get('incarnation') and
+                different_directory_incarnations(other.get('incarnation'), incarnation)):
+            continue
+        # Any applicable history can veto a positive match in another record.
+        completed = other.get('completed')
+        if isinstance(completed, str):
+            completed_names.add(completed)
+        if not other.get('active'):
+            continue
+        family = other.get('family', '')
+        if family == target or family.startswith(target + '.') or target.startswith(family + '.'):
+            raise ResourceBusyError(RESOURCE_BUSY_MESSAGE)
+    return completed_names
+
+
 def checkpoint_resources(
     args: argparse.Namespace, state_path: Path, state: dict,
     registries: list[tuple[Path, Path]],
@@ -1555,35 +1590,10 @@ def checkpoint_resources(
                 not stat.S_ISDIR(pinned.st_mode)):
             raise PlanError('resource destination changed before checkpoint decision')
         incarnation = directory_incarnation(Path(state['final']), tuple(state['identity']))
-        completed_names: set[str] = set()
         if args.action == 'admit':
-            # A failed/uncertain stop must retain protection even if a consumer
-            # closed inherited lock descriptors. These are per-resource ownership
-            # checkpoints, never a PID registry or an authority to signal anyone.
-            checkpoints = []
-            for registry, _ in registries:
-                with directory_descriptor(registry, trusted_chain=True) as descriptor:
-                    require_private_directory_descriptor(descriptor)
-                    names = os.listdir(descriptor)
-                # Unlike glob's best-effort iteration, an unreadable inventory
-                # must fail before any activation can replace an old checkpoint.
-                checkpoints.extend(read_resource_record(registry / name, missing_ok=False)
-                                   for name in names if name.endswith('.resume.json'))
-            for other in checkpoints:
-                if other.get('identity') != state['identity']:
-                    continue
-                if (incarnation == state.get('incarnation') and
-                        different_directory_incarnations(other.get('incarnation'), incarnation)):
-                    continue
-                # All applicable histories can veto, even if a different
-                # record takes precedence for positive resume evidence.
-                if isinstance(other.get('completed'), str):
-                    completed_names.add(other['completed'])
-                if other.get('active'):
-                    family = other.get('family', '')
-                    if (family == state['family'] or family.startswith(state['family'] + '.')
-                            or state['family'].startswith(family + '.')):
-                        raise ResourceBusyError(RESOURCE_BUSY_MESSAGE)
+            completed_names = check_reservation_inventory(state, registries, incarnation)
+        else:
+            completed_names = set()
         if state.get('incarnation') is not None and incarnation != state['incarnation']:
             raise PlanError('destination incarnation could not be revalidated; preserving its checkpoint')
         completed = getattr(args, 'completed_path', '')
