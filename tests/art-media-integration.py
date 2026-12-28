@@ -2086,6 +2086,12 @@ class MediaValidationTests(unittest.TestCase):
         self.assertTrue(MEDIA.aac_partial_terminal_frame(original, current, reference, remux, tick))
         MEDIA.compare_clocks([current], {"0": remux}, [original], {"0": reference})
 
+        for side, sample in (("source", reference), ("output", remux)):
+            for count in (2, "3", 3.0):
+                with self.subTest(side=side, count=count), mock.patch.dict(sample, duration_packet_count=count):
+                    with self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
+                        MEDIA.compare_clocks([current], {"0": remux}, [original], {"0": reference})
+
         # A partial frame must be uniquely identifiable. An earlier tie
         # disappears when a later maximum arrives, even in decode order.
         earlier = observe(original, [old[0], old[0], old[2], old[1]], "5.005")

@@ -1344,9 +1344,10 @@ def aac_partial_terminal_frame(original: dict, current: dict, before: dict, afte
             or old_end is None or new_end is None or old_declared is None or new_declared is None
             or old_pts is None or new_pts is None or old_dts is None or new_dts is None):
         return False
-    if (type(before.get("duration_packet_count")) is not int or before["duration_packet_count"] < 3
-            or type(after.get("duration_packet_count")) is not int or after["duration_packet_count"] < 3):
-        return False
+    for evidence in (before, after):
+        count = evidence.get("duration_packet_count")
+        if type(count) is not int or count < 3:
+            return False
     # For a sub-tick final frame the muxer can include one frame of
     # codec delay in DURATION. An initial PTS is not evidence of padding.
     samples = probe_count(current.get("initial_padding"))
