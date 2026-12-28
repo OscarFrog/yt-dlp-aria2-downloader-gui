@@ -2516,38 +2516,10 @@ def rollback_publication(
     return failures
 
 
-def commit_plan(args: argparse.Namespace) -> int:
-    manifest_path = Path(args.manifest)
-    manifest = load_manifest(manifest_path)
-
-    raw_output_dir = manifest.get("output_dir")
-    raw_staging_dir = manifest.get("staging_dir")
-    raw_items = manifest.get("items")
-
-    if not isinstance(raw_output_dir, str):
-        raise PlanError("manifest output_dir is invalid")
-
-    if not isinstance(raw_staging_dir, str):
-        raise PlanError("manifest staging_dir is invalid")
-
-    # JSON escapes can represent NUL or unencodable surrogates. Preserve
-    # filesystem bytes accepted by surrogateescape when checking the paths.
-    try:
-        if b"\x00" in os.fsencode(raw_output_dir) or b"\x00" in os.fsencode(raw_staging_dir):
-            raise PlanError("invalid transfer manifest directory")
-    except UnicodeEncodeError as exc:
-        raise PlanError("invalid transfer manifest directory") from exc
-
-    output_dir = resolve_output_directory(raw_output_dir)
-    staging_dir = resolve_staging_directory(raw_staging_dir, output_dir)
-    if (
-        not valid_resource_identity(manifest.get("output_identity"))
-        or not valid_resource_identity(manifest.get("staging_identity"))
-        or manifest["output_identity"] != list(directory_identity(output_dir))
-        or manifest.get("staging_identity") != list(directory_identity(staging_dir))
-    ):
-        raise PlanError("download output or staging directory identity changed")
-
+def validated_transfer_items(
+    raw_items: object, output_dir: Path, staging_dir: Path,
+) -> list[tuple[Path, Path]]:
+    """Check all manifest items in order before publishing any component."""
     if not isinstance(raw_items, list) or not raw_items:
         raise PlanError("manifest contains no transfer items")
 
@@ -2616,6 +2588,42 @@ def commit_plan(args: argparse.Namespace) -> int:
             )
 
         publications.append((source, destination))
+    return publications
+
+
+def commit_plan(args: argparse.Namespace) -> int:
+    manifest_path = Path(args.manifest)
+    manifest = load_manifest(manifest_path)
+
+    raw_output_dir = manifest.get("output_dir")
+    raw_staging_dir = manifest.get("staging_dir")
+    raw_items = manifest.get("items")
+
+    if not isinstance(raw_output_dir, str):
+        raise PlanError("manifest output_dir is invalid")
+
+    if not isinstance(raw_staging_dir, str):
+        raise PlanError("manifest staging_dir is invalid")
+
+    # JSON escapes can represent NUL or unencodable surrogates. Preserve
+    # filesystem bytes accepted by surrogateescape when checking the paths.
+    try:
+        if b"\x00" in os.fsencode(raw_output_dir) or b"\x00" in os.fsencode(raw_staging_dir):
+            raise PlanError("invalid transfer manifest directory")
+    except UnicodeEncodeError as exc:
+        raise PlanError("invalid transfer manifest directory") from exc
+
+    output_dir = resolve_output_directory(raw_output_dir)
+    staging_dir = resolve_staging_directory(raw_staging_dir, output_dir)
+    if (
+        not valid_resource_identity(manifest.get("output_identity"))
+        or not valid_resource_identity(manifest.get("staging_identity"))
+        or manifest["output_identity"] != list(directory_identity(output_dir))
+        or manifest.get("staging_identity") != list(directory_identity(staging_dir))
+    ):
+        raise PlanError("download output or staging directory identity changed")
+
+    publications = validated_transfer_items(raw_items, output_dir, staging_dir)
 
     moved: list[tuple[Path, Path, tuple[int, int]]] = []
     requested_signal = 0
