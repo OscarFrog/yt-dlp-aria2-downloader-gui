@@ -2308,7 +2308,7 @@ exit "$code"
                 self.assertEqual((root / 'dialog.err').read_bytes(), b'')
 
     def test_late_cancel_preserves_collected_worker_errors(self):
-        """A readable receipt cannot convert a publication error into success."""
+        """A late cancel must not hide a worker error or an unconfirmed shutdown."""
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))
         actor = source.removesuffix('main "$@"\n') + r'''
@@ -2316,7 +2316,7 @@ OUTPUT_DIR=$PWD RESULT_FILE=$PWD/result
 ZENITY_COMMAND=(false)
 PROGRESS_PIPE=$PWD/channel PROGRESS_MONITOR=/dev/null PROGRESS_PROFILE=video
 PROGRESS_DIALOG_ERROR_FILE=/dev/null PROGRESS_MONITOR_ERROR_FILE=/dev/null
-requested=$1
+requested=$1 monitor_state=$2
 if [[ $requested != missing ]]; then
     (exit "$requested") &
     WORKER_PID=$!
@@ -2325,6 +2325,8 @@ stop_gui_children() {
     wait "$PROGRESS_MONITOR_PID" || exit 81
     PROGRESS_MONITOR_PID=''
     printf 'monitor\n'
+    # Reap the stand-in even when shutdown could not be confirmed.
+    [[ $monitor_state == stopped ]]
 }
 wait_for_worker_exit() { [[ $1 == 2 ]] || exit 82; return 1; }
 stop_worker() {
@@ -2347,7 +2349,7 @@ show_error_with_log() {
         printf 'error %s\n' "$WORKER_STATUS"
     fi
 }
-run_zenity_capture() { [[ $2 == --info ]] || exit 85; printf 'cancel\n'; }
+run_zenity_capture() { [[ $2 == --info ]] || exit 85; printf '%s\n' "$4"; }
 run_progress_dialog
 handle_worker_result
 '''
@@ -2357,23 +2359,38 @@ handle_worker_result
             media = root / 'video.mkv'
             media.write_bytes(b'media')
             record = root / 'result'
-            for status, published, expected, message in (
-                ('0', True, 0, 'success'), ('143', True, 0, 'success'),
-                ('13', True, 13, 'error 13'), ('73', True, 73, 'error 73'),
-                ('missing', True, 130, 'cancel'), ('143', False, 130, 'cancel'),
-                ('73', False, 130, 'cancel'), ('0', False, 1, 'unconfirmed'),
+            cancel = '--text=The download was canceled.'
+            uncertain = (
+                '--text=Cancellation was requested, but process shutdown could not be confirmed.'
+                ' Active private temporary files will be preserved until shutdown is confirmed.'
+            )
+            for status, published, monitor_state, expected, message in (
+                ('0', True, 'stopped', 0, 'success'),
+                ('143', True, 'stopped', 0, 'success'),
+                ('13', True, 'stopped', 13, 'error 13'),
+                ('73', True, 'stopped', 73, 'error 73'),
+                ('missing', True, 'stopped', 130, cancel),
+                ('143', False, 'stopped', 130, cancel),
+                ('73', False, 'stopped', 130, cancel),
+                ('0', False, 'stopped', 1, 'unconfirmed'),
+                ('0', True, 'unconfirmed', 130, uncertain),
+                ('143', True, 'unconfirmed', 130, uncertain),
             ):
-                with self.subTest(status=status, published=published):
+                with self.subTest(status=status, published=published, monitor=monitor_state):
                     if published:
                         record.write_bytes(os.fsencode(media) + b'\n')
                     else:
                         record.unlink(missing_ok=True)
-                    result = subprocess.run(['bash', '-s', '--', status], input=actor.encode('utf-8'),
+                    result = subprocess.run(['bash', '-s', '--', status, monitor_state], input=actor.encode('utf-8'),
                                             cwd=root, capture_output=True, timeout=10, check=False)
                     events = f'monitor\ncollected {status}\n{message}\n'.encode('ascii')
-                    self.assertEqual((result.returncode, result.stdout, result.stderr), (expected, events, b''))
+                    warning = b'Warning: progress monitor shutdown could not be confirmed.\n'
+                    stderr = warning if monitor_state == 'unconfirmed' else b''
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (expected, events, stderr))
                     self.assertEqual(media.read_bytes(), b'media')
                     self.assertEqual(record.exists(), published)
+                    if published:
+                        self.assertEqual(record.read_bytes(), os.fsencode(media) + b'\n')
 
     def test_completion_actions_require_a_valid_dialog_status(self):
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
