@@ -495,6 +495,35 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(len(SUBS.normalize_fragments([first, second])[0]), 2)
         self.assertEqual(len(SUBS.normalize_fragments([second, first])[0]), 2)
 
+    def test_boundary_dedup_matches_settings_as_pairs(self):
+        def fragment(settings, copies=1):
+            cue = f"00:01.000 --> 00:02.000{settings}\nX\n\n"
+            return SUBS.parse_webvtt("WEBVTT\n\n" + cue * copies)
+
+        first = fragment(" line:5 size:10")
+        for settings, copies, count in ((" size:10 line:5", 1, 1), (" line:10 size:5", 1, 2),
+                                        (" line:5 size:11", 1, 2), ("", 1, 2), (" size:10 line:5", 2, 2)):
+            with self.subTest(settings=settings, copies=copies):
+                second = fragment(settings, copies)
+                cues, _ = SUBS.normalize_fragments([first, second])
+                self.assertEqual(len(cues), count)
+                self.assertEqual(cues[-1]["settings"], second["cues"][-1]["settings"])
+
+    def test_single_fragment_preserves_source_fields_and_order(self):
+        cue = "00:01.000 --> 00:02.000"
+        raw = f"{cue}\nX\n\n" * 2 + f"other\n{cue}\nX\n\n{cue} line:5\nX\n\n"
+        fragment = SUBS.parse_webvtt("WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:450000\n\n" + raw)
+        original = copy.deepcopy(fragment)
+        expected = [dict(item, start_ms=6000, end_ms=7000) for item in original["cues"]]
+        for count in (1, 2):
+            with self.subTest(count=count):
+                cues, _ = SUBS.normalize_fragments([fragment] * count)
+                self.assertEqual(cues, expected)
+                self.assertEqual(fragment, original)
+        negative = SUBS.parse_webvtt(mapped_vtt("00:00:02.000", 0, "00:00:01.000", "00:00:02.000"))
+        with self.assertRaisesRegex(SUBS.SubtitleError, "^Subtitle maps outside the supported common media clock$"):
+            SUBS.normalize_fragments([negative])
+
     def test_shared_clock_discontinuity_is_supported(self):
         first = SUBS.parse_webvtt(mapped_vtt("00:00:00.000", 450000, "00:00:01.000", "00:00:02.000", "first"))
         second = SUBS.parse_webvtt(mapped_vtt("00:00:00.000", 1350000, "00:00:01.000", "00:00:02.000", "second"))

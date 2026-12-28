@@ -342,15 +342,17 @@ def normalize_fragments(fragments: list[dict], discontinuities=None) -> tuple[li
             start_ticks, end_ticks = original["start_ms"] * 90 + offset, original["end_ms"] * 90 + offset
             if start_ticks < 0 or end_ticks <= start_ticks:
                 raise SubtitleError("Subtitle maps outside the supported common media clock")
-            # Compare neighbouring fragments on the source clock. Rounding
-            # to SRT milliseconds can collapse two distinct intervals.
-            key = (original["id"], start_ticks, end_ticks, original["text"], original["markup"],
-                   json.dumps(original["settings"], sort_keys=True))
-            current_keys[key] += 1
-            if current_keys[key] > previous_keys[key]:
-                cue = dict(original)
-                cue["start_ms"], cue["end_ms"] = (start_ticks + 45) // 90, (end_ticks + 45) // 90
-                result.append(cue)
+            if len(fragments) > 1:
+                # Compare neighbouring fragments on the source clock. Rounding
+                # to SRT milliseconds can collapse two distinct intervals.
+                key = (original["id"], start_ticks, end_ticks, original["text"], original["markup"],
+                       json.dumps(original["settings"], sort_keys=True))
+                current_keys[key] += 1
+                if current_keys[key] <= previous_keys[key]:
+                    continue
+            cue = dict(original)
+            cue["start_ms"], cue["end_ms"] = (start_ticks + 45) // 90, (end_ticks + 45) // 90
+            result.append(cue)
         previous_keys = current_keys
         if len(result) > MAX_CUES:
             raise SubtitleError("Subtitle assembled cue count exceeds the limit")
