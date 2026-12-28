@@ -2193,7 +2193,9 @@ class MediaValidationTests(unittest.TestCase):
         with samples([malformed, valid], None):
             with self.assertRaisesRegex(MEDIA.MediaError, r"^Invalid packet decode timestamp\Z"):
                 MEDIA.stream_evidence(Path("fixture"), stream, {}, Decimal("1"))
-        for invalid in (True, "0.5", None, "2147483648"):
+        for size in ("0000000040", 2147483647, "2147483647"):
+            self.assertEqual(MEDIA.packet_bytes({"size": size}), int(size))
+        for invalid in (True, "0.5", None, "2147483648", -1, 1.0, "", "４０", "4_0", "00000000040", "40\n", "+40"):
             malformed = dict(valid, size=invalid)
             for tail, head in (([valid, malformed], None), ([valid], [valid, malformed])):
                 with (self.subTest(value=invalid, bad_tail=head is None), samples(tail, head),

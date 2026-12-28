@@ -168,7 +168,7 @@ def decimal_value(value: object, *, positive: bool = False) -> Decimal | None:
 
 def probe_count(value: object) -> int | None:
     """Read an unsigned count emitted from an FFprobe signed int field."""
-    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,10}", value):
+    if isinstance(value, str) and 1 <= len(value) <= 10 and value.isascii() and value.isdecimal():
         value = int(value)
     if type(value) is int and 0 <= value <= 2_147_483_647:
         return value
