@@ -1063,6 +1063,7 @@ else:
         manifest = "#EXTM3U\n#EXTINF:5,\na.vtt\n#EXTINF:5,\nb.vtt\n#EXT-X-ENDLIST\n"
         self.prepare_hls([first, second], native, manifest)
         for left, right, merged in [(first + b"\n", second, native), (first, native, native),
+                                    (first, b"WEBVTT\n\n", native),
                                     (first, second, b"garbage"), (first, second, first + b" &lt;"),
                                     (first, second, native + b"BAD\n"), (first, second, first + b"\nX --> Y\nB"),
                                     (first, second, first + b"\n00:81.000 --> 00:88.000\nB"),
