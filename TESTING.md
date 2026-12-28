@@ -6327,6 +6327,11 @@ an extra line or a different existing name of equal byte length. Require status 
 no success record, local recovery and unchanged destination contents.
 After a real hard link, deny removal of the temporary name. Require status 70,
 an empty receipt, both names on the private inode and unchanged local media.
+Check for one `TEMPORARY_PRESERVED` warning before `PUB_UNCERTAIN` if the
+temporary name remains or its absence cannot be confirmed. Apply the same
+warning rule when closing the copy fails after a successful hard link.
+A lost rename reply followed by a close failure must produce no warning
+if the temporary name is already gone.
 Keep the original EACCES at `temporary-cleanup` even when reporting fails with ENOSPC.
 Inject EINVAL, ENOTSUP, EIO and EDQUOT when the destination directory is
 synchronized, separately from the fault matrix. The first two keep the

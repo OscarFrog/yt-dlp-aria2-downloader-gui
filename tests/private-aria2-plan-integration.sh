@@ -2392,8 +2392,8 @@ def guarded_case(name):
     return source, output, arguments, snapshots
 
 
-def check_publication_cleanup(fault, temporary_close, source_close):
-    source, output, args, snapshots = guarded_case(f"cleanup-{fault}-{temporary_close}-{source_close}")
+def check_publication_cleanup(fault, temporary_close, source_close, *, link=False):
+    source, output, args, snapshots = guarded_case(f"cleanup-{fault}-{temporary_close}-{source_close}-{link}")
     first = OSError(errno.ENOSPC if fault == "write" else errno.ESTALE, "controlled I/O failure")
     close_errors = {"temporary": OSError(errno.EIO, "controlled temporary close"),
                     "source": OSError(errno.EBADF, "controlled source close")}
@@ -2447,7 +2447,9 @@ def check_publication_cleanup(fault, temporary_close, source_close):
         with ExitStack() as mocks:
             for operation, double in (("open", record_open), ("close", close), ("write", write)):
                 mocks.enter_context(patch.object(os, operation, double))
-            if fault in ("ambiguous", "committed"):
+            if link:
+                mocks.enter_context(patch.object(module, "rename_without_overwrite", fail_with(errno.EOPNOTSUPP)))
+            elif fault in ("ambiguous", "committed"):
                 mocks.enter_context(patch.object(module, "rename_without_overwrite", ambiguous))
             stdout, stderr = io.StringIO(), io.StringIO()
             with redirect_stdout(stdout), redirect_stderr(stderr):
@@ -2469,7 +2471,10 @@ def check_publication_cleanup(fault, temporary_close, source_close):
         if final.exists():
             assert final.read_bytes() == source.read_bytes()
         temporary = list(output.glob(".yt-dlp-publish.*.partial"))
-        assert len(temporary) == int(fault == "ambiguous" or fault == "write" and bool(temporary_close))
+        assert len(temporary) == int(link or fault == "ambiguous" or fault == "write" and bool(temporary_close))
+        assert stderr.getvalue().count("[TEMPORARY_PRESERVED]") == len(temporary)
+        if link:
+            assert temporary[0].samefile(final)
         assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in temporary)
         if temporary_close == "still-open":
             assert os.path.samestat(os.fstat(opened["temporary"]), temporary[0].stat())
@@ -2491,6 +2496,7 @@ for primary_fault, temporary_fault, source_fault in (
     ("", "closed", True), ("", "", True),
 ):
     check_publication_cleanup(primary_fault, temporary_fault, source_fault)
+check_publication_cleanup("", "closed", False, link=True)
 
 
 def unchanged(snapshots):
@@ -2591,10 +2597,13 @@ for failed_report in (False, True):
     assert status == 70 and not stdout and failure_report.errno == errno.EACCES
     assert failure_report.publication_diagnostic == ("temporary-cleanup", "copy-checked", True, True)
     if failed_report:
-        diagnostic.assert_called_once()
+        assert [item.args[0] for item in diagnostic.call_args_list] == ["TEMPORARY_PRESERVED", "PUB_UNCERTAIN"]
+        assert failure_report.__cause__.__notes__ == [
+            f"Temporary preservation warning also failed (errno {errno.ENOSPC})."]
         assert not stderr and failure_report.__notes__ == [
             f"Reporting this failure also failed (errno {errno.ENOSPC})."]
     else:
+        assert stderr.count("[TEMPORARY_PRESERVED]") == 1
         assert "[PUB_UNCERTAIN]" in stderr and "stage=temporary-cleanup" in stderr
         assert "code=EACCES" in stderr and secret not in stderr and source.name not in stderr
     unchanged(snapshots)

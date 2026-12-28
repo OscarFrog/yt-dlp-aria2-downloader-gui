@@ -2044,6 +2044,14 @@ def publish_media(args: argparse.Namespace) -> int:
         return True
 
     def warn_temporary(primary: BaseException | None) -> None:
+        # A failed operation may have consumed the name before reporting
+        # an error. Only confirmed absence rules out a leftover alias.
+        try:
+            os.stat(temporary_name, dir_fd=output_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        except OSError:
+            pass
         try:
             render_diagnostic("TEMPORARY_PRESERVED", "a media publication temporary file may remain", severity="Warning")
         except OSError as report_error:
@@ -2190,7 +2198,12 @@ def publish_media(args: argparse.Namespace) -> int:
                         temporary_error = error
                         raise
                     finally:
-                        closed = close_media_descriptor(temporary_fd, "close-temporary", temporary_error)
+                        try:
+                            closed = close_media_descriptor(temporary_fd, "close-temporary", temporary_error)
+                        except OSError as close_error:
+                            if linked:
+                                warn_temporary(close_error)
+                            raise
                         # An ambiguous network publication may have completed.
                         # An uncertain close also precludes removal of the temporary.
                         if not closed or temporary_identity is None:
@@ -2201,22 +2214,14 @@ def publish_media(args: argparse.Namespace) -> int:
                             try:
                                 if anchored_file_matches(output_fd, temporary_name, temporary_identity):
                                     os.unlink(temporary_name, dir_fd=output_fd)
-                            except OSError:
+                            except OSError as cleanup_error:
                                 if temporary_error is None:
                                     stage = "temporary-cleanup"
+                                    warn_temporary(cleanup_error)
                                     raise
                                 warn_temporary(temporary_error)
                         elif not published and temporary_error is not None:
-                            # A lost reply can also mean the rename consumed
-                            # the name. Only confirmed absence rules out residue.
-                            try:
-                                os.stat(temporary_name, dir_fd=output_fd, follow_symlinks=False)
-                            except FileNotFoundError:
-                                pass
-                            except OSError:
-                                warn_temporary(temporary_error)
-                            else:
-                                warn_temporary(temporary_error)
+                            warn_temporary(temporary_error)
                 except BaseException as error:
                     source_error = error
                     raise
