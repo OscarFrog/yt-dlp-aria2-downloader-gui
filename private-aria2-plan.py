@@ -1198,6 +1198,23 @@ def planned_final_name(destination: Path, root: dict, mode: str, hls: bool) -> s
     return destination.with_suffix('.mkv').name if mode == 'video' else destination.name
 
 
+def serialize_replay(plan: dict, selected: dict, formats: list[dict]) -> str:
+    # load-info-json can retry a failed plan by extracting webpage_url again.
+    # Remove that fallback from the replay only, preserving the original plan
+    # for classification and ownership. Names and selected formats stay frozen.
+    replay = dict(plan)
+    replay.pop('webpage_url', None)
+    replay.pop('original_url', None)
+    replay['formats'] = [{key: value for key, value in item.items()
+                          if key not in ('webpage_url', 'original_url')}
+                         for item in formats]
+    # The track reader enforces a byte limit. Keep the compact UTF-8 form
+    # used by the selection writer, including for the audio-only replay.
+    if selected.get('arte_selection') is not None or selected.get('arte_audio_selection') is not None:
+        return json.dumps(replay, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(replay)
+
+
 def resource_plan(args: argparse.Namespace) -> int:
     output = resolve_output_directory(args.output_dir)
     final = resolve_output_directory(args.final_output_dir)
@@ -1279,25 +1296,11 @@ def resource_plan(args: argparse.Namespace) -> int:
              'transaction': secrets.token_hex(32),
              'output': str(output), 'final': str(final), 'identity': expected,
              'final_name': final_name, 'key': keys[-1][1], 'owned': {}}
-    # load-info-json can retry a failed plan by extracting webpage_url again.
-    # Remove that fallback from the replay only, preserving the original plan
-    # for classification and ownership. Names and selected formats stay frozen.
-    replay = dict(plan)
-    replay.pop('webpage_url', None)
-    replay.pop('original_url', None)
-    replay['formats'] = [{key: value for key, value in item.items()
-                          if key not in ('webpage_url', 'original_url')}
-                         for item in formats]
     # Keep both exclusive creations reversible until the reservation records
     # are delivered. The engine must not adopt a later occupant of either name.
     state_path = Path(args.state)
     replay_path = state_path.with_name('transfer-plan.json')
-    # The track reader enforces a byte limit. Keep the compact UTF-8 form
-    # used by the selection writer, including for the audio-only replay.
-    if root.get('arte_selection') is not None or root.get('arte_audio_selection') is not None:
-        replay_payload = json.dumps(replay, ensure_ascii=False, separators=(",", ":"))
-    else:
-        replay_payload = json.dumps(replay)
+    replay_payload = serialize_replay(plan, root, formats)
     # Release the signed replay last so a late state close failure unwinds it.
     with (
         private_output(replay_path, replay_payload, hold_identity=True) as owned_replay,
