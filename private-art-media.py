@@ -1385,23 +1385,7 @@ def clock_tolerance(current: dict, original: dict) -> Decimal:
     return max(ticks)
 
 
-def main() -> int:
-    stream = sys.stderr
-    if stream is None or getattr(stream, "closed", False) is True:
-        # argparse interprets a missing diagnostic stream as stdout.
-        with open(os.devnull, "w", encoding="utf-8") as sink, redirect_stderr(sink):
-            return run_cli()
-    if stream is sys.__stderr__:
-        # A failed buffered flush at interpreter shutdown can replace the CLI status.
-        with io.FileIO(stream.fileno(), "w", closefd=False) as raw:
-            with io.TextIOWrapper(raw, encoding=stream.encoding, errors=stream.errors,
-                                  write_through=True) as sink, redirect_stderr(sink):
-                return run_cli()
-    return run_cli()
-
-
-def run_cli() -> int:
-    os.umask(0o077)
+def create_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Validate private media assembly")
     commands = parser.add_subparsers(dest="command", required=True)
     audio = commands.add_parser("check-audio")
@@ -1432,7 +1416,27 @@ def run_cli() -> int:
     cleanup.add_argument("--expected", type=Path, required=True)
     cleanup.add_argument("--plan", type=Path, required=True)
     cleanup.add_argument("--records", type=Path, required=True)
-    args = parser.parse_args()
+    return parser
+
+
+def main() -> int:
+    stream = sys.stderr
+    if stream is None or getattr(stream, "closed", False) is True:
+        # argparse interprets a missing diagnostic stream as stdout.
+        with open(os.devnull, "w", encoding="utf-8") as sink, redirect_stderr(sink):
+            return run_cli()
+    if stream is sys.__stderr__:
+        # A failed buffered flush at interpreter shutdown can replace the CLI status.
+        with io.FileIO(stream.fileno(), "w", closefd=False) as raw:
+            with io.TextIOWrapper(raw, encoding=stream.encoding, errors=stream.errors,
+                                  write_through=True) as sink, redirect_stderr(sink):
+                return run_cli()
+    return run_cli()
+
+
+def run_cli() -> int:
+    os.umask(0o077)
+    args = create_parser().parse_args()
     try:
         if args.command == "check-audio":
             check_audio_only(read_private_json(args.probe))
