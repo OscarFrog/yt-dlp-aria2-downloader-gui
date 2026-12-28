@@ -2216,7 +2216,7 @@ class CatalogueTests(unittest.TestCase):
         self.assertTrue(source.endswith(entrypoint))
         self.assertEqual(source.count("arte_gui_catalogue() {"), 1)
         # Keep the actual validator, selection updates and final handoff.
-        # Cut only a successful receipt after the first valid two-byte ID.
+        # Truncate a successful response at a valid ID or a plausible row count.
         script = source[:-len(entrypoint)].replace("arte_gui_catalogue() {", "emit_catalogue() {") + r'''
 SCRIPT_DIR=$1
 TEMP_DIR=$2
@@ -2236,7 +2236,12 @@ run_zenity_capture() {
     ZENITY_STATUS=0
 }
 arte_gui_catalogue() {
-    if [[ $1 == choice && $3 == "$FAULT" ]]; then
+    local rows_fault=rows
+    [[ -z $selected_audio ]] || rows_fault=second-rows
+    if [[ $1 == rows && $FAULT == "$rows_fault" && ! -e $TEMP_DIR/sent ]]; then
+        emit_catalogue "$@" >"$TEMP_DIR/complete" || exit 73
+        head -z -n 10 -- "$TEMP_DIR/complete" | tee -- "$TEMP_DIR/sent" || exit 74
+    elif [[ $1 == choice && $3 == "$FAULT" ]]; then
         emit_catalogue "$@" >"$TEMP_DIR/complete" || exit 73
         head -c 9 -- "$TEMP_DIR/complete" | tee -- "$TEMP_DIR/sent" || exit 74
     else
@@ -2246,7 +2251,9 @@ arte_gui_catalogue() {
 select_arte_tracks
 '''
         catalogue = ARTE.public_catalogue(self.catalogue())
-        for fault, answer, label in (("none", b"", b""), ("audio", b"ja|fr", b"audio"),
+        for fault, answer, label in (("none", b"", b""), ("rows", b"ja", b"catalogue"),
+                                     ("second-rows", b"ja|fr", b"selection"),
+                                     ("audio", b"ja|fr", b"audio"),
                                      ("subtitles", b"fr|de-forced", b"subtitle")):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
                 work = Path(directory)
@@ -2260,6 +2267,14 @@ select_arte_tracks
                     selected = json.loads(handoff.read_bytes())
                     self.assertEqual((selected["audio"], selected["subtitles"]), (["ja", "fr"], ["fr", "de-forced"]))
                     self.assertEqual((selected["audio_mode"], selected["subtitle_mode"]), ("custom", "custom"))
+                elif fault in ("rows", "second-rows"):
+                    fields = (work / "complete").read_bytes().split(b"\0")
+                    # Without the marker check the second kind would be dropped, leaving 5 + 4 fields.
+                    self.assertEqual((fields[0], fields[9], fields[-1]), (answer, b"audio", b"\xff"))
+                    self.assertEqual((work / "sent").read_bytes(), b"\0".join(fields[:10]) + b"\0")
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (65, b"", b"The track " + label + b" is invalid. Analyze the programme again.\n"))
+                    self.assertRaises(FileNotFoundError, handoff.lstat)
                 else:
                     self.assertEqual((work / "complete").read_bytes(), b"custom\0" + answer + b"\0\xff")
                     self.assertEqual((work / "sent").read_bytes(), b"custom\0" + answer.split(b"|")[0])

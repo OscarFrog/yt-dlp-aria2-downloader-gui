@@ -3513,8 +3513,8 @@ save_arte_checklist() {
 }
 
 load_arte_gui_result() {
-    local reply_file=$1 status=0
-    shift
+    local refusal=$1 reply_file=$2 status=0
+    shift 2
 
     # The helper validates the catalogue and emits either rows or a choice.
     # Preserve the distinction between its refusal and the shell open.
@@ -3524,13 +3524,16 @@ load_arte_gui_result() {
         { exec >"${reply_file}"; } 2>/dev/null || exit 73
         arte_gui_catalogue "$@" || exit 65
     ) || status=$?
-    if ((status == 65)); then
-        return 1
-    elif ((status != 0)); then
-        show_error 'Unable to prepare the private track response.'
+    if ((status != 0 && status != 65)); then
+        # shellcheck disable=SC2310 # Preserve the storage status if the dialog fails.
+        show_error 'Unable to prepare the private track response.' || true
         exit 73
     fi
-    read_arte_gui_result "$1" "${reply_file}"
+    # shellcheck disable=SC2310 # Do not read a stale response after a refusal.
+    if ((status == 65)) || ! read_arte_gui_result "$1" "${reply_file}"; then
+        show_error "${refusal}"
+        exit 65
+    fi
 }
 
 require_arte_dialog_success() {
@@ -3607,11 +3610,8 @@ select_arte_tracks() {
     # recalculates subtitles once, before their first display; the final choice
     # is explicit and is never replaced by another automatic recommendation.
     update_arte_choice "${state}" "${draft}" auto auto '' ''
-    # shellcheck disable=SC2310 # The loader checks both emission and parsing.
-    if ! load_arte_gui_result "${rows_file}" rows "${state}"; then
-        show_error 'The track catalogue is invalid. Analyze the programme again.'
-        exit 65
-    fi
+    load_arte_gui_result 'The track catalogue is invalid. Analyze the programme again.' \
+        "${rows_file}" rows "${state}"
     default_audio=${rows[2]}
     information='Audio tracks: select one or more.'
     if [[ -n ${rows[4]} ]]; then
@@ -3637,18 +3637,14 @@ select_arte_tracks() {
         exit 65
     fi
     save_arte_checklist "${choice_file}" "${selected_audio}"
-    # shellcheck disable=SC2310 # Reject malformed/duplicate IDs before shell splitting.
-    if ! load_arte_gui_result "${rows_file}" choice "${state}" audio "${choice_file}"; then
-        show_error 'Choose available audio tracks without duplicate entries.'
-        exit 65
-    fi
+    # Reject malformed/duplicate IDs before shell splitting.
+    load_arte_gui_result 'Choose available audio tracks without duplicate entries.' \
+        "${rows_file}" choice "${state}" audio "${choice_file}"
     selected_audio=${choice[1]}
     update_arte_choice "${state}" "${draft}" custom auto "${selected_audio}" '' "${default_audio}"
-    # shellcheck disable=SC2310 # The helper alone computes language/default policy.
-    if ! load_arte_gui_result "${rows_file}" rows "${state}"; then
-        show_error 'The track selection is invalid. Analyze the programme again.'
-        exit 65
-    fi
+    # The helper alone computes language/default policy.
+    load_arte_gui_result 'The track selection is invalid. Analyze the programme again.' \
+        "${rows_file}" rows "${state}"
     selected_audio=${rows[0]}
     selected_subtitles=${rows[1]}
     default_audio=${rows[2]}
@@ -3689,11 +3685,9 @@ select_arte_tracks() {
             --width=820 --height=520 "${subtitle_rows[@]}"
         require_arte_dialog_success
         save_arte_checklist "${choice_file}" "${selected_subtitles}"
-        # shellcheck disable=SC2310 # Validate every ID before interpreting No subtitles.
-        if ! load_arte_gui_result "${rows_file}" choice "${state}" subtitles "${choice_file}"; then
-            show_error 'Choose available subtitle tracks without duplicate entries.'
-            exit 65
-        fi
+        # Validate every ID before interpreting No subtitles.
+        load_arte_gui_result 'Choose available subtitle tracks without duplicate entries.' \
+            "${rows_file}" choice "${state}" subtitles "${choice_file}"
         subtitle_mode=${choice[0]}
         selected_subtitles=${choice[1]}
         if [[ ${subtitle_mode} != conflict ]]; then
