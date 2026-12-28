@@ -4064,15 +4064,15 @@ show_success_dialog() {
             success_action=''
             continue
         fi
+        # shellcheck disable=SC2310 # Failure retains a safe diagnostic for the warning dialog.
+        if ! discard_success_log; then
+            show_error_with_log \
+                'Cleanup warning' \
+                'The download completed, but its private live diagnostic log could not be deleted.'
+        fi
         if test "${success_action}" = 'New download'; then
             # exec does not run EXIT cleanup; remove the completed private
             # session before starting a fresh GUI lifecycle.
-            # shellcheck disable=SC2310 # Failure retains a safe diagnostic before cleanup.
-            if ! discard_success_log; then
-                show_error_with_log \
-                    'Cleanup warning' \
-                    'The download completed, but its private live diagnostic log could not be deleted.'
-            fi
             # shellcheck disable=SC2310 # Failure keeps this lifecycle instead of re-execing with stale state.
             if ! remove_temporary_zenity_diagnostic; then
                 show_error \
@@ -4089,15 +4089,6 @@ show_success_dialog() {
         fi
         break
     done
-
-    if ((success_status == 0 || success_status == 1)); then
-        # shellcheck disable=SC2310 # Failure retains a safe diagnostic for the warning dialog.
-        if ! discard_success_log; then
-            show_error_with_log \
-                'Cleanup warning' \
-                'The download completed, but its private live diagnostic log could not be deleted.'
-        fi
-    fi
 
     case ${success_status} in
         0)

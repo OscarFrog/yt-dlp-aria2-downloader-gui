@@ -2404,9 +2404,21 @@ exec 3>&1
 xdg-open() { [[ $# == 1 && $1 == "$OUTPUT_DIR" ]] || printf 'wrong target\n' >&3; printf 'open\n' >&3; }
 reply=$1
 code=$2
+fault=$3
+if [[ -n $fault ]]; then
+    rm() {
+        if [[ $# == 3 && $1 == -f && $2 == -- && $3 == "$PWD/live" ]]; then
+            printf 'refuse\n'
+            return 1
+        fi
+        command rm "$@"
+    }
+    retain_sanitized_log() { :; }
+fi
 exec_zenity() {
     [[ $1 == --question ]] || return 81
     if [[ -e answered ]]; then
+        [[ $fault != view-timeout ]] || return 5
         printf 'close\n' >&3
         return 1
     fi
@@ -2421,6 +2433,12 @@ exec_zenity() {
 validated_retained_log_path() { printf -v "$1" '%s' retained; }
 view_retained_log() { printf 'view\n'; }
 show_error_with_log() {
+    if [[ $1 == 'Cleanup warning' ]]; then
+        [[ $2 == 'The download completed, but its private live diagnostic log could not be deleted.' ]] || exit 85
+        ZENITY_STATUS=1
+        printf 'warning\n'
+        return
+    fi
     [[ $1 == 'Interface error' && $2 == 'The file was saved, but the completion dialog timed out.' ]] || exit 82
     printf 'timeout\n'
 }
@@ -2436,20 +2454,24 @@ wait
         for reply, accepted in (('View log', 'view\nclose\n'), ('New download', 'restart\n')):
             cases.extend(((0, reply, accepted), (1, reply, accepted), (5, reply, 'timeout\n'), (42, reply, 'error\n'),
                           (0, reply.lower(), ''), (1, reply.lower(), '')))
-        for code, reply, expected in cases:
-            with self.subTest(reply=reply, code=code), tempfile.TemporaryDirectory() as work:
+        scenarios = [(*case, '') for case in cases]
+        scenarios.extend(((0, '', 'refuse\nwarning\nopen\n', 'cleanup'),
+                          (0, 'View log', 'view\ntimeout\n', 'view-timeout')))
+        for code, reply, expected, fault in scenarios:
+            with self.subTest(reply=reply, code=code, fault=fault), tempfile.TemporaryDirectory() as work:
                 root = Path(work)
                 (root / 'live').write_bytes(b'synthetic log')
                 (root / 'restart').write_text("printf 'restart\\n'\n", encoding='ascii')
                 options = ['-O', 'nocasematch'] if reply in ('view log', 'new download') else []
-                result = subprocess.run(['bash', *options, '-s', '--', reply, str(code)], cwd=root,
+                result = subprocess.run(['bash', *options, '-s', '--', reply, str(code), fault], cwd=root,
                                         input=actor.encode('utf-8'),
                                         capture_output=True, timeout=10, check=False)
                 self.assertEqual((result.returncode, result.stderr), (0, b''))
+                keep_log = bool(fault) or code in (5, 42)
                 self.assertEqual((result.stdout, sorted(item.name for item in root.iterdir())),
                                  (f'reply {code} {reply}\n{expected}'.encode('ascii'),
-                                  ['answered', 'restart'] if code in (0, 1) else ['answered', 'live', 'restart']))
-                if code in (5, 42):
+                                  ['answered', 'live', 'restart'] if keep_log else ['answered', 'restart']))
+                if keep_log:
                     self.assertEqual((root / 'live').read_bytes(), b'synthetic log')
 
     def test_zenity_capture_retains_ownership_after_failed_removal(self):
