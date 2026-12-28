@@ -11,7 +11,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 import copy
-from decimal import Decimal, localcontext
+from decimal import Decimal, FloatOperation, localcontext
 import errno
 import functools
 import hashlib
@@ -243,6 +243,14 @@ class DecimalValueTests(unittest.TestCase):
             context.clear_flags()
             value = "1.234567890123456789"
             self.assertEqual(MEDIA.decimal_value(value), Decimal(value))
+            context.prec = 1
+            context.traps[FloatOperation] = True
+            limit = Decimal("9000000000")
+            for clock in ("9000000000", 9000000000, 9000000000.0, limit):
+                self.assertEqual(MEDIA.packet_dts({"dts_time": clock}), limit)
+            for clock in ("9000000000.5", 9000000001, 9000000000.5, Decimal("9000000000.5")):
+                with self.assertRaisesRegex(MEDIA.MediaError, r"^Invalid packet decode timestamp\Z"):
+                    MEDIA.packet_dts({"dts_time": clock})
             self.assertFalse(any(context.flags.values()))
 
     def test_long_numeric_inputs_remain_bounded_or_refused(self) -> None:
@@ -2130,6 +2138,24 @@ class MediaValidationTests(unittest.TestCase):
         self.assertEqual(evidence["first_pts_time"], "1")
         self.assertEqual(evidence["head_timestamps"], [{"pts": "1", "dts": "1"}])
         self.assertEqual(evidence["terminal_packet"]["size"], "40")
+        self.assertEqual((evidence["nominal_packet_duration"], evidence["duration_packet_count"]), (None, 0))
+
+        # Only timed payloads with positive durations contribute to the upper median.
+        tail = [dict(valid, duration_time="0.020"), dict(empty, duration_time="5"),
+                dict(valid, duration_time="0.01"), dict(valid, duration_time="0"),
+                dict(valid, duration_time="0.005"), valid,
+                dict(valid, duration_time="0.02"), {"size": "40", "duration_time": "5"}]
+        with samples(tail, [valid]):
+            packet = MEDIA.stream_evidence(Path("fixture"), stream, {}, Decimal("1"))
+        self.assertEqual((packet["nominal_packet_duration"], packet["duration_packet_count"]), ("0.020", 4))
+        self.assertEqual(packet["count"], 6)
+        self.assertIsNone(packet["terminal_packet"])
+
+        # Reject a malformed nonterminal decode time before reading the initial window.
+        malformed = dict(valid, pts_time="0", dts_time="invalid")
+        with samples([malformed, valid], None):
+            with self.assertRaisesRegex(MEDIA.MediaError, r"^Invalid packet decode timestamp\Z"):
+                MEDIA.stream_evidence(Path("fixture"), stream, {}, Decimal("1"))
         for invalid in (True, "0.5", None, "2147483648"):
             malformed = dict(valid, size=invalid)
             for tail, head in (([valid, malformed], None), ([valid], [valid, malformed])):

@@ -38,6 +38,7 @@ MAX_JSON_BYTES = 16 * 1024 * 1024
 MAX_PROBE_BYTES = 2 * 1024 * 1024
 MAX_SUBTITLE_BYTES = 8 * 1024 * 1024
 MAX_STREAMS = 48
+MAX_ABS_SECONDS = Decimal("9000000000")
 # FFprobe 9.0 leaves part of an open-ended interval uninitialized and can then
 # return no packet. This last representable second always reads to the end.
 PROBE_INTERVAL_END = 9223372036854
@@ -158,7 +159,7 @@ def decimal_value(value: object, *, positive: bool = False) -> Decimal | None:
         parsed = Decimal(str(value))
     except (InvalidOperation, ValueError):
         return None
-    if not parsed.is_finite() or parsed.copy_abs() > Decimal("9000000000"):
+    if not parsed.is_finite() or parsed.copy_abs() > MAX_ABS_SECONDS:
         return None
     if positive and parsed <= 0:
         return None
@@ -620,8 +621,8 @@ def packet_dts(packet: dict) -> Decimal | None:
     return result
 
 
-def stream_evidence(path: Path, stream: dict, selected: dict, video_duration: Decimal, *,
-                    tail_timeout: int = 15) -> dict:
+def tail_evidence(path: Path, stream: dict, selected: dict, video_duration: Decimal, *,
+                  tail_timeout: int) -> dict:
     duration = duration_from_stream(stream) or video_duration
     requested = decimal_value(selected.get("duration"), positive=True)
     # Match validate_media when the selected audio has no declared length.
@@ -684,6 +685,12 @@ def stream_evidence(path: Path, stream: dict, selected: dict, video_duration: De
     }
     if unranked is not None:
         evidence["unranked_packet"] = unranked
+    return evidence
+
+
+def stream_evidence(path: Path, stream: dict, selected: dict, video_duration: Decimal, *,
+                    tail_timeout: int = 15) -> dict:
+    evidence = tail_evidence(path, stream, selected, video_duration, tail_timeout=tail_timeout)
     head = run_probe([
         "-select_streams", str(stream["index"]), "-read_intervals", "%+5",
         "-show_packets", "-show_entries", "packet=pts_time,dts_time,size", str(path),
