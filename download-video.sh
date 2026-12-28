@@ -2044,10 +2044,8 @@ run_supervised_command() {
                     compgen -V task_paths -G "/proc/${pid}/task/[0-9]*" || return 1
                     for task_path in "${task_paths[@]}"; do
                         task_path+=/stat
-                        if ! { mapfile -d "" -n 1 task_stat <"${task_path}"; } 2>/dev/null \
-                            || [[ ${task_stat[0]-} != *"${stat_lf}" ]]; then
-                            return 1
-                        fi
+                        { mapfile -d "" -n 1 task_stat <"${task_path}"; } 2>/dev/null || return 1
+                        [[ ${task_stat[0]-} == *"${stat_lf}" ]] || return 1
                         IFS=" " read -r -a fields <<<"${task_stat[0]##*) }" || return 1
                         ((${#fields[@]} > 19)) || return 1
                         [[ ${fields[19]} =~ ^[0123456789]+$ ]] || return 1
@@ -2058,10 +2056,8 @@ run_supervised_command() {
                     [[ ${task_observation} != 2 || ${tasks} == "${previous_tasks}" ]] || return 1
                     previous_tasks=${tasks}
                 done
-                if ! { mapfile -d "" -n 1 task_stat <"/proc/${pid}/stat"; } 2>/dev/null \
-                    || [[ ${task_stat[0]-} != *"${stat_lf}" ]]; then
-                    return 1
-                fi
+                { mapfile -d "" -n 1 task_stat <"/proc/${pid}/stat"; } 2>/dev/null || return 1
+                [[ ${task_stat[0]-} == *"${stat_lf}" ]] || return 1
                 IFS=" " read -r -a fields <<<"${task_stat[0]##*) }" || return 1
                 [[ ${fields[19]:-} == "${expected_start}" ]]
             }
