@@ -1356,6 +1356,14 @@ def checked_role(entry: dict, kind: str) -> tuple[str, bool]:
     return role, original
 
 
+def checked_source(entry: dict, kind: str) -> tuple[str, bool]:
+    """Check at admission, before each manifest and again after resolving aliases."""
+    role, original = checked_role(entry, kind)
+    if role != entry["role"] or source_identity(entry["source"], entry["evidence"]) != entry["source_identity"]:
+        raise ArteError("Selected source is excluded or changed; analyse and select again")
+    return role, original
+
+
 def resolve_subtitles(private: dict, selection: dict, fetch) -> tuple[dict, dict, list, dict]:
     """Freeze and compare only finally selected, admissible subtitle sources."""
     # Admit the complete selection before any subtitle body is requested.
@@ -1367,9 +1375,7 @@ def resolve_subtitles(private: dict, selection: dict, fetch) -> tuple[dict, dict
         if subtitle_language_issue(entry):
             raise ArteError("Subtitle language is not reliably identified; analyse and select again")
         source = entry["source"]
-        role, _original = checked_role(entry, "subtitle")
-        if role != entry["role"] or source_identity(source, entry["evidence"]) != entry["source_identity"]:
-            raise ArteError("Selected source is excluded or changed; analyse and select again")
+        checked_source(entry, "subtitle")
         if source.get("protocol") in ("m3u8", "m3u8_native"):
             # Native HlsFD later consumes this frozen playlist. In particular,
             # none/empty selections never enter this branch or fetch a body.
@@ -1419,10 +1425,7 @@ def apply_selection(plan: dict, catalogue: dict, selection: dict, fetch=None) ->
             entry = private[kind][key]
             if kind == "subtitles" and subtitle_language_issue(entry):
                 raise ArteError("Subtitle language is not reliably identified; analyse and select again")
-            role, _original = checked_role(entry, "audio" if kind == "audio" else "subtitle")
-            if (role != entry["role"]
-                    or source_identity(entry["source"], entry["evidence"]) != entry["source_identity"]):
-                raise ArteError("Selected source is excluded or changed; analyse and select again")
+            checked_source(entry, "audio" if kind == "audio" else "subtitle")
     resolved, selection, removed, aliases = resolve_subtitles(private, requested_selection, fetch or Fetcher())
     private["subtitles"] = resolved
     root = selected_root(plan)
@@ -1451,9 +1454,7 @@ def apply_selection(plan: dict, catalogue: dict, selection: dict, fetch=None) ->
         for key in selection[kind]:
             entry = copy.deepcopy(private[kind][key])
             source = entry["source"]
-            role, original = checked_role(entry, "audio" if kind == "audio" else "subtitle")
-            if role != entry["role"] or source_identity(source, entry["evidence"]) != entry["source_identity"]:
-                raise ArteError("Selected source is excluded or changed; analyse and select again")
+            role, original = checked_source(entry, "audio" if kind == "audio" else "subtitle")
             target = {"id": key, "language": entry["language"], "role": role, "title": entry["label"],
                       "default": selection["default_audio" if kind == "audio" else "default_subtitle"] == key,
                       "source_identity": entry["source_identity"]}

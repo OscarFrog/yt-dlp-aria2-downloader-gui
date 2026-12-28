@@ -1671,6 +1671,67 @@ class CatalogueTests(unittest.TestCase):
                 self.assertEqual(self.fetch.calls, [])
                 self.assertEqual({p.name for p in root.iterdir()}, {"plan", "catalogue", "selection"})
 
+    def test_audio_change_blocks_every_subtitle_manifest(self):
+        catalogue = self.catalogue()
+        selection = ARTE.choose(catalogue, "all")
+        catalogue["_private"]["audio"]["ja"]["source"]["protocol"] = "https"
+        self.fetch.calls.clear()
+        with self.assertRaisesRegex(ARTE.ArteError, "^Selected source is excluded or changed;"):
+            self.apply(catalogue, selection)
+        self.assertEqual(self.fetch.calls, [])
+
+    def test_each_subtitle_is_checked_before_its_manifest(self):
+        catalogue = self.catalogue()
+        selection = ARTE.choose(catalogue, "all")
+        first, second = selection["subtitles"][:2]
+        private = catalogue["_private"]
+        private["subtitles"][second]["source"]["protocol"] = "m3u8"
+        self.fetch.calls.clear()
+        with self.assertRaisesRegex(ARTE.ArteError, "^Selected source is excluded or changed;"):
+            ARTE.resolve_subtitles(private, selection, self.fetch)
+        self.assertEqual(self.fetch.calls, [private["subtitles"][first]["source"]["url"]])
+
+    def test_apply_rechecks_sources_after_resolving_subtitles(self):
+        catalogue = self.catalogue()
+        selection = ARTE.choose(catalogue, "all")
+        received = []
+
+        def fetch(url, headers, limit):
+            if len(received) == 1:
+                received[0]["Accept"] = "text/vtt"
+            received.append(headers)
+            return self.fetch(url, headers, limit)
+
+        self.fetch.calls.clear()
+        with self.assertRaisesRegex(ARTE.ArteError, "^Selected source is excluded or changed;"):
+            ARTE.apply_selection(self.plan, catalogue, selection, fetch=fetch)
+        subtitles = catalogue["_private"]["subtitles"]
+        self.assertEqual(self.fetch.calls, [subtitles[key]["source"]["url"] for key in selection["subtitles"]])
+
+    def test_matching_source_identity_does_not_override_role(self):
+        catalogue = self.catalogue()
+        private = catalogue["_private"]
+        entry = private["subtitles"]["fr"]
+        entry["evidence"]["forced"] = True
+        entry["source_identity"] = ARTE.source_identity(entry["source"], entry["evidence"])
+        catalogue["id"] = ARTE.catalogue_identity(self.plan, catalogue, private)
+        selection = ARTE.choose(catalogue, "original-fr")
+        self.fetch.calls.clear()
+        with self.assertRaisesRegex(ARTE.ArteError, "^Selected source is excluded or changed;"):
+            self.apply(catalogue, selection)
+        self.assertEqual(self.fetch.calls, [])
+
+    def test_subtitle_language_refusal_precedes_changed_source(self):
+        catalogue = self.catalogue()
+        selection = ARTE.choose(catalogue, "original-fr")
+        entry = catalogue["_private"]["subtitles"]["fr"]
+        entry["language_uncertain"] = True
+        entry["source"]["protocol"] = "https"
+        self.fetch.calls.clear()
+        with self.assertRaisesRegex(ARTE.ArteError, "^Subtitle language is not reliably identified;"):
+            self.apply(catalogue, selection)
+        self.assertEqual(self.fetch.calls, [])
+
     def test_apply_binds_the_subtitle_protocol_before_fetch(self):
         catalogue = self.catalogue()
         selection = ARTE.choose(catalogue, audio_mode="auto", subtitle_mode="custom", subtitles=["fr"])
