@@ -907,23 +907,10 @@ def build_plan(args: argparse.Namespace) -> int:
         transfers: list[dict[str, object]] = [root]
         destinations = [root_destination]
     else:
-        if not isinstance(requested_formats, list) or not requested_formats:
-            raise PlanError("requested_formats must be a non-empty JSON array")
-
-        if len(requested_formats) > 16:
-            raise PlanError("too many requested formats")
-
-        transfers = []
-        destinations = []
-
-        for raw_format in requested_formats:
-            if not isinstance(raw_format, dict):
-                raise PlanError("requested format is not a JSON object")
-
-            transfers.append(raw_format)
-            destinations.append(
-                component_destination(root_destination, raw_format)
-            )
+        transfers = requested_formats
+        destinations = [
+            component_destination(root_destination, item) for item in transfers
+        ]
 
     if len(set(destinations)) != len(destinations):
         raise PlanError("multiple requested formats resolve to the same destination")
@@ -1183,7 +1170,11 @@ def require_private_transfer_tools(plan: dict, selected: dict) -> None:
 
 
 def selected_download(plan: object) -> dict:
-    """Restore inherited fields omitted from yt-dlp's selected download delta."""
+    """Restore inherited fields omitted from yt-dlp's selected download delta.
+
+    requested_formats is absent, None, or a list of 1 to 16 dictionaries.
+    Callers must still check the fields and uniqueness they require.
+    """
     if (not isinstance(plan, dict) or not isinstance(downloads := plan.get('requested_downloads'), list)
             or len(downloads) != 1 or not isinstance(downloads[0], dict)):
         raise PlanError('resource planning requires exactly one download')
@@ -1219,14 +1210,11 @@ def resource_plan(args: argparse.Namespace) -> int:
     # selected_download validated the original object as well as its selected delta.
     assert isinstance(plan, dict)
     destination = resolve_destination(root.get('filename') or root.get('_filename'), output, 'planned filename')
-    formats = root.get('requested_formats') or [root]
-    if not isinstance(formats, list) or not 1 <= len(formats) <= 16:
-        raise PlanError('resource planning requires bounded formats')
+    requested_formats = root.get('requested_formats')
+    formats = requested_formats or [root]
     names = [destination.name]
-    if root.get('requested_formats'):
-        for item in formats:
-            if not isinstance(item, dict):
-                raise PlanError('invalid planned component')
+    if requested_formats:
+        for item in requested_formats:
             names.append(component_destination(destination, item).name)
     # yt-dlp sanitizes the planned basename before this boundary. Reject a
     # component whose derived fragment/metadata suffix could force a further
@@ -1327,11 +1315,9 @@ def progress_plan(args: argparse.Namespace) -> int:
     """Emit every frozen media component without leaking extraction metadata."""
     root = selected_download(read_json(Path(args.plan), 'yt-dlp plan'))
     formats = root.get('requested_formats') or [root]
-    if not isinstance(formats, list) or not 1 <= len(formats) <= 16:
-        raise PlanError('progress planning requires bounded formats')
     identifiers = []
     for item in formats:
-        identifier = item.get('format_id') if isinstance(item, dict) else None
+        identifier = item.get('format_id')
         if (not format_id_is_representable(identifier)
                 or len(identifier) > 128):
             raise PlanError('progress format identifier is unsafe')
@@ -1820,29 +1806,13 @@ def classify_plan(args: argparse.Namespace) -> int:
     if requested_formats is None:
         transfers: list[dict[str, object]] = [root]
     else:
-        if not isinstance(requested_formats, list) or not requested_formats:
-            raise PlanError(
-                "requested_formats must be a non-empty JSON array"
-            )
-
-        if len(requested_formats) > 16:
-            raise PlanError("too many requested formats")
-
-        transfers = []
-
-        for raw_format in requested_formats:
-            if not isinstance(raw_format, dict):
-                raise PlanError(
-                    "requested format is not a JSON object"
-                )
-
+        transfers = requested_formats
+        for item in transfers:
             if (
-                not format_id_is_representable(raw_format.get("format_id"))
-                or not extension_is_representable(raw_format.get("ext"))
+                not format_id_is_representable(item.get("format_id"))
+                or not extension_is_representable(item.get("ext"))
             ):
-                return write_classification(native_transport(requested_formats), len(requested_formats))
-
-            transfers.append(raw_format)
+                return write_classification(native_transport(transfers), len(transfers))
 
     for transfer in transfers:
         protocol = transfer.get("protocol")
@@ -2290,13 +2260,9 @@ def check_space(args: argparse.Namespace) -> int:
         raise PlanError("yt-dlp plan must contain exactly one requested download")
     download = selected_download(plan)
     selected = download.get("requested_formats") or [download]
-    if not isinstance(selected, list):
-        raise PlanError("requested_formats must be an array")
     estimate = 0
     complete = True
     for item in selected:
-        if not isinstance(item, dict):
-            raise PlanError("requested format is not a JSON object")
         size = item.get("filesize") or item.get("filesize_approx")
         if isinstance(size, (int, float)) and not isinstance(size, bool) and 0 < size < 2**63:
             estimate += int(size)
