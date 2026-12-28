@@ -591,7 +591,7 @@ def entry_present(path: Path) -> bool:
     return True
 
 
-def resolve_private_output_path(raw_path: str, staging_dir: Path, label: str) -> Path:
+def resolve_private_output_path(raw_path: str, private_dir: Path, label: str) -> Path:
     path = Path(raw_path)
 
     if not path.is_absolute():
@@ -605,8 +605,8 @@ def resolve_private_output_path(raw_path: str, staging_dir: Path, label: str) ->
     except OSError as exc:
         raise PlanError(f"unable to resolve parent directory for {label}") from exc
 
-    if resolved_parent != staging_dir:
-        raise PlanError(f"{label} must be created inside the staging directory")
+    if resolved_parent != private_dir:
+        raise PlanError(f"{label} must be created inside the private metadata directory")
 
     resolved = resolved_parent / path.name
 
