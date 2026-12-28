@@ -2175,6 +2175,16 @@ class MediaValidationTests(unittest.TestCase):
                     for side in (left, right):
                         side.update(first_pts_time=start, head_timestamps=[{"pts": start, "dts": start}])
                 MEDIA.compare_clocks([output], {"0": right}, [source], {"0": left})
+
+        # At 48 kHz, 24 samples are half a Matroska tick. A 25th precludes the extra delay.
+        def frame(duration, end):
+            packet = dict(before["terminal_packet"], duration=duration)
+            return {"0": dict(before, terminal_packet=packet, end=end, declared_end=end)}
+
+        MEDIA.compare_clocks([output], {"0": after}, [source], frame("0.000500", "2.005833"))
+        with self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
+            MEDIA.compare_clocks([output], {"0": after}, [source], frame("0.000521", "2.005854"))
+
         for padding in (None, 0, 1023, 43200, True, 1024.0, "N/A"):
             with self.subTest(padding=padding), self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
                 MEDIA.compare_clocks([dict(output, initial_padding=padding)], {"0": after}, [source], {"0": before})
