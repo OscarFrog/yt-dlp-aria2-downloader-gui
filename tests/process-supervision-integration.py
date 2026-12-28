@@ -7452,10 +7452,15 @@ write_state() {
     # targeted generation field can veto these otherwise identical scans.
     printf '%s %s\n' "$row" "${5-12345}" >"$FIXTURE_ROOT/$1/stat"
     printf '%s %s\n' "$row" "${6-12345}" >"$FIXTURE_ROOT/$1/task/$1/stat"
-    if [[ ${scenario-} == short-task && $2 == Z ]]; then
-        # Both tasks are terminal. Only the sibling's final LF is missing.
+    if [[ $2 == Z && (${scenario-} == short-task || ${scenario-} == live-task) ]]; then
         mkdir "$FIXTURE_ROOT/$1/task/900000004" || exit 97
-        printf '900000004 %s 12346' "${row#* }" >"$FIXTURE_ROOT/$1/task/900000004/stat" || exit 98
+        # A terminal sibling lacks its final LF. A live sibling has a complete record.
+        if [[ $scenario == short-task ]]; then
+            printf '900000004 %s 12346' "${row#* }"
+        else
+            row=${row/ Z / S }
+            printf '900000004 %s 12346\n' "${row#* }"
+        fi >"$FIXTURE_ROOT/$1/task/900000004/stat" || exit 98
         printf '%s' "$scenario" >injected || exit 99
     fi
 }
@@ -7522,6 +7527,17 @@ mapfile() {
         printf '%s' "$scenario" >"$FIXTURE_ROOT/changed"
     fi
     builtin mapfile "$@" || return 1
+    # In the single-task model both task observations precede the leader reread.
+    if [[ ${*: -1} == task_stat ]]; then
+        case "$scenario:$task_reads" in
+            task-read:0|leader-read:2|leader-short:2)
+                [[ ${task_stat[0]} == *$' 12345\n' ]] || exit 100
+                printf '%s' "$scenario" >injected || exit 101
+                [[ $scenario == leader-short ]] || return 73
+                task_stat[0]=${task_stat[0]%$'\n'}
+                ;;
+        esac
+    fi
     if [[ $scenario == short && ! -e $FIXTURE_ROOT/injected && ${*: -1} == process_stat &&
         ${process_path:-${process_dir:-}/stat} == "$FIXTURE_ROOT/900000001/stat" ]]; then
         [[ ${process_stat[0]} == *$' 12345\n' ]] || exit 81
@@ -7598,7 +7614,8 @@ printf '%s\n' "$status"
         }
         for label, (probe, suffix, retained, released) in cases.items():
             self.assertEqual(probe.count('for observation in 1 2; do'), 1)
-            faults = ('split', 'task-split', 'leader-split', 'short', 'short-task', 'member-ticks', 'task-ticks',
+            faults = ('split', 'task-split', 'leader-split', 'short', 'short-task', 'live-task',
+                      'task-read', 'leader-read', 'leader-short', 'member-ticks', 'task-ticks',
                       'bad-sid', 'negative-sid', 'padded-sid', 'double-zero-sid', 'missing-tasks', 'lost-tasks')
             foreign = ('foreign', 'foreign-zero', 'foreign-ticks', 'foreign-zero-ticks')
             lookups = ('open-loop', 'open-gone', 'read-loop', 'read-gone')
