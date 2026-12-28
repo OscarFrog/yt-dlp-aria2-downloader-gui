@@ -821,7 +821,7 @@ def probe_media(path: Path, expected: dict, *, source: bool = False, reference: 
     metadata = path.lstat()
     if not stat.S_ISREG(metadata.st_mode) or metadata.st_size <= 0:
         raise MediaError("Output must be a nonempty regular media file")
-    identity = [metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns]
+    identity = file_identity(metadata)
     fields = ("stream=index,codec_type,codec_name,start_time,duration,time_base,sample_rate,initial_padding:"
               "stream_tags:stream_disposition:format=start_time,duration:format_tags")
     if not source:
@@ -894,8 +894,7 @@ def probe_media(path: Path, expected: dict, *, source: bool = False, reference: 
                     if len(payload) > MAX_SUBTITLE_BYTES or total > 64 * 1024 * 1024:
                         raise MediaError("Extracted subtitles exceed the size limit")
                     result["subtitle_cues"][track["id"]] = parse_subtitle_cues(parser, payload)
-    observed = path.lstat()
-    if identity != [observed.st_dev, observed.st_ino, observed.st_size, observed.st_mtime_ns]:
+    if identity != file_identity(path.lstat()):
         raise MediaError("Output changed during validation")
     result["media_identity"] = identity
     return result

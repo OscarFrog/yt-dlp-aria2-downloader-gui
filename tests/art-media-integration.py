@@ -450,6 +450,7 @@ class SubtitleReferenceTests(unittest.TestCase):
 
             with self.subTest(source=source, size_mib=size_mib), mock.patch.object(MEDIA, "run_media_tool", side_effect=tool):
                 result = MEDIA.probe_media(metadata, self.expected, source=source, reference=None if source else self.path)
+                self.assertEqual(result["media_identity"], [1, 2, size_mib * 1024 * 1024, 3])
                 expected = [("streams", 15), ("0", "tail", 15), ("0", "head", 15),
                             ("1", "tail", seconds), ("1", "head", 15)]
                 if not source:
@@ -459,6 +460,47 @@ class SubtitleReferenceTests(unittest.TestCase):
                     self.assertEqual(count, 1)
                     self.assertEqual(result["subtitle_cues"]["fr"], self.entry["cues"])
                 self.assertEqual(deadlines, expected)
+
+    def test_media_identity_is_rechecked_after_subtitle_extraction(self) -> None:
+        self.write_reference([self.entry])
+        media = self.root / "fixture.mkv"
+        media.write_bytes(b"synthetic")
+        payload = Path(self.entry["path"]).read_bytes()
+        streams = [{"index": 0, "codec_type": "video"},
+                   {"index": 1, "codec_type": "audio"},
+                   {"index": 2, "codec_type": "subtitle", "codec_name": "subrip"}]
+        for field in ("st_dev", "st_ino", "st_size", "st_mtime_ns", None):
+            path = mock.Mock(wraps=media)
+            path.lstat.return_value = mock.Mock(st_mode=media.stat().st_mode, st_dev=1, st_ino=2,
+                                                st_size=9, st_mtime_ns=3)
+
+            def extract(binary, arguments, **options):
+                self.assertEqual(binary, "ffmpeg")
+                path.lstat.assert_called_once_with()
+                output = options["watched_outputs"][0]
+                output.write_bytes(payload)
+                final = copy.copy(path.lstat.return_value)
+                if field:
+                    setattr(final, field, getattr(final, field) + 1)
+
+                def observed():
+                    self.assertFalse(output.parent.exists())
+                    return final
+
+                path.lstat.side_effect = observed
+                return b""
+
+            with (self.subTest(field=field),
+                  fixture_probe(path, (None, None, {"streams": streams}), (2, r"%\+#0*1", {"packets": [{"size": 1}]})),
+                  mock.patch.object(MEDIA, "stream_evidence", return_value={}),
+                  mock.patch.object(MEDIA, "run_media_tool", side_effect=extract) as extraction):
+                if field is None:
+                    MEDIA.probe_media(path, self.expected, reference=self.path)
+                else:
+                    with self.assertRaisesRegex(MEDIA.MediaError, r"^Output changed during validation\Z"):
+                        MEDIA.probe_media(path, self.expected, reference=self.path)
+                extraction.assert_called_once()
+                self.assertEqual(path.lstat.call_count, 2)
 
     def test_media_tool_output_does_not_restart_the_deadline(self) -> None:
         for seconds in (1, 15):
