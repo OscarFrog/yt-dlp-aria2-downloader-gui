@@ -1775,7 +1775,8 @@ class CatalogueTests(unittest.TestCase):
                     ARTE.write_json(changed, dict(options, argv=["--format", selector, *options["argv"][2:]]))
                     refused = subprocess.run([*command, changed], capture_output=True)
                     self.assertEqual((refused.returncode, refused.stdout), (65, b""))
-                    self.assertIn(b"[TRACK_SELECTION] Native format options differ from the selected tracks\n", refused.stderr)
+                    self.assertEqual(refused.stderr, media.stderr +
+                                     b"[TRACK_SELECTION] Native format options differ from the selected tracks\n")
                     self.assertNotIn(b"https:", refused.stderr)
             reordered = dict(selected, requested_formats=selected["requested_formats"][::-1])
             with mock.patch.object(ARTE.os, "write") as writer:

@@ -134,9 +134,6 @@ VERSION_DESCRIPTION = re.compile(r"\bv(?:o?[fa]|o|oeu)aud\b")
 VERSION_SDH = re.compile(r"\bv(?:o?[fa]|o|oeu)? (?:mal|stm[fa]|stsm)\b")
 COMFORT_RESOURCE = re.compile(r"(?:^|_)aud_v[a-z]+-[a-z]+(?:_[a-z0-9-]+)*_ca(?:\.|$)", re.I)
 PURPOSE = {"1": "audio_description", "2": "audio_comfort", "8": "audio_comfort"}
-SELECTION_MESSAGES = frozenset(("original_audio_unknown", "original_audio_ambiguous",
-                                "audio_language_unknown", "french_full_unavailable",
-                                "french_full_ambiguous"))
 QUARANTINE_REASONS = ("conflicting_language", "unidentified_language", "unreliable_language")
 MESSAGE_TEXT = {
     "original_audio_unknown": "Original audio could not be identified; a deterministic available audio was selected.",
@@ -1323,8 +1320,8 @@ def _validate_selection_fields(catalogue: dict, selection: dict) -> None:
     if selection["audio_mode"] not in ("auto", "all", "custom") or selection["subtitle_mode"] not in ("auto", "none", "all", "custom"):
         raise ArteError("Independent selection mode is invalid")
     messages = selection["messages"]
-    if (not isinstance(messages, list) or len(messages) > len(SELECTION_MESSAGES)
-            or any(not isinstance(item, str) or item not in SELECTION_MESSAGES for item in messages)
+    if (not isinstance(messages, list) or len(messages) > len(MESSAGE_TEXT)
+            or any(not isinstance(item, str) or item not in MESSAGE_TEXT for item in messages)
             or len(messages) != len(set(messages))):
         raise ArteError("Selection messages are invalid")
     if selection.get("catalogue_id") != catalogue["id"]:
@@ -1855,10 +1852,7 @@ def verified_summary(plan: dict, expected: dict) -> str:
     lines = [f"MKV selected: one video; {len(expected['audio'])} audio(s); {len(expected['subtitles'])} subtitle(s)"]
     for kind in ("audio", "subtitles"):
         lines.extend(text_value(item["title"], limit=256) for item in expected[kind])
-    for message in plan["arte_selection"]["selection"]["messages"]:
-        if message not in MESSAGE_TEXT:
-            raise ArteError("Selection messages are invalid")
-        lines.append(MESSAGE_TEXT[message])
+    lines.extend(MESSAGE_TEXT[message] for message in plan["arte_selection"]["selection"]["messages"])
     return "\n".join(lines)
 
 
