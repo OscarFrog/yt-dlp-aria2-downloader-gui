@@ -266,6 +266,30 @@ class ObservationFailureTests(unittest.TestCase):
                 self.assertEqual(getattr(primary, '__notes__', []),
                                  ['Process fixture workspace cleanup also failed during setup.'] if cleanup_fails else [])
 
+    def test_supervisor_requires_bounded_delays_and_command(self):
+        module = ProcessTests.supervisor_module()
+
+        def arguments(timeout, grace, *command):
+            return mock.patch.object(sys, 'argv', [
+                'supervisor', '--timeout', timeout, '--grace', grace, '--', *command])
+
+        with (arguments('86399.5', '60', 'tool', '--flag'),
+              mock.patch.object(module, 'supervise', return_value=23) as supervise):
+            self.assertEqual(module.main(), 23)
+            supervise.assert_called_once_with(['tool', '--flag'], 86399.5, 60)
+
+        for args in (('1', '1'), ('0', '1', 'tool'), ('1', '0', 'tool'),
+                     ('86400', '1', 'tool'), ('1', '60.1', 'tool'),
+                     ('nan', '1', 'tool'), ('1', 'nan', 'tool')):
+            with (self.subTest(args=args), arguments(*args),
+                  mock.patch.object(module, 'supervise') as supervise,
+                  redirect_stderr(io.StringIO()) as errors):
+                with self.assertRaises(SystemExit) as stopped:
+                    module.main()
+                self.assertEqual(stopped.exception.code, 2)
+                self.assertIn('a bounded positive timeout, grace and command are required', errors.getvalue())
+                supervise.assert_not_called()
+
     def test_capability_probe_requires_exclusive_child_collection(self):
         module = ProcessTests.supervisor_module()
         for disposition in (signal.SIG_IGN, signal.default_int_handler):
