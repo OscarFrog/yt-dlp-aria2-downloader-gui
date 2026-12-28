@@ -4313,6 +4313,7 @@ class CheckpointVersionTests(unittest.TestCase):
                         'ambiguous': (plan.DestinationExistsError, 'pre-existing or ambiguous media resources'),
                         'completed': (plan.DestinationExistsError, 'final media destination already exists'),
                         'active': (plan.ResourceBusyError, 'media resources remain reserved'),
+                        'changed': (plan.PlanError, 'destination incarnation could not be revalidated'),
                     }[outcome]
                     with self.assertRaisesRegex(exc, message):
                         plan.resource_state(args)
@@ -4399,6 +4400,13 @@ class CheckpointVersionTests(unittest.TestCase):
                              ('incarnation', older['incarnation'])):
             with self.subTest(active_mismatch=field):
                 examine({roots[0] / name: current, roots[1] / name: {**active, field: value}}, 'active')
+        # A new observation alone cannot prove that an active owner belongs to an older directory.
+        changed = older['incarnation']
+        with mock.patch.dict(state, incarnation=None, binding=legacy['binding']):
+            examine({roots[0] / legacy_name: legacy, roots[1] / name: active}, 'active', provider=changed)
+        # A family conflict precedes revalidation. The exact-name check follows it.
+        examine({roots[1] / name: dict(active, identity=[7, 18])}, 'changed', provider=changed)
+        examine({roots[1] / name: active}, 'active', provider=changed)
         old_name = plan.resource_record_name(dict(state, incarnation=older['incarnation']))
         examine({roots[0] / name: current, roots[1] / old_name: dict(active, incarnation=older['incarnation'])},
                 'admit')
@@ -5626,18 +5634,30 @@ read() {
         records = self.checkpoints()
         primary, = (path for path in records if path.is_relative_to(self.registries[0]))
         fallback, = (path for path in records if path.is_relative_to(self.registries[1]))
+
+        def check_refusal(status):
+            before = {path: path.read_bytes() for path in records}
+            rejected = self.launch()
+            self.finish(rejected, status)
+            # Cleanup can repeat the read failure after an unrelated admission error.
+            diagnostic = rejected['diagnostic'].read_text()
+            headline = diagnostic.partition('\n')[0]
+            if status == 65:
+                self.assertEqual(headline, 'Error: [PLAN_INVALID] unable to read valid JSON from resource ownership')
+                self.assertNotIn('[RESOURCE_BUSY]', diagnostic)
+            else:
+                self.assertTrue(headline.startswith('Error: [RESOURCE_BUSY] '))
+            self.assertEqual({path: path.read_bytes() for path in records}, before)
+            self.assertEqual(probes.read_bytes(), b'native\n')
+
+        original = fallback.read_bytes()
         fallback.write_text('{invalid JSON')
-        # An active first record must not hide an unreadable second inventory.
-        for active in (False, True):
-            with self.subTest(active=active):
-                payload = json.dumps(dict(records[primary], active=active))
-                primary.write_text(payload)
-                rejected = self.launch()
-                self.finish(rejected, 65)
-                self.assertIn('resource ownership', rejected['diagnostic'].read_text())
-                self.assertEqual(primary.read_text(), payload)
-                self.assertEqual(fallback.read_text(), '{invalid JSON')
-                self.assertEqual(probes.read_bytes(), b'native\n')
+        check_refusal(65)
+        # Activating the first record must not hide an unreadable second inventory.
+        primary.write_text(json.dumps(dict(records[primary], active=True)))
+        check_refusal(65)
+        fallback.write_bytes(original)
+        check_refusal(75)
 
     def test_failed_preflight_cannot_claim_new_files_at_cleanup(self):
         for phase in ('fail', 'last'):
