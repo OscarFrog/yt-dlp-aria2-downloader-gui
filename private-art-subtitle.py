@@ -512,17 +512,18 @@ def build_reference(plan: dict, expected: dict, directory: Path, *, ffmpeg: str 
         raw_hashes = []
         if source.get("protocol") in ("m3u8", "m3u8_native"):
             structure = playlist_structure(source.get("hls_media_playlist_data", ""))
+            fragment_count = structure["count"]
             fragments = []
             track_styles, track_uses = set(), set()
             missing_lf = set()
-            for index in range(1, structure["count"] + 1):
+            for index in range(1, fragment_count + 1):
                 raw = read_private_bytes(directory / f"source.{key}.vtt.part-Frag{index}")
                 total_bytes += len(raw)
                 if total_bytes > MAX_TOTAL:
                     raise SubtitleError("Original subtitle evidence exceeds the total byte limit")
                 raw_hashes.append(hashlib.sha256(raw).hexdigest())
                 fragments.append(parse_webvtt(raw, track_styles=track_styles, track_uses=track_uses))
-                if index < structure["count"] and fragments[-1]["cues"] and not raw.endswith(b"\n"):
+                if index < fragment_count and fragments[-1]["cues"] and not raw.endswith(b"\n"):
                     missing_lf.add(index)
             # Native assembly can drop a STYLE block in a later fragment of this track.
             if not track_styles.isdisjoint(track_uses):
@@ -530,7 +531,7 @@ def build_reference(plan: dict, expected: dict, directory: Path, *, ffmpeg: str 
             # Unplanned fragment files could otherwise hide an incomplete or
             # different native transfer under a superficially valid filename.
             present = list(directory.glob(f"source.{key}.vtt.part-Frag*"))
-            if len(present) != structure["count"]:
+            if len(present) != fragment_count:
                 raise SubtitleError("Preserved subtitle fragments differ from the frozen playlist")
             cues, timeline = normalize_fragments(fragments, structure["discontinuities"])
             # HlsFD can join two cues when a fragment lacks a final LF.

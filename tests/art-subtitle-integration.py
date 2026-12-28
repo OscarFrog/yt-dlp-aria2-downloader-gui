@@ -1170,6 +1170,14 @@ else:
         prepared = SUBS.parse_srt(Path(track["path"]).read_bytes())
         self.assertTrue(prepared == expected, "The prepared SRT lost a subtitle interval")
 
+    def test_extra_fragment_is_rejected_before_parsing_the_native_merge(self):
+        cue = b"WEBVTT\n\n00:01.000 --> 00:02.000\nA\n"
+        self.prepare_hls([cue, cue], b"invalid", "#EXTM3U\n#EXTINF:2,\na.vtt\n#EXT-X-ENDLIST\n")
+        with mock.patch.object(SUBS, "ffmpeg_capability", return_value=False), \
+                self.assertRaisesRegex(SUBS.SubtitleError, "Preserved subtitle fragments differ from the frozen playlist"):
+            SUBS.build_reference(self.plan, self.expected, self.directory)
+        self.assertFalse((self.directory / "prepared.fr.srt").exists())
+
     def test_missing_raw_fragment_rejects_partial_source(self):
         first = mapped_vtt("00:00:00.000", 0, "00:00:01.000", "00:00:02.000")
         self.prepare_hls([first], first, "#EXTM3U\n#EXTINF:2,\na.vtt\n#EXTINF:2,\nb.vtt\n#EXT-X-ENDLIST\n")
