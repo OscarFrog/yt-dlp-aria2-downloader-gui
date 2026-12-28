@@ -2920,34 +2920,28 @@ validate_media_tail_consistency() {
         "$((seek_microseconds / 1000000))" \
         "$((seek_microseconds % 1000000))"
 
+    local tail_selector
+    local -a tail_selectors=()
     case ${mode} in
-        video)
-            validate_stream_tail_reaches_target \
-                "${media_path}" 'V:0' "${seek_seconds}" "${target_seconds}"
-            tail_probe_status=$?
-            case ${tail_probe_status} in
-                0) return 0 ;;
-                1) ;;
-                *)
-                    MEDIA_TAIL_VALIDATION_REASON='probe-tail-error'
-                    return 1
-                    ;;
-            esac
-            ;;
-        audio) ;;
-        *)
-            return 1
-            ;;
+        video) tail_selectors=('V:0' 'a:0') ;;
+        audio) tail_selectors=('a:0') ;;
+        *) return 1 ;;
     esac
 
-    validate_stream_tail_reaches_target \
-        "${media_path}" 'a:0' "${seek_seconds}" "${target_seconds}"
-    tail_probe_status=$?
-    case ${tail_probe_status} in
-        0) return 0 ;;
-        1) MEDIA_TAIL_VALIDATION_REASON='tail-inconsistent' ;;
-        *) MEDIA_TAIL_VALIDATION_REASON='probe-tail-error' ;;
-    esac
+    for tail_selector in "${tail_selectors[@]}"; do
+        validate_stream_tail_reaches_target \
+            "${media_path}" "${tail_selector}" "${seek_seconds}" "${target_seconds}"
+        tail_probe_status=$?
+        case ${tail_probe_status} in
+            0) return 0 ;;
+            1) continue ;;
+            *)
+                MEDIA_TAIL_VALIDATION_REASON='probe-tail-error'
+                return 1
+                ;;
+        esac
+    done
+    MEDIA_TAIL_VALIDATION_REASON='tail-inconsistent'
     return 1
 }
 
