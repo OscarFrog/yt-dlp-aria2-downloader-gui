@@ -209,7 +209,9 @@ class ParserTests(unittest.TestCase):
         cues = SUBS.parse_webvtt("WEBVTT\n\n" + raw.replace(",", "."))["cues"]
         original = copy.deepcopy(cues)
         self.assertEqual(SUBS.normalized_cues(cues), expected)
-        blocks = SUBS.serialize_srt(cues).decode().rstrip("\n").split("\n\n")
+        payload = SUBS.serialize_srt(cues)
+        self.assertRegex(payload, rb"[^\n]\n\n\Z")
+        blocks = payload.decode().rstrip("\n").split("\n\n")
         self.assertEqual([block.splitlines()[-1] for block in blocks], ["Z", "<i>B</i>", "<b>B</b>", "b", "0"])
         self.assertEqual(cues, original)
 
@@ -278,10 +280,18 @@ class ParserTests(unittest.TestCase):
     def test_srt_emits_literal_ampersand_without_masking_encoded_entities(self):
         source = SUBS.parse_webvtt(b"WEBVTT\n\n00:01.000 --> 00:02.000\nA &amp; B\n")
         serialized = SUBS.serialize_srt(source["cues"])
-        self.assertIn(b"A & B", serialized)
-        self.assertNotIn(b"&amp;", serialized)
+        self.assertEqual(serialized, b"1\n00:00:01,000 --> 00:00:02,000\nA & B\n\n")
+        self.assertEqual(SUBS.serialize_srt(SUBS.parse_srt(serialized)), serialized)
         wrong = serialized.replace(b"A & B", b"A &amp; B")
         self.assertEqual(SUBS.parse_srt(wrong), [{"start_ms": 1000, "end_ms": 2000, "text": "A &amp; B"}])
+
+    def test_cue_entities_alignment_and_literal_angles(self):
+        self.assertEqual(SUBS.cue_text("A &amp;lt; B"), ("A &lt; B", "A &lt; B", set()))
+        self.assertEqual(SUBS.cue_text(r"{\an8}A &lt; B", srt=True), ("A &lt; B", "A &lt; B", set()))
+        self.assertEqual(SUBS.cue_text("<c.x>A</c>"), ("A", "A", {"x"}))
+        for value, srt in (("A > B", False), ("A > B", True), ("A &gt; B", False)):
+            with self.subTest(value=value, srt=srt), self.assertRaisesRegex(SUBS.SubtitleError, "literal angle brackets"):
+                SUBS.cue_text(value, srt=srt)
 
     def test_ambiguous_literal_angle_brackets_are_explicitly_refused(self):
         for text in ("A &lt; B", "&lt;b&gt;literal&lt;/b&gt;"):
@@ -328,6 +338,7 @@ class ParserTests(unittest.TestCase):
     def test_genuinely_empty_webvtt_has_zero_cues(self):
         self.assertEqual(SUBS.parse_webvtt(b"WEBVTT\n\nNOTE no dialogue\n")["cues"], [])
         self.assertEqual(SUBS.parse_srt(b""), [])
+        self.assertEqual(SUBS.serialize_srt([]), b"")
 
     def test_webvtt_input_encoding_and_raw_byte_limit(self):
         bom = b"\xef\xbb\xbf"
