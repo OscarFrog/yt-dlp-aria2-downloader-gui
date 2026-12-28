@@ -1582,6 +1582,41 @@ def check_reservation_inventory(
     return completed_names
 
 
+def check_resource_admission(
+    state: dict, registries: list[tuple[Path, Path]], snapshot: dict, completed_names: set[str],
+) -> None:
+    """Check exact records and extend the set of vetoes before accepting a resume."""
+    # A matching record cannot rule out a later conflict or a completed name.
+    resumable = False
+    for registry, record in registries:
+        previous = read_resource_record(record)
+        # The inventory can legitimately exclude independent families
+        # and older generations at other names. None of those claims
+        # authorizes overwriting an active record at this exact path.
+        if previous.get('active'):
+            raise ResourceBusyError(RESOURCE_BUSY_MESSAGE)
+        # Migration writes a separate current record and keeps the old one.
+        legacy_record = registry / (state['key'] + '.resume.json')
+        if not previous and legacy_record != record:
+            previous = read_resource_record(legacy_record)
+        completed_name = previous.get('completed')
+        if isinstance(completed_name, str):
+            completed_names.add(completed_name)
+        if matches_resume_checkpoint(previous, state, snapshot):
+            resumable = True
+    # A .part name is no proof. Only this protocol's previous quiescent
+    # checkpoint, media/request/format binding and unchanged file identities can
+    # authorize a local native resumption. Network workspaces still restart.
+    final_alias = normalized_resource_name(state['final_name'])
+    for name in snapshot:
+        if (normalized_resource_name(name) == final_alias or
+                name in completed_names):
+            raise DestinationExistsError('final media destination already exists; refusing to overwrite it')
+    if snapshot and (not state['binding'] or state['output'] != state['final'] or
+                     not resumable):
+        raise DestinationExistsError('pre-existing or ambiguous media resources; preserved, not an authorized resume')
+
+
 def checkpoint_resources(
     args: argparse.Namespace, state_path: Path, state: dict,
     registries: list[tuple[Path, Path]],
@@ -1632,35 +1667,7 @@ def checkpoint_resources(
                       'transaction': state['transaction'],
                       'identity': state['identity'], 'family': state['family'], 'active': False}
         if args.action == 'admit':
-            # A matching record cannot rule out a later conflict or a completed name.
-            resumable = False
-            for registry, record in registries:
-                previous = read_resource_record(record)
-                # The inventory can legitimately exclude independent families
-                # and older generations at other names. None of those claims
-                # authorizes overwriting an active record at this exact path.
-                if previous.get('active'):
-                    raise ResourceBusyError(RESOURCE_BUSY_MESSAGE)
-                # Migration writes a separate current record and keeps the old one.
-                legacy_record = registry / (state['key'] + '.resume.json')
-                if not previous and legacy_record != record:
-                    previous = read_resource_record(legacy_record)
-                completed_name = previous.get('completed')
-                if isinstance(completed_name, str):
-                    completed_names.add(completed_name)
-                if matches_resume_checkpoint(previous, state, snapshot):
-                    resumable = True
-            # A .part name is no proof. Only this protocol's previous quiescent
-            # checkpoint, media/request/format binding and unchanged file identities can
-            # authorize a local native resumption. Network workspaces still restart.
-            final_alias = normalized_resource_name(state['final_name'])
-            for name in snapshot:
-                if (normalized_resource_name(name) == final_alias or
-                        name in completed_names):
-                    raise DestinationExistsError('final media destination already exists; refusing to overwrite it')
-            if snapshot and (not state['binding'] or state['output'] != state['final'] or
-                             not resumable):
-                raise DestinationExistsError('pre-existing or ambiguous media resources; preserved, not an authorized resume')
+            check_resource_admission(state, registries, snapshot, completed_names)
             state['owned'] = snapshot
             replace_private_json(state_path, state)
             # Invalidate the previous checkpoint before tools run. A crash cannot
