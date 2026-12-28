@@ -1906,7 +1906,7 @@ class MediaValidationTests(unittest.TestCase):
         good = {"0": {"first_pts_time": "5", "end": "9", "tail_complete": True,
                       "terminal_packet": {"pts": "9"}, "head_timestamps": [{"pts": "5", "dts": None}]}}
         for field in ("pts", "dts"):
-            for value in ("invalid", "NaN", "1e999999", True):
+            for value in ("invalid", "NaN", "1e999999", True, "", False):
                 for side in (0, 1):
                     with self.subTest(field=field, value=value, side=side):
                         samples = [copy.deepcopy(good), copy.deepcopy(good)]
@@ -1965,7 +1965,7 @@ class MediaValidationTests(unittest.TestCase):
             MEDIA.compare_clocks([stream], samples[0], [stream], samples[1])
             terminal["dts"] = None
             MEDIA.compare_clocks([stream], samples[0], [stream], samples[1])
-            for value in ("NaN", True, "1e999999"):
+            for value in ("NaN", True, "1e999999", "", False):
                 with self.subTest(side=side, value=value):
                     terminal["dts"] = value
                     with self.assertRaisesRegex(MEDIA.MediaError, "terminal packet decode timestamp"):
