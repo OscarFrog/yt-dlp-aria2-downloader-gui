@@ -2807,6 +2807,10 @@ select_arte_tracks
                 self.assertEqual(expected["video"]["duration"], seconds)
                 self.assertEqual([row["duration"] for row in expected["audio"]], [seconds] * 3)
                 ARTE.validate_plan_provenance(selected, expected)
+                if seconds is None:
+                    del expected["video"]["duration"]
+                    with self.assertRaisesRegex(ARTE.ArteError, "^Expected component duration changed;"):
+                        ARTE.validate_plan_provenance(selected, expected)
 
         for seconds in (9_000_000_001, 9_000_000_000.5):
             with self.subTest(download=seconds):
