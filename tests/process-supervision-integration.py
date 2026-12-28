@@ -7461,7 +7461,9 @@ write_state() {
             row=${row/ Z / S }
             printf '900000004 %s 12346\n' "${row#* }"
         fi >"$FIXTURE_ROOT/$1/task/900000004/stat" || exit 98
-        printf '%s' "$scenario" >injected || exit 99
+        if [[ $scenario == short-task ]]; then
+            printf '%s' "$scenario" >injected || exit 99
+        fi
     fi
 }
 write_state "$$" S
@@ -7554,6 +7556,11 @@ read() {
             shopt -s failglob
             mv 900000001/task departed-tasks || exit 95
             printf '%s' "$scenario" >injected || exit 96
+        fi
+        # Retention alone could result from a malformed or unread sibling record.
+        if [[ $scenario == live-task && ${task_stat[0]} == '900000004 '* ]]; then
+            [[ ${fields[0]} == S && ${fields[19]} == 12346 ]] || exit 102
+            printf '%s' "$scenario" >injected || exit 103
         fi
         if [[ $scenario == task-ticks && $task_reads == 1 ]]; then
             [[ ${fields[19]} == 1_7 ]] || exit 82
