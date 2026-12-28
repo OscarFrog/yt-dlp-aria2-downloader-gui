@@ -10096,6 +10096,43 @@ printf 'checks %s\n' "$attempts"
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, expected)
 
+    def test_engine_registration_limits(self):
+        """The last poll can succeed. A marker published during its delay is too late."""
+        engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+        script = self.shell_function(engine, 'wait_for_download_registration') + r'''
+set -eu
+DOWNLOAD_WORKER_PID=900005 DOWNLOAD_WORKER_START_TIME=12345 DOWNLOAD_READY_FILE=marker
+REGISTRATION_ESCALATION_REQUESTED=false
+process_is_running() { return 0; }
+recover_download_pgid() { [[ -s marker ]]; }
+sleep() {
+    ((pauses += 1))
+    if ((pauses == publish)); then
+        printf '%s\n' "$DOWNLOAD_WORKER_PID" >marker || exit 91
+    fi
+}
+probe() {
+    local status=0
+    wait_for_download_registration "$@" || status=$?
+    printf '%s:%s\n' "$status" "$pauses"
+}
+for mode in pgid ready; do
+    for publish in 499 500; do
+        : >marker
+        pauses=0
+        probe "$mode"
+    done
+done
+# The marker is present. Reject invalid arguments before any poll or delay.
+pauses=0
+probe
+probe unknown
+probe ready extra
+'''
+        result = subprocess.run(['bash', '-c', script], cwd=self.root, capture_output=True, timeout=5)
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (0, b'0:499\n1:500\n' * 2 + b'1:0\n' * 3, b''))
+
     def test_engine_registration_pause_fallback(self):
         """A failed startup timer must neither exhaust the polls nor grant readiness."""
         source = self.root / 'engine-functions.sh'
