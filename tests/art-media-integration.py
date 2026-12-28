@@ -1669,6 +1669,33 @@ class MediaValidationTests(unittest.TestCase):
                         with self.assertRaisesRegex(MEDIA.MediaError, "initial packet clock"):
                             MEDIA.compare_clocks([stream], samples[0], [stream], samples[1])
 
+    def test_terminal_clock_failures_precede_boundary_exceptions(self) -> None:
+        source = {"index": 0, "codec_type": "video", "codec_name": "h264", "time_base": "1/1000"}
+        output = dict(source, codec_name="hevc", time_base="1/500")
+        before = {"first_pts_time": "0", "end": "10", "tail_complete": True,
+                  "terminal_packet": {"pts": "9", "dts": "NaN"}, "head_timestamps": [{"pts": "0"}]}
+        after = dict(before, first_pts_time="0.002", end="10.003", tail_complete=False,
+                     terminal_packet={"pts": "9.002", "dts": "9.002"})
+        # Repair one fault at a time. Fixing the invalid source DTS exposes the output DTS shift.
+        for record, key, value, reason in (
+                (output, "codec_name", "h264", "Codec changed during the copy-only assembly"),
+                (after, "tail_complete", True, "Source or output has no complete end-of-stream packet evidence"),
+                (output, "time_base", "1/1000", "Stream time base is too coarse for millisecond verification"),
+                (after["terminal_packet"], "pts", "9", "The terminal packet presentation timestamps changed or are unavailable"),
+                (before["terminal_packet"], "dts", "9", "Invalid terminal packet decode timestamp"),
+                (after["terminal_packet"], "dts", "9", "The terminal packet decode timestamps changed"),
+                (after, "first_pts_time", "0", "Output video timestamps changed at the beginning (2.000 ms difference from the source clock)"),
+                (after, "end", "10", "Output video timestamps changed at the end (3.000 ms difference from the source clock)")):
+            with (self.subTest(reason=reason),
+                  mock.patch.object(MEDIA, "rounded_video_end", wraps=MEDIA.rounded_video_end) as video,
+                  mock.patch.object(MEDIA, "aac_partial_terminal_frame", wraps=MEDIA.aac_partial_terminal_frame) as aac):
+                with self.assertRaises(MEDIA.MediaError) as failure:
+                    MEDIA.compare_clocks([output], {"0": after}, [source], {"0": before})
+                self.assertEqual(str(failure.exception), reason)
+                self.assertEqual((video.call_count, aac.call_count), (1, 1) if key == "end" else (0, 0))
+            record[key] = value
+        MEDIA.compare_clocks([output], {"0": after}, [source], {"0": before})
+
     def test_terminal_packet_must_be_an_object_on_both_sides(self) -> None:
         stream = {"index": 0, "codec_name": "aac", "time_base": "1/1000"}
         good = {"0": {"first_pts_time": "5", "end": "9", "tail_complete": True,
@@ -1874,12 +1901,15 @@ class MediaValidationTests(unittest.TestCase):
             self.assertTrue(MEDIA.aac_partial_terminal_frame(original, current, before["0"], after["0"],
                                                             MEDIA.clock_tolerance(current, original)))
             MEDIA.compare_clocks([current], after, [original], before)
-        for field, value in (("pts", "1.000458"), ("dts", "1.000458"), ("dts", None), ("size", "49"),
+        for field, value in (("pts", "1.000458"), ("pts", "0.997"), ("dts", "1.000458"), ("dts", None), ("size", "49"),
                              ("data_hash", "SHA256:" + "b" * 64), ("duration", "1")):
             candidate = copy.deepcopy(after)
             candidate["0"]["terminal_packet"][field] = value
-            with self.subTest(field=field), self.assertRaises(MEDIA.MediaError):
-                MEDIA.compare_clocks([current], candidate, [original], before)
+            with self.subTest(field=field, value=value):
+                self.assertFalse(MEDIA.aac_partial_terminal_frame(original, current, before["0"], candidate["0"],
+                                                                  MEDIA.clock_tolerance(current, original)))
+                with self.assertRaises(MEDIA.MediaError):
+                    MEDIA.compare_clocks([current], candidate, [original], before)
         candidate = copy.deepcopy(after)
         candidate["0"]["declared_end"] = "1.010"
         with self.assertRaisesRegex(MEDIA.MediaError, "at the end"):

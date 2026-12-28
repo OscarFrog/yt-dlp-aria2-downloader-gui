@@ -1197,6 +1197,23 @@ def check_initial_window_end(before, after, old, new, allowance) -> None:
             break
 
 
+def check_terminal_clocks(before: dict, after: dict, allowance: Decimal) -> None:
+    """Verify terminal PTS and any available DTS before considering end-time exceptions."""
+    old_terminal = before.get("terminal_packet")
+    new_terminal = after.get("terminal_packet")
+    if not isinstance(old_terminal, dict) or not isinstance(new_terminal, dict):
+        raise MediaError("The terminal packet presentation timestamps changed or are unavailable")
+    old_pts, new_pts = decimal_value(old_terminal.get("pts")), decimal_value(new_terminal.get("pts"))
+    if old_pts is None or new_pts is None or abs(old_pts - new_pts) > allowance:
+        raise MediaError("The terminal packet presentation timestamps changed or are unavailable")
+    old_dts, new_dts = decimal_value(old_terminal.get("dts")), decimal_value(new_terminal.get("dts"))
+    if ((old_terminal.get("dts") is not None and old_dts is None)
+            or (new_terminal.get("dts") is not None and new_dts is None)):
+        raise MediaError("Invalid terminal packet decode timestamp")
+    if old_dts is not None and new_dts is not None and abs(old_dts - new_dts) > allowance:
+        raise MediaError("The terminal packet decode timestamps changed")
+
+
 def compare_clocks(streams: list[dict], evidence: dict, originals: list[dict], source_evidence: dict) -> None:
     for stream, previous in zip(streams, originals):
         codec = previous.get("codec_name")
@@ -1210,19 +1227,7 @@ def compare_clocks(streams: list[dict], evidence: dict, originals: list[dict], s
         if before.get("tail_complete") is not True or after.get("tail_complete") is not True:
             raise MediaError("Source or output has no complete end-of-stream packet evidence")
         allowance = clock_tolerance(stream, previous)
-        old_terminal = before.get("terminal_packet")
-        new_terminal = after.get("terminal_packet")
-        if not isinstance(old_terminal, dict) or not isinstance(new_terminal, dict):
-            raise MediaError("The terminal packet presentation timestamps changed or are unavailable")
-        old_pts, new_pts = decimal_value(old_terminal.get("pts")), decimal_value(new_terminal.get("pts"))
-        if old_pts is None or new_pts is None or abs(old_pts - new_pts) > allowance:
-            raise MediaError("The terminal packet presentation timestamps changed or are unavailable")
-        old_dts, new_dts = decimal_value(old_terminal.get("dts")), decimal_value(new_terminal.get("dts"))
-        if ((old_terminal.get("dts") is not None and old_dts is None)
-                or (new_terminal.get("dts") is not None and new_dts is None)):
-            raise MediaError("Invalid terminal packet decode timestamp")
-        if old_dts is not None and new_dts is not None and abs(old_dts - new_dts) > allowance:
-            raise MediaError("The terminal packet decode timestamps changed")
+        check_terminal_clocks(before, after, allowance)
         for key in ("first_pts_time", "end"):
             left, right = decimal_value(before.get(key)), decimal_value(after.get(key))
             kind = stream.get("codec_type") if stream.get("codec_type") in ("video", "audio") else "media"
@@ -1270,7 +1275,7 @@ def rounded_video_end(original: dict, current: dict, before: dict, after: dict) 
     old, new = before["terminal_packet"], after["terminal_packet"]
     if not same_terminal_payload(old, new) or old.get("dts") is None or new.get("dts") is None:
         return False
-    # compare_clocks already verified both decode clocks and terminal PTS.
+    # check_terminal_clocks already verified both decode clocks and terminal PTS.
     old_pts, new_pts = decimal_value(old.get("pts")), decimal_value(new.get("pts"))
     old_duration = decimal_value(old.get("duration"), positive=True)
     new_duration = decimal_value(new.get("duration"), positive=True)
