@@ -869,6 +869,46 @@ def exclusion_diagnostic(entries: list) -> str:
     return "[TRACK_FILTER] Excluded resources: " + ", ".join(counts)
 
 
+def group_audio_tracks(entries, dash: dict) -> list[DiscoveredTrack]:
+    """Keep the last variant in each group's first position."""
+    groups: dict[tuple[object, ...], DiscoveredTrack] = {}
+    metadata = {}
+    for _, source, rendition, evidence, role, original, (audio_url, headers_id, _) in entries:
+        fmt_id = source.get("format_id")
+        if not isinstance(fmt_id, str) or not FORMAT_RE.fullmatch(fmt_id):
+            raise ArteError("Audio format identifier is not representable")
+        # Compare the request used for role admission. Keep the original URL
+        # on the selected source for execution and exact replay checks.
+        if rendition:
+            attributes_id = canonical_digest({k: v for k, v in rendition.items() if k != "GROUP-ID"})
+            if metadata.setdefault(audio_url, attributes_id) != attributes_id:
+                raise ArteError("Audio has conflicting rendition metadata")
+        lang = language(source.get("language") or (rendition or {}).get("LANGUAGE"))
+        # Explicit track IDs can identify alternate encodings. Identical
+        # labels and languages alone cannot identify two different mixes.
+        own = source.get("audio_track") or {}
+        name = (rendition or {}).get("NAME") or own.get("name")
+        if name is None or name == "":
+            name = source.get("name")
+        track_id = own.get("id")
+        # A Boolean or float can compare equal to a different mix's integer ID.
+        if ((name is not None and not isinstance(name, str))
+                or (track_id is not None and type(track_id) not in (str, int))):
+            raise ArteError("Audio track grouping metadata is invalid")
+        semantic = track_id or (audio_url, headers_id, fmt_id if source.get("manifest_url") in dash else None)
+        group = (lang, role, original, semantic, name)
+        explicit_default = ((rendition or {}).get("DEFAULT") == "YES" or own.get("default") is True
+                            or source.get("default") is True)
+        value: DiscoveredTrack = {
+            "language": lang, "language_reliable": audio_language_reliable(lang, evidence),
+            "role": role, "original": original, "default": explicit_default, "source": source,
+            "evidence": evidence, "source_identity": source_identity(source, evidence),
+        }
+        # yt-dlp's sorted inventory is authoritative for technical quality.
+        groups[group] = value
+    return list(groups.values())
+
+
 def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict:
     if plan.get("extractor_key") not in ("ArteTV", "ArteTVEmbed") and plan.get("extractor") not in ("ArteTV", "arte:tv", "arte"):
         raise ArteError("Track selection requires a supported video extractor")
@@ -1006,41 +1046,8 @@ def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict
             audio_entries.append(("", item, entry))
             if len(audio_entries) > 2048:
                 raise ArteError("Audio matching exceeds its limit")
-    groups: dict[tuple[object, ...], DiscoveredTrack] = {}
-    metadata = {}
-    for _, source, rendition, evidence, role, original, (audio_url, _, _) in eligible(audio_entries, "audio"):
-        fmt_id = source.get("format_id")
-        if not isinstance(fmt_id, str) or not FORMAT_RE.fullmatch(fmt_id):
-            raise ArteError("Audio format identifier is not representable")
-        # Compare the request used for role admission. Keep the original URL
-        # on the selected source for execution and exact replay checks.
-        if rendition:
-            attributes_id = canonical_digest({k: v for k, v in rendition.items() if k != "GROUP-ID"})
-            if metadata.setdefault(audio_url, attributes_id) != attributes_id:
-                raise ArteError("Audio has conflicting rendition metadata")
-        lang = language(source.get("language") or (rendition or {}).get("LANGUAGE"))
-        # Explicit track IDs can identify alternate encodings. Identical
-        # labels and languages alone cannot identify two different mixes.
-        own = source.get("audio_track") or {}
-        name = (rendition or {}).get("NAME") or own.get("name")
-        if name is None or name == "":
-            name = source.get("name")
-        track_id = own.get("id")
-        # A Boolean or float can compare equal to a different mix's integer ID.
-        if ((name is not None and not isinstance(name, str))
-                or (track_id is not None and type(track_id) not in (str, int))):
-            raise ArteError("Audio track grouping metadata is invalid")
-        semantic = track_id or (audio_url, canonical_digest(source["http_headers"]),
-                                fmt_id if source.get("manifest_url") in dash else None)
-        group = (lang, role, original, semantic, name)
-        explicit_default = ((rendition or {}).get("DEFAULT") == "YES" or own.get("default") is True
-                            or source.get("default") is True)
-        value: DiscoveredTrack = {"language": lang, "language_reliable": audio_language_reliable(lang, evidence),
-                 "role": role, "original": original, "default": explicit_default, "source": source,
-                 "evidence": evidence, "source_identity": source_identity(source, evidence)}
-        # yt-dlp's sorted inventory is authoritative for technical quality.
-        groups[group] = value
-    audio = list(groups.values())
+    # Iterating eligible also records exclusions for the catalogue.
+    audio = group_audio_tracks(eligible(audio_entries, "audio"), dash)
     if not audio:
         raise ArteError("No admissible audio track remains after accessibility filtering. No media downloaded.")
     if audio_only:

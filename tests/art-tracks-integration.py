@@ -1957,6 +1957,41 @@ class CatalogueTests(unittest.TestCase):
                             for row in catalogue["_private"]["audio"].values() if row["language"] == "ja"]
                 self.assertCountEqual(japanese, [(original["format_id"], original["url"]), ("VO-japonais-haut", url)])
 
+    def test_audio_groups_retain_the_first_position_and_last_variant(self):
+        plan = {"extractor_key": "ArteTV", "formats": [
+            {"format_id": key, "url": BASE + "mix", "vcodec": "none", "language": "fr",
+             "http_headers": {"Accept": value}} for key, value in (("one", "a"), ("two", "b"), ("three", "a"))]}
+        for track_id, expected in ((None, ["three", "two"]), (1, ["three"])):
+            with self.subTest(track_id=track_id):
+                if track_id is not None:
+                    for item in plan["formats"]:
+                        item["audio_track"] = {"id": track_id}
+                rows = ARTE.build_catalogue(plan, FakeFetch({}), audio_only=True)["audio"]
+                self.assertEqual([row["source"]["format_id"] for row in rows], expected)
+
+    def test_dash_audio_groups_keep_format_ids_on_a_shared_media_url(self):
+        manifest = BASE + "movie.mpd"
+        plan = {"extractor_key": "ArteTV", "formats": [
+            {"format_id": key, "manifest_url": manifest, "url": BASE + "mix", "vcodec": "none",
+             "language": "fr"} for key in ("a", "b")]}
+        body = (b'<MPD><Period><AdaptationSet><Representation id="a"/><Representation id="b"/>'
+                b'</AdaptationSet></Period></MPD>')
+        rows = ARTE.build_catalogue(plan, FakeFetch({manifest: body}), audio_only=True)["audio"]
+        self.assertEqual([row["source"]["format_id"] for row in rows], ["a", "b"])
+
+    def test_audio_preparation_precedes_grouping_in_source_order(self):
+        first, second, third = ({"format_id": key, "url": BASE + key, "vcodec": "none", "language": "fr"}
+                                for key in ("one", "a+b", "three"))
+        first["audio_track"] = {"id": True}
+        third["http_headers"] = []
+        plan = {"extractor_key": "ArteTV", "formats": [first, second, third]}
+        for item, key, message in ((third, "http_headers", "Request headers are invalid"),
+                                   (first, "audio_track", "Audio track grouping metadata is invalid"),
+                                   (second, "format_id", "Audio format identifier is not representable")):
+            with self.subTest(message=message), self.assertRaisesRegex(ARTE.ArteError, "^" + message + "$"):
+                ARTE.build_catalogue(plan, FakeFetch({}), audio_only=True)
+            del item[key]
+
     def test_audio_exclusion_checks_every_rendition_for_one_uri(self):
         manifest = self.resources[MASTER]
         extra = (b'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="other",LANGUAGE="fr",'
