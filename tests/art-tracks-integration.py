@@ -902,9 +902,10 @@ class CatalogueTests(unittest.TestCase):
             finally:
                 os.umask(previous_umask)
             self.assertEqual(len(ARTE.read_json(output_path)["_private"]["quarantined"]), 2)
-        self.assertIn("[TRACK_CATALOGUE]", diagnostic.getvalue())
-        self.assertIn("Withheld 2 subtitle source(s)", diagnostic.getvalue())
-        self.assertIn("conflicting_language=1; unidentified_language=1", diagnostic.getvalue())
+        self.assertEqual(diagnostic.getvalue(),
+                         "[TRACK_FILTER] Excluded resources: hearing_impaired=1, audio_comfort=0, audio_description=0\n"
+                         "[TRACK_CATALOGUE] Withheld 2 subtitle source(s): conflicting_language=1; "
+                         "unidentified_language=1; details retained in private session state.\n")
         self.assertLess(len(diagnostic.getvalue()), 256)
         self.assertNotIn("https:", diagnostic.getvalue())
         self.assertNotIn("film_st", diagnostic.getvalue())
@@ -913,11 +914,12 @@ class CatalogueTests(unittest.TestCase):
         self.assertEqual(self.fetch.calls, [MASTER])
 
     def test_quarantine_diagnostic_accepts_only_bounded_reason_counts(self):
-        entries = [{"quarantine_reason": reason, "source": {"url": "private-source"}} for reason in ARTE.QUARANTINE_REASONS]
+        entries = [{"quarantine_reason": reason, "source": {"url": "private-source"}}
+                   for reason in reversed(ARTE.QUARANTINE_REASONS)]
         diagnostic = ARTE.quarantine_diagnostic(entries)
-        self.assertIn("Withheld 3 subtitle source(s)", diagnostic)
-        for reason in ARTE.QUARANTINE_REASONS:
-            self.assertIn(reason + "=1", diagnostic)
+        self.assertEqual(diagnostic,
+                         "[TRACK_CATALOGUE] Withheld 3 subtitle source(s): conflicting_language=1; "
+                         "unidentified_language=1; unreliable_language=1; details retained in private session state.")
         self.assertNotIn("private-source", diagnostic)
         self.assertLess(len(diagnostic), 256)
         with self.assertRaisesRegex(ARTE.ArteError, "invalid reason") as failure:
