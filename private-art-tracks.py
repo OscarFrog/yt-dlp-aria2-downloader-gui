@@ -1543,6 +1543,8 @@ def validate_resolved_selection(selection: dict, requested: dict, aliases: dict,
             or selection.get("subtitles") != [key for key in requested_subtitles if key not in aliases]
             or selection.get("default_subtitle") != aliases.get(requested_default, requested_default)):
         raise ArteError("The resolved subtitles differ from the requested selection")
+    if not aliases and not removed:
+        return
     retained = {item["id"]: item for item in selected_subtitles}
     if {item["id"] for item in removed} != set(aliases):
         raise ArteError("Subtitle aliases lack exact removed-source evidence")
