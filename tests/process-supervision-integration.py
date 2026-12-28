@@ -522,6 +522,20 @@ class ObservationFailureTests(unittest.TestCase):
                                      'absence requires both observations of the pinned generation')
                 self.assertEqual(observed, must_wait, 'malformed census must keep the owner waiting')
 
+        # An empty first census is an observation too. A new zombie changes
+        # the inventory even though both scans found no running member.
+        calls = mock.Mock()
+        calls.paths.side_effect = [[other], [other, anchor]]
+        calls.stat.side_effect = [foreign, foreign, anchor_row]
+        calls.quiescent.return_value = True
+        with (mock.patch.object(module, 'process_paths', calls.paths),
+              mock.patch.object(module, 'process_stat', calls.stat),
+              mock.patch.object(module, 'process_quiescent', calls.quiescent)):
+            self.assertTrue(module.session_alive(101))
+        self.assertEqual(calls.mock_calls, [
+            mock.call.paths(), mock.call.stat(other), mock.call.paths(),
+            mock.call.stat(other), mock.call.stat(anchor), mock.call.quiescent('101', '14')])
+
         # No real pidfd or signal is used, even on a regression. The second
         # observation must match the admitted identity after opening the handle.
         member = ['S', '101', '101', '101', *foreign[4:]]
