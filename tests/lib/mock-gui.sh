@@ -2095,8 +2095,16 @@ else:
     raise AssertionError('unexpected extra track dialog')
 if '--radiolist' in args or '--question' in args or any(x.startswith('--extra-button') for x in args):
     raise AssertionError('track selection added modes, summary or extra buttons')
-if '--ok-label=Continue' not in args or '--cancel-label=Cancel' not in args:
-    raise AssertionError('track checklist controls changed')
+width = 800 if stage == 'audio' else 820
+options = [
+    '--list', '--checklist', '--title=Track selection', '--text=' + text,
+    '--column=Select', '--column=ID', '--column=' + stage.title(), '--hide-column=2',
+    '--print-column=2', '--separator=|', '--ok-label=Continue', '--cancel-label=Cancel',
+    f'--width={width}', '--height=520',
+]
+cells = args[len(options):]
+if args[:len(options)] != options or not cells or len(cells) % 3:
+    raise AssertionError(f'{stage} checklist arguments changed')
 target = Path(os.environ.get('ARTE_GUI_ACTIVE_SELECTION', str(root / 'session' / 'selection.json')))
 try:
     target.lstat()
@@ -2135,6 +2143,7 @@ sys.exit(status)
 fixture = r'''
 # shellcheck source=download-video-gui.sh
 source "$1"
+APP_DIALOG_TITLE='Track selection'
 TEMP_DIR="$2/session"
 RUNTIME_TMPDIR="$2"
 SCRIPT_DIR="$3"
@@ -2386,6 +2395,7 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
         selected, dialogs, states = run(name, {'audio': audio}, 0, data)
         seed = states[1]['selection']
         assert seed['default_audio'] == default and seed['subtitles'] == subtitles, (name, seed)
+        assert selected['audio'] == audio.split('|'), (name, selected)
         assert selected['default_audio'] == default and selected['subtitles'] == subtitles, (name, selected)
         checks = checklist(dialogs[1])
         assert checks[none_id][0] == (not subtitles), name

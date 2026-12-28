@@ -3536,7 +3536,12 @@ load_arte_gui_result() {
     fi
 }
 
-require_arte_dialog_success() {
+run_arte_checklist() {
+    run_zenity_capture "$1" --list --checklist \
+        --title="${APP_DIALOG_TITLE}" --text="$2" \
+        --column='Select' --column='ID' --column="$3" --hide-column=2 --print-column=2 \
+        --separator='|' --ok-label='Continue' --cancel-label='Cancel' \
+        --width="$4" --height=520 "${@:5}"
     case ${ZENITY_STATUS} in
         0) return 0 ;;
         1) exit 130 ;;
@@ -3626,12 +3631,7 @@ select_arte_tracks() {
             audio_rows+=("${rows[index + 3]}" "${rows[index + 1]}" "${label}")
         fi
     done
-    run_zenity_capture selected_audio --list --checklist \
-        --title="${APP_DIALOG_TITLE}" --text="${information}" \
-        --column='Select' --column='ID' --column='Audio' --hide-column=2 --print-column=2 \
-        --separator='|' --ok-label='Continue' --cancel-label='Cancel' \
-        --width=800 --height=520 "${audio_rows[@]}"
-    require_arte_dialog_success
+    run_arte_checklist selected_audio "${information}" Audio 800 "${audio_rows[@]}"
     if [[ -z ${selected_audio} ]]; then
         show_error 'Select at least one audio track.'
         exit 65
@@ -3678,12 +3678,7 @@ select_arte_tracks() {
                 subtitle_rows+=("${checked}" "${id}" "${label}")
             fi
         done
-        run_zenity_capture selected_subtitles --list --checklist \
-            --title="${APP_DIALOG_TITLE}" --text="${information}" \
-            --column='Select' --column='ID' --column='Subtitles' --hide-column=2 --print-column=2 \
-            --separator='|' --ok-label='Continue' --cancel-label='Cancel' \
-            --width=820 --height=520 "${subtitle_rows[@]}"
-        require_arte_dialog_success
+        run_arte_checklist selected_subtitles "${information}" Subtitles 820 "${subtitle_rows[@]}"
         save_arte_checklist "${choice_file}" "${selected_subtitles}"
         # Validate every ID before interpreting No subtitles.
         load_arte_gui_result 'Choose available subtitle tracks without duplicate entries.' \
