@@ -173,9 +173,10 @@ PY_PROGRESS_READER
 }
 
 bounded_advance() {
-    local minimum=$1
-    local maximum=$2
-    local current=$3
+    local percent_output=$1
+    local minimum=$2
+    local maximum=$3
+    local current=$4
 
     if ((current < minimum)); then
         current=${minimum}
@@ -183,7 +184,7 @@ bounded_advance() {
         current=$((current + 1))
     fi
 
-    printf '%d' "${current}"
+    printf -v "${percent_output}" '%d' "${current}"
 }
 
 register_item() {
@@ -1036,22 +1037,22 @@ render_tick() {
 
     case ${phase} in
         analyzing)
-            rendered=$(bounded_advance 0 3 "${display_percent}")
+            bounded_advance rendered 0 3 "${display_percent}"
             ;;
         downloading)
             if [[ ${message} == *'size unknown'* ]]; then
-                rendered=$(bounded_advance \
+                bounded_advance rendered \
                     "${stable_percent}" \
                     "$((stable_percent + 2 > DOWNLOAD_END ? DOWNLOAD_END : stable_percent + 2))" \
-                    "${display_percent}")
+                    "${display_percent}"
             fi
             ;;
         postprocessing)
             if ((ffmpeg_duration_us > 0)); then
                 rendered=${stable_percent}
             else
-                rendered=$(bounded_advance \
-                    "${POSTPROCESS_START}" "${POSTPROCESS_END}" "${display_percent}")
+                bounded_advance rendered \
+                    "${POSTPROCESS_START}" "${POSTPROCESS_END}" "${display_percent}"
             fi
             ;;
         verifying)
