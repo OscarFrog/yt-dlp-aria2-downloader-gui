@@ -2268,6 +2268,13 @@ URL_HOST=arte.tv
 validate_mode_selection
 printf '%s|%s|%s\n' "${ARTE_PRESET}" "${ARTE_NO_SUBTITLES}" "${ARTE_ENABLED}"
 if [[ ${MODE} == audio ]]; then [[ ${ARTE_AUDIO_ONLY} == true ]]; fi
+if [[ ${ARTE_ENABLED} == true ]]; then
+    PRIVATE_ARIA2_METADATA='test metadata' PROCESS_SUPERVISOR=supervisor ARTE_TRACKS_HELPER=tracks
+    print_human_line() { :; }
+    run_supervised_command() { [[ ${14} == catalogue ]] || exit 99; DOWNLOAD_STATUS=0; }
+    python3() { printf '%s\0' "$@"; exit 0; }
+    prepare_arte_selection
+fi
 '''
         cases = [
             (["--tracks-auto"], 0, "auto|false|true"),
@@ -2283,12 +2290,24 @@ if [[ ${MODE} == audio ]]; then [[ ${ARTE_AUDIO_ONLY} == true ]]; fi
             (["--mode", "audio"], 0, "|false|false"),
             ([], 0, "auto|true|true"),
         ]
+        selections = {
+            "auto|false|true": ["--audio-mode", "auto", "--subtitle-mode", "auto"],
+            "auto|true|true": ["--audio-mode", "auto", "--subtitle-mode", "none"],
+            "all|true|true": ["--audio-mode", "all", "--subtitle-mode", "none"],
+            "all|false|true": ["--audio-mode", "all", "--subtitle-mode", "all"],
+            "original-fr|false|true": ["--preset", "original-fr"],
+        }
         for arguments, status, output in cases:
             with self.subTest(arguments=arguments):
                 result = subprocess.run(["bash", "-s", "--", *arguments, "https://www.arte.tv/video"],
                                         input=source + program, text=True, capture_output=True, timeout=5)
                 self.assertEqual(result.returncode, status, result.stderr)
-                self.assertEqual(result.stdout.strip(), output)
+                expected = output + "\n" if output else ""
+                if output in selections:
+                    expected += "\0".join(["-I", "-B", "tracks", "select", "--catalogue",
+                                          "test metadata/arte-catalogue.json", *selections[output],
+                                          "--output", "test metadata/arte-selection.json", ""])
+                self.assertEqual(result.stdout, expected)
 
 
 def command(arguments: list[str], *, timeout: int = 30, **kwargs) -> subprocess.CompletedProcess:

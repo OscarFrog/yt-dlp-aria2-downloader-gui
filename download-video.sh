@@ -4134,15 +4134,12 @@ prepare_arte_selection() {
         done
     elif [[ -n ${ARTE_PRESET} ]]; then
         ARTE_SELECTION="${PRIVATE_ARIA2_METADATA}/arte-selection.json"
-        if [[ ${ARTE_PRESET} == original-fr ]]; then
-            selection_options=(--preset original-fr)
-        elif [[ ${ARTE_PRESET} == all ]]; then
-            selection_options=(--audio-mode all --subtitle-mode all)
-        else
-            selection_options=(--audio-mode auto --subtitle-mode auto)
-        fi
         if [[ ${ARTE_NO_SUBTITLES} == true ]]; then
             selection_options=(--audio-mode "${ARTE_PRESET}" --subtitle-mode none)
+        elif [[ ${ARTE_PRESET} == original-fr ]]; then
+            selection_options=(--preset original-fr)
+        else
+            selection_options=(--audio-mode "${ARTE_PRESET}" --subtitle-mode "${ARTE_PRESET}")
         fi
         python3 -I -B "${ARTE_TRACKS_HELPER}" select --catalogue "${catalogue}" \
             "${selection_options[@]}" --output "${ARTE_SELECTION}"
