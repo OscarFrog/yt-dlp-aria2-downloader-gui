@@ -1196,6 +1196,11 @@ class MediaValidationTests(unittest.TestCase):
         self.remove_fixture_subtitle(source)
         self.add_fixture_clocks(source, self.probe)
         MEDIA.validate_media(self.probe, self.expected, {}, baseline=source)
+        duplicate = copy.deepcopy(self.probe)
+        duplicate["streams"][1]["index"] = 0
+        del duplicate["packet_evidence"]["1"]
+        with self.assertRaisesRegex(MEDIA.MediaError, r"^Output contains duplicate or invalid stream indices\Z"):
+            MEDIA.validate_media(duplicate, self.expected, {})
         paths = self.component_fixture(source)
         for phase in ("output", "source", "baseline", "components"):
             original = self.probe if phase == "output" else source
