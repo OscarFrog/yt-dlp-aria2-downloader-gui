@@ -1086,6 +1086,33 @@ class MediaValidationTests(unittest.TestCase):
                 with self.assertRaisesRegex(MEDIA.MediaError, "^Video or audio packets end before the required duration$"):
                     MEDIA.validate_media(self.probe, self.expected, {})
 
+    def test_packet_tail_uses_the_longer_duration_and_caps_the_allowance(self) -> None:
+        path = Path("fixture")
+        stream = self.probe["streams"][1]
+        track = self.expected["audio"][0]
+        # Independent literal thresholds for a 2% allowance and the five-second cap.
+        for duration, requested, video_target, seek, target, wrong in (
+                (100, 99, "98", "95", "103", "102.02"),
+                (99, 100, "97.02", "95", "103", "103.001"),
+                (400, 400, "395", "395", "400", "397")):
+            with self.subTest(duration=duration):
+                self.expected["video"]["duration"] = duration
+                self.probe["packet_evidence"]["0"].update(duration=str(duration), target=video_target, end=str(duration))
+                stream.update(start_time="5", duration=str(duration))
+                track["duration"] = requested
+                with fixture_probe(path, (1, seek + r"(?:\.0+)?%9223372036854", {"packets": [{"pts_time": target, "size": "40"}]}),
+                                   (1, r"%\+5", {"packets": [{"pts_time": "5", "size": "40"}]})):
+                    packet = MEDIA.stream_evidence(path, stream, track, Decimal(duration))
+                self.assertEqual(Decimal(packet["target"]), Decimal(target))
+                self.probe["packet_evidence"]["1"] = packet
+                MEDIA.validate_media(self.probe, self.expected, {})
+                packet["end"] = str(Decimal(target) - Decimal("0.001"))
+                with self.assertRaisesRegex(MEDIA.MediaError, r"^Video or audio packets end before the required duration\Z"):
+                    MEDIA.validate_media(self.probe, self.expected, {})
+                packet["target"] = wrong
+                with self.assertRaisesRegex(MEDIA.MediaError, r"^Packet evidence does not match the requested stream duration\Z"):
+                    MEDIA.validate_media(self.probe, self.expected, {})
+
     def test_track_count_prevents_silent_loss_and_extra_streams(self) -> None:
         for change in ("missing", "extra"):
             with self.subTest(change=change):
@@ -1478,14 +1505,23 @@ class MediaValidationTests(unittest.TestCase):
         repeated = [(0, 0), (1000, 950), (1000, 975), (2000, 2000)]
         border = [(0, 0), (2, 2), (10, 10)]
         extra = [(0, 0), (1, 1), (2, 2), (10, 10)]
+        # No exact PTS in the first segment. Matching inner packets displaces two pairs.
+        shifted = [(0, 0), (2, 5), (3, 6), (10, 10)]
+        surplus = [(0.5, 0), (1.25, 20), (2.5, 5), (3.5, 6), (10, 10)]
         cases = (
             ("adjacent ticks", common, common, None),
             ("ordered equal PTS with distinct DTS", repeated, repeated, None),
+            ("swapped decode clocks at equal PTS", repeated,
+             [repeated[0], repeated[2], repeated[1], repeated[3]], "Packet decode timestamps"),
+            ("same packets in a different read order", [(0, 0), (120, 40), (40, 80), (80, 120)],
+             [(0, 0), (40, 80), (80, 120), (120, 40)], None),
             ("missing source occurrence", repeated, [repeated[0], repeated[1], repeated[-1]], "Source packet timestamps"),
             ("unmatched output occurrence", [repeated[0], repeated[1], repeated[-1]], repeated, "Presentation timestamps"),
             ("changed comparable DTS", common, [*common[:2], (1001, 1100), common[3]], "Packet decode timestamps"),
             ("missing MKV DTS", repeated, [repeated[0], (1000, None), repeated[2], repeated[3]], None),
             ("optional leading output", border, extra, None),
+            ("displaced output pairs", shifted, surplus, None),
+            ("displaced source pairs", surplus, shifted, None),
             ("optional leading source", extra, border, None),
             ("optional trailing output", [(0, 0), (8, 8), (10, 10)], [(0, 0), (8, 8), (9, 9), (10, 10)], None),
             ("optional pair needed for inner coverage", [(0, 0), (2, 2), (3, 3), (10, 10)],
