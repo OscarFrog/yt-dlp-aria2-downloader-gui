@@ -1792,6 +1792,23 @@ def arte_track_policy() -> str:
     return policy
 
 
+def supports_direct_transfer(transfer: dict[str, object], args: argparse.Namespace) -> bool:
+    """Check one component. The fallback transport depends on the entire selection."""
+    protocol = transfer.get("protocol")
+    if not isinstance(protocol, str) or protocol not in {"http", "https"}:
+        return False
+
+    _url, url_scheme, has_userinfo = validate_url(transfer.get("url"))
+    if has_userinfo:
+        return False
+    if url_scheme == "https" and not args.allow_https_direct:
+        return False
+    headers = validate_headers(transfer.get("http_headers"))
+    if not direct_headers_are_replay_safe(headers):
+        return False
+    return True
+
+
 def classify_plan(args: argparse.Namespace) -> int:
     plan = read_json(Path(args.plan), "yt-dlp plan")
     root = selected_download(plan)
@@ -1805,34 +1822,16 @@ def classify_plan(args: argparse.Namespace) -> int:
             raise PlanError("track filtering is required; analyse the programme using its direct page")
 
     requested_formats = root.get("requested_formats")
-
-    if requested_formats is None:
-        transfers: list[dict[str, object]] = [root]
-    else:
-        transfers = requested_formats
-        for item in transfers:
-            if (
-                not format_id_is_representable(item.get("format_id"))
-                or not extension_is_representable(item.get("ext"))
-            ):
-                return write_classification(native_transport(transfers), len(transfers))
-
-    for transfer in transfers:
-        protocol = transfer.get("protocol")
-
-        if not isinstance(protocol, str) or protocol not in {"http", "https"}:
-            return write_classification(native_transport(transfers), len(transfers))
-
-        _url, url_scheme, has_userinfo = validate_url(transfer.get("url"))
-        if has_userinfo:
-            return write_classification(native_transport(transfers), len(transfers))
-        if url_scheme == "https" and not args.allow_https_direct:
-            return write_classification(native_transport(transfers), len(transfers))
-        headers = validate_headers(transfer.get("http_headers"))
-        if not direct_headers_are_replay_safe(headers):
-            return write_classification(native_transport(transfers), len(transfers))
-
-    return write_classification("direct", len(transfers))
+    transfers: list[dict[str, object]] = requested_formats or [root]
+    # Check all component names before inspecting the first direct URL.
+    names_supported = requested_formats is None or all(
+        format_id_is_representable(item.get("format_id"))
+        and extension_is_representable(item.get("ext"))
+        for item in transfers
+    )
+    direct = names_supported and all(supports_direct_transfer(item, args) for item in transfers)
+    transport = "direct" if direct else native_transport(transfers)
+    return write_classification(transport, len(transfers))
 
 
 def load_manifest(path: Path) -> dict[str, object]:
