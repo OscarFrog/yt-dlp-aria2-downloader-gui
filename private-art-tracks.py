@@ -1290,8 +1290,10 @@ def choose(catalogue: dict, preset: str | None = None, audios=None, subtitles=No
             else:
                 messages.append("french_full_ambiguous" if full_french else "french_full_unavailable")
     subtitles = list(subtitles or [])
-    if default_subtitle is None:
-        default_subtitle = next((item["id"] for item in catalogue["subtitles"] if item["id"] in subtitles and item["role"] == "full"), subtitles[0] if subtitles else None)
+    if default_subtitle is None and subtitles:
+        selected_full_ids = (item["id"] for item in catalogue["subtitles"]
+                             if item["id"] in subtitles and item["role"] == "full")
+        default_subtitle = next(selected_full_ids, subtitles[0])
     result = {"version": 2, "catalogue_id": catalogue["id"], "audio_mode": audio_mode, "subtitle_mode": subtitle_mode,
               "audio": audios, "subtitles": subtitles, "default_audio": default_audio,
               "default_subtitle": default_subtitle, "messages": messages}

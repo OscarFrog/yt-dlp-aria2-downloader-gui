@@ -501,6 +501,13 @@ class CatalogueTests(unittest.TestCase):
         self.assertEqual(choice["default_subtitle"], "de-forced")
         ARTE.validate_selection(catalogue, choice)
 
+    def test_implicit_subtitle_default_uses_catalogue_then_request_order(self):
+        catalogue = self.catalogue()
+        for requested, default in ((["fr", "de"], "de"), (["fr-forced", "de-forced"], "fr-forced")):
+            with self.subTest(requested=requested):
+                choice = ARTE.choose(catalogue, subtitle_mode="custom", subtitles=requested)
+                self.assertEqual(choice["default_subtitle"], default)
+
     def test_multiple_custom_audio_defaults_to_original_not_first_item(self):
         choice = ARTE.choose(self.catalogue(), audio_mode="custom", audios=["fr", "ja"], subtitle_mode="auto")
         self.assertEqual(choice["default_audio"], "ja")
