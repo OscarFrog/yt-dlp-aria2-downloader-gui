@@ -4958,6 +4958,7 @@ import argparse
 import contextlib
 import errno
 import fcntl
+import hashlib
 import importlib.util
 import io
 import json
@@ -5088,6 +5089,14 @@ for stem, normalized in [('… et la suite', '... et la suite'), ('…', '...'),
     assert record['family'] == normalized + ' [abc123]'
     assert record['final_name'] == title + '.mkv'
     assert len(locks) == len({key for _, key in locks})
+    if stem == '…':
+        # The normalized dots have two nonempty ancestors. Keep the exact key before sorting.
+        info = output.stat()
+        identity = (info.st_dev, info.st_ino)
+        expected = [[mode, hashlib.sha256(f'{identity}\0{prefix}'.encode()).hexdigest()]
+                    for mode, prefix in [('shared', '.'), ('shared', '..'), ('exclusive', '... [abc123]')]]
+        assert record['key'] == expected[-1][1]
+        assert locks == sorted(expected, key=lambda item: item[1])
     if stem == '.cache':
         assert len(locks) == 1 and locks[0][0] == 'exclusive'
     held = acquire(locks)

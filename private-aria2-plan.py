@@ -1242,12 +1242,14 @@ def resource_plan(args: argparse.Namespace) -> int:
     # Hierarchical intention locks: foo is exclusive, ancestors shared. Thus
     # foo and foo.f137 conflict even with different final extensions, while
     # foo.a and foo.b can overlap. All acquisitions are nonblocking and sorted.
-    families = ['.'.join(family.split('.')[:i]) for i in range(1, len(family.split('.')) + 1)]
+    key_base = str(expected) + '\0'
     keys = []
-    for prefix in families:
+    prefix = None
+    for part in family.split('.'):
+        prefix = part if prefix is None else f'{prefix}.{part}'
         if not prefix:
             continue  # A leading dot has no empty parent family.
-        key = hashlib.sha256((str(expected) + '\0' + prefix).encode()).hexdigest()
+        key = hashlib.sha256((key_base + prefix).encode()).hexdigest()
         keys.append(('exclusive' if prefix == family else 'shared', key))
     request = Path(args.url_file)
     require_private_regular_file(request, 'private request')
