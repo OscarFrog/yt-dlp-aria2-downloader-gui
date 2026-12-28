@@ -217,7 +217,7 @@ def check_expected_tracks(tracks: list, kind: str) -> None:
         language(track.get("language"))
         title = track.get("title")
         if (not isinstance(title, str) or not 1 <= len(title) <= 256
-                or any(ord(char) < 32 or ord(char) == 127 for char in title)):
+                or re.search(r"[\x00-\x1f\x7f]", title)):
             raise MediaError("Track title is invalid")
         if type(track.get("default")) is not bool:
             raise MediaError("Default disposition is invalid")

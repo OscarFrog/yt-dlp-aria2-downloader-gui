@@ -1489,6 +1489,18 @@ class MediaValidationTests(unittest.TestCase):
             record[key] = value
         MEDIA.checked_expected(self.expected)
 
+    def test_expected_titles_exclude_ascii_controls(self) -> None:
+        audio = self.expected["audio"][0]
+        for title in (..., None, "x\x00", "x\x1f", "x\x7f", "x" * 257):
+            with self.subTest(title=title), self.assertRaisesRegex(MEDIA.MediaError, "^Track title is invalid$"):
+                if title is ...:
+                    del audio["title"]
+                else:
+                    audio["title"] = title
+                MEDIA.checked_expected(self.expected)
+        audio["title"] = "é" * 254 + " \x80"
+        MEDIA.checked_expected(self.expected)
+
     def test_track_role_containers_receive_the_standard_refusal(self) -> None:
         reason = "Selection contains an excluded or unknown track role; select the tracks again"
         for kind in ("audio", "subtitles"):
