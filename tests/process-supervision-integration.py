@@ -177,6 +177,18 @@ class ObservationFailureTests(unittest.TestCase):
             runner.stderr.close.assert_called_once_with()
             drain.assert_called_once_with()
 
+    def test_escalation_witness_distinguishes_absent_invalid_and_matching_records(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = ProcessTests()
+            fixture.root = Path(directory)
+            witness = fixture.root / 'force-order'
+            self.assertEqual(fixture.escalation_witness(41, 52), 'absent')
+            witness.write_bytes(b'41 53 1 1')
+            self.assertEqual(fixture.escalation_witness(41, 52), 'invalid')
+            witness.write_bytes(b'41 52 1 0')
+            with mock.patch.object(fixture, 'witness_age_ms', return_value=7):
+                self.assertEqual(fixture.escalation_witness(41, 52), 'before=1,after=0 witness_age_ms=7')
+
     def test_wait_file_reports_exit_without_draining_inherited_pipes(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = ProcessTests()
@@ -303,6 +315,23 @@ class ObservationFailureTests(unittest.TestCase):
                 self.assertEqual(errors.getvalue(),
                                  'Error: required Linux process supervision capabilities are unavailable. '
                                  f'cause=OSError errno={errno.ECHILD}\n')
+
+    def test_capability_admission_continues_after_disappearance(self):
+        module = ProcessTests.supervisor_module()
+        paths = [Path(f'/fixture/{pid}/stat') for pid in (101, 102, 103)]
+        own = ['S', '0', '101', '101', *(['0'] * 15), '14']
+        replies = [own, FileNotFoundError(), PermissionError(errno.EACCES, 'private stat')]
+        with (mock.patch.object(signal, 'getsignal', return_value=signal.SIG_DFL),
+              mock.patch.object(module, 'process_paths', return_value=paths),
+              mock.patch.object(module, 'process_stat', side_effect=replies) as read,
+              mock.patch.object(signal, 'signal', side_effect=AssertionError('unexpected handler')),
+              mock.patch.object(os, 'fork', side_effect=AssertionError('unexpected launch')),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(module.supervise(['unused-command'], 1, .1), 69)
+            self.assertEqual(read.call_args_list, [mock.call(path) for path in paths])
+            self.assertEqual(errors.getvalue(),
+                             'Error: required Linux process supervision capabilities are unavailable. '
+                             f'cause=PermissionError errno={errno.EACCES}\n')
 
     def test_capability_probe_restores_mask_and_preserves_first_failure(self):
         module = ProcessTests.supervisor_module()
@@ -4748,6 +4777,7 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
         # All cases reach final quiescence. Expiry still wins if the status is lost.
         for case, retries, outcomes, closes, expected in (
                 ('within grace', [], [], [], 124),
+                ('cancel at reap', [], [], [], 143),
                 ('lost status', [], [], [], 124),
                 ('delay refused', [[member]], [None], [None], 137),
                 ('no inventory', [OSError(errno.EIO, 'inventory')], [], [], 124),
@@ -4772,10 +4802,12 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                 wait = [object()] * (len(scans) + 1)
                 identity = fields
             self.assertEqual((len(outcomes), len(closes)), (len(targets) - 1,) * 2, case)
+            handlers = {}
             handles = list(range(901, 901 + len(targets)))
             with (self.subTest(case=case),
                   mock.patch.object(module, 'check_capabilities'),
-                  mock.patch.object(signal, 'signal'), mock.patch.object(signal, 'pthread_sigmask', return_value=set()),
+                  mock.patch.object(signal, 'signal', side_effect=handlers.__setitem__),
+                  mock.patch.object(signal, 'pthread_sigmask', return_value=set()),
                   mock.patch.object(os, 'fork', return_value=42000),
                   mock.patch.object(os, 'waitid', side_effect=wait) as observe,
                   mock.patch.object(os, 'waitpid', return_value=(42000, 0)) as reap,
@@ -4791,6 +4823,11 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                 events = mock.Mock()
                 events.attach_mock(alive, 'alive')
                 events.attach_mock(reap, 'reap')
+                if case == 'cancel at reap':
+                    def cancel(pid, options):
+                        handlers[term](term, None)
+                        return pid, 0
+                    reap.side_effect = cancel
                 if case == 'lost status':
                     reap.side_effect = ChildProcessError(errno.ECHILD, 'private child detail')
                 if case == 'delay refused':
@@ -4830,6 +4867,7 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                 ('exit', exited, 37), ('signal', killed, 137), ('dumped', dumped, 134),
                 ('wrong child', other, 69), ('stopped', stopped, 69), ('no event', None, 69),
                 ('missing', None, 69), ('secondary', PermissionError(errno.EACCES, 'secondary'), 69),
+                ('mask and wait', None, 69),
                 ('cancel', exited, 143), ('cancel missing', None, 143)):
             handlers = {}
             missing = case in ('missing', 'cancel missing')
@@ -4845,13 +4883,15 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
 
             with (self.subTest(case=case), mock.patch.object(module, 'check_capabilities'),
                   mock.patch.object(signal, 'signal', side_effect=handlers.__setitem__),
-                  mock.patch.object(signal, 'pthread_sigmask', return_value=set()),
+                  mock.patch.object(signal, 'pthread_sigmask', return_value=set()) as mask,
                   mock.patch.object(os, 'fork', return_value=pid),
                   mock.patch.object(module, 'session_alive', return_value=False) as active,
                   mock.patch.object(os, 'waitid', side_effect=[object(), recovery]) as observe,
                   mock.patch.object(os, 'waitpid', side_effect=refuse) as collect,
                   mock.patch.object(module, 'signal_session') as send,
                   redirect_stderr(io.StringIO()) as errors):
+                if case == 'mask and wait':
+                    mask.side_effect = [set(), PermissionError(errno.EPERM, 'private mask detail')]
                 events = mock.Mock()
                 events.attach_mock(observe, 'waitid')
                 events.attach_mock(active, 'active')
@@ -4865,7 +4905,11 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                 send.assert_not_called()
                 self.assertEqual(result, expected)
                 diagnostic = errors.getvalue()
-                if missing or expected == 69:
+                if case == 'mask and wait':
+                    self.assertEqual(diagnostic,
+                                     'Error: required Linux process supervision capabilities are unavailable. '
+                                     f'cause=PermissionError errno={errno.EPERM}\n')
+                elif missing or expected == 69:
                     self.assertIn(f'cause=OSError errno={errno.ECHILD if missing else errno.EIO}', diagnostic)
                     self.assertNotIn('private', diagnostic)
                     self.assertNotIn('secondary', diagnostic)
@@ -10754,9 +10798,13 @@ finally:
             try:
                 status = p.returncode
                 order = self.escalation_witness(sentinel, consumer)
-                failure.add_note(f'CLI escalation: collected_status={status} force_order={order}')
+                note = f'CLI escalation: collected_status={status} force_order={order}'
+            except Exception as secondary:
+                note = f'CLI escalation observation failed: {type(secondary).__name__}'
+            try:
+                failure.add_note(note)
             except Exception:
-                # A failed observation must never replace the timeout.
+                # A failed annotation must never replace the timeout.
                 pass
             raise
         self.assertEqual(p.returncode, 143, (out, err))

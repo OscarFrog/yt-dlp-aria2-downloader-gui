@@ -491,6 +491,17 @@ test_private_plan_classification() {
 
     assert_status_split 0 'single-stream classification' run_classify
     assert_equals $'transport=direct\ntransfer_count=1' "${ASSERT_STDOUT}" 'single-stream classification result'
+
+    ARIA2_INPUT="${OUTPUT_DIR}/aria2.input" assert_status_split 65 'aria2 input in output directory' run_build
+    assert_plan_refusal '[PLAN_INVALID] aria2 input file must be created inside the private metadata directory'
+    assert_no_transfer_artifacts 'Rejected aria2 input left private artifacts.'
+    PRIVATE_DIR="${OUTPUT_DIR}" assert_no_transfer_artifacts 'Rejected aria2 input left public artifacts.'
+
+    MANIFEST="${OUTPUT_DIR}/manifest.json" assert_status_split 65 'manifest in output directory' run_build
+    assert_plan_refusal '[PLAN_INVALID] transfer manifest must be created inside the private metadata directory'
+    assert_no_transfer_artifacts 'Rejected manifest left private artifacts.'
+    PRIVATE_DIR="${OUTPUT_DIR}" assert_no_transfer_artifacts 'Rejected manifest left public artifacts.'
+
     assert_status_split 0 'single-stream plan build' run_build
     assert_equals 'transfer_count=1' "${ASSERT_STDOUT}" 'single-stream transfer count'
     assert_private_file "${ARIA2_INPUT}" 'single-stream aria2 input'

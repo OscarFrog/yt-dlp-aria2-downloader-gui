@@ -1966,9 +1966,14 @@ class MediaValidationTests(unittest.TestCase):
             with (self.subTest(reason=reason),
                   mock.patch.object(MEDIA, "rounded_video_end", wraps=MEDIA.rounded_video_end) as video,
                   mock.patch.object(MEDIA, "aac_partial_terminal_frame", wraps=MEDIA.aac_partial_terminal_frame) as aac):
-                with self.assertRaises(MEDIA.MediaError) as failure:
-                    MEDIA.compare_clocks([output], {"0": after}, [source], {"0": before})
-                self.assertEqual(str(failure.exception), reason)
+                variants = [after]
+                if key != "end":
+                    start = after[key] if key == "first_pts_time" else "0.002"
+                    variants.append(dict(after, first_pts_time=start, end="10.003"))
+                for candidate in variants:
+                    with self.assertRaises(MEDIA.MediaError) as failure:
+                        MEDIA.compare_clocks([output], {"0": candidate}, [source], {"0": before})
+                    self.assertEqual(str(failure.exception), reason)
                 expected_calls = int(key == "end" and after["end"] is not None)
                 self.assertEqual((video.call_count, aac.call_count), (expected_calls, expected_calls))
             record[key] = value
