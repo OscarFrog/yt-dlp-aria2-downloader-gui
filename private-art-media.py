@@ -1203,14 +1203,14 @@ def check_initial_window_end(before, after, old, new, allowance) -> None:
     limit = min(old[0][0], new[0][0]) + 5 - 2 * allowance
     if abs(old[-1][0] - new[-1][0]) <= allowance:
         return
-    shorter = min(old[-1][0], new[-1][0])
+    covered_until = min(old[-1][0], new[-1][0]) + allowance
     longer = before if old[-1][0] > new[-1][0] else after
     # The five-second FFprobe read can stop on the first packet at its
     # boundary. Inspect validated PTS in read order: reordered video may
     # still contain lower timestamps after that packet in the other read.
     for packet in longer["head_timestamps"]:
         pts = Decimal(str(packet["pts"]))
-        if pts > shorter + allowance:
+        if pts > covered_until:
             if pts < limit:
                 raise MediaError("The initial packet window ends early")
             break

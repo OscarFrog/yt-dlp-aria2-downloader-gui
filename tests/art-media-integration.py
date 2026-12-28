@@ -1892,6 +1892,9 @@ class MediaValidationTests(unittest.TestCase):
                 (["1", "3"], ["1", "3", "5.998"], True),
                 (["0", "4.98"], ["0", "4.98", "4.999"], True),
                 (["0", "4.9"], ["0", "4.9", "4.999", "4.95"], True),
+                (["0.001", "3"], ["0", "3", "4.998"], True),
+                (["0", "2.5"], ["0", "2.5", "2.501", "4.999"], True),
+                (["0", "2.5"], ["0", "2.5", "2.502", "4.999"], False),
                 (["0", "2.5"], ["0", "2.5", "2.501"], True)):
             for before, after in ((shorter, longer), (longer, shorter)):
                 with self.subTest(before=before, after=after):
