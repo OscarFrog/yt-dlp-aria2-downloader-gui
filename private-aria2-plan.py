@@ -1350,6 +1350,11 @@ def in_resource_family(name: str, family: str) -> bool:
     return alias == family or alias.startswith(family + '.')
 
 
+def resource_file_metadata(info: os.stat_result) -> list[int]:
+    """Keep the five checkpoint fields in wire order for ownership and copy checks."""
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
 def resource_snapshot(state: dict, *, published_name: str | None = None) -> dict:
     """List a family, allowing a published name only for a veto-only save."""
     final = Path(state['final'])
@@ -1369,7 +1374,7 @@ def resource_snapshot(state: dict, *, published_name: str | None = None) -> dict
             # Only the exact receipt name may be observed solely as a veto.
             if not stat.S_ISREG(info.st_mode) or (info.st_uid != os.geteuid() and name != published_name):
                 raise DestinationExistsError('ambiguous pre-existing resource; preserved for inspection')
-            result[name] = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+            result[name] = resource_file_metadata(info)
         if directory_identity(final) != expected:
             raise PlanError('resource destination identity changed')
     return result
@@ -1681,7 +1686,7 @@ def owned_native_input(path: Path, ownership: str | None) -> bool:
             or not isinstance(state.get('output'), str) or not isinstance(state.get('final'), str)):
         raise PlanError('resource admission contains invalid native ownership evidence')
     info = path.stat(follow_symlinks=False)
-    observed = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    observed = resource_file_metadata(info)
     return (str(path.parent) == state['output'] == state['final'] and
             state['owned'].get(path.name) == observed and stat.S_ISREG(info.st_mode))
 
@@ -2131,12 +2136,7 @@ def publish_media(args: argparse.Namespace) -> int:
                         os.fsync(temporary_fd)
                         stage = "copy-validation"
                         current = os.fstat(source_fd)
-                        if (
-                            (current.st_dev, current.st_ino, current.st_size,
-                             current.st_mtime_ns, current.st_ctime_ns)
-                            != (original.st_dev, original.st_ino, original.st_size,
-                                original.st_mtime_ns, original.st_ctime_ns)
-                        ):
+                        if resource_file_metadata(current) != resource_file_metadata(original):
                             source_state = "changed"
                             raise PlanError("local media changed during publication")
                         if os.fstat(temporary_fd).st_size != original.st_size:
