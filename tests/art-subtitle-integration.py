@@ -189,6 +189,27 @@ class ParserTests(unittest.TestCase):
             {"start_ms": 47000, "end_ms": 48001, "text": "Chevauchement"},
         ])
 
+    def test_srt_order_keeps_equal_cues_and_their_markup(self):
+        same = "00:00:02,000 --> 00:00:03,000"
+        raw = ("00:00:02,000 --> 00:00:04,000\n0\n\n"
+               f"{same}\nb\n\n{same}\n<i>B</i>\n\n{same}\n<b>B</b>\n\n"
+               "00:00:01,000 --> 00:00:05,000\nZ")
+        expected = [{"start_ms": 1000, "end_ms": 5000, "text": "Z"},
+                    {"start_ms": 2000, "end_ms": 3000, "text": "B"},
+                    {"start_ms": 2000, "end_ms": 3000, "text": "B"},
+                    {"start_ms": 2000, "end_ms": 3000, "text": "b"},
+                    {"start_ms": 2000, "end_ms": 4000, "text": "0"}]
+        parsed = SUBS.parse_srt(raw)
+        self.assertEqual(parsed, expected)
+        self.assertEqual(list(parsed[0]), ["start_ms", "end_ms", "text"])
+
+        cues = SUBS.parse_webvtt("WEBVTT\n\n" + raw.replace(",", "."))["cues"]
+        original = copy.deepcopy(cues)
+        self.assertEqual(SUBS.normalized_cues(cues), expected)
+        blocks = SUBS.serialize_srt(cues).decode().rstrip("\n").split("\n\n")
+        self.assertEqual([block.splitlines()[-1] for block in blocks], ["Z", "<i>B</i>", "<b>B</b>", "b", "0"])
+        self.assertEqual(cues, original)
+
     def test_unused_style_and_region_are_understood_not_cues(self):
         parsed = SUBS.parse_webvtt(VTT)
         self.assertEqual(len(parsed["styles"]), 1)
@@ -960,6 +981,44 @@ else:
         with self.assertRaisesRegex(SUBS.SubtitleError, "active STYLE"):
             SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg=self.fake_ffmpeg("empty"))
         self.assertFalse((self.directory / "prepared.fr.srt").exists())
+
+    def test_native_order_clock_and_multiplicity(self):
+        x = b"00:00:01.000 --> 00:00:02.000\nX\n\n"
+        y = b"00:00:03.000 --> 00:00:04.000\nY\n\n"
+        ordinary = [{"start_ms": 1000, "end_ms": 2000, "text": "X"},
+                    {"start_ms": 3000, "end_ms": 4000, "text": "Y"}]
+        repeated = [{"start_ms": 1001, "end_ms": 2001, "text": "X"},
+                    {"start_ms": 1001, "end_ms": 2001, "text": "X"},
+                    {"start_ms": 3001, "end_ms": 4001, "text": "Y"}]
+
+        def convert(_binary, source, output, *, copy_srt=False):
+            SUBS.write_private_bytes(output, source.read_bytes() if copy_srt else (x + y).replace(b".", b","))
+            return True
+
+        for ticks, native, exact in (
+            (45, y + x + x, True), (68, y + x + x, True),
+            (45, x + y, False), (45, x * 3 + y, False),
+            (45, x * 2 + y.replace(b"03.000", b"03.001"), False),
+            (0, x + y, True), (0, x, False),
+        ):
+            with (self.subTest(ticks=ticks, native=native), tempfile.TemporaryDirectory(dir=self.directory) as tmp,
+                  mock.patch.object(self, "directory", Path(tmp)),
+                  mock.patch.object(SUBS, "ffmpeg_capability", return_value=True),
+                  mock.patch.object(SUBS, "ffmpeg_convert", side_effect=convert) as run):
+                header = f"WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:{ticks}\n\n".encode()
+                SUBS.write_private_bytes(self.directory / "source.fr.vtt", b"")
+                self.prepare_hls([header + (x * 2 if ticks else x) + y], header + native,
+                                 "#EXTM3U\n#EXTINF:5,\na.vtt\n#EXT-X-ENDLIST\n")
+                track = SUBS.build_reference(self.plan, self.expected, self.directory)["tracks"][0]
+                self.assertIs(track["native_cues_exact"], exact)
+                self.assertEqual(track["conversion"], "ffmpeg-validated" if exact and not ticks else "controlled-srt")
+                self.assertEqual(track["cues"], repeated if ticks else ordinary)
+                self.assertEqual(SUBS.parse_srt(Path(track["path"]).read_bytes()), track["cues"])
+                if ticks or exact:
+                    run.assert_called_once()
+                    self.assertIs(run.call_args.kwargs.get("copy_srt", False), bool(ticks))
+                else:
+                    run.assert_not_called()
 
     def test_native_first_map_is_applied_exactly_once(self):
         first = mapped_vtt("00:00:00.000", 450000, "00:00:01.080", "00:00:02.001", "first")

@@ -20,6 +20,7 @@ import html
 import importlib.util
 from itertools import pairwise
 import json
+from operator import itemgetter
 import os
 import re
 import stat
@@ -47,6 +48,7 @@ CUE_TIMING = re.compile(r"([^ \t]+)[ \t]+-->[ \t]+([^ \t]+)(?:[ \t]+(.*))?\Z")
 TAG = re.compile(r"<([^<>]*)>")
 CLASS_STYLE = re.compile(r"::cue\(\.(?P<class>[A-Za-z_][A-Za-z0-9_-]*)\)\s*\{[^{}]*\}\s*", re.S)
 SETTINGS = frozenset(("vertical", "line", "position", "size", "align", "region"))
+CUE_ORDER = itemgetter("start_ms", "end_ms", "text")
 
 
 class SubtitleError(Exception):
@@ -249,14 +251,15 @@ def parse_webvtt(payload: bytes | str, *, track_styles: set[str] | None = None,
 
 def normalized_cues(cues: list[dict]) -> list[dict]:
     result = [{key: cue[key] for key in ("start_ms", "end_ms", "text")} for cue in cues]
-    return sorted(result, key=lambda cue: (cue["start_ms"], cue["end_ms"], cue["text"]))
+    result.sort(key=CUE_ORDER)
+    return result
 
 
 def parse_srt(payload: bytes | str) -> list[dict]:
     value = normalized_input(payload)
     if not value.strip():
         return []
-    result = []
+    result: list[dict[str, int | str]] = []
     for block in BLOCK_SEPARATOR.split(value.rstrip("\n")):
         if not block.strip():
             continue
@@ -275,12 +278,13 @@ def parse_srt(payload: bytes | str) -> list[dict]:
         result.append({"start_ms": start, "end_ms": end, "text": text})
         if len(result) > MAX_CUES:
             raise SubtitleError("SRT exceeds the cue limit")
-    return normalized_cues(result)
+    result.sort(key=CUE_ORDER)
+    return result
 
 
 def serialize_srt(cues: list[dict]) -> bytes:
     blocks = []
-    for index, cue in enumerate(sorted(cues, key=lambda item: (item["start_ms"], item["end_ms"], item["text"])), 1):
+    for index, cue in enumerate(sorted(cues, key=CUE_ORDER), 1):
         blocks.append(f'{index}\n{timestamp_string(cue["start_ms"])} --> {timestamp_string(cue["end_ms"])}\n{cue.get("markup", cue["text"])}')
     return ("\n\n".join(blocks) + ("\n\n" if blocks else "")).encode()
 
@@ -537,13 +541,12 @@ def build_reference(plan: dict, expected: dict, directory: Path, *, ffmpeg: str 
         # that first offset once for comparison, while the raw reference uses
         # each segment's original map independently. A native dedup/hinge
         # transformation never becomes the independent source reference.
-        native_mapped = []
-        for cue in native_cues:
-            mapped = dict(cue)
-            mapped["start_ms"] = (cue["start_ms"] * 90 + timeline["first_offset_ticks"] + 45) // 90
-            mapped["end_ms"] = (cue["end_ms"] * 90 + timeline["first_offset_ticks"] + 45) // 90
-            native_mapped.append(mapped)
-        native_exact = normalized_cues(native_mapped) == expected_cues
+        offset_ms = (timeline["first_offset_ticks"] + 45) // 90
+        native_exact = sorted(
+            ({"start_ms": cue["start_ms"] + offset_ms, "end_ms": cue["end_ms"] + offset_ms,
+              "text": cue["text"]} for cue in native_cues),
+            key=CUE_ORDER,
+        ) == expected_cues
         if not native_exact:
             with TRACKS.diagnostic_output(), suppress(OSError):
                 print("[SUBTITLE_VALIDATION] Native WebVTT transformed source cues; preserving every independently parsed raw cue in controlled SRT.", file=sys.stderr)
