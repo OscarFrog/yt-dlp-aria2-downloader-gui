@@ -2310,9 +2310,11 @@ class MediaValidationTests(unittest.TestCase):
                 MEDIA.stream_evidence(Path("fixture"), stream, {}, Decimal("1"))
 
         zero = dict(valid, pts_time="0", dts_time="-0.04", duration_time="0.04")
-        with samples([zero], [valid]):
+        with samples([zero], [empty, valid]):
             packet = MEDIA.stream_evidence(Path("fixture"), stream, {}, Decimal("1"))
         self.assertEqual((packet["end"], packet["count"], packet["duration_packet_count"]), ("0.04", 1, 1))
+        self.assertEqual(packet["first_pts_time"], "1")
+        self.assertEqual(packet["head_timestamps"], [{"pts": "1", "dts": "1"}])
 
         # Only timed payloads with positive durations contribute to the upper median.
         tail = [dict(valid, duration_time="0.020"), dict(empty, duration_time="5"),

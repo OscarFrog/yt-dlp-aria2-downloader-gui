@@ -335,6 +335,8 @@ class ParserTests(unittest.TestCase):
                 SUBS.parse_webvtt(("WEBVTT\n\n00:01.000 --> 00:02.000\n" + text + "\n").encode())
 
     def test_builtin_color_is_active_even_without_style(self):
+        with self.assertRaisesRegex(SUBS.SubtitleError, "active color"):
+            SUBS.parse_webvtt(b"WEBVTT\n\n00:01.000 --> 00:02.000\n<c.red>red</c>\n")
         timing = "00:01.000 --> 00:02.000\n"
         for color in ("white", "lime", "cyan", "red", "yellow", "magenta", "blue", "black"):
             for name in (color, "bg_" + color):
