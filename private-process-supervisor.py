@@ -303,12 +303,18 @@ def collect_exit_status(pid: int) -> int:
     return result if result >= 0 else 128 - result
 
 
-def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float) -> int:
+def capability_status() -> int:
     try:
         check_capabilities()
     except (AttributeError, OSError, ValueError, IndexError) as error:
         report_capability_error(error)
         return 69
+    return 0
+
+
+def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float) -> int:
+    if status := capability_status():
+        return status
     requested = 0
     count = 0
     force_requested = False
@@ -473,12 +479,7 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
 
 def main() -> int:
     if sys.argv[1:] == ['--check-capabilities']:
-        try:
-            check_capabilities()
-        except (AttributeError, OSError, ValueError, IndexError) as error:
-            report_capability_error(error)
-            return 69
-        return 0
+        return capability_status()
     parser = argparse.ArgumentParser()
     parser.add_argument('--timeout', type=float, required=True)
     parser.add_argument('--grace', type=float, required=True)
