@@ -816,6 +816,52 @@ def cleanup_components(records: dict, expected: dict, plan: dict) -> None:
     os.close(descriptor)
 
 
+def extract_subtitle_cues(path: Path, subtitles: list[dict], expected: dict,
+                          reference: Path | None, *, timeout: int) -> dict[str, list[dict]]:
+    prepared = read_subtitle_reference(reference, expected)
+    if not subtitles:
+        return {}
+    parser = subtitle_parser()
+    # check_counts in probe_media and the reference read established this for selected subtitles.
+    assert reference is not None
+    if any(stream.get("codec_name") != "subrip" for stream in subtitles):
+        raise MediaError("Final subtitle is not the verified SubRip stream")
+    # Read a feature-length container once for all subtitles. The input
+    # size budgets a conservative local scan without a short-clip-only
+    # deadline; output files remain bounded by the kernel and parser.
+    # Only explicit cleanup may retire these paths. A finalizer must
+    # not unlink a live extractor's outputs after both waits failed.
+    cues: dict[str, list[dict]] = {}
+    owners: list[subprocess.Popen[bytes] | None] = []
+    workspace = tempfile.TemporaryDirectory(prefix=".arte-cues-", dir=reference.parent, delete=False)
+
+    def cleanup_extraction() -> None:
+        if any(child is None or child.returncode is None for child in owners):
+            # The engine retains the enclosing private directory until
+            # the session supervisor confirms there are no consumers.
+            raise OSError(errno.EBUSY, "Subtitle extractor exit is unconfirmed")
+        workspace.cleanup()
+
+    with release_media_resource(cleanup_extraction, "subtitle workspace cleanup"):
+        outputs = [Path(workspace.name) / f"{index}.srt" for index in range(len(subtitles))]
+        arguments = ["-nostdin", "-y", "-copyts", "-i", str(path)]
+        for index, output in enumerate(outputs):
+            descriptor = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            os.close(descriptor)
+            arguments.extend(["-map", f"0:s:{index}", "-c:s", "copy", "-f", "srt", str(output)])
+        run_media_tool("ffmpeg", arguments, timeout=timeout, output_file_limit=MAX_SUBTITLE_BYTES,
+                       watched_outputs=outputs, output_owners=owners)
+        total = 0
+        for output, track in zip(outputs, prepared["tracks"]):
+            with private_media_stream(output, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, "rb") as handle:
+                payload = read_private_payload(handle, MAX_SUBTITLE_BYTES, "Extracted subtitle is not a bounded private file")
+            total += len(payload)
+            if len(payload) > MAX_SUBTITLE_BYTES or total > 64 * 1024 * 1024:
+                raise MediaError("Extracted subtitles exceed the size limit")
+            cues[track["id"]] = parse_subtitle_cues(parser, payload)
+    return cues
+
+
 def probe_media(path: Path, expected: dict, *, source: bool = False, reference: Path | None = None) -> dict:
     checked_expected(expected)
     metadata = path.lstat()
@@ -850,46 +896,7 @@ def probe_media(path: Path, expected: dict, *, source: bool = False, reference: 
         present = any(packet_bytes(packet) > 0 for packet in packets)
         result["packet_evidence"][str(stream["index"])] = {"count": int(present)}
     if not source:
-        prepared = read_subtitle_reference(reference, expected)
-        parser = subtitle_parser() if subtitles else None
-        result["subtitle_cues"] = {}
-        if subtitles:
-            # check_counts and read_subtitle_reference established this for every selected subtitle.
-            assert reference is not None
-            if any(stream.get("codec_name") != "subrip" for stream in subtitles):
-                raise MediaError("Final subtitle is not the verified SubRip stream")
-            # Read a feature-length container once for all subtitles. The input
-            # size budgets a conservative local scan without a short-clip-only
-            # deadline; output files remain bounded by the kernel and parser.
-            # Only explicit cleanup may retire these paths. A finalizer must
-            # not unlink a live extractor's outputs after both waits failed.
-            owners: list[subprocess.Popen[bytes] | None] = []
-            workspace = tempfile.TemporaryDirectory(prefix=".arte-cues-", dir=reference.parent, delete=False)
-
-            def cleanup_extraction() -> None:
-                if any(child is None or child.returncode is None for child in owners):
-                    # The engine retains the enclosing private directory until
-                    # the session supervisor confirms there are no consumers.
-                    raise OSError(errno.EBUSY, "Subtitle extractor exit is unconfirmed")
-                workspace.cleanup()
-
-            with release_media_resource(cleanup_extraction, "subtitle workspace cleanup"):
-                outputs = [Path(workspace.name) / f"{index}.srt" for index in range(len(subtitles))]
-                arguments = ["-nostdin", "-y", "-copyts", "-i", str(path)]
-                for index, output in enumerate(outputs):
-                    descriptor = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                    os.close(descriptor)
-                    arguments.extend(["-map", f"0:s:{index}", "-c:s", "copy", "-f", "srt", str(output)])
-                run_media_tool("ffmpeg", arguments, timeout=scan_timeout, output_file_limit=MAX_SUBTITLE_BYTES,
-                               watched_outputs=outputs, output_owners=owners)
-                total = 0
-                for output, track in zip(outputs, prepared["tracks"]):
-                    with private_media_stream(output, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, "rb") as handle:
-                        payload = read_private_payload(handle, MAX_SUBTITLE_BYTES, "Extracted subtitle is not a bounded private file")
-                    total += len(payload)
-                    if len(payload) > MAX_SUBTITLE_BYTES or total > 64 * 1024 * 1024:
-                        raise MediaError("Extracted subtitles exceed the size limit")
-                    result["subtitle_cues"][track["id"]] = parse_subtitle_cues(parser, payload)
+        result["subtitle_cues"] = extract_subtitle_cues(path, subtitles, expected, reference, timeout=scan_timeout)
     if identity != file_identity(path.lstat()):
         raise MediaError("Output changed during validation")
     result["media_identity"] = identity

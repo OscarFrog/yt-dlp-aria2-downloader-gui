@@ -461,6 +461,69 @@ class SubtitleReferenceTests(unittest.TestCase):
                     self.assertEqual(result["subtitle_cues"]["fr"], self.entry["cues"])
                 self.assertEqual(deadlines, expected)
 
+    def test_final_probe_checks_reference_even_without_subtitles(self) -> None:
+        media = self.root / "fixture.mkv"
+        media.write_bytes(b"synthetic")
+        self.expected["subtitles"] = []
+        streams = [{"index": 0, "codec_type": "video"}, {"index": 1, "codec_type": "audio"}]
+        with (mock.patch.object(MEDIA, "stream_evidence", return_value={}),
+              mock.patch.object(MEDIA, "run_media_tool") as extractor):
+            for tracks in (None, [], [7]):
+                if tracks is not None:
+                    self.write_reference(tracks)
+                with self.subTest(tracks=tracks), fixture_probe(media, (None, None, {"streams": streams})):
+                    if tracks:
+                        with self.assertRaisesRegex(MEDIA.MediaError, r"^Subtitle reference does not match the executed selection\Z"):
+                            MEDIA.probe_media(media, self.expected, reference=self.path)
+                    else:
+                        reference = None if tracks is None else self.path
+                        result = MEDIA.probe_media(media, self.expected, reference=reference)
+                        self.assertEqual(result["subtitle_cues"], {})
+            extractor.assert_not_called()
+
+    def test_final_probe_keeps_subtitle_order_and_first_refusal(self) -> None:
+        media = self.root / "fixture.mkv"
+        media.write_bytes(b"synthetic")
+        entries = self.two_subtitle_tracks()
+        payload = Path(entries[0]["path"]).read_bytes()
+        second = payload.replace(b"Synthetic dialogue", b"Another line")
+        Path(entries[1]["path"]).write_bytes(second)
+        entries[1].update(sha256=hashlib.sha256(second).hexdigest(), cues=MEDIA.subtitle_parser().parse_srt(second))
+        streams = [{"index": 0, "codec_type": "video"}, {"index": 1, "codec_type": "audio"},
+                   {"index": 2, "codec_type": "subtitle", "codec_name": "subrip"},
+                   {"index": 3, "codec_type": "subtitle", "codec_name": "subrip"}]
+        invalid = b"1\ninvalid timing\nText\n"
+        for tracks, codec, output, reason in (
+            (entries[::-1], "webvtt", invalid, "Subtitle reference does not match the executed selection"),
+            (entries, "webvtt", invalid, "Final subtitle is not the verified SubRip stream"),
+            (entries, "subrip", invalid, "SRT cue timing is malformed"),
+            (entries, "subrip", second, None),
+        ):
+            self.write_reference(tracks)
+            streams[3]["codec_name"] = codec
+
+            def extract(binary, arguments, *, watched_outputs, **options):
+                self.assertEqual(binary, "ffmpeg")
+                self.assertEqual([arguments[i + 1] for i, a in enumerate(arguments) if a == "-map"], ["0:s:0", "0:s:1"])
+                first_path, second_path = watched_outputs
+                first_path.write_bytes(payload)
+                second_path.write_bytes(output)
+                return b""
+
+            with (self.subTest(reason=reason),
+                  fixture_probe(media, (None, None, {"streams": streams}),
+                                (2, r"%\+#0*1", {"packets": [{"size": 1}]}),
+                                (3, r"%\+#0*1", {"packets": [{"size": 1}]})),
+                  mock.patch.object(MEDIA, "stream_evidence", return_value={}),
+                  mock.patch.object(MEDIA, "run_media_tool", side_effect=extract) as extractor):
+                if reason:
+                    with self.assertRaisesRegex(MEDIA.MediaError, "^" + reason + r"\Z"):
+                        MEDIA.probe_media(media, self.expected, reference=self.path)
+                else:
+                    result = MEDIA.probe_media(media, self.expected, reference=self.path)
+                    self.assertEqual(list(result["subtitle_cues"].items()), [(e["id"], e["cues"]) for e in entries])
+                self.assertEqual(extractor.call_count, int(codec == "subrip"))
+
     def test_media_identity_is_rechecked_after_subtitle_extraction(self) -> None:
         self.write_reference([self.entry])
         media = self.root / "fixture.mkv"
@@ -540,6 +603,8 @@ class SubtitleReferenceTests(unittest.TestCase):
                 with self.assertRaises(error) as failure:
                     MEDIA.probe_media(media, self.expected, reference=self.path)
                 self.assertIs(failure.exception if retain else failure.exception.__cause__, fault)
+                notes = [f"Media subtitle workspace cleanup also failed (errno {errno.EBUSY})."] if retain else []
+                self.assertEqual(getattr(failure.exception, "__notes__", []), notes)
                 spawn.assert_called_once()
                 command = spawn.call_args.args[0]
                 self.assertEqual(command[0], "ffmpeg")
@@ -614,6 +679,8 @@ class SubtitleReferenceTests(unittest.TestCase):
                     self.assertEqual(watched_outputs, [output])
                     self.assertEqual(output.parent.parent, self.root)
                     self.assertTrue(output.is_file())
+                    if cleanup_error and not corrupt:
+                        source.write_bytes(b"size changed during extraction")
                     outputs.append(output)
                     output.write_bytes(b"1\ninvalid timing\nText\n" if corrupt else valid)
                     return b""
