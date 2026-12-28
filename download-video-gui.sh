@@ -2998,6 +2998,17 @@ initialize_gui_environment() {
     load_settings
 }
 
+# Let each loop distinguish an accepted choice (0) from invalid input (2).
+check_request_dialog_status() {
+    case $1 in
+        0 | 2) return 0 ;;
+        1) exit 0 ;;
+        5) show_error "$2" ;;
+        *) show_zenity_error "$3" ;;
+    esac
+    exit 1
+}
+
 # Collect and persist one valid URL/profile/destination request.
 collect_download_request() {
     local is_youtube=false
@@ -3014,19 +3025,10 @@ collect_download_request() {
         status=$?
         set -e
 
-        case ${status} in
-            0) break ;;
-            1) exit 0 ;;
-            2) continue ;;
-            5)
-                show_error 'The URL entry dialog timed out.'
-                exit 1
-                ;;
-            *)
-                show_zenity_error 'Zenity could not display the URL entry dialog.'
-                exit 1
-                ;;
-        esac
+        check_request_dialog_status "${status}" \
+            'The URL entry dialog timed out.' \
+            'Zenity could not display the URL entry dialog.'
+        ((status == 0)) && break
     done
 
     # Keep the menu preventive while the engine remains the authoritative
@@ -3042,22 +3044,11 @@ collect_download_request() {
         status=$?
         set -e
 
-        case ${status} in
-            0) break ;;
-            1) exit 0 ;;
-            2)
-                show_error 'The selected profile is invalid.'
-                continue
-                ;;
-            5)
-                show_error 'The profile selection dialog timed out.'
-                exit 1
-                ;;
-            *)
-                show_zenity_error 'Zenity could not display the profile selection dialog.'
-                exit 1
-                ;;
-        esac
+        check_request_dialog_status "${status}" \
+            'The profile selection dialog timed out.' \
+            'Zenity could not display the profile selection dialog.'
+        ((status == 0)) && break
+        show_error 'The selected profile is invalid.'
     done
 
     # Resolve the folder only once the user reaches this dialog.
@@ -3071,19 +3062,10 @@ collect_download_request() {
         status=$?
         set -e
 
-        case ${status} in
-            0) break ;;
-            1) exit 0 ;;
-            2) continue ;;
-            5)
-                show_error 'The folder selection dialog timed out.'
-                exit 1
-                ;;
-            *)
-                show_zenity_error 'Zenity could not display the folder selection dialog.'
-                exit 1
-                ;;
-        esac
+        check_request_dialog_status "${status}" \
+            'The folder selection dialog timed out.' \
+            'Zenity could not display the folder selection dialog.'
+        ((status == 0)) && break
     done
 
     begin_signal_registration

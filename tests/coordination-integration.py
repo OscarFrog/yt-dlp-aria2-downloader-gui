@@ -1049,6 +1049,7 @@ exit "$code"
         self.assertTrue(source.endswith('main "$@"\n'))
         actor = source.removesuffix('main "$@"\n') + r'''
 stop=$1
+replies=("$2" 1)
 LAST_OUTPUT_DIR=''
 [[ $stop != previous ]] || LAST_OUTPUT_DIR=$PWD
 exec 3>&1
@@ -1057,32 +1058,48 @@ xdg-user-dir() {
     printf 'lookup\n' >&3
     printf '%s\n' "$PWD"
 }
+show_error() { printf 'error %s\n' "$@"; }
+show_zenity_error() { printf 'zenity %s\n' "$@"; }
+next_reply() {
+    local code=${replies[0]}
+    replies=("${replies[@]:1}")
+    return "$code"
+}
 select_url() {
     printf 'url\n'
-    [[ $stop != url ]] || return 1
+    if [[ $stop == url ]]; then next_reply; return; fi
     printf -v "$1" '%s' https://example.invalid/test
 }
 select_profile() {
     printf 'profile\n'
-    [[ $stop != profile ]] || return 1
+    if [[ $stop == profile ]]; then next_reply; return; fi
     printf -v "$1" '%s' audio
 }
 select_output_dir() {
     [[ $2 == "$PWD" ]] || exit 82
     printf 'folder\n'
-    return 1
+    next_reply
 }
 save_settings() { exit 83; }
 collect_download_request
 exit 84
 '''
-        for stop, expected in (('url', b'url\n'), ('profile', b'url\nprofile\n'),
-                               ('folder', b'url\nprofile\nlookup\nfolder\n'),
-                               ('previous', b'url\nprofile\nfolder\n')):
-            with self.subTest(stop=stop), tempfile.TemporaryDirectory() as work:
-                result = subprocess.run(['bash', '-s', '--', stop], input=actor.encode(),
+        cases = [('previous', 1, 0, 'url\nprofile\nfolder\n')]
+        for stop, title, prefix in (
+            ('url', 'URL entry', 'url\n'),
+            ('profile', 'profile selection', 'url\nprofile\n'),
+            ('folder', 'folder selection', 'url\nprofile\nlookup\nfolder\n'),
+        ):
+            retry = 'error The selected profile is invalid.\n' if stop == 'profile' else ''
+            cases.extend(((stop, 1, 0, prefix),
+                          (stop, 2, 0, prefix + retry + stop + '\n'),
+                          (stop, 5, 1, prefix + f'error The {title} dialog timed out.\n'),
+                          (stop, 70, 1, prefix + f'zenity Zenity could not display the {title} dialog.\n')))
+        for stop, reply, status, expected in cases:
+            with self.subTest(stop=stop, reply=reply), tempfile.TemporaryDirectory() as work:
+                result = subprocess.run(['bash', '-s', '--', stop, str(reply)], input=actor.encode(),
                                         cwd=work, capture_output=True, timeout=5)
-                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, expected, b''))
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (status, expected.encode(), b''))
 
     def test_initial_folder_requires_a_successful_single_path(self):
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
