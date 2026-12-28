@@ -1287,6 +1287,36 @@ if [[ $refuse == open ]]; then
         command mktemp -d "$@" || exit 85
         builtin printf 'refused open\n' >&3
     }
+elif [[ $refuse == chmod ]]; then
+    mv() { exit 86; }
+    chmod() {
+        if [[ $2 == 600 ]]; then
+            builtin printf 'refused chmod\n' >&2
+            return 74
+        fi
+        command chmod "$@"
+    }
+elif [[ $refuse == mv ]]; then
+    mv() { builtin printf 'refused mv\n' >&2; return 75; }
+elif [[ $refuse == stat-* ]]; then
+    # A later refusal must not mask a failed metadata read.
+    private_directory_chain_is_safe() { builtin printf 'chain\n' >&3; }
+    mktemp() { builtin printf 'temporary\n' >&3; return 1; }
+    stat() {
+        [[ $# == 4 && $1 == -c && $2 == %u:%a && $3 == -- && $4 == "$CONFIG_DIR" ]] || return 87
+        builtin printf 'refused %s\n' "$refuse" >&3
+        case $refuse in
+            stat-failed)
+                builtin printf '%s:700\n' "$EUID"
+                builtin printf 'stat failed\n' >&2
+                return 1 ;;
+            stat-empty) return 0 ;;
+            stat-partial) builtin printf '%s\n' "$EUID" ;;
+            stat-mode) builtin printf '%s:70\n' "$EUID" ;;
+            stat-extra) builtin printf '%s:700\nextra\n' "$EUID" ;;
+            stat-owner) builtin printf '%s:700\n' "$((EUID + 1))" ;;
+        esac
+    }
 fi
 printf() {
     case $1 in
@@ -1308,7 +1338,8 @@ set -e
 builtin printf 'returned %s\n' "$status"
 exit "$status"
 '''
-        for field in ('folder', 'profile', 'open', 'none', 'posix', 'posix-neighbor'):
+        for field in ('folder', 'profile', 'open', 'chmod', 'mv', 'none', 'posix', 'posix-neighbor',
+                      'stat-failed', 'stat-empty', 'stat-partial', 'stat-mode', 'stat-extra', 'stat-owner'):
             with self.subTest(field=field), tempfile.TemporaryDirectory(prefix='gui preferences % ') as work:
                 root = Path(work).resolve()
                 config = root / 'config'
@@ -1331,6 +1362,8 @@ exit "$status"
                         os.close(reader)
                     result = subprocess.run(['bash', '-s', '--', field], input=actor.encode(), cwd=root,
                                             env=env, stdout=subprocess.PIPE, stderr=sink, timeout=5)
+                if field.startswith('stat-'):
+                    self.assertEqual(result.stderr, b'')
                 if field == 'posix-neighbor':
                     self.assertEqual(stat.S_IMODE(neighbor.lstat().st_mode), 0o400)
                 elif field == 'posix':
@@ -1347,8 +1380,11 @@ exit "$status"
                     self.assertEqual(saved.read_bytes(), b'output_dir=' + os.fsencode(root) + b'\nprofile=audio\n')
                     self.assertEqual(stat.S_IMODE(saved.lstat().st_mode), 0o600)
                 else:
-                    self.assertEqual((result.returncode, result.stdout),
-                                     (1, f'refused {field}\nreturned 1\n'.encode('ascii')))
+                    refusal = f'refused {field}\n'.encode('ascii')
+                    if field in ('chmod', 'mv'):
+                        self.assertEqual(result.stderr, refusal)
+                        refusal = b''
+                    self.assertEqual((result.returncode, result.stdout), (1, refusal + b'returned 1\n'))
                     self.assertTrue(os.path.samestat(original, saved.lstat()))
                     self.assertEqual(saved.read_bytes(), b'profile=video\n')
 

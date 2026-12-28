@@ -2424,8 +2424,7 @@ save_settings() {
     local output_dir=$1
     local profile=$2
     local canonical_config=''
-    local config_mode=''
-    local config_owner=''
+    local config_metadata=''
     local temporary_file
 
     if [[ -L ${CONFIG_DIR} ]]; then
@@ -2438,32 +2437,25 @@ save_settings() {
     canonical_config=$(realpath -e -- "${CONFIG_DIR}" 2>/dev/null) \
         || return 1
     [[ ${canonical_config} == "${CONFIG_DIR}" ]] || return 1
-    config_owner=$(stat -c '%u' -- "${canonical_config}" 2>/dev/null) \
+    config_metadata=$(LC_ALL=C stat -c '%u:%a' -- "${canonical_config}" 2>/dev/null) \
         || return 1
-    config_mode=$(stat -c '%a' -- "${canonical_config}" 2>/dev/null) \
-        || return 1
-    [[ ${config_owner} == "${EUID}" && ${config_mode} == 700 ]] || return 1
+    [[ ${config_metadata} == "${EUID}:700" ]] || return 1
     # shellcheck disable=SC2310 # Unsafe ancestors prohibit settings writes.
     private_directory_chain_is_safe "${canonical_config}" || return 1
 
     temporary_file=$(mktemp --tmpdir="${CONFIG_DIR}" gui.conf.XXXXXX) || return 1
     # Redirect diagnostics before opening the file. The caller reports
     # failure after signal registration, even with no reader on stderr.
-    {
+    if {
         printf 'output_dir=%s\n' "${output_dir}" \
             && printf 'profile=%s\n' "${profile}"
-    } 2>/dev/null >"${temporary_file}" || {
-        rm -f -- "${temporary_file}" || true
-        return 1
-    }
-    if ! chmod -- 600 "${temporary_file}"; then
-        rm -f -- "${temporary_file}" || true
-        return 1
+    } 2>/dev/null >"${temporary_file}" \
+        && chmod -- 600 "${temporary_file}" \
+        && mv -Tf -- "${temporary_file}" "${CONFIG_FILE}"; then
+        return 0
     fi
-    if ! mv -Tf -- "${temporary_file}" "${CONFIG_FILE}"; then
-        rm -f -- "${temporary_file}" || true
-        return 1
-    fi
+    rm -f -- "${temporary_file}" || true
+    return 1
 }
 
 prune_old_logs() {
