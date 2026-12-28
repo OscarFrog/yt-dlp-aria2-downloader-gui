@@ -1124,6 +1124,50 @@ class MediaValidationTests(unittest.TestCase):
                 with self.assertRaisesRegex(MEDIA.MediaError, "Output track count differs"):
                     MEDIA.validate_media(probe, self.expected, {})
 
+    def test_final_track_failures_preserve_order_before_reference_and_clocks(self) -> None:
+        source = copy.deepcopy(self.probe)
+        self.remove_fixture_subtitle(source)
+        self.add_fixture_clocks(source, self.probe)
+        video, audio, subtitle = self.probe["streams"]
+        # Deliberately store streams out of validation order.
+        self.probe["streams"].reverse()
+        # Start with every fault present and repair the first one after each refusal.
+        missing = object()
+        repairs = []
+        for record, key, value, reason in (
+            (audio["tags"], "title", "wrong", "Output track title differs from the selection"),
+            (subtitle["tags"], "language", "deu", "Output language differs from the selected source"),
+            (self.probe["packet_evidence"]["2"], "count", 0, "Selected subtitle contains no packets"),
+            (subtitle["tags"], "title", "wrong", "Output track title differs from the selection"),
+            (subtitle["disposition"], "default", 0, "Output default track disposition differs from the selection"),
+            (subtitle["disposition"], "forced", 1, "Output forced subtitle disposition differs from the selection"),
+            (self.probe, "subtitle_cues", {}, "Final subtitle reference inventory changed"),
+            (video["disposition"], "default", 0, "Output video default disposition is invalid"),
+            (self.probe["format"]["tags"], "comment", "wrong", "Output retains unexpected extraction metadata"),
+            (self.probe, "chapters", [{"id": 1}], "Output retains chapters or has an invalid chapter inventory"),
+            (video, "tags", {"title": "wrong"}, "Output retains unexpected stream metadata"),
+            (video["disposition"], "comment", 1, "Output retains an unexpected stream disposition"),
+            (audio["tags"], "comment", "wrong", "Output retains unexpected stream metadata"),
+            (subtitle["disposition"], "comment", 1, "Output retains an unexpected stream disposition"),
+        ):
+            repairs.append((record, key, record.get(key, missing), reason))
+            record[key] = value
+        for index, (record, key, original, reason) in enumerate(repairs, 1):
+            with (self.subTest(index=index, reason=reason),
+                  mock.patch.object(MEDIA, "read_subtitle_reference", wraps=MEDIA.read_subtitle_reference) as reference,
+                  mock.patch.object(MEDIA, "compare_clocks", wraps=MEDIA.compare_clocks) as clocks):
+                with self.assertRaises(MEDIA.MediaError) as failure:
+                    MEDIA.validate_media(self.probe, self.expected, {}, baseline=source)
+                self.assertEqual(str(failure.exception), reason)
+                # Step 7 reaches the subtitle reference and step 8 reaches the baseline clocks.
+                self.assertEqual(reference.call_count, int(index >= 7))
+                self.assertEqual(clocks.call_count, int(index >= 8))
+            if original is missing:
+                del record[key]
+            else:
+                record[key] = original
+        MEDIA.validate_media(self.probe, self.expected, {}, baseline=source)
+
     def test_language_default_forced_and_title_are_checked(self) -> None:
         for field, value, reason in (("language", "deu", "language differs from the selected source"), ("title", "wrong", "track title differs")):
             with self.subTest(field=field):

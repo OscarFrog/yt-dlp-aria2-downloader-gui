@@ -926,6 +926,55 @@ def valid_output_tags(tags: object, allowed: set[str]) -> bool:
     return True
 
 
+def check_final_tracks(audio: list[dict], subtitles: list[dict], expected: dict, evidence: dict) -> None:
+    """Check selected tracks after validating counts, dispositions and packet inventory."""
+    for kind, streams, selected in (("audio", audio, expected["audio"]),
+                                    ("subtitle", subtitles, expected["subtitles"])):
+        for stream, track in zip(streams, selected):
+            disposition = stream.get("disposition", {})
+            tags = checked_track_tags(stream, track["language"], source=False)
+            if kind == "subtitle":
+                # The single-packet probe stores int(present), not an arbitrary count.
+                count = evidence[str(stream["index"])].get("count", 0)
+                if type(count) is not int or count not in (0, 1):
+                    raise MediaError("Selected subtitle packet evidence is invalid")
+                if count == 0:
+                    raise MediaError("Selected subtitle contains no packets")
+            if tags.get("title") != track["title"]:
+                raise MediaError("Output track title differs from the selection")
+            default = disposition.get("default", 0)
+            if type(default) is not int or default != int(track["default"]):
+                raise MediaError("Output default track disposition differs from the selection")
+            forced = disposition.get("forced", 0)
+            if type(forced) is not int or forced != int(track["role"] == "forced"):
+                raise MediaError(f"Output forced {kind} disposition differs from the selection")
+
+
+def check_final_metadata(probe: dict, video: list[dict], audio: list[dict], subtitles: list[dict]) -> None:
+    """Check the final container and streams after check_final_tracks and any baseline comparison."""
+    video_default = video[0].get("disposition", {}).get("default", 0)
+    if type(video_default) is not int or video_default != 1:
+        raise MediaError("Output video default disposition is invalid")
+    container = probe.get("format", {})
+    format_tags = container.get("tags", {}) if isinstance(container, dict) else None
+    if not valid_output_tags(format_tags, {"encoder"}):
+        raise MediaError("Output retains unexpected extraction metadata")
+    if probe.get("chapters", []) != []:
+        raise MediaError("Output retains chapters or has an invalid chapter inventory")
+    for stream in [*video, *audio, *subtitles]:
+        allowed = {"duration", "encoder"}
+        if stream["codec_type"] != "video":
+            allowed.update(("language", "title"))
+        if not valid_output_tags(stream.get("tags", {}), allowed):
+            raise MediaError("Output retains unexpected stream metadata")
+        # check_final_tracks matched the non-video default and forced bits.
+        for flag, value in stream.get("disposition", {}).items():
+            if flag == "default" or (flag == "forced" and stream["codec_type"] != "video"):
+                continue
+            if type(value) is not int or value != 0:
+                raise MediaError("Output retains an unexpected stream disposition")
+
+
 def validate_media(probe: dict, expected: dict, plan: dict, *, source: bool = False,
                    baseline: dict | None = None, reference: Path | None = None,
                    components: dict | None = None) -> None:
@@ -958,26 +1007,7 @@ def validate_media(probe: dict, expected: dict, plan: dict, *, source: bool = Fa
         if type(packet.get("count")) is not int or packet["count"] <= 0 or end is None or target is None or end < target:
             raise MediaError("Video or audio packets end before the required duration")
     if not source:
-        for kind, streams, selected in (("audio", audio, expected["audio"]),
-                                        ("subtitle", subtitles, expected["subtitles"])):
-            for stream, track in zip(streams, selected):
-                disposition = stream.get("disposition", {})
-                tags = checked_track_tags(stream, track["language"], source=False)
-                if kind == "subtitle":
-                    # The single-packet probe stores int(present), not an arbitrary count.
-                    count = evidence[str(stream["index"])].get("count", 0)
-                    if type(count) is not int or count not in (0, 1):
-                        raise MediaError("Selected subtitle packet evidence is invalid")
-                    if count == 0:
-                        raise MediaError("Selected subtitle contains no packets")
-                if tags.get("title") != track["title"]:
-                    raise MediaError("Output track title differs from the selection")
-                default = disposition.get("default", 0)
-                if type(default) is not int or default != int(track["default"]):
-                    raise MediaError("Output default track disposition differs from the selection")
-                forced = disposition.get("forced", 0)
-                if type(forced) is not int or forced != int(track["role"] == "forced"):
-                    raise MediaError(f"Output forced {kind} disposition differs from the selection")
+        check_final_tracks(audio, subtitles, expected, evidence)
         prepared = read_subtitle_reference(reference, expected)
         cues = probe.get("subtitle_cues", {})
         if not isinstance(cues, dict) or set(cues) != {track["id"] for track in prepared["tracks"]}:
@@ -988,27 +1018,7 @@ def validate_media(probe: dict, expected: dict, plan: dict, *, source: bool = Fa
         if baseline is not None:
             source_video, source_audio, _ = check_counts(baseline, expected, source=True)
             compare_clocks([*video, *audio], evidence, [*source_video, *source_audio], checked_packet_evidence(baseline))
-        video_default = video[0].get("disposition", {}).get("default", 0)
-        if type(video_default) is not int or video_default != 1:
-            raise MediaError("Output video default disposition is invalid")
-        container = probe.get("format", {})
-        format_tags = container.get("tags", {}) if isinstance(container, dict) else None
-        if not valid_output_tags(format_tags, {"encoder"}):
-            raise MediaError("Output retains unexpected extraction metadata")
-        if probe.get("chapters", []) != []:
-            raise MediaError("Output retains chapters or has an invalid chapter inventory")
-        for stream in [*video, *audio, *subtitles]:
-            allowed = {"duration", "encoder"}
-            if stream["codec_type"] != "video":
-                allowed.update(("language", "title"))
-            if not valid_output_tags(stream.get("tags", {}), allowed):
-                raise MediaError("Output retains unexpected stream metadata")
-            # Default and non-video forced bits were matched against the selection above.
-            for flag, value in stream.get("disposition", {}).items():
-                if flag == "default" or (flag == "forced" and stream["codec_type"] != "video"):
-                    continue
-                if type(value) is not int or value != 0:
-                    raise MediaError("Output retains an unexpected stream disposition")
+        check_final_metadata(probe, video, audio, subtitles)
 
 
 def initial_packet_clocks(evidence: dict) -> list[tuple[Decimal, Decimal | None]]:
