@@ -973,6 +973,9 @@ exit 65
             ('--entry', 'nul', 70, b''), ('--entry', 'missing', 70, b''),
             ('--error', 'missing', 70, b''), ('--error', 'normal', 0, b''),
             ('--entry', 'unicode', 0, 'été%'.encode('utf-8')),
+            ('--list', 'normal', 0, b'abc'), ('--list', 'empty', 0, b''),
+            ('--list', 'limit', 0, b' ' * 65534 + b'x'),
+            ('--list', 'unicode', 0, 'été%'.encode('utf-8')),
         ):
             locales = ('C', 'C.UTF-8') if fault == 'unicode' else ('C.UTF-8',)
             for language in locales:
@@ -1112,8 +1115,9 @@ exit 84
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))
         actor = source.removesuffix('main "$@"\n') + r'''
-HOME=$PWD
+HOME=$PWD/home
 mode=$1
+[[ $mode != newline ]] || HOME+=$'\n'
 exec 3>&1
 xdg-user-dir() {
     [[ $# == 1 ]] || exit 81
@@ -1123,7 +1127,9 @@ xdg-user-dir() {
             cat -- response || exit 83
             printf 'emitted %s\n' "$mode" >&3
             if [[ $mode == failed ]]; then return 37; fi ;;
-        VIDEOS) printf '%s\n' "$PWD/videos" ;;
+        VIDEOS)
+            [[ $mode != newline && $mode != fallback ]] || return 37
+            printf '%s\n' "$PWD/videos" ;;
         *) exit 82 ;;
     esac
 }
@@ -1132,12 +1138,14 @@ printf 'result %s\n' "$selected"
 '''
         with tempfile.TemporaryDirectory() as work:
             root = Path(work).resolve()
-            for name in ('download', 'download\n', 'videos'):
+            # The HOME ending in LF and its neighbour are two distinct directories.
+            for name in ('download', 'download\n', 'download\r', 'videos', 'home', 'home\n', 'home/Videos'):
                 (root / name).mkdir()
             path = os.fsencode(root / 'download')
             for mode, payload in (('ok', path + b'\n'), ('failed', path + b'\n'),
                                   ('extra', path + b'\n\n'), ('truncated', path),
-                                  ('nul', path[:-4] + b'\0load\n')):
+                                  ('nul', path[:-4] + b'\0load\n'), ('relative', b'download\n'),
+                                  ('cr', path + b'\r\n'), ('fallback', b''), ('newline', b'')):
                 with self.subTest(mode=mode):
                     (root / 'response').write_bytes(payload)
                     result = subprocess.run(['bash', '-s', '--', mode], input=actor.encode(), cwd=root,
@@ -1145,7 +1153,8 @@ printf 'result %s\n' "$selected"
                     calls = b'request DOWNLOAD\nemitted ' + mode.encode('ascii') + b'\n'
                     if mode != 'ok':
                         calls += b'request VIDEOS\n'
-                    expected = os.fsencode(root / ('download' if mode == 'ok' else 'videos'))
+                    destination = {'ok': 'download', 'fallback': 'home/Videos', 'newline': '/'}
+                    expected = os.fsencode(root / destination.get(mode, 'videos'))
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(result.stdout, calls + b'result ' + expected + b'\n')
                     self.assertEqual(result.stderr, b'')
