@@ -1642,6 +1642,20 @@ class MediaValidationTests(unittest.TestCase):
         self.assertIn("language=fra", arguments)
         self.assertNotIn("-vf", arguments)
 
+        self.expected["audio"].append(dict(self.expected["audio"][0], id="de", language="de",
+                                           format_id="audio-de", title="German audio", default=False))
+        full, forced = self.expected["subtitles"]
+        forced.update(id="es-forced", title="Spanish forced", role="forced", forced=True)
+        for full_default, first, second in ((True, "default", "forced"), (False, "0", "default+forced")):
+            full["default"], forced["default"] = full_default, not full_default
+            arguments = MEDIA.remux_arguments(self.expected, {})
+            dispositions = [arguments[index:index + 2] for index, option in enumerate(arguments)
+                            if option.split(":", 1)[0] == "-disposition"]
+            self.assertCountEqual(dispositions, [
+                ["-disposition:v:0", "default"], ["-disposition:a:0", "default"], ["-disposition:a:1", "0"],
+                ["-disposition:s:0", first], ["-disposition:s:1", second],
+            ])
+
     def test_subtitle_final_cues_require_exact_count_text_and_milliseconds(self) -> None:
         cue = {"start_ms": 0, "end_ms": 1, "text": "Complete dialogue"}
         prepared = {"tracks": [{"id": "fr", "cues": [cue]}]}
