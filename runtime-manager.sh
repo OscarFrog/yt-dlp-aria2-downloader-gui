@@ -1608,9 +1608,6 @@ reuse_installed_ytdlp_version() {
     local version=$1
     local candidate="${YTDLP_ROOT}/${version}/${YTDLP_ASSET}"
 
-    [[ -d ${YTDLP_ROOT}/${version} && ! -L ${YTDLP_ROOT}/${version} ]] \
-        || return 1
-    [[ -f ${candidate} && ! -L ${candidate} && -x ${candidate} ]] || return 1
     validate_installed_runtime yt-dlp "${candidate}" >/dev/null 2>&1 || return 1
     activate_version "${YTDLP_ROOT}" "${version}" || return 2
 }
@@ -1619,9 +1616,6 @@ reuse_installed_deno_version() {
     local version=$1
     local candidate="${DENO_ROOT}/${version}/deno"
 
-    [[ -d ${DENO_ROOT}/${version} && ! -L ${DENO_ROOT}/${version} ]] \
-        || return 1
-    [[ -f ${candidate} && ! -L ${candidate} && -x ${candidate} ]] || return 1
     validate_installed_runtime deno "${candidate}" >/dev/null 2>&1 || return 1
     activate_version "${DENO_ROOT}" "${version}" || return 2
 }
