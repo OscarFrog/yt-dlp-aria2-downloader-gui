@@ -1263,15 +1263,15 @@ def compare_clocks(streams: list[dict], evidence: dict, originals: list[dict], s
                 raise MediaError(f"Output {kind} timestamps changed at the {boundary} ({difference} ms difference from the source clock)")
         old = initial_packet_clocks(before)
         new = initial_packet_clocks(after)
-        dts_comparisons = 0
+        compared_dts = False
         for (_, left), (_, right) in pair_initial_packet_clocks(old, new, allowance):
             # Matroska may omit DTS for reordered B-frames.
             if left is not None and right is not None:
-                dts_comparisons += 1
+                compared_dts = True
                 if abs(left - right) > allowance:
                     raise MediaError("Packet decode timestamps changed for corresponding packets")
-        if (any(dts is not None for _, dts in old)
-                and any(dts is not None for _, dts in new) and dts_comparisons == 0):
+        if (not compared_dts and any(dts is not None for _, dts in old)
+                and any(dts is not None for _, dts in new)):
             raise MediaError("Known decode timestamps could not be compared")
         check_initial_window_end(before, after, old, new, allowance)
 
