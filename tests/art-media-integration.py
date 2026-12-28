@@ -1022,8 +1022,8 @@ class MediaValidationTests(unittest.TestCase):
 
     def test_final_inventory_matches_remux_metadata_and_dispositions(self) -> None:
         self.probe["chapters"] = []
-        self.probe["streams"][0]["tags"] = {"DURATION": "00:00:20.000", "ENCODER": "Lavc"}
         for stream in self.probe["streams"]:
+            stream.setdefault("tags", {}).update({"DURATION": "00:00:20.000", "ENCODER": "Lavc"})
             stream["disposition"]["comment"] = 0
         MEDIA.validate_media(self.probe, self.expected, {})
         for key in ("title", "LANGUAGE"):

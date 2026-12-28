@@ -980,10 +980,10 @@ def check_final_metadata(probe: dict, video: list[dict], audio: list[dict], subt
         raise MediaError("Output retains unexpected extraction metadata")
     if probe.get("chapters", []) != []:
         raise MediaError("Output retains chapters or has an invalid chapter inventory")
+    video_tags = {"duration", "encoder"}
+    track_tags = video_tags.union(("language", "title"))
     for stream in [*video, *audio, *subtitles]:
-        allowed = {"duration", "encoder"}
-        if stream["codec_type"] != "video":
-            allowed.update(("language", "title"))
+        allowed = video_tags if stream["codec_type"] == "video" else track_tags
         if not valid_output_tags(stream.get("tags", {}), allowed):
             raise MediaError("Output retains unexpected stream metadata")
         # check_final_tracks matched the non-video default and forced bits.
