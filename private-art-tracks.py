@@ -1668,11 +1668,12 @@ def validate_track_provenance(sources: dict, expected: dict, selected: dict) -> 
         targets = expected.get(kind)
         if not isinstance(originals, list) or not isinstance(targets, list) or len(originals) != len(targets):
             raise ArteError("Track provenance count changed")
+        track_kind = "audio" if kind == "audio" else "subtitle"
         for index, (entry, target) in enumerate(zip(originals, targets)):
             if kind == "subtitles" and subtitle_language_issue(entry):
                 raise ArteError("Subtitle language is not reliably identified; analyse and select again")
-            role, _original = checked_role(entry, "audio" if kind == "audio" else "subtitle")
-            if role != target.get("role") or accessibility_role(target, "audio" if kind == "audio" else "subtitle"):
+            role, _original = checked_role(entry, track_kind)
+            if role != target.get("role") or accessibility_role(target, track_kind):
                 raise ArteError("An accessibility track is forbidden by engine policy")
             # Expectations are a separate private file. Their source digest
             # alone cannot authorize changing a frozen track's public labels.
@@ -1680,7 +1681,7 @@ def validate_track_provenance(sources: dict, expected: dict, selected: dict) -> 
                 raise ArteError("Expected track labels differ from frozen source metadata")
             source = formats[index + 1] if kind == "audio" else subtitles.get(target["id"])
             if (not isinstance(source, dict)
-                    or accessibility_role(own_evidence(source), "audio" if kind == "audio" else "subtitle")):
+                    or accessibility_role(own_evidence(source), track_kind)):
                 raise ArteError("An accessibility track is forbidden by engine policy")
             # The subtitle reader uses the protocol to choose fragment or direct validation.
             if kind == "subtitles" and source.get("protocol") != entry["source"].get("protocol"):
