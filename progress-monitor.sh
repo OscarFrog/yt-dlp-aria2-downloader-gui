@@ -836,9 +836,6 @@ handle_ffmpeg_progress() {
     else
         candidate=$((POSTPROCESS_START + value * (POSTPROCESS_END - POSTPROCESS_START) / ffmpeg_duration_us))
     fi
-    if ((candidate > POSTPROCESS_END)); then
-        candidate=${POSTPROCESS_END}
-    fi
     if ((candidate > stable_percent)); then
         stable_percent=${candidate}
     fi
