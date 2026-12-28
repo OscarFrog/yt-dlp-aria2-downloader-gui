@@ -937,8 +937,7 @@ def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict
                     if len(renditions[kind]) > MAX_TRACKS * 4:
                         raise ArteError("Rendition inventory exceeds its limit")
 
-    def bind_headers(source):
-        url = request_url(source["url"])
+    def bind_headers(source, url):
         parents = origins.get(url) or [(plan_origin, request_headers)]
         selected = resource_headers(source, *parents[0])
         if any(resource_headers(source, *parent) != selected for parent in parents[1:]):
@@ -955,8 +954,8 @@ def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict
         scoped_keys = set()
         for raw_key, item, rendition in candidates:
             source = dict(item)
-            bind_headers(source)
             url = request_url(source["url"])
+            bind_headers(source, url)
             evidence = own_evidence(source, rendition)
             representation = None
             if (master := source.get("manifest_url")) in dash:
@@ -1009,13 +1008,12 @@ def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict
                 raise ArteError("Audio matching exceeds its limit")
     groups: dict[tuple[object, ...], DiscoveredTrack] = {}
     metadata = {}
-    for _, source, rendition, evidence, role, original, _ in eligible(audio_entries, "audio"):
+    for _, source, rendition, evidence, role, original, (audio_url, _, _) in eligible(audio_entries, "audio"):
         fmt_id = source.get("format_id")
         if not isinstance(fmt_id, str) or not FORMAT_RE.fullmatch(fmt_id):
             raise ArteError("Audio format identifier is not representable")
         # Compare the request used for role admission. Keep the original URL
         # on the selected source for execution and exact replay checks.
-        audio_url = request_url(source["url"])
         if rendition:
             attributes_id = canonical_digest({k: v for k, v in rendition.items() if k != "GROUP-ID"})
             if metadata.setdefault(audio_url, attributes_id) != attributes_id:

@@ -1902,9 +1902,8 @@ class CatalogueTests(unittest.TestCase):
     def test_technical_audio_variants_collapse_by_own_track_identity(self):
         original = next(item for item in self.plan["formats"] if item.get("language") == "ja")
         self.plan["formats"].append(dict(original, format_id="VO-japonais-haut", abr=256))
-        for suffix in ("", "#alternate"):
-            with self.subTest(suffix=suffix):
-                url = original["url"] + suffix
+        for url in (original["url"], original["url"] + "#alternate", original["url"].replace("https:", "HTTPS:") + "#alt"):
+            with self.subTest(url=url):
                 self.plan["formats"][-1]["url"] = url
                 catalogue = self.catalogue()
                 self.assertEqual(len(catalogue["audio"]), 3)
@@ -1914,11 +1913,39 @@ class CatalogueTests(unittest.TestCase):
                 self.assertEqual(chosen["url"], url)
         # A query selects a different request, even with identical labels.
         original["name"] = self.plan["formats"][-1]["name"] = "japonais (VO)"
-        self.plan["formats"][-1]["url"] = original["url"] + "?edition=2#alternate"
-        catalogue = self.catalogue()
-        japanese = [row["source"]["format_id"] for row in catalogue["_private"]["audio"].values()
-                    if row["language"] == "ja"]
-        self.assertCountEqual(japanese, [original["format_id"], "VO-japonais-haut"])
+        for suffix in ("?edition=2#alternate", "?"):
+            with self.subTest(suffix=suffix):
+                url = original["url"] + suffix
+                self.plan["formats"][-1]["url"] = url
+                catalogue = self.catalogue()
+                japanese = [(row["source"]["format_id"], row["source"]["url"])
+                            for row in catalogue["_private"]["audio"].values() if row["language"] == "ja"]
+                self.assertCountEqual(japanese, [(original["format_id"], original["url"]), ("VO-japonais-haut", url)])
+
+    def test_audio_exclusion_checks_every_rendition_for_one_uri(self):
+        manifest = self.resources[MASTER]
+        extra = (b'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="other",LANGUAGE="fr",'
+                 b'CHARACTERISTICS="public.accessibility.describes-video",URI="audio-fr.m3u8"\n')
+        for first in (False, True):
+            with self.subTest(first=first):
+                self.resources[MASTER] = (manifest.replace(b"#EXTM3U\n", b"#EXTM3U\n" + extra)
+                                          if first else manifest + extra)
+                catalogue = self.catalogue()
+                self.assertEqual(ARTE.choose(catalogue, "all")["audio"], ["ja", "de"])
+                self.assertIn("audio_description", {row["role"] for row in catalogue["_private"]["excluded"]})
+
+    def test_audio_matching_limit_precedes_the_next_format(self):
+        source = next(item for item in self.plan["formats"] if item.get("language") == "fr")
+        self.resources[MASTER] = b"#EXTM3U\n" + b"".join(
+            f'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="{n}",URI="audio-fr.m3u8"\n'.encode() for n in range(128))
+        self.plan["formats"] = [dict(source, format_id=str(i)) for i in range(16)]
+        self.plan["formats"].append({"vcodec": "none", "url": "ftp://example.invalid/bad"})
+        with self.assertRaisesRegex(ARTE.ArteError, r"^Source requires an HTTP\(S\) URL"):
+            self.catalogue()
+        # One unmatched format adds exactly one entry after the 16 x 128 matches.
+        self.plan["formats"].insert(-1, dict(source, url=BASE + "extra.m3u8"))
+        with self.assertRaisesRegex(ARTE.ArteError, "^Audio matching exceeds its limit$"):
+            self.catalogue()
 
     def add_audio(self, name, characteristic, suffix):
         item = dict(next(item for item in self.plan["formats"] if item.get("language") == "fr"),
