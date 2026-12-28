@@ -123,14 +123,18 @@ def media_object(pairs: list[tuple[str, object]]) -> dict:
     return fields
 
 
+def read_private_payload(handle, limit: int, refusal: str) -> bytes:
+    """Read one extra byte. The caller must reject any excess after closing."""
+    metadata = os.fstat(handle.fileno())
+    if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid()
+            or stat.S_IMODE(metadata.st_mode) & 0o077 or metadata.st_size > limit):
+        raise MediaError(refusal)
+    return handle.read(limit + 1)
+
+
 def read_private_json(path: Path) -> dict:
     with private_media_stream(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, "rb") as handle:
-        metadata = os.fstat(handle.fileno())
-        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid()
-                or stat.S_IMODE(metadata.st_mode) & 0o077
-                or metadata.st_size > MAX_JSON_BYTES):
-            raise MediaError("Validation input is not a bounded private regular file")
-        raw = handle.read(MAX_JSON_BYTES + 1)
+        raw = read_private_payload(handle, MAX_JSON_BYTES, "Validation input is not a bounded private regular file")
     if len(raw) > MAX_JSON_BYTES:
         raise MediaError("Validation input exceeds the size limit")
     value = json.loads(raw, object_pairs_hook=media_object)
@@ -337,11 +341,7 @@ def read_subtitle_reference(path: Path | None, expected: dict) -> dict:
                 or Path(subtitle_path) != path.parent / f"prepared.{selected['id']}.srt"):
             raise MediaError("Prepared subtitle path is invalid")
         with private_media_stream(subtitle_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, "rb") as handle:
-            metadata = os.fstat(handle.fileno())
-            if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid()
-                    or stat.S_IMODE(metadata.st_mode) & 0o077 or metadata.st_size > MAX_JSON_BYTES):
-                raise MediaError("Prepared subtitle is not a bounded private file")
-            payload = handle.read(MAX_JSON_BYTES + 1)
+            payload = read_private_payload(handle, MAX_JSON_BYTES, "Prepared subtitle is not a bounded private file")
         if (len(payload) > MAX_JSON_BYTES or hashlib.sha256(payload).hexdigest() != entry.get("sha256")
                 or not has_integer_cue_times(entry.get("cues"))
                 or parse_subtitle_cues(parser, payload) != entry["cues"]):
@@ -885,11 +885,7 @@ def probe_media(path: Path, expected: dict, *, source: bool = False, reference: 
                 total = 0
                 for output, track in zip(outputs, prepared["tracks"]):
                     with private_media_stream(output, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, "rb") as handle:
-                        observed = os.fstat(handle.fileno())
-                        if (not stat.S_ISREG(observed.st_mode) or observed.st_uid != os.geteuid()
-                                or stat.S_IMODE(observed.st_mode) & 0o077 or observed.st_size > MAX_SUBTITLE_BYTES):
-                            raise MediaError("Extracted subtitle is not a bounded private file")
-                        payload = handle.read(MAX_SUBTITLE_BYTES + 1)
+                        payload = read_private_payload(handle, MAX_SUBTITLE_BYTES, "Extracted subtitle is not a bounded private file")
                     total += len(payload)
                     if len(payload) > MAX_SUBTITLE_BYTES or total > 64 * 1024 * 1024:
                         raise MediaError("Extracted subtitles exceed the size limit")

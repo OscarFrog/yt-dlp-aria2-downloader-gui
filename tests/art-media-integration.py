@@ -2191,6 +2191,33 @@ class MediaValidationTests(unittest.TestCase):
                         for descriptor, acquired in claimed:
                             close_test_media_residue(descriptor, acquired)
 
+    def test_private_json_checks_growth_after_close(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "data.json"
+            path.write_bytes(b"{}")
+            path.chmod(0o600)
+            real_fstat, real_close = os.fstat, os.close
+            failure = OSError(errno.EIO, "fixture")
+
+            def grow_after_stat(fd):
+                metadata = real_fstat(fd)
+                with path.open("ab") as extra:
+                    extra.write(b" ")
+                return metadata
+
+            def fail_close(fd):
+                real_close(fd)
+                raise failure
+
+            with mock.patch.object(MEDIA, "MAX_JSON_BYTES", 2), \
+                    mock.patch.object(MEDIA.os, "fstat", side_effect=grow_after_stat):
+                with self.assertRaisesRegex(MEDIA.MediaError, r"^Validation input exceeds the size limit\Z"):
+                    MEDIA.read_private_json(path)
+                path.write_bytes(b"{}")
+                with mock.patch.object(MEDIA.os, "close", side_effect=fail_close), self.assertRaises(OSError) as caught:
+                    MEDIA.read_private_json(path)
+                self.assertIs(caught.exception, failure)
+
     def test_private_json_refuses_symlinks_and_public_files(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
