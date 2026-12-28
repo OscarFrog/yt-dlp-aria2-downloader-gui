@@ -1701,10 +1701,13 @@ def check_replay(plan: dict, replay: dict, expected: dict) -> None:
     original = selected_root(plan)
     executed = selected_root(replay)
     forbidden = ("webpage_url", "original_url")
+
+    def without_extraction_urls(record: dict) -> dict:
+        return {key: value for key, value in record.items() if key not in forbidden}
+
     if any(key in replay for key in forbidden):
         raise ArteError("Native replay must not re-extract an unavailable source")
-    clean_formats = [{key: value for key, value in item.items() if key not in forbidden}
-                     for item in original.get("requested_formats", [])]
+    clean_formats = [without_extraction_urls(item) for item in original.get("requested_formats", [])]
     if (canonical_digest(replay.get("duration")) != canonical_digest(plan.get("duration"))
             or canonical_digest(executed.get("duration")) != canonical_digest(original.get("duration"))):
         raise ArteError("Native replay duration differs from the selected plan")
@@ -1715,8 +1718,7 @@ def check_replay(plan: dict, replay: dict, expected: dict) -> None:
     components = executed.get("requested_formats")
     if not isinstance(components, list) or any(not isinstance(item, dict) for item in components):
         raise ArteError("Native replay components are invalid")
-    executed_formats = [{key: value for key, value in item.items() if key not in forbidden}
-                        for item in components]
+    executed_formats = [without_extraction_urls(item) for item in components]
     if executed_formats != clean_formats:
         raise ArteError("Native replay components differ from the selected plan")
     for key in ("subtitles", "requested_subtitles", "automatic_captions", "arte_selection", "_arte_sources"):
@@ -1724,7 +1726,7 @@ def check_replay(plan: dict, replay: dict, expected: dict) -> None:
             raise ArteError("Native replay subtitle or selection provenance changed")
     # Match the resource writer's complete projection. Python equality
     # alone conflates JSON booleans, integers and floating-point values.
-    projected = {key: value for key, value in plan.items() if key not in forbidden}
+    projected = without_extraction_urls(plan)
     projected["formats"] = clean_formats
     if canonical_digest(replay) != canonical_digest(projected):
         raise ArteError("Native replay differs from the selected plan")
