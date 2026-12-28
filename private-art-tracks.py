@@ -869,6 +869,34 @@ def exclusion_diagnostic(entries: list) -> str:
     return "[TRACK_FILTER] Excluded resources: " + ", ".join(counts)
 
 
+def master_requests(items: list[dict], plan_origin: str | None, request_headers: dict) -> dict:
+    """Validate all master scopes before reading the first manifest."""
+    masters = {}
+    for item in items:
+        if not item.get("manifest_url"):
+            continue
+        url = item["manifest_url"]
+        request = request_url(url)
+        if item.get("http_headers") is not None:
+            candidate_headers = headers(item["http_headers"])
+            header_source = item.get("url")
+        else:
+            candidate_headers = request_headers
+            header_source = plan_origin
+        check_header_origin(header_source, url, candidate_headers)
+        # Fragments distinguish source records, not HTTP requests. Check all
+        # scopes before fetching and retain every spelling for DASH lookup.
+        if request not in masters:
+            masters[request] = (url, candidate_headers, set())
+        _, agreed, aliases = masters[request]
+        if agreed != candidate_headers:
+            raise ArteError("Master manifest has conflicting request header scopes")
+        aliases.add(url)
+    if len(masters) > 16:
+        raise ArteError("The track inventory contains too many master manifests")
+    return masters
+
+
 def group_audio_tracks(entries, dash: dict) -> list[DiscoveredTrack]:
     """Keep the last variant in each group's first position."""
     groups: dict[tuple[object, ...], DiscoveredTrack] = {}
@@ -909,6 +937,35 @@ def group_audio_tracks(entries, dash: dict) -> list[DiscoveredTrack]:
     return list(groups.values())
 
 
+def match_subtitle_sources(raw_sources: list, renditions: list) -> list:
+    """Match HLS renditions first and preserve extractor order for other sources."""
+    if not renditions:
+        # Without HLS matches, keep URL and header checks in per-source order.
+        return [(key, source, None) for key, source in raw_sources]
+
+    indexed = {rendition["URI"]: [] for rendition in renditions}
+    unmatched = []
+    for key, source in raw_sources:
+        matches = indexed.get(request_url(source.get("url")))
+        if matches is None:
+            unmatched.append((key, source, None))
+        else:
+            matches.append((key, source))
+
+    subtitle_entries = []
+    for rendition in renditions:
+        matches = indexed[rendition["URI"]]
+        if not matches:
+            matches = [(rendition.get("LANGUAGE", "und"),
+                        {"url": rendition["URI"], "ext": "vtt", "protocol": "m3u8_native"})]
+        for raw_key, raw_source in matches:
+            subtitle_entries.append((raw_key, raw_source, rendition))
+            if len(subtitle_entries) > 2048:
+                raise ArteError("Subtitle matching exceeds its limit")
+    subtitle_entries.extend(unmatched)
+    return subtitle_entries
+
+
 def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict:
     if plan.get("extractor_key") not in ("ArteTV", "ArteTVEmbed") and plan.get("extractor") not in ("ArteTV", "arte:tv", "arte"):
         raise ArteError("Track selection requires a supported video extractor")
@@ -930,29 +987,7 @@ def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict
             if not isinstance(entry, dict):
                 raise ArteError("Subtitle variant is invalid")
             raw_sources.append((raw_key, entry))
-    masters = {}
-    for item in [*formats, *(value for _, value in raw_sources)]:
-        if not item.get("manifest_url"):
-            continue
-        url = item["manifest_url"]
-        request = request_url(url)
-        if item.get("http_headers") is not None:
-            candidate_headers = headers(item["http_headers"])
-            header_source = item.get("url")
-        else:
-            candidate_headers = request_headers
-            header_source = plan_origin
-        check_header_origin(header_source, url, candidate_headers)
-        # Fragments distinguish source records, not HTTP requests. Check all
-        # scopes before fetching and retain every spelling for DASH lookup.
-        if request not in masters:
-            masters[request] = (url, candidate_headers, set())
-        _, agreed, aliases = masters[request]
-        if agreed != candidate_headers:
-            raise ArteError("Master manifest has conflicting request header scopes")
-        aliases.add(url)
-    if len(masters) > 16:
-        raise ArteError("The track inventory contains too many master manifests")
+    masters = master_requests([*formats, *(value for _, value in raw_sources)], plan_origin, request_headers)
     renditions = {"audio": [], "subtitle": []}
     origins = {}
     dash = {}
@@ -1053,29 +1088,7 @@ def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict
     if audio_only:
         return {"audio": audio, "excluded": excluded}
 
-    subtitle_entries = []
-    if renditions["subtitle"]:
-        represented = set()
-        indexed = {}
-        for key, entry in raw_sources:
-            indexed.setdefault(request_url(entry.get("url")), []).append((key, entry))
-        for rendition in renditions["subtitle"]:
-            matches = indexed.get(rendition["URI"])
-            if not matches:
-                matches = [(rendition.get("LANGUAGE", "und"),
-                            {"url": rendition["URI"], "ext": "vtt", "protocol": "m3u8_native"})]
-            for raw_key, raw_source in matches:
-                subtitle_entries.append((raw_key, raw_source, rendition))
-                if len(subtitle_entries) > 2048:
-                    raise ArteError("Subtitle matching exceeds its limit")
-            represented.add(rendition["URI"])
-        # A future extractor may expose another admissible subtitle outside
-        # these masters. Preserve it with its own metadata, rather than silently
-        # dropping a distinct source merely because it lacks an HLS match.
-        subtitle_entries.extend((key, source, None) for key, source in raw_sources
-                                if request_url(source.get("url")) not in represented)
-    else:
-        subtitle_entries = [(key, source, None) for key, source in raw_sources]
+    subtitle_entries = match_subtitle_sources(raw_sources, renditions["subtitle"])
     # The extractor key can be the only language evidence. Keep every key
     # until the same request and DASH representation have been compared.
     exact_sources: dict[tuple, list[DiscoveredTrack]] = {}

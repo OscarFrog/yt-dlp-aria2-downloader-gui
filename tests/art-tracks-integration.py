@@ -787,6 +787,46 @@ class CatalogueTests(unittest.TestCase):
         self.assertIn("fr", [item["id"] for item in catalogue["subtitles"]])
         self.assertEqual(ARTE.choose(catalogue)["subtitles"], ["fr"])
 
+        # A rendition can supply a source absent from the extractor inventory.
+        original = self.plan["subtitles"].pop("und")[0]
+        sources = self.catalogue()["_private"]["subtitles"]
+        self.assertIn("fr", sources)
+        source = sources["fr"]["source"]
+        self.assertEqual((source["url"], source["protocol"]), (original["url"], "m3u8_native"))
+
+    def test_subtitle_matching_preserves_the_first_refusal(self):
+        first = {"url": BASE + "one.vtt"}
+        invalid = dict(first, http_headers=[])
+        other = {"url": BASE + "two.vtt", "http_headers": {"bad key": "x"}}
+        self.plan["subtitles"] = {"fr": [first, other, invalid]}
+        with self.assertRaisesRegex(ARTE.ArteError, "^Request header name is invalid$"):
+            self.catalogue()
+
+        self.plan["subtitles"] = {"fr": [invalid], "de": [{"url": "ftp://example.invalid/bad"}]}
+        with self.assertRaisesRegex(ARTE.ArteError, r"^Source requires an HTTP\(S\) URL"):
+            self.catalogue()
+        self.resources[MASTER] = b"#EXTM3U\n"
+        with self.assertRaisesRegex(ARTE.ArteError, "^Request headers are invalid$"):
+            self.catalogue()
+
+    def test_subtitle_matching_counts_only_rendition_matches(self):
+        self.resources[MASTER] = b"#EXTM3U\n" + b"".join(
+            f'#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="{n}",URI="one.vtt"\n'.encode() for n in range(127))
+        self.resources[MASTER] += b'#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="last",URI="two.vtt"\n'
+        one = [{"url": BASE + "one.vtt"} for _ in range(16)]
+        two = [{"url": BASE + "two.vtt"} for _ in range(16)]
+        one[0]["http_headers"] = []
+        # 127 x 16 + 16 matches and one extra source without a rendition.
+        self.plan["subtitles"] = {"fr": one, "de": two, "it": [{"url": BASE + "other.vtt"}]}
+        with self.assertRaisesRegex(ARTE.ArteError, "^Request headers are invalid$"):
+            self.catalogue()
+        two.append(two[0].copy())
+        with self.assertRaisesRegex(ARTE.ArteError, "^Subtitle matching exceeds its limit$"):
+            self.catalogue()
+        two.append({"url": "ftp://example.invalid/bad"})
+        with self.assertRaisesRegex(ARTE.ArteError, r"^Source requires an HTTP\(S\) URL"):
+            self.catalogue()
+
     def test_exact_subtitle_keys_are_resolved_before_deduplication(self):
         self.resources[MASTER] = b"\n".join(line for line in self.resources[MASTER].split(b"\n")
                                              if b"TYPE=SUBTITLES" not in line)
@@ -1299,6 +1339,31 @@ class CatalogueTests(unittest.TestCase):
         expected["plan_digest"] = ARTE.canonical_digest(plan)
         with self.assertRaisesRegex(ARTE.ArteError, "cannot confine private request headers"):
             ARTE.validate_plan_provenance(plan, expected)
+
+    def test_master_admission_finishes_before_the_first_fetch(self):
+        formats = [{"manifest_url": f"{MASTER}?{n}#first"} for n in range(17)]
+        self.plan["formats"] = formats
+        invalid = {"manifest_url": "ftp://example.invalid/bad", "http_headers": {"bad key": "x"}}
+        self.plan["subtitles"] = {"fr": [invalid]}
+        duplicate = {"manifest_url": MASTER + "?0", "url": OTHER + "clip"}
+        formats.append(duplicate)
+        for header, reason in (("bad key", "Request header name is invalid"),
+                               ("X-Test-Scope", "Refused a change of origin"),
+                               ("Accept", "Master manifest has conflicting request header scopes")):
+            duplicate["http_headers"] = {header: "text/vtt"}
+            with self.subTest(header=header), self.assertRaisesRegex(ARTE.ArteError, "^" + reason):
+                self.catalogue()
+        formats.pop()
+        with self.assertRaisesRegex(ARTE.ArteError, r"^Source requires an HTTP\(S\) URL"):
+            self.catalogue()
+        self.plan["subtitles"] = {}
+        with self.assertRaisesRegex(ARTE.ArteError, "^The track inventory contains too many master manifests$"):
+            self.catalogue()
+        self.assertEqual(self.fetch.calls, [])
+        formats[-1] = {"manifest_url": MASTER + "?0"}
+        with self.assertRaises(ARTE.ArteError):
+            self.catalogue()
+        self.assertEqual(self.fetch.calls, [MASTER + "?0#first"])
 
     def test_master_request_uses_agreed_resource_scopes(self):
         self.plan["formats"][0]["http_headers"] = {"X-Test-Scope": "fixture"}
