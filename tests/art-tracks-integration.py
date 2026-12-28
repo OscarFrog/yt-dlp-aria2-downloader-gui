@@ -1821,13 +1821,18 @@ class CatalogueTests(unittest.TestCase):
                 self.assertEqual({p.name for p in root.iterdir()}, {"plan", "catalogue", "selection"})
 
     def test_audio_change_blocks_every_subtitle_manifest(self):
-        catalogue = self.catalogue()
-        selection = ARTE.choose(catalogue, "all")
-        catalogue["_private"]["audio"]["ja"]["source"]["protocol"] = "https"
-        self.fetch.calls.clear()
-        with self.assertRaisesRegex(ARTE.ArteError, "^Selected source is excluded or changed;"):
-            self.apply(catalogue, selection)
-        self.assertEqual(self.fetch.calls, [])
+        for field, value, diagnostic in (
+            ("protocol", "https", "^Selected source is excluded or changed;"),
+            ("visual_impaired", True, "^An accessibility track is forbidden by engine policy$"),
+        ):
+            with self.subTest(field=field):
+                catalogue = self.catalogue()
+                selection = ARTE.choose(catalogue, "all")
+                catalogue["_private"]["audio"]["ja"]["source"][field] = value
+                self.fetch.calls.clear()
+                with self.assertRaisesRegex(ARTE.ArteError, diagnostic):
+                    self.apply(catalogue, selection)
+                self.assertEqual(self.fetch.calls, [])
 
     def test_each_subtitle_is_checked_before_its_manifest(self):
         catalogue = self.catalogue()
