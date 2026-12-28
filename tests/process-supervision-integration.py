@@ -10616,6 +10616,34 @@ exit "$DOWNLOAD_STATUS"
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.assertFalse(self.sample_consumers()['live'])
 
+    @staticmethod
+    def witness_age_ms(fd, observed):
+        # The file dates the observation after a successful send. Wall-clock
+        # age is approximate and cannot establish delivery or pipe closure.
+        try:
+            age = observed - os.fstat(fd).st_mtime_ns
+        except OSError:
+            return 'unknown'
+        return age // 1_000_000 if age >= 0 else 'unknown'
+
+    def escalation_witness(self, sentinel, consumer):
+        observed = time.time_ns()
+        pattern = f'{sentinel} {consumer} ([01]) ([01])'.encode('ascii')
+        try:
+            fd = os.open(self.root / 'force-order', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                match = re.fullmatch(pattern, os.read(fd, 64))
+                if not match:
+                    return 'invalid'
+                age = self.witness_age_ms(fd, observed)
+                return f'before={int(match[1])},after={int(match[2])} witness_age_ms={age}'
+            finally:
+                os.close(fd)
+        except FileNotFoundError:
+            return 'absent'
+        except OSError:
+            return 'unreadable'
+
     def test_cli_escalates_subgroup_before_retiring_sentinel(self):
         self.child(resistant=True)
         source = self.root / 'engine-functions.sh'
@@ -10679,7 +10707,19 @@ finally:
         p.send_signal(signal.SIGTERM)
         self.wait_file('term', p)
         p.send_signal(signal.SIGUSR1)
-        out, err = self.finish(p)
+        try:
+            out, err = self.finish(p)
+        except subprocess.TimeoutExpired as failure:
+            # Capture only the status already collected and the private witness
+            # before teardown. A missing record does not prove delivery failed.
+            try:
+                status = p.returncode
+                order = self.escalation_witness(sentinel, consumer)
+                failure.add_note(f'CLI escalation: collected_status={status} force_order={order}')
+            except Exception:
+                # A failed observation must never replace the timeout.
+                pass
+            raise
         self.assertEqual(p.returncode, 143, (out, err))
         self.assertFalse(self.sample_consumers()['live'], 'CLI lost subgroup authority before escalation')
         evidence = self.root / 'force-order'
