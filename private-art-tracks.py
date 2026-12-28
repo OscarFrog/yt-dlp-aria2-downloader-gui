@@ -566,7 +566,7 @@ def own_evidence(source: dict, rendition: dict | None = None) -> dict:
 def folded(value: str) -> str:
     decomposed = unicodedata.normalize("NFKD", value.casefold().replace("ł", "l"))
     text = "".join(c for c in decomposed if not unicodedata.combining(c))
-    return " ".join(re.sub(r"[\W_]+", " ", text).split())
+    return re.sub(r"[\W_]+", " ", text).strip(" ")
 
 
 def label_role(value: str, kind: str, field: str, lang: str = "") -> str | None:
@@ -580,7 +580,6 @@ def label_role(value: str, kind: str, field: str, lang: str = "") -> str | None:
     elif field == "formatid":
         # The prefix before the rendition group describes a global version.
         value = re.split(r"-(?:audio|subtitles?)_\d+-", value, maxsplit=1, flags=re.I)[-1]
-    text = folded(value)
     title = field in TITLE_FIELDS
     technical = field in ("role", "roles", "kind", "accessibility", "accessibilityrole", "characteristics", "audiopurpose")
     # Rendered titles can begin with a raw language code, including sdh.
@@ -601,6 +600,7 @@ def label_role(value: str, kind: str, field: str, lang: str = "") -> str | None:
             pattern = KEY_LANGUAGE + r"$"
             if re.search((r"^" if title else r"(?:^|[-_. ])") + pattern, prefix, re.ASCII | re.I):
                 return "hearing_impaired"
+    text = folded(value)
     if kind == "audio":
         if (DESCRIPTION_LABEL.search(text) or VERSION_DESCRIPTION.search(text)
                 or (title and (text == "ad" or re.match(r"^\s*ad\s*[-–—:|/]", value, re.I)))
@@ -716,14 +716,14 @@ def subtitle_language_issue(entry: Mapping[str, object]) -> str | None:
     """Reject unknown or contradictory track-local language evidence."""
     if entry.get("language_uncertain") or entry.get("quarantined") or entry.get("quarantine_reason"):
         return "unreliable_language"
-    lang = language(entry.get("language"))
-    if lang.partition("-")[0] in ("und", "mul", "zxx"):
+    base = language(entry.get("language")).partition("-")[0]
+    if base in ("und", "mul", "zxx"):
         return "unidentified_language"
     evidence = entry.get("evidence", {})
     if not isinstance(evidence, dict) or not isinstance(evidence.get("hls", {}), dict):
         raise ArteError("Subtitle language evidence is invalid")
     hls = evidence.get("hls", {})
-    languages = {lang.partition("-")[0]}
+    languages = {base}
     for declared in (evidence.get("language"), hls.get("LANGUAGE")):
         if declared:
             normalized = language(declared).partition("-")[0]
@@ -1258,10 +1258,10 @@ def choose(catalogue: dict, preset: str | None = None, audios=None, subtitles=No
     elif subtitle_mode == "auto":
         subtitles = []
         primary = next((item for item in selected_audio if item["id"] == default_audio), {})
-        spoken = primary.get("language", "und")
-        if spoken.partition("-")[0] in ("und", "mul", "zxx") or primary.get("language_reliable") is False:
+        base = primary.get("language", "und").partition("-")[0]
+        if base in ("und", "mul", "zxx") or primary.get("language_reliable") is False:
             messages.append("audio_language_unknown")
-        elif spoken.partition("-")[0] != "fr":
+        elif base != "fr":
             full_french = [item for item in catalogue["subtitles"] if item["language"].partition("-")[0] == "fr" and item["role"] == "full"]
             if len(full_french) == 1:
                 subtitles = [full_french[0]["id"]]

@@ -293,6 +293,15 @@ class CatalogueTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(ARTE.role_of({"resource_path": path}, "subtitle"), ("full", False))
 
+    def test_subtitle_language_checks_the_complete_code_before_comparing_bases(self):
+        with self.assertRaisesRegex(ARTE.ArteError, r"^Track language is invalid\Z"):
+            ARTE.subtitle_language_issue({"language": "fra-C"})
+        for raw, declared, issue in (("FRA_ca", "fre-CA", None), ("fr-CA", "de-CA", "conflicting_language"),
+                                     ("fr-CA", "und", None), ("und-latn", "fr", "unidentified_language")):
+            with self.subTest(raw=raw, declared=declared):
+                entry = {"language": raw, "evidence": {"language": declared}}
+                self.assertEqual(ARTE.subtitle_language_issue(entry), issue)
+
     def test_spoken_language_aliases_preserve_automatic_subtitle_choice(self):
         families = (("nl", ("nld", "dut")), ("ru", ("rus",)), ("zh", ("chi",)),
                     ("tr", ("tur",)), ("uk", ("ukr",)), ("sv", ("swe",)),
@@ -393,10 +402,13 @@ class CatalogueTests(unittest.TestCase):
     def test_unknown_spoken_language_does_not_imply_foreign_translation(self):
         catalogue = self.catalogue()
         japanese = next(item for item in catalogue["audio"] if item["id"] == "ja")
-        japanese["language"] = "und"
-        choice = ARTE.choose(catalogue)
-        self.assertEqual(choice["subtitles"], [])
-        self.assertIn("audio_language_unknown", choice["messages"])
+        for lang, reliable in (("und", True), ("und-latn", True), ("fr", False)):
+            with self.subTest(language=lang, reliable=reliable):
+                japanese.update(language=lang, language_reliable=reliable)
+                choice = ARTE.choose(catalogue)
+                self.assertEqual(choice["audio"], ["ja"])
+                self.assertEqual(choice["subtitles"], [])
+                self.assertEqual(choice["messages"], ["audio_language_unknown"])
 
     def test_multiple_spoken_languages_do_not_imply_foreign_translation(self):
         catalogue = self.catalogue()
@@ -1852,6 +1864,18 @@ class CatalogueTests(unittest.TestCase):
                 self.assertEqual(ARTE.role_of(dict(code_only, role="SDH"), "subtitle")[0], "hearing_impaired")
         for code in ("VF-STMF", "VA-STMA"):
             self.assertEqual(ARTE.role_of({"format_id": code + "-audio_0-Français"}, "audio")[0], "main")
+
+    def test_role_markers_and_rendered_sdh_titles(self):
+        self.assertEqual(ARTE.role_of({"title": "« AD »"}, "audio"), ("audio_description", False))
+        self.assertEqual(ARTE.role_of({"roles": "main, original"}, "audio"), ("main", True))
+        for suffix, role in (("", "full"), (" (variant 0123456789)", "full"), (" SDH", "hearing_impaired")):
+            with self.subTest(suffix=suffix):
+                track = {"language": "sdh", "title": "sdh — full subtitles" + suffix}
+                self.assertEqual(ARTE.role_of(track, "subtitle"), (role, False))
+        for key, role in (("sdhé", "hearing_impaired"), ("ſDH", "hearing_impaired"), ("sdhx", "full")):
+            with self.subTest(key=key):
+                evidence = ARTE.own_evidence({"url": BASE + "document.vtt", key: True})
+                self.assertEqual(ARTE.role_of(evidence, "subtitle"), (role, False))
 
     def test_markers_are_scoped_to_their_technical_context(self):
         for marker in ("VF-STMF", "VA-STMA", "STSM", "STMF", "STMA", "SDH", "SME", "MAL", "VF-MAL", "VA-MAL"):
