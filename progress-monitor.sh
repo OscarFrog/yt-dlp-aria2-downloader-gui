@@ -623,18 +623,16 @@ format_download_message() {
 }
 
 handle_v2_progress() {
-    local _prefix=$1
-    local _media_id=$2
-    local format_id=$3
-    local status=$4
-    local downloaded_text=$5
-    local total_text=$6
-    local estimate_text=$7
-    local fragment_index_text=$8
-    local fragment_count_text=$9
-    local percent_text=${10}
-    local speed=${11}
-    local eta=${12}
+    local format_id=$1
+    local status=$2
+    local downloaded_text=$3
+    local total_text=$4
+    local estimate_text=$5
+    local fragment_index_text=$6
+    local fragment_count_text=$7
+    local percent_text=$8
+    local speed=$9
+    local eta=${10}
     local key
     local downloaded
     local total
@@ -704,11 +702,9 @@ handle_v2_progress() {
 }
 
 handle_legacy_progress() {
-    local _prefix=$1
-    local _status=$2
-    local percent_text=$3
-    local speed=$4
-    local eta=$5
+    local percent_text=$1
+    local speed=$2
+    local eta=$3
     local key
     local percent
 
@@ -727,8 +723,7 @@ handle_legacy_progress() {
 }
 
 handle_aria_plan() {
-    local _prefix=$1
-    local count_text=$2
+    local count_text=$1
     local slot weighted=false
     local -a slots=()
     [[ ${count_text} =~ ^([1-9]|1[0-6])$ ]] || return 0
@@ -809,8 +804,7 @@ handle_aria_progress() {
 }
 
 handle_ffmpeg_duration() {
-    local _prefix=$1
-    local duration_text=${2:-0}
+    local duration_text=${1:-0}
 
     sanitize_integer ffmpeg_duration_us "${duration_text}"
     ffmpeg_out_time_us=0
@@ -842,9 +836,7 @@ handle_ffmpeg_progress() {
 }
 
 handle_postprocess() {
-    local _prefix=$1
-    local _status=$2
-    local processor=${3:-}
+    local processor=${1:-}
 
     # --parse-metadata is implemented by yt-dlp as the MetadataParser
     # postprocessor and runs at pre_process by default, before the media
@@ -899,7 +891,7 @@ process_line() {
         ARIA2_PLAN\|*)
             IFS='|' read -r -a fields <<<"${line}"
             ((${#fields[@]} == 2)) || return 0
-            handle_aria_plan "${fields[@]:0:2}"
+            handle_aria_plan "${fields[1]}"
             ;;
         YTDLP_PLAN\|*)
             IFS='|' read -r -a fields <<<"${line}"
@@ -916,24 +908,24 @@ process_line() {
             IFS='|' read -r -a fields <<<"${line}"
             ((${#fields[@]} <= 12)) || return 0
             while ((${#fields[@]} < 12)); do fields+=(''); done
-            handle_v2_progress "${fields[@]:0:12}"
+            handle_v2_progress "${fields[@]:2:10}"
             ;;
         YTDLP_PROGRESS\|*)
             IFS='|' read -r -a fields <<<"${line}"
             ((${#fields[@]} <= 5)) || return 0
             while ((${#fields[@]} < 5)); do fields+=(''); done
-            handle_legacy_progress "${fields[@]:0:5}"
+            handle_legacy_progress "${fields[@]:2:3}"
             ;;
         YTDLP_POSTPROCESS\|*)
             IFS='|' read -r -a fields <<<"${line}"
             ((${#fields[@]} <= 3)) || return 0
             while ((${#fields[@]} < 3)); do fields+=(''); done
-            handle_postprocess "${fields[@]:0:3}"
+            handle_postprocess "${fields[2]}"
             ;;
         FFMPEG_PROGRESS_DURATION\|*)
             IFS='|' read -r -a fields <<<"${line}"
             ((${#fields[@]} == 2)) || return 0
-            handle_ffmpeg_duration "${fields[@]:0:2}"
+            handle_ffmpeg_duration "${fields[1]}"
             ;;
         out_time_us=*)
             local previous_time=${ffmpeg_out_time_us}
