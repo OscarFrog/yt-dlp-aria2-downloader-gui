@@ -5284,6 +5284,9 @@ candidate=900001
 process_is_running "$candidate" 12345 || exit 94
 process_is_running "$candidate" 12344 && exit 95
 [[ $? == 1 && $probes == 5 ]] || exit 96
+# A missing closing parenthesis must not turn the thread count into start ticks.
+printf '900001 (open S 700000 900001 900001 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 12345\n' >900001/stat
+process_is_running "$candidate" 12345 || exit 97
 candidate=900008
 WORKER_PID=900008 LOG_FILE=progress.log
 python3() {
