@@ -2639,6 +2639,42 @@ class MediaValidationTests(unittest.TestCase):
                         packets.assert_not_called()
                     probe.assert_called_once()
 
+    def test_component_measurement_precedes_renumbering_and_rechecks_identity(self) -> None:
+        expected = dict(self.expected, plan_digest="plan", selection_digest="selection")
+        for track in (expected["video"], expected["audio"][0]):
+            track["source_identity"] = track["format_id"]
+        for changed in (False, True):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as directory:
+                paths = [Path(directory) / f"{kind}.mp4" for kind in ("video", "audio")]
+                for path in paths:
+                    path.write_bytes(b"fixture")
+                probes = [{"streams": [{"codec_type": kind, "index": 0}]} for kind in ("video", "audio")]
+                measured = []
+
+                def measure(path, stream, selected, duration):
+                    # The same stream dict later receives its output index.
+                    self.assertEqual(duration, Decimal(20))
+                    measured.append((path, stream["index"]))
+                    if changed:
+                        path.write_bytes(b"changed fixture")
+                    return {"track": selected["format_id"]}
+
+                with (mock.patch.object(MEDIA, "component_paths", return_value=paths),
+                      mock.patch.object(MEDIA, "run_probe", side_effect=probes) as probe,
+                      mock.patch.object(MEDIA, "stream_evidence", side_effect=measure)):
+                    if changed:
+                        reason = r"^Source component changed during the timing probe\Z"
+                        with self.assertRaisesRegex(MEDIA.MediaError, reason):
+                            MEDIA.probe_components({}, expected)
+                        probe.assert_called_once()
+                        self.assertEqual(measured, [(paths[0], 0)])
+                    else:
+                        result = MEDIA.probe_components({}, expected)
+                        self.assertEqual(measured, [(paths[0], 0), (paths[1], 0)])
+                        self.assertEqual([s["index"] for s in result["streams"]], [0, 1])
+                        self.assertEqual(result["packet_evidence"]["1"],
+                                         {"track": expected["audio"][0]["format_id"]})
+
     def test_component_cleanup_preserves_replaced_or_symbolic_sources(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -2710,6 +2746,7 @@ class MediaValidationTests(unittest.TestCase):
                     closed.assert_called_once()
                     if fault == "none":
                         self.assertIs(caught.exception, secondary)
+                        self.assertFalse(getattr(caught.exception, "__notes__", ()))
                         self.assertFalse(path.exists())
                     else:
                         if fault == "identity":
