@@ -1686,6 +1686,14 @@ class MediaValidationTests(unittest.TestCase):
                 ["-disposition:s:0", first], ["-disposition:s:1", second],
             ])
 
+    def test_final_subtitle_inventory_requires_exact_track_ids(self) -> None:
+        cues = self.probe["subtitle_cues"]["fr"]
+        for ids in (("fr", "de"), ("de",)):
+            with self.subTest(ids=ids):
+                probe = dict(self.probe, subtitle_cues=dict.fromkeys(ids, cues))
+                with self.assertRaisesRegex(MEDIA.MediaError, r"^Final subtitle reference inventory changed\Z"):
+                    MEDIA.validate_media(probe, self.expected, {})
+
     def test_subtitle_final_cues_require_exact_count_text_and_milliseconds(self) -> None:
         cue = {"start_ms": 0, "end_ms": 1, "text": "Complete dialogue"}
         prepared = {"tracks": [{"id": "fr", "cues": [cue]}]}

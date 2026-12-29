@@ -963,6 +963,16 @@ def check_final_tracks(audio: list[dict], subtitles: list[dict], expected: dict,
                 raise MediaError(f"Output forced {kind} disposition differs from the selection")
 
 
+def check_final_subtitle_cues(cues: object, prepared: dict) -> None:
+    """Match all track IDs before checking dialogue and exact cue times."""
+    if not isinstance(cues, dict) or cues.keys() != {track["id"] for track in prepared["tracks"]}:
+        raise MediaError("Final subtitle reference inventory changed")
+    for track in prepared["tracks"]:
+        actual = cues.get(track["id"])
+        if not has_integer_cue_times(actual) or actual != track["cues"]:
+            raise MediaError("Final subtitle cues differ in count, text or exact millisecond timing")
+
+
 def check_final_metadata(probe: dict, video: list[dict], audio: list[dict], subtitles: list[dict]) -> None:
     """Check the final container and streams after check_final_tracks and any baseline comparison."""
     video_default = video[0].get("disposition", {}).get("default", 0)
@@ -1022,12 +1032,7 @@ def validate_media(probe: dict, expected: dict, plan: dict, *, source: bool = Fa
     if not source:
         check_final_tracks(audio, subtitles, expected, evidence)
         prepared = read_subtitle_reference(reference, expected)
-        cues = probe.get("subtitle_cues", {})
-        if not isinstance(cues, dict) or set(cues) != {track["id"] for track in prepared["tracks"]}:
-            raise MediaError("Final subtitle reference inventory changed")
-        for track in prepared["tracks"]:
-            if not has_integer_cue_times(cues.get(track["id"])) or cues[track["id"]] != track["cues"]:
-                raise MediaError("Final subtitle cues differ in count, text or exact millisecond timing")
+        check_final_subtitle_cues(probe.get("subtitle_cues", {}), prepared)
         if baseline is not None:
             source_video, source_audio, _ = check_counts(baseline, expected, source=True)
             compare_clocks([*video, *audio], evidence, [*source_video, *source_audio], checked_packet_evidence(baseline))
