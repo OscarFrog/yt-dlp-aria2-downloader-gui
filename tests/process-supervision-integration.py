@@ -5775,6 +5775,17 @@ wait_for_download_exit 1 || result=$?
 DOWNLOAD_WORKER_START_TIME=12344
 wait_for_download_exit 1
 [[ -z $DOWNLOAD_WORKER_PID && -z $DOWNLOAD_WAITED_STATUS ]] || exit 106
+# An unattributed 127 cannot release the same generation while its entry remains.
+(
+    current=$(<900004/stat)
+    printf '%s\n' "${current/ S / Z }" >900004/stat
+    DOWNLOAD_WORKER_PID=900004 DOWNLOAD_WORKER_START_TIME=12345
+    result=0
+    wait_for_download_exit 1 || result=$?
+    [[ $result == 1 && $DOWNLOAD_WORKER_PID == 900004 && $DOWNLOAD_WORKER_START_TIME == 12345 &&
+        $DOWNLOAD_WORKER_PGID == 900004 && -z $DOWNLOAD_WAITED_STATUS ]] || exit 107
+    printf '%s\n' "$current" >900004/stat
+)
 DOWNLOAD_WORKER_PID=900004 DOWNLOAD_WORKER_START_TIME=12344
 mv -- 900004 gone
 (
@@ -5794,7 +5805,8 @@ wait_for_download_exit 1
 [[ -z $DOWNLOAD_WORKER_PID && -z $DOWNLOAD_WORKER_PGID && -z $DOWNLOAD_WAITED_STATUS ]] || exit 101
 ''', 'held\nwait interrupted\nheld\nwait foreign\nheld\n'
                  'wait 23\nwait 143\nwait 127\nwait 0\nwait interrupted\nheld\nwait 23\n'
-                 'wait unavailable\nheld\nwait unavailable\nheld\nwait unavailable\n'),
+                 'wait unavailable\nheld\nwait unavailable\nwait unavailable\nheld\n'
+                 'held\nwait unavailable\n'),
             ('src/progress-monitor.sh', ('process_is_running', 'monitor_worker_progress', 'monitor_stderr'),
              monitor_retry, 'alive\nrender\ndrained\nrender\nrender\n'
                             'read data\nrender\ndrained\nrender\nread data\nrender\n'),
