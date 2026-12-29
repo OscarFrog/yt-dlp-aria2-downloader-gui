@@ -1304,7 +1304,7 @@ download_group_is_current() {
 }
 
 download_group_has_live_member() {
-    local process_path=''
+    local process_path='' process_pid=''
     local -a process_stat=()
     local observation members='' previous_members='' inventory_self_seen=false
     local -a process_fields=()
@@ -1335,8 +1335,11 @@ download_group_has_live_member() {
             [[ ${process_fields[3]} == "${session_id}" ]] || continue
             [[ ${process_fields[19]} =~ ^[0123456789]+$ ]] || return 0
             [[ ${process_fields[0]} == Z || ${process_fields[0]} == X ]] || return 0
+            process_pid=${process_path%/stat}
+            process_pid=${process_pid##*/}
+            [[ ${process_stat[0]} == "${process_pid} ("*") "* ]] || return 0
             # shellcheck disable=SC2310 # Any live task or uncertain read vetoes cleanup.
-            process_threads_are_quiescent "${process_stat[0]%% *}" "${process_fields[19]}" || return 0
+            process_threads_are_quiescent "${process_pid}" "${process_fields[19]}" || return 0
             members+="${process_path}:${process_fields[19]} "
         done
         [[ ${inventory_self_seen} == true ]] || return 0
@@ -1492,7 +1495,8 @@ signal_download_session_members() {
         ((${#fields[@]} > 19)) || continue
         [[ ${fields[3]} == "${session_id}" ]] || continue
         [[ ${fields[19]} =~ ^[0123456789]+$ ]] || continue
-        process_pid=${stat_record[0]%% *}
+        process_pid=${process_path%/stat}
+        process_pid=${process_pid##*/}
         # shellcheck disable=SC2310 # A zombie main thread can still own running tasks.
         if [[ ${fields[0]} == Z || ${fields[0]} == X ]] \
             && process_threads_are_quiescent "${process_pid}" "${fields[19]}"; then
@@ -1968,8 +1972,7 @@ except OSError:
                             fi
                             continue
                         fi
-                        process_pid=${process_stat[0]%% *}
-                        if [[ ${process_pid} == "$$" ]]; then
+                        if [[ ${process_path} == /proc/"$$"/stat && ${process_stat[0]} == "$$ ("*") "* ]]; then
                             inventory_self_seen=true
                             continue
                         fi
@@ -1981,7 +1984,10 @@ except OSError:
                             break
                         fi
                         [[ ${process_fields[3]} == "$$" ]] || continue
-                        if [[ ! ${process_fields[19]} =~ ^[0123456789]+$ ]] \
+                        process_pid=${process_path%/stat}
+                        process_pid=${process_pid##*/}
+                        if [[ ${process_stat[0]} != "${process_pid} ("*") "* ]] \
+                            || [[ ! ${process_fields[19]} =~ ^[0123456789]+$ ]] \
                             || [[ ${process_fields[0]} != Z && ${process_fields[0]} != X ]]; then
                             group_member_alive=true
                             break

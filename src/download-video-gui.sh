@@ -984,6 +984,7 @@ worker_group_has_live_member() {
             [[ ${process_fields[3]} == "${WORKER_PGID}" ]] || continue
             [[ ${process_fields[19]} =~ ^[0123456789]+$ ]] || return 0
             [[ ${process_fields[0]} == Z || ${process_fields[0]} == X ]] || return 0
+            [[ ${process_stat[0]} == "${process_dir##*/} ("*") "* ]] || return 0
             # shellcheck disable=SC2310 # A zombie main thread can have living siblings.
             process_threads_are_quiescent "${process_dir##*/}" "${process_fields[19]}" || return 0
             members+="${process_dir}:${process_fields[19]} "

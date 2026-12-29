@@ -5934,6 +5934,23 @@ write_member() {
 write_member 12345
 signal_download_session_members TERM 900010
 signal_download_session_members KILL 900010
+# A changed header must not redirect a request away from the scanned directory.
+mapfile() {
+    builtin mapfile "$@" || exit 125
+    if [[ $process_path == ./900004/stat ]]; then
+        ((reads += 1))
+        if [[ $reads == "$changed_read" ]]; then
+            [[ ${stat_record[0]} == '900004 '* ]] || exit 126
+            stat_record[0]=${stat_record[0]/#900004/900005}
+        fi
+    fi
+}
+for changed_read in 1 2; do
+    reads=0
+    signal_download_session_members TERM 900010
+    [[ $reads == 2 ]] || exit 127
+done
+unset -f mapfile
 # Reject a stable malformed generation before testing a change between reads.
 read() {
     builtin read "$@" || exit 96
@@ -5978,6 +5995,7 @@ anchor=retired
 signal_download_session_members TERM 900010
 signal_download_session_members KILL 900010
 ''', 'alive\ndirect\nfault\nfault\nsend 900004 12345 900010 TERM\nforce 900004 12345 900010\n'
+                 'send 900004 12345 900010 TERM\nsend 900004 12345 900010 TERM\n'
                  'invalid ticks TERM\ninvalid ticks KILL\nchanged\n'
                  'group 0\nmember 900004\ngroup 75\nmember 900004\nmember 900005\ngroup 1\nmember 900004\n'),
             ('src/download-video-gui.sh', direct + ('worker_pid_is_current', 'wait_for_worker_exit',
@@ -7739,6 +7757,10 @@ write_state 900000001 S
 # An unrelated session with a valid multiline comm cannot supply the veto.
 scenario=$3
 task_reads=0
+if [[ $scenario == member-pid ]]; then
+    # A second terminal process has the same start time and its own complete task list.
+    write_state 900000002 Z peer 900000002
+fi
 if [[ $scenario == foreign* ]]; then
     write_state 900000003 S $'other)\nname' 900000003
 fi
@@ -7807,6 +7829,12 @@ mapfile() {
                 task_stat[0]=${task_stat[0]%$'\n'}
                 ;;
         esac
+    fi
+    if [[ $scenario == member-pid && ${*: -1} == process_stat &&
+        ${process_path:-${process_dir:-}/stat} == "$FIXTURE_ROOT/900000001/stat" ]]; then
+        [[ ${process_stat[0]} == '900000001 '* ]] || exit 104
+        process_stat[0]=${process_stat[0]/#900000001/900000002}
+        printf '%s' "$scenario" >injected || exit 105
     fi
     if [[ $scenario == short && ! -e $FIXTURE_ROOT/injected && ${*: -1} == process_stat &&
         ${process_path:-${process_dir:-}/stat} == "$FIXTURE_ROOT/900000001/stat" ]]; then
@@ -7890,7 +7918,7 @@ printf '%s\n' "$status"
         for label, (probe, suffix, retained, released) in cases.items():
             self.assertEqual(probe.count('for observation in 1 2; do'), 1)
             faults = ('split', 'task-split', 'leader-split', 'short', 'short-task', 'live-task',
-                      'task-read', 'leader-read', 'leader-short', 'member-ticks', 'task-ticks',
+                      'task-read', 'leader-read', 'leader-short', 'member-pid', 'member-ticks', 'task-ticks',
                       'bad-sid', 'negative-sid', 'padded-sid', 'double-zero-sid', 'missing-tasks', 'lost-tasks')
             foreign = ('foreign', 'foreign-zero', 'foreign-ticks', 'foreign-zero-ticks')
             lookups = ('open-loop', 'open-gone', 'read-loop', 'read-gone')
