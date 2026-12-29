@@ -2364,15 +2364,18 @@ def malformed_receipt(paths):
     expected = Path(sys.argv[sys.argv.index("--output-dir") + 1]) / source.name
     assert list(paths) == [expected] and expected.read_bytes() == source.read_bytes()
     payload = os.fsencode(expected)
+    terminator = b"\n"
     if fault == "receipt-nul":
         payload += b"\0"
+    elif fault == "receipt-nul-end":
+        terminator = b"\0"
     elif fault == "receipt-extra":
         payload += b"\nextra"
     else:
         other = expected.with_name("Existing media file.webm")
         assert other != expected and other.is_file() and len(os.fsencode(other)) == len(payload)
         payload = os.fsencode(other)
-    module.write_machine_output(payload + b"\n")
+    module.write_machine_output(payload + terminator)
     marker.write_text(fault, encoding="ascii")
 
 
@@ -2380,7 +2383,7 @@ if fault == "write-enospc":
     module.os.write = write
 elif fault in {"rename-uncertain", "rename-term"}:
     module.rename_without_overwrite = rename
-elif fault in {"receipt-nul", "receipt-extra", "receipt-other"}:
+elif fault in {"receipt-nul", "receipt-nul-end", "receipt-extra", "receipt-other"}:
     module.write_path_records = malformed_receipt
 else:
     raise SystemExit("unknown publication fault")

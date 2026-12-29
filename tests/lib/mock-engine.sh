@@ -3000,7 +3000,7 @@ PY_ARTE_RECOVERY
 test_mock_engine_network_publication_failures() {
     local scenario output result phases expected workspace existing_identity current_identity
 
-    for scenario in write-enospc rename-uncertain rename-term receipt-nul receipt-extra receipt-other; do
+    for scenario in write-enospc rename-uncertain rename-term receipt-nul receipt-nul-end receipt-extra receipt-other; do
         output="${TEST_ROOT}/publication é % ${scenario}"
         result="${TEST_ROOT}/publication-${scenario}.result"
         phases="${TEST_ROOT}/publication-${scenario}.phases"
