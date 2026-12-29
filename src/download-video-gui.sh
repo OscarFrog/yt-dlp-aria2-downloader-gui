@@ -1368,11 +1368,9 @@ wait_for_worker_exit() {
         # Group presence remains a cleanup veto after signaling authority is
         # lost. A readable token can restore authority, but its absence cannot
         # establish that descendants have stopped using private resources.
-        if [[ -n ${WORKER_PGID} ]]; then
-            # shellcheck disable=SC2310 # Observation is deliberately independent of authority.
-            if worker_group_may_be_alive; then
-                group_alive=true
-            fi
+        # shellcheck disable=SC2310 # Observation is deliberately independent of authority.
+        if [[ -n ${WORKER_PGID} ]] && worker_group_may_be_alive; then
+            group_alive=true
         fi
 
         if [[ -n ${WORKER_PID} ]]; then

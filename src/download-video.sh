@@ -1733,9 +1733,7 @@ wait_for_download_exit() {
                 # Without a result or a proven replacement, confirm absence and
                 # leave the caller's internal failure or cancellation intact.
                 # shellcheck disable=SC2310 # Uncertain absence retains tracking.
-                if ! private_paths_are_absent "/proc/${DOWNLOAD_WORKER_PID}"; then
-                    worker_alive=true
-                fi
+                private_paths_are_absent "/proc/${DOWNLOAD_WORKER_PID}" || worker_alive=true
             fi
         fi
 
