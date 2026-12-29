@@ -3663,6 +3663,7 @@ require_install_tree_commands"""
             ('progress-monitor.sh', 'main', 2,
              b'Usage: actor LOG_FILE WORKER_PID RESULT_FILE PROFILE OUTPUT_DIR [WORKER_START_TIME]\n'),
             ('progress-monitor.sh', 'main input 1 result video . 1_2', 2, b'Error: invalid worker start time.\n'),
+            ('progress-monitor.sh', 'main input 1 result video . 012345', 2, b'Error: invalid worker start time.\n'),
             ('packaging/install-tree.sh', 'main', 2, b'Usage: actor DESTDIR VERSION PRIVATE_DIR\n'),
             ('packaging/install-tree.sh', 'main / 1.0.0 /usr/lib/app', 2,
              b'Error: DESTDIR must be an absolute canonical staging path.\n'),
