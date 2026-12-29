@@ -1132,6 +1132,7 @@ def restore_or_record_failure(
     directory_fd: int | None,
     target_name: str,
     backup_name: str,
+    *,
     label: str,
     rollback_failures: list[tuple[str, BaseException]],
 ) -> str:
@@ -1139,6 +1140,7 @@ def restore_or_record_failure(
     try:
         restore_published_leaf(directory_fd, target_name, backup_name)
     except Exception as rollback_error:
+        # Cleanup uses this label to preserve the backup after a failed restore.
         rollback_failures.append((label, rollback_error))
         return backup_name
     return ""
@@ -1533,17 +1535,17 @@ def install_launcher(
                 if desktop_publication_attempted:
                     desktop_backup = restore_or_record_failure(
                         applications_fd, DESKTOP_NAME, desktop_backup,
-                        "desktop entry", rollback_failures,
+                        label="desktop entry", rollback_failures=rollback_failures,
                     )
                 if icon_publication_attempted:
                     icon_backup = restore_or_record_failure(
                         icon_fd, ICON_NAME, icon_backup,
-                        "application icon", rollback_failures,
+                        label="application icon", rollback_failures=rollback_failures,
                     )
                 if launcher_publication_attempted:
                     launcher_backup = restore_or_record_failure(
                         launcher_fd, "launch", launcher_backup,
-                        "launcher link", rollback_failures,
+                        label="launcher link", rollback_failures=rollback_failures,
                     )
             raise
         finally:
@@ -1723,17 +1725,17 @@ def uninstall_launcher(
                 if icon_removal_attempted:
                     icon_backup = restore_or_record_failure(
                         icon_fd, ICON_NAME, icon_backup,
-                        "application icon", rollback_failures,
+                        label="application icon", rollback_failures=rollback_failures,
                     )
                 if launcher_removal_attempted:
                     launcher_backup = restore_or_record_failure(
                         launcher_fd, "launch", launcher_backup,
-                        "launcher link", rollback_failures,
+                        label="launcher link", rollback_failures=rollback_failures,
                     )
                 if desktop_removal_attempted:
                     desktop_backup = restore_or_record_failure(
                         applications_fd, DESKTOP_NAME, desktop_backup,
-                        "desktop entry", rollback_failures,
+                        label="desktop entry", rollback_failures=rollback_failures,
                     )
             raise
         finally:
