@@ -1368,7 +1368,6 @@ signal_worker_tree() {
 
 signal_worker_consumers_kill() {
     local process_dir process_pid leader_start='' member_start=''
-    local consumers_alive=false
     local -a fields=() process_stat=()
 
     for process_dir in /proc/[0-9]*; do
@@ -1380,34 +1379,29 @@ signal_worker_consumers_kill() {
             escalate_owned_process "${process_pid}" "${member_start}" "${WORKER_PGID}" || true
         fi
     done
-    # Presence is a separate veto, including members without a readable token.
+    # All deliveries above have been attempted. Any remaining or uncertain
+    # consumer vetoes leader retirement, even without a readable token.
     for process_dir in /proc/[0-9]*; do
         process_pid=${process_dir##*/}
         [[ ${process_pid} != "${WORKER_PGID}" && ${process_pid} != "${WORKER_PID}" ]] || continue
         if ! { mapfile -d '' -n 1 process_stat <"${process_dir}/stat"; } 2>/dev/null \
             || [[ ${process_stat[0]-} != *$'\n' ]]; then
-            # shellcheck disable=SC2310 # Do not retire a leader while lookup is uncertain.
-            if [[ -d ${process_dir} ]] || ! process_directory_is_absent "${process_dir}"; then
-                consumers_alive=true
-            fi
+            [[ ! -d ${process_dir} ]] || return 0
+            # shellcheck disable=SC2310 # An uncertain lookup vetoes cleanup.
+            process_directory_is_absent "${process_dir}" || return 0
             continue
         fi
-        if ! IFS=' ' read -r -a fields <<<"${process_stat[0]##*) }" \
-            || ((${#fields[@]} < 20)) \
-            || [[ ! ${fields[3]} =~ ^(0|[123456789][0123456789]*)$ ]]; then
-            consumers_alive=true
-        elif [[ ${fields[3]} == "${WORKER_PGID}" ]]; then
-            # A terminal thread-group leader can still share open files
-            # with a live sibling. Missing proof keeps the retirement veto.
-            # shellcheck disable=SC2310 # Quiescence requires two complete task inventories.
-            if [[ ${fields[0]} != Z && ${fields[0]} != X ]] \
-                || [[ ! ${fields[19]} =~ ^[1-9][0-9]*$ ]] \
-                || ! process_threads_are_quiescent "${process_pid}" "${fields[19]}"; then
-                consumers_alive=true
-            fi
-        fi
+        IFS=' ' read -r -a fields <<<"${process_stat[0]##*) }" || return 0
+        ((${#fields[@]} >= 20)) || return 0
+        [[ ${fields[3]} =~ ^(0|[123456789][0123456789]*)$ ]] || return 0
+        [[ ${fields[3]} == "${WORKER_PGID}" ]] || continue
+        # A terminal thread-group leader can still share open files with
+        # a live sibling. Missing proof keeps the retirement veto.
+        [[ ${fields[0]} == Z || ${fields[0]} == X ]] || return 0
+        [[ ${fields[19]} =~ ^[1-9][0-9]*$ ]] || return 0
+        # shellcheck disable=SC2310 # Quiescence requires two complete task inventories.
+        process_threads_are_quiescent "${process_pid}" "${fields[19]}" || return 0
     done
-    [[ ${consumers_alive} == false ]] || return 0
     # shellcheck disable=SC2310 # The launch identity still gates leader delivery.
     if process_has_worker_group_identity "${WORKER_PGID}" '' member_start \
         && process_is_session_group_leader "${WORKER_PGID}" '' leader_start false \
