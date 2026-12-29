@@ -5291,6 +5291,11 @@ process_is_session_group_leader 900001 "$BASHPID" leader false
 process_is_direct_child_of 900001 "$BASHPID" child false
 [[ $leader == 12345 && $child == 12345 ]]
 process_is_direct_child_of 900002 "$BASHPID" child false && exit 81
+# A different start time alone cannot release a mismatched PID record.
+original=$(<900002/stat)
+printf '%s\n' "${original/#900002/900005}" >900002/stat
+process_is_running 900002 12344 || exit 122
+printf '%s\n' "$original" >900002/stat
 printf 'direct\n'
 ''' + failed_split + r'''
 process_is_session_group_leader 900001 "$BASHPID" partial false && exit 87
@@ -6053,7 +6058,7 @@ done
         case $outcome in
             interrupted) unset -v "$2"; return 143 ;;
             foreign) printf -v "$2" '%s' 900099; return 0 ;;
-            lost|zombie) unset -v "$2"; return 127 ;;
+            lost|zombie|parent) unset -v "$2"; return 127 ;;
             *) printf -v "$2" '%s' "$3"; return "$outcome" ;;
         esac
     }
@@ -6061,12 +6066,13 @@ done
         [[ $outcome == group || ( $outcome == early && $WORKER_PGID == 900001 && -z $WORKER_PGID_START_TIME ) ]]
     }
     expected_pid=900001
-    for outcome in direct group malformed interrupted foreign lost 127 143 0 early zombie; do
+    for outcome in direct group malformed parent interrupted foreign lost 127 143 0 early zombie; do
         WORKER_PGID=900003 WORKER_PGID_START_TIME=777
         WORKER_PID=$expected_pid WORKER_PID_START_TIME=12344 WAITED_WORKER_STATUS=''
         parent=1 ticks=12345 calls=0 pauses=0 result=0
         if [[ $outcome == direct ]]; then parent=$BASHPID; fi
         if [[ $outcome == malformed ]]; then ticks='12_345'; fi
+        if [[ $outcome == parent ]]; then parent=1_7; fi
         write_gui_child 900001 "$parent" "$ticks"
         case $outcome in
             early) WORKER_PGID='' WORKER_PGID_START_TIME='' ;;
@@ -6079,7 +6085,7 @@ done
         esac
         wait_for_worker_exit 1 || result=$?
         case $outcome in
-            direct|group|malformed|early) [[ $calls == 0 && $result == 1 ]] || exit 83 ;;
+            direct|group|malformed|parent|early) [[ $calls == 0 && $result == 1 ]] || exit 83 ;;
             interrupted|foreign|zombie) [[ $calls == 1 && $result == 1 ]] || exit 84 ;;
             lost) [[ $calls == 1 && $result == 0 && -z $WAITED_WORKER_STATUS ]] || exit 85 ;;
             *) [[ $calls == 1 && $result == 0 && $WAITED_WORKER_STATUS == "$outcome" ]] || exit 86 ;;
