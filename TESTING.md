@@ -3365,6 +3365,9 @@ The automated suite checks, among other things:
   successful worker write, substitute an identical receipt on another inode
   and require 73 even if closing the capture also fails. Check the original
   descriptor identity, unchanged result path and metadata cleanup veto.
+  With the original receipt intact, fail only the close after a successful
+  worker write. Require the warning, status 74, an unchanged result path,
+  recovery advice and removal of the authenticated receipt without a veto.
   Exercise usage,
   dependency and platform refusals, a failed runtime probe with nonempty
   output, dialog fallback and EXIT cleanup with ordinary stderr, closed

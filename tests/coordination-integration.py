@@ -3397,17 +3397,19 @@ case $1 in
         trap 'if ! remove_active_private_aria2_sensitive_metadata; then printf "sweep vetoed\n" >&2; fi' EXIT
         validate_final_media_file() { [[ $# == 2 && $1 == "$PWD/clip.mkv" && $2 == video ]] || exit 85; }
         fault=$3
-        if [[ $fault == replaced* ]]; then
+        if [[ $fault == replaced* || $fault == close ]]; then
             run_supervised_command() {
                 [[ $4 == fixture && $5 == publish-media ]] || exit 90
                 [[ metadata/published-path -ef /proc/$BASHPID/fd/1 ]] || exit 92
                 printf '%s\n' "${PUBLICATION_RECORD_IDENTITY-}" >created
                 printf '%s\n' "$FINAL_OUTPUT_DIR/clip.mkv"
-                mv -- metadata/published-path held
-                cp -- held metadata/published-path
+                if [[ $fault == replaced* ]]; then
+                    mv -- metadata/published-path held
+                    cp -- held metadata/published-path
+                fi
                 DOWNLOAD_STATUS=0
-                if [[ $fault == replaced-close ]]; then
-                    exec() { printf 'refused\n' >close-attempt; return 1; }
+                if [[ $fault == *close ]]; then
+                    exec() { printf '%s\n' "$DOWNLOAD_STATUS" >close-attempt; return 1; }
                 fi
             }
             normalize_path_record() { exit 91; }
@@ -3427,6 +3429,7 @@ exit 86
             ('publish', 'dangling', 73, refusal, events),
             ('publish', 'replaced', 73, b'unable to record the published media destination.', events),
             ('publish', 'replaced-close', 73, b'unable to record the published media destination.', events),
+            ('publish', 'close', 74, b'unable to publish the final media safely (status 74).', events),
         ):
             with self.subTest(stage=stage, fault=fault), tempfile.TemporaryDirectory() as work:
                 root = Path(work).resolve()
@@ -3452,19 +3455,22 @@ exit 86
                 self.assertEqual(result.stdout, output)
                 self.assertIn(b'Error: ' + message + b'\n', result.stderr)
                 if stage == 'publish':
-                    self.assertIn(b'sweep vetoed\n', result.stderr)
+                    self.assertEqual(b'sweep vetoed\n' in result.stderr, fault != 'close')
                     self.assertEqual((root / 'record').read_bytes(), os.fsencode(media) + b'\n')
+                    if fault.endswith('close'):
+                        expected = b'0\n' if fault == 'close' else b'73\n'
+                        self.assertEqual((root / 'close-attempt').read_bytes(), expected)
+                        self.assertIn(b'Warning: unable to close the private command output.\n', result.stderr)
                     if fault.startswith('replaced'):
                         held = (root / 'held').stat()
                         self.assertEqual((root / 'created').read_bytes(), f'{held.st_dev}:{held.st_ino}\n'.encode())
                         self.assertFalse(os.path.samestat(held, receipt.stat()))
                         self.assertEqual(receipt.read_bytes(), os.fsencode(root / 'destination/clip.mkv') + b'\n')
-                        if fault == 'replaced-close':
-                            self.assertEqual((root / 'close-attempt').read_bytes(), b'refused\n')
-                            self.assertIn(b'unable to close the private command output.', result.stderr)
                     else:
                         self.assertIn(b'local recovery location before use: ' + os.fsencode(media), result.stderr)
-                        if fault == 'directory':
+                        if fault == 'close':
+                            self.assertFalse(os.path.lexists(receipt))
+                        elif fault == 'directory':
                             self.assertTrue(receipt.is_dir())
                         elif fault == 'alias':
                             self.assertTrue(receipt.samefile(media))
