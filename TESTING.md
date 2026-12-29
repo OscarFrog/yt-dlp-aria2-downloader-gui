@@ -4098,8 +4098,11 @@ Veto the first group observation and require the second to recover status
 65. With both observations inconclusive, require the missing-catalogue
 diagnostic and leave collection to EXIT. Verify the final worker status,
 the progress events and the absence of a published catalogue in both cases.
-For a stalled analysis dialog, require the specific
-error, retain the dialog PID through EXIT and avoid a replacement window.
+For the delayed reader, require a wait for the registered Zenity PID after
+the first confirmed exit, without another probe.
+For a stalled analysis dialog, require 21 observations across 20 pauses
+and the specific error. Retain the dialog PID through EXIT and avoid a
+replacement window.
 Fail each polling pause independently with a live child. Check the channel
 state at injection and its closure before shutdown, the technical status
 and the fixed diagnostic when shutdown remains unconfirmed.

@@ -2717,19 +2717,28 @@ exec_zenity() {
     [[ $status == 1 && -z $line ]] || exit 92
     printf 'eof\n'
 }
-released=false
+reader_state=blocked
 gui_children_are_running() {
-    if [[ $released == false ]]; then
+    if [[ $reader_state == blocked ]]; then
         [[ -z $PROGRESS_CHANNEL_FD ]] || exit 93
-        released=true
+        reader_state=released
         printf 'closed\n' >&"$gate" || exit 94
     fi
-    original_presence
+    # Once the reader has finished, collect its status without another probe.
+    [[ $reader_state == released ]] || exit 96
+    original_presence && return 0
+    reader_state=finished
+    return 1
+}
+wait() {
+    [[ $reader_state == finished && $# == 1 && $1 == "$ZENITY_PID" && $1 == "$!" ]] || exit 97
+    reader_state=collected
+    builtin wait "$@"
 }
 show_error() { printf '%s\n' "$1" >&2; }
 ''' + delayed + r'''
 wait_for_arte_catalogue
-[[ $released == true && -z $ZENITY_PID && -z $PROGRESS_CHANNEL_FD ]] || exit 95
+[[ $reader_state == collected && -z $ZENITY_PID && -z $PROGRESS_CHANNEL_FD ]] || exit 95
 '''
     presence = source.index('gui_children_are_running() {')
     early = source[presence:source.index('\n}', presence) + 2].replace(

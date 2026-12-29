@@ -481,6 +481,9 @@ The GUI opens the track analysis FIFO for reading and writing before
 launching Zenity. The child opens its input before closing the inherited
 writer. A ready catalogue can therefore finish before the reader runs,
 without losing progress or holding the channel open after the last write.
+After closing its writer, the GUI waits for the analysis dialog to finish.
+It checks once more after the last allowed pause and collects the status
+as soon as exit is confirmed. A later probe cannot override that result.
 A channel open failure launches no analysis dialog. A failed polling pause
 before or after closing the channel is a technical failure (status 1).
 The GUI closes its writer before requesting shutdown. If a pause fails

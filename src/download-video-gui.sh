@@ -3176,22 +3176,19 @@ wait_for_arte_catalogue() {
     PROGRESS_CHANNEL_FD=''
     # Only Zenity is registered until selection finishes. Its main thread can
     # exit while a sibling still holds the progress channel.
-    for ((attempt = 0; attempt < 20; attempt++)); do
-        [[ ${pause_failed} == false ]] || break
-        # shellcheck disable=SC2310 # Probe liveness without granting signal authority.
-        gui_children_are_running || break
-        if ! sleep 0.1; then
-            pause_failed=true
-            break
+    # Observe after the final pause, but never probe again after confirmed exit.
+    attempt=0
+    # shellcheck disable=SC2310 # Uncertainty vetoes a blocking wait.
+    while [[ ${pause_failed} == false ]] && gui_children_are_running; do
+        if ((attempt >= 20)); then
+            fail_arte_analysis_dialog 'The track analysis dialog did not close.'
         fi
+        sleep 0.1 || pause_failed=true
+        ((attempt += 1))
     done
     # A timer failure supplies no dialog status or permission to reuse its PID.
     if [[ ${pause_failed} == true ]]; then
         fail_arte_analysis_dialog 'Unable to wait for the track analysis dialog.'
-    fi
-    # shellcheck disable=SC2310 # A nonresponsive dialog is a bounded failure.
-    if gui_children_are_running; then
-        fail_arte_analysis_dialog 'The track analysis dialog did not close.'
     fi
     wait "${ZENITY_PID}" || status=$?
     ZENITY_PID=''
