@@ -29,6 +29,54 @@ PY_PROCESS_ABSENCE
     [[ ${absent} == 1 ]]
 }
 
+# Publish the start time only after checking the whole session-leader record.
+# The caller selects which process names it can accept without a parent.
+read_session_leader_start() {
+    (($# == 5)) || return 2
+    [[ $5 == any || $5 == single-line-without-parent ]] || return 2
+    local pid=$1
+    local expected_parent=$2
+    local output_variable=$3
+    local allow_zombie=$4
+    local -a stat_record=()
+    local process_state=''
+    local process_parent=''
+    local process_group=''
+    local process_session=''
+    local process_start_time=''
+    local -a process_fields=()
+
+    # A negative kill target is trusted only after proving the complete Linux
+    # session-leader identity that was adopted from the current worker tree.
+    [[ ${pid} =~ ^[1-9][0-9]*$ ]] || return 1
+    [[ -r /proc/${pid}/stat ]] || return 1
+    if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
+        || [[ ${stat_record[0]-} != *$'\n' ]]; then
+        return 1
+    fi
+    [[ $5 == any || -n ${expected_parent} || ${stat_record[0]%$'\n'} != *$'\n'* ]] || return 1
+    IFS=' ' read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
+    ((${#process_fields[@]} > 19)) || return 1
+    process_state=${process_fields[0]}
+    process_parent=${process_fields[1]}
+    process_group=${process_fields[2]}
+    process_session=${process_fields[3]}
+    process_start_time=${process_fields[19]}
+
+    [[ ${process_state} != X ]] || return 1
+    if [[ ${allow_zombie} != true && ${process_state} == Z ]]; then
+        return 1
+    fi
+    [[ ${process_group} == "${pid}" && ${process_session} == "${pid}" ]] \
+        || return 1
+    [[ -z ${expected_parent} || ${process_parent} == "${expected_parent}" ]] \
+        || return 1
+    [[ ${process_start_time} =~ ^[1-9][0-9]*$ ]] || return 1
+    kill -0 -- "-${pid}" 2>/dev/null || return 1
+    printf -v "${output_variable}" '%s' "${process_start_time}" || return 1
+    return 0
+}
+
 # Requests return 75 only before delivery or on a refused send.
 # Other failures (including close after delivery) must not trigger a retry.
 signal_owned_process() {

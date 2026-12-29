@@ -5202,7 +5202,7 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
         # A modeled leader can use a multiline name without changing the host's
         # process inventory. Never send a real signal to a synthetic PID.
         direct = ('process_is_running', 'process_is_session_group_leader',
-                  'process_is_direct_child_of')
+                  'read_session_leader_start', 'process_is_direct_child_of')
         # A failed split may still assign a plausible prefix of the ticks.
         failed_split = r'''
 read() {
@@ -5290,6 +5290,9 @@ done
 process_is_session_group_leader 900001 "$BASHPID" leader false
 process_is_direct_child_of 900001 "$BASHPID" child false
 [[ $leader == 12345 && $child == 12345 ]]
+status=0
+read_session_leader_start 900001 "$BASHPID" unchanged false invalid || status=$?
+[[ $status == 2 && ! -v unchanged ]] || exit 123
 process_is_direct_child_of 900002 "$BASHPID" child false && exit 81
 # A different start time alone cannot release a mismatched PID record.
 original=$(<900002/stat)
@@ -5910,7 +5913,9 @@ signal_download_session_members KILL 900010
                                                 'process_threads_are_quiescent', 'process_directory_is_absent',
                                                 'gui_children_are_running', 'reap_gui_children', 'stop_gui_children'),
              common + r'''
-process_is_session_group_leader 900001 '' unknown false && exit 83
+status=0
+process_is_session_group_leader 900001 '' unknown false || status=$?
+[[ $status == 1 && ! -v unknown ]] || exit 83
 ZENITY_PID=900001
 PROGRESS_MONITOR_PID='' PROGRESS_MONITOR_START_TIME=''
 signal_owned_process() {
@@ -6215,12 +6220,12 @@ test_runner_pid_has_group_identity 900001 900001 '' 123 && exit 91
         ):
             with self.subTest(source=filename), tempfile.TemporaryDirectory(dir=self.root) as root:
                 source = (PROJECT / filename).read_text(encoding='utf-8')
-                if 'process_directory_is_absent' in names or 'process_threads_are_quiescent' in names:
+                if set(names) & {'process_directory_is_absent', 'process_threads_are_quiescent', 'read_session_leader_start'}:
                     source += (SOURCE_DIR / 'private-process-signals.sh').read_text(encoding='utf-8')
                 program = r'''set -euo pipefail
 leader=''
 child=''
-unset -v partial
+unset -v partial unknown unchanged
 kill() { local IFS=' '; [[ $1 == -0 ]] || printf '%s\n' "$*"; }
 mkdir 900003
 for pid in 900001 900002; do
@@ -7342,6 +7347,7 @@ printf '%s %s\n' "$status" "$observed"
         signals = gui[gui.index('signal_worker_tree() {'):gui.index('wait_for_worker_exit() {')]
         # Import only the read-only dependencies. All delivery helpers remain doubles.
         library = (SOURCE_DIR / 'private-process-signals.sh').read_text(encoding='utf-8')
+        identity += self.shell_function(library, 'read_session_leader_start')
         identity += self.shell_function(library, 'process_threads_are_quiescent')
         identity += self.shell_function(library, 'process_directory_is_absent')
         program = (identity + signals).replace('/proc/', './') + r'''set -euo pipefail
@@ -7836,8 +7842,8 @@ printf '%s\n' "$status"
             bundle.mkdir()
             entry = bundle / filename
             shutil.copy2(SOURCE_DIR / filename, entry)
-            functions = ('signal_owned_process escalate_owned_process process_group_is_absent '
-                         'process_threads_are_quiescent')
+            functions = ('process_is_session_group_leader signal_owned_process escalate_owned_process '
+                         'process_group_is_absent process_threads_are_quiescent read_session_leader_start')
             probe = '' if missing else f'\n    declare -f {functions} || exit 43\n    exit 42'
             source, count = re.subn(r'^    source "[^"]+/private-process-signals[.]sh" [|][|] exit 66$',
                                     lambda match: ('' if omit else match[0]) + probe,
@@ -7881,6 +7887,7 @@ printf '%s\n' "$status"
                 self.assertIn("<<'PY_SIGNAL_OWNED'", result.stdout)
                 self.assertIn("<<'PY_GROUP_ABSENT'", result.stdout)
                 self.assertIn('process_threads_are_quiescent ()', result.stdout)
+                self.assertIn('read_session_leader_start "$@"', result.stdout)
             return result.stdout
 
     def test_each_entry_point_requires_its_signal_library(self):
@@ -7888,7 +7895,7 @@ printf '%s\n' "$status"
             with self.subTest(target=filename):
                 self.assertIn("<<'PY_ESCALATE_OWNED'", self.loaded_signal_functions(filename))
                 self.loaded_signal_functions(filename, omit=True)
-                for name in ('process_group_is_absent', 'process_threads_are_quiescent'):
+                for name in ('process_group_is_absent', 'process_threads_are_quiescent', 'read_session_leader_start'):
                     with self.subTest(missing=name):
                         self.loaded_signal_functions(filename, missing=name)
 

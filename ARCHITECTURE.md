@@ -857,9 +857,12 @@ A zombie thread leader remains active while
 any sibling thread can still use resources.
 
 The engine and GUI load `src/private-process-signals.sh` beside the physical
-entry point. The library checks for absent process directories, absent groups
-and quiescent threads. It also provides identity-bound signaling and escalation.
-Both entry points require the group and thread checks before launching work.
+entry point. The library checks session leaders, absent process directories,
+absent groups and quiescent threads. It also provides identity-bound signaling
+and escalation. Both entry points require the leader, group and thread checks
+before launching work. The leader check reads a single record and returns
+the start time only after verifying the process group, session and any
+expected parent.
 Each caller validates its own group ID and owns its traps, grace periods and
 cleanup decisions. The CLI sentinel runs in a separate shell and keeps its
 own thread check.
@@ -873,9 +876,9 @@ name in a complete LF-terminated procfs stat record on explicit spaces.
 A signal handler can inherit the temporary IFS of an interrupted read.
 That must not change the process identity check. A newline or closing
 parenthesis inside a member name does not change its session or start ticks.
-Token-only leader authentication retains
-its stricter multiline-name refusal. Incomplete evidence never grants
-delivery authority or confirms that the last consumer has exited.
+Only the GUI requires a single-line leader name when it has no confirmed
+parent. Incomplete evidence never grants delivery authority or confirms
+that the last consumer has exited.
 
 Timed runtime and FFprobe commands use `src/private-process-supervisor.py`. It
 remains in its caller's outer SID. Its direct child resets signal dispositions
