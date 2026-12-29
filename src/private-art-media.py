@@ -749,7 +749,23 @@ def file_identity(metadata: os.stat_result) -> list[int]:
     return [metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns]
 
 
+def probe_component_stream(path: Path, kind: str) -> dict:
+    """Require one stream at physical index zero before choosing an FFprobe selector."""
+    probe = run_probe(["-show_streams", "-show_entries",
+                       "stream=index,codec_type,codec_name,start_time,duration,time_base,sample_rate,initial_padding:"
+                       "stream_tags:stream_disposition", str(path)])
+    streams = probe.get("streams")
+    stream = streams[0] if isinstance(streams, list) and len(streams) == 1 else None
+    if (not isinstance(stream, dict) or stream.get("codec_type") != kind
+            or type(stream.get("index")) is not int or stream["index"] != 0):
+        raise MediaError("Source component contains unexpected streams")
+    if kind == "audio":
+        check_stream_role(stream, kind)
+    return stream
+
+
 def probe_components(plan: dict, expected: dict) -> dict:
+    """Measure each source before assigning its output index and recording its identity."""
     paths = component_paths(plan, expected)
     result = {"version": 1, "plan_digest": expected["plan_digest"],
               "selection_digest": expected["selection_digest"], "streams": [], "packet_evidence": {}, "files": []}
@@ -759,20 +775,7 @@ def probe_components(plan: dict, expected: dict) -> dict:
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid() or metadata.st_size <= 0:
             raise MediaError("Retained source component is missing or unsafe")
         identity = file_identity(metadata)
-        probe = run_probe(["-show_streams", "-show_entries",
-                           "stream=index,codec_type,codec_name,start_time,duration,time_base,sample_rate,initial_padding:"
-                           "stream_tags:stream_disposition", str(path)])
-        streams = probe.get("streams")
-        kind = "video" if index == 0 else "audio"
-        # The unfiltered component probe must report a single stream at
-        # index zero before that index can be used as an FFprobe selector.
-        if (not isinstance(streams, list) or len(streams) != 1 or not isinstance(streams[0], dict)
-                or streams[0].get("codec_type") != kind
-                or type(streams[0].get("index")) is not int or streams[0]["index"] != 0):
-            raise MediaError("Source component contains unexpected streams")
-        stream = streams[0]
-        if kind == "audio":
-            check_stream_role(stream, kind)
+        stream = probe_component_stream(path, "video" if index == 0 else "audio")
         duration = duration_from_stream(stream) or decimal_value(selected.get("duration"), positive=True)
         if duration is None:
             raise MediaError("Source component duration is unavailable")
