@@ -5250,9 +5250,7 @@ process_is_running "$candidate" 12345 || exit 94
 process_is_running "$candidate" 12344 && exit 95
 [[ $? == 1 && $probes == 5 ]] || exit 96
 candidate=900008
-: >progress.log
 WORKER_PID=900008 LOG_FILE=progress.log
-exec 3<progress.log
 python3() {
     [[ $1 == -I && $2 == -S && $3 == -B && $4 == - && $5 == ./900008 ]] || exit 90
     printf 'attempt\n' >>attempts
@@ -5263,23 +5261,28 @@ python3() {
     printf '1\n'
     return 71
 }
+consume_log_data() { printf 'read %s\n' "$1"; }
 drain_progress_log() { printf 'drained\n'; }
 render_tick() { printf 'render\n'; }
 sleep() {
     [[ $1 == 0.4 && ! -s retry ]] || exit 98
     printf 'tick\n' >retry
 }
-for reader in transient persistent; do
-    : >attempts
-    : >retry
-    status=0
-    (monitor_worker_progress) 2>diagnostic || status=$?
-    [[ $(<attempts) == $'attempt\nattempt' && $(<retry) == tick ]] || exit 91
-    if [[ $reader == transient ]]; then
-        [[ $status == 0 && ! -s diagnostic ]] || exit 92
-    else
-        [[ $status == 1 && $(<diagnostic) == 'Error: unable to confirm download worker presence.' ]] || exit 93
-    fi
+# A busy log must not turn a scheduled retry into an immediate second failure.
+for sample in '' data; do
+    printf '%s' "$sample" >progress.log
+    for reader in transient persistent; do
+        : >attempts
+        : >retry
+        status=0
+        (monitor_worker_progress) 3<progress.log 2>diagnostic || status=$?
+        [[ $(<attempts) == $'attempt\nattempt' && $(<retry) == tick ]] || exit 91
+        if [[ $reader == transient ]]; then
+            [[ $status == 0 && ! -s diagnostic ]] || exit 92
+        else
+            [[ $status == 1 && $(<diagnostic) == 'Error: unable to confirm download worker presence.' ]] || exit 93
+        fi
+    done
 done
 '''
         common = monitor + r'''
@@ -5774,7 +5777,8 @@ wait_for_download_exit 1
                  'wait 23\nwait 143\nwait 127\nwait 0\nwait interrupted\nheld\nwait 23\n'
                  'wait unavailable\nheld\nwait unavailable\nheld\nwait unavailable\n'),
             ('progress-monitor.sh', ('process_is_running', 'monitor_worker_progress', 'monitor_stderr'),
-             monitor_retry, 'alive\nrender\ndrained\nrender\nrender\n'),
+             monitor_retry, 'alive\nrender\ndrained\nrender\nrender\n'
+                            'read data\nrender\ndrained\nrender\nread data\nrender\n'),
             ('tests/progress-monitor-integration.sh', ('process_is_running', 'process_directory_is_absent'),
              refused_monitor, 'alive\n'),
             ('download-video.sh', ('process_threads_are_quiescent', 'signal_download_session_members'),

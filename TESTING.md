@@ -5298,9 +5298,10 @@ from an unavailable, interrupted or foreign wait. A different direct
 child must never be collected as the original worker. Exercise replacement
 before group publication and retain a same-generation zombie without a wait
 result until the process directory is confirmed absent.
-Simulate an absence reader that prints 1 then fails. Require one
-retry, a final drain only after recovery, and a technical failure without
-a drain on persistent faults. Exercise a progress event split across
+Simulate an absence reader that prints 1 then fails with both empty and
+nonempty progress logs. Require one 400 ms polling pause before the retry,
+a final drain only after recovery, and a technical failure without a drain
+on persistent faults. Exercise a progress event split across
 worker exit without a final newline. The complete event must render.
 A distinct read error during polling or final drain must drop the pending
 prefix and report unavailable progress without skipping result verification.

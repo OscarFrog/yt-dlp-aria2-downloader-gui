@@ -1262,7 +1262,8 @@ monitor_worker_progress() {
         fi
 
         render_tick
-        if [[ -z ${chunk} ]]; then
+        # Even with fresh data, give a failed presence check one polling interval to recover.
+        if [[ -z ${chunk} || ${observation_failed} == true ]]; then
             # Isolate only the timer. The monitor must retain its live output
             # and its log offset for the whole pause.
             sleep 0.4 3<&- 0<>/dev/null 1>&0 2>&0 || {
