@@ -7994,7 +7994,8 @@ printf '%s\n' "$status"
                 self.assertNotIn('process_threads_are_quiescent', result.stdout)
             else:
                 self.assertEqual(result.returncode, 42, result.stderr)
-                self.assertIn("<<'PY_SIGNAL_OWNED'", result.stdout)
+                for marker in ('PY_SIGNAL_OWNED', 'PY_ESCALATE_OWNED'):
+                    self.assertIn(f"""python3 -I -S -B - "$@" <<'{marker}'""", result.stdout)
                 self.assertIn("<<'PY_GROUP_ABSENT'", result.stdout)
                 self.assertIn('process_threads_are_quiescent ()', result.stdout)
                 self.assertIn('read_session_leader_start "$@"', result.stdout)
@@ -8003,7 +8004,7 @@ printf '%s\n' "$status"
     def test_each_entry_point_requires_its_signal_library(self):
         for filename in ('download-video.sh', 'download-video-gui.sh'):
             with self.subTest(target=filename):
-                self.assertIn("<<'PY_ESCALATE_OWNED'", self.loaded_signal_functions(filename))
+                self.loaded_signal_functions(filename)
                 self.loaded_signal_functions(filename, omit=True)
                 for name in ('process_group_is_absent', 'process_threads_are_quiescent',
                              'read_session_leader_start', 'read_direct_child_start'):
