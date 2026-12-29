@@ -969,8 +969,9 @@ class ObservationFailureTests(unittest.TestCase):
                         with self.assertRaises(PermissionError) as caught:
                             witness.remember(773, {'start': 7})
                         self.assertIs(caught.exception, first)
-                        if state.endswith('close-error'):
-                            self.assertTrue(any('close' in note for note in first.__notes__))
+                        notes = ([f'HLS cleanup also failed (identity handle close, errno {errno.EIO})']
+                                 if state.endswith('close-error') else [])
+                        self.assertEqual(getattr(first, '__notes__', []), notes)
                     elif state == 'replaced':
                         with self.assertRaisesRegex(AssertionError, 'identity changed'):
                             witness.remember(773, {'start': 7})
@@ -1054,6 +1055,7 @@ class ObservationFailureTests(unittest.TestCase):
                 with (mock.patch.object(module, 'direct_children', return_value=set()),
                       mock.patch.object(module, 'identity', return_value={'start': 1}),
                       mock.patch.object(module.ctypes, 'CDLL', return_value=SimpleNamespace(prctl=prctl)),
+                      mock.patch.object(module.ctypes, 'get_errno', return_value=errno.EPERM),
                       mock.patch.object(module.socket, 'socket', create),
                       mock.patch.object(Path, 'lstat', lstat),
                       mock.patch.object(module, 'os', SimpleNamespace(**{**vars(os), 'open': open_config, 'close': close_config})),
@@ -1086,8 +1088,10 @@ class ObservationFailureTests(unittest.TestCase):
                 else:
                     self.assertFalse(config.exists())
                 if case == 'secondary-close-and-restore':
-                    self.assertTrue(any('listener' in note for note in primary.__notes__))
-                    self.assertTrue(any('subreaper' in note for note in primary.__notes__))
+                    self.assertEqual(getattr(primary, '__notes__', []), [
+                        f'HLS cleanup also failed (listener, errno {errno.EIO})',
+                        f'HLS cleanup also failed (subreaper, errno {errno.EPERM})',
+                    ])
 
 
     def test_hls_capture_loop_note_preserves_the_original_census_refusal(self):
