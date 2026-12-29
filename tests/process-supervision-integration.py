@@ -5456,7 +5456,23 @@ mkdir -p 900003/task/900003
 ln 900003/stat 900003/task/900003/stat
 escalate_owned_process() { exit 94; }
 '''
+        # Only the GUI requires a successful probe before writing either output.
+        refusal = r'''
+unset -v seen sid
+probes=0 status=0
+kill() { [[ $# == 3 && $1 == -0 && $2 == -- && $3 == 900001 ]] || exit 98; ((++probes)); return 1; }
+'''
         for filename, names, checks, expected_output in (
+            ('src/download-video.sh', direct, refusal + r'''
+process_is_direct_child_of 900001 "$BASHPID" seen false
+[[ $seen == 12345 && $probes == 0 ]] || exit 99
+process_is_direct_child_of 900001 "$BASHPID" seen false sid || status=$?
+[[ $status == 2 && ! -v sid && $probes == 0 ]] || exit 100
+''', ''),
+            ('src/download-video-gui.sh', direct, refusal + r'''
+process_is_direct_child_of 900001 "$BASHPID" seen false sid || status=$?
+[[ $status == 1 && ! -v seen && ! -v sid && $probes == 1 ]] || exit 101
+''', ''),
             ('src/download-video.sh', direct + ('recover_download_pgid', 'download_worker_is_current'), r'''
 discover() {
     DOWNLOAD_WORKER_PID=900005 DOWNLOAD_WORKER_START_TIME=$ticks DOWNLOAD_PGID_FILE=$record
