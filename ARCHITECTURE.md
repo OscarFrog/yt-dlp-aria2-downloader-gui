@@ -79,11 +79,26 @@ The portable desktop entry uses the RPM entry's localized names, keywords,
 categories and startup notification setting. Its stable per-user launcher
 path is a single string in `TryExec` and a quoted command in `Exec`.
 
+The installer checks the resolved data path before dispatch. When
+`XDG_DATA_HOME` is unset or empty, it checks `$HOME/.local/share`.
+A relative path in either case fails with status 1.
+
 The portable launcher manager requires the data root and managed directories to
 be owned by the current user and not writable by group or others, rejects the
 filesystem root, rejects data paths that are not valid UTF-8 desktop-entry
 input, and opens every `XDG_DATA_HOME` component with
-`O_DIRECTORY|O_NOFOLLOW`. Every ancestor, including the intermediate icon
+`O_RDONLY|O_DIRECTORY|O_NOFOLLOW`. Parents must be readable and searchable.
+Directory creation, opening and lock failures use a numeric errno and symbolic
+code when available. The same applies to asset opens and backup link failures.
+Keep the operation on the original OS error through rollback and cleanup.
+This covers inspecting a child directory, preparing the desktop entry or
+icon and publishing the link, icon or desktop entry. The helper reports
+the failed operation with status 70.
+Do not include the underlying exception text in these diagnostics.
+When a second open fails for lack of resources, I/O or access, report that
+the identity could not be confirmed. A missing entry or mismatched inode
+still produces the path-change diagnostic.
+Every ancestor, including the intermediate icon
 directories, must be owned by root or the current user; group/other write
 permission is accepted only with sticky protection. This ancestor exception
 does not relax the stricter ownership and mode checks on the data root and
@@ -101,7 +116,13 @@ link backups in each destination directory allow every already-attempted leaf
 publication or removal to roll back in reverse order when a later step fails.
 Each new backup uses `<prefix>recovery.<24 hex digits>.backup` from creation.
 The owning transaction removes it after commit or successful restoration.
-Later sweeps never claim it. If restoration or cleanup fails, or the process
+When publication or removal fails before changing the original, replacing
+it with a hard link to itself leaves both names in place. The transaction
+reports a failure to remove the extra name as a backup cleanup warning.
+It leaves backups for unconfirmed restorations untouched.
+Later sweeps never claim them. A rollback warning means restoration could
+not be confirmed. A final check can fail after the original is back in
+place. If restoration or cleanup fails, or the process
 dies abruptly, a hidden copy may remain for manual recovery. Earlier
 `<prefix><24 hex digits>.backup` files carry no restoration status and
 remain subject to the historical cleanup rules.
@@ -116,7 +137,11 @@ the original error takes precedence and the close failure is a warning.
 The Bash entrypoint isolates diagnostic writes so a closed descriptor or a
 broken pipe cannot replace the original refusal. It supervises the Python
 helper and keeps ordinary helper failures normalized to status 1.
-HUP, INT, and TERM retain their public 129/130/143 statuses. Before forwarding
+When only the helper returns 129, 130, 137 or 143, the wrapper reports
+that code and returns 1. The files may already have changed. A status of
+137 can also arise from an abrupt termination before cleanup. The wrapper
+reports the status without inferring the cause. HUP, INT and TERM
+received by the wrapper retain their public 129/130/143 statuses. Before forwarding
 TERM the wrapper checks the direct parent in the complete procfs stat record.
 The process name may contain a newline or a closing parenthesis. A failed
 read permits one fresh check. Neither an unverified PID nor an observed
@@ -124,12 +149,23 @@ non-child is signalled. The isolated signal sender checks its own parent,
 opens a Linux pidfd and rechecks the target's direct parent and start ticks.
 Only that descriptor can receive TERM. A changed identity or unavailable
 pidfd operation never triggers a numeric PID fallback.
-During registration the first signal is deferred. Once the helper starts,
-only Bash's `wait -f -p` result confirms collection. With inherited job
-control, a stopped helper still owns its transaction until it terminates.
+Once the helper has started and cancellation is pending, the wrapper
+ignores further HUP, INT and TERM while checking identity and starting
+the sender. The sender inherits this protection from creation. The wrapper
+restores its handlers even when the identity check refuses delivery.
+During registration the first signal is deferred. The wrapper disables
+inherited job control locally before starting the helper. Otherwise Bash
+can report a stop status even with `wait -f` when the helper resumes and
+exits before Bash processes both changes. The helper stays in the wrapper's
+process group and owns its transaction until it terminates. The wrapper
+uses `wait -f -p` for collection and restores shell options on return.
 The wrapper resumes an interrupted wait even if procfs was unreadable.
 Persistent observation failure can prevent cancellation, so the helper may finish normally while
 the wrapper preserves the requested signal status.
+A late signal can also leave the wrapper reporting 129, 130 or 143 after
+the helper has committed the transaction.
+The Python helper installs its own handlers for HUP, INT and TERM even
+when it inherits an ignored disposition, including an ignored HUP.
 The Python handler records the first request without
 raising at an arbitrary bytecode; explicit checkpoints convert it into a
 transaction exception only after the affected resource is registered. Later
@@ -153,7 +189,10 @@ decimal group, session and start fields. A truncated SID cannot exclude a
 member from the group. ESRCH or the kernel's transient reap tuple allows a
 single fresh read. Only a missing path establishes disappearance.
 Capture, exit observation and deadline failures retain priority over later
-group and wait errors. A failed wait still closes the capture pipe. Neither
+group and wait errors. A signal ending only the validator yields no verdict.
+The helper reports the signal number and keeps validation status 65
+(wrapper status 1). A positive exit code remains a validation failure.
+A failed wait still closes the capture pipe. Neither
 closing it nor reporting a warning establishes successful child reaping.
 This covers descendants retaining stdout or the directory FD in the validator
 session. A process that creates a separate session is outside this contract.
@@ -171,6 +210,14 @@ interpreter shutdown. Transaction errors retain their diagnostics and status.
 An absent optional branch remains represented by `None` only at orchestration
 boundaries; backup and rollback helpers explicitly reject or skip it so Python
 can never reinterpret it as the process working directory.
+Installation checks the link type before setting launcher directory permissions
+or clearing stale entries and checks again after the sweep.
+Before the uninstall sweep or any backup, check that an existing `launch`
+entry is a symbolic link, as required at installation. A conflicting file
+or directory stops the transaction before removal of any launcher component.
+An absent link or an absent launcher directory permits partial cleanup.
+Uninstall attempts removal and rollback only for entries that had a backup.
+A missing entry has no prior contents to remove or restore.
 Stale cleanup recognizes only the current and legacy private token formats.
 After that sweep, transaction cleanup owns a launcher stage only once its
 `mkdir` succeeds, even if opening the new directory subsequently fails.

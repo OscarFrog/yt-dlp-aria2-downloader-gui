@@ -2887,13 +2887,23 @@ The automated suite checks, among other things:
   broken stderr. Confirm each diagnostic on the working stream, preserve
   status 2 for usage, 127 for a missing command, 69 for an unsupported
   platform and 1 for an invalid data path, with no stdout or installation.
-- Under inherited Bash job control, stop a disposable launcher helper after
+- During installation and removal, let the helper alone return 129, 130,
+  137 or 143. Require wrapper status 1 and a diagnostic naming the helper
+  status after any earlier message. Check closed stderr separately.
+  Confirm no extra diagnostic on 0, 65, 70 or 75. Also let the disposable
+  helper terminate itself with SIGKILL. Require status 1 and exactly one
+  wrapper advisory for status 137 even if Bash prints its own notice.
+- Start the wrapper with inherited Bash job control in a new session.
+  Confirm its disposable launcher helper stays in the wrapper's process
+  group and job control is disabled during the wait. Stop the helper after
   its PID and the waiter's PID argument agree. Observe the stopped state,
   resume the same helper by pidfd and require its completion message before
   the collected PID and status zero. A stop status cannot finish the wrapper.
+  Check that the caller regains job control on return.
 - After installer cancellation, check the exit status and rollback separately
   from the captured diagnostics. Require a readable regular log without a
-  symlink. An empty log is valid. A traceback in the wrapper or process-group
+  symlink. An empty log is valid. Reject the helper status advisory when
+  the wrapper itself received a signal. A traceback in the wrapper or process-group
   cases, or an installation announcement after early INT, fails the test.
   In the early INT case, verify a real helper name containing both LF and
   a closing delimiter. Its TERM handler must acknowledge the same PID
@@ -2905,7 +2915,12 @@ The automated suite checks, among other things:
   Supply a stale parent and stale start ticks separately at the first
   observation. Require identity refusal after pidfd binding in each case.
   The child with mismatched ticks must accept a release and exit normally.
-  The delayed helper shim must let the isolated signal sender run directly.
+  Verify that the wrapper restores all three handlers after a rejected
+  identity check. The delayed helper shim checks the wrapper's ignored
+  signal mask and sends a second INT to the sender before starting
+  the real Python interpreter. Require the helper's own TERM
+  acknowledgement, collection and absence of any installed files even
+  when the wrapper has already selected status 130.
   A missing log or failed search is a harness error (exit 2).
   Move the validator's real capture pipe above descriptor 1023 when the
   hard limit allows. Check the exact 64 KiB prefix, truncation notice,
@@ -2924,7 +2939,14 @@ The automated suite checks, among other things:
   status 70 and its diagnostic.
 - `.desktop` launcher installation through a stable private link, exact Exec
   escaping, restrictive-path handling, validation, permissions, reinstall, and
-  removal. Compare every byte of the stable link target after reinstall
+  removal. With a regular file in place of `launch`, require uninstall to
+  refuse with helper status 65 and wrapper status 1. Check the inode, mode
+  and contents of the conflicting file alone and with the desktop entry and icon.
+  Verify that a directory in place of a managed file and a failed backup
+  link both identify the affected name without assuming an installation.
+  On install, an existing conflict must leave the launcher directory mode
+  and a stale desktop file with a recognized token unchanged.
+  Compare every byte of the stable link target after reinstall
   and failed validation. An adjacent source directory that differs only
   by a trailing LF must never supply the launcher or the GUI's private
   helpers. The fixture checks the installed link and stops at the first
@@ -2944,15 +2966,55 @@ The automated suite checks, among other things:
   cases preserved. A real staging `mkdir` collision after stale cleanup must preserve the
   original directory, link and target while removing owned temporary files.
   An open failure after successful creation must remove the new stage.
+  Omit the desktop entry, link or icon in turn, retaining its parent.
+  Require exactly the other two removal attempts in order and verify
+  the final state, including the absence of backup files.
+  Refuse icon publication or removal before the original changes, then
+  refuse removal of its extra backup name. Require the original exception,
+  unchanged launcher state, both names on the original inode and exactly
+  one backup cleanup warning.
+  Refuse the final lookup of the icon backup after a rollback and after
+  a successful install or removal. Require one warning in each case.
+  Rollback preserves the initial error and consumes the backup. A committed
+  operation still reports success and retains the old icon backup.
+  Fail the last publication, then refuse restoration of the icon or the
+  launcher link in turn and cleanup of the extra desktop name. Check
+  reverse order, both surviving backups (identity and content or link
+  target), the final state of all three entries and the original exception.
+  Require the rollback warning before the cleanup warning, each exactly once.
   Inject a failure after the last removal and refuse all three restores.
   Require the original exception, reverse restoration order and all three
-  diagnostics. Check each surviving inode and its content or link target
+  diagnostics. Also raise an error after restoring the icon. Check the
+  warning about unconfirmed rollback, the original removal failure and
+  the restored launcher state. For the three failed restores, check each
+  surviving inode and its content or link target
   before and after the next removal, reinstallation and removal.
+  With a relative HOME, check the resolved data path diagnostic when
+  XDG_DATA_HOME is absent and when it is empty. Preserve status 1 with
+  closed or broken stderr and check that the refused path stays absent.
+  Begin the HUP publication test with HUP ignored. The helper must install
+  its own handler, return status 129 and restore the previous entries.
   Overlapping install/uninstall transactions must follow a serial order, each
   publication/removal fault must restore the prior three-leaf state, late root
   or executable-target replacement must reject success, lock/validator waits
   and validator output must remain bounded, and cleanup must retain the primary
-  failure diagnostic. The descriptor ownership fixture injects a late close
+  failure diagnostic. Compare validator exit 9 with a signal 9 that ends
+  only the validator. Require distinct diagnostics, wrapper status 1,
+  cleanup and preservation of the previously installed launcher.
+  Inject directory creation, open, lock, asset inspection and backup errors.
+  Verify the numeric and symbolic cause, including an unknown number.
+  Preserve the original exception without displaying its extra filename or
+  message and check that all original entries remain intact.
+  Fail the child directory lookup during installation and removal. Stop each
+  temporary write after seven bytes. Fail publication of the launcher link,
+  icon and desktop entry separately. For each file, check both access denial
+  and lack of space at publication.
+  Require helper status 70 with the correct operation, numeric and symbolic
+  cause and no new launcher file, link or staging entry.
+  Fail a second open of the data home, a managed branch and the launcher
+  target. Require the system cause without claiming a replacement.
+  Keep the existing missing-target and changed-inode assertions.
+  The descriptor ownership fixture injects a late close
   error on the inspected inode only. Icon, executable and directory refusals
   and an interrupted target inspection must survive it even with closed stderr.
   A close error after successful inspection must still fail the operation.
