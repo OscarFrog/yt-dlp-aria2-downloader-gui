@@ -3276,8 +3276,11 @@ The automated suite checks, among other things:
   of a replacement directory. Pair each completion button label with statuses
   0, 1, 5 and a technical failure. Only 0 and 1 allow actions. On failure
   require the matching diagnostic and the unchanged live log. Check capture
-  removal and actual handoff to a private restart fixture. Check that the
-  GUI rejects a failed final path resolution even when its full or partial
+  removal and actual handoff to a private restart fixture. With errexit
+  active, refuse capture and session removal separately. Require no restart,
+  the cleanup status, the saved-file diagnostic via the dialog or stderr,
+  and unchanged media and receipt bytes. Check that the GUI rejects a
+  failed final path resolution even when its full or partial
   output identifies a regular file inside the destination. Require a real
   call to the resolver double and a positive control for the same record.
   Exercise the engine, GUI and monitor against distinct sibling directories

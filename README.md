@@ -197,6 +197,8 @@ From a ZIP or Git directory instead:
    result, check the destination folder before retrying. The file may
    already be there.
    After success, use **Open folder**, **New download** or **Close**.
+   If cleanup prevents **New download** from opening, the saved file
+   remains in the destination folder.
 
 If the completion dialog or terminal warns that the audio reached the
 expected end but the last video frames could not be verified, the file

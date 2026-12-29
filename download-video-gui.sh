@@ -3988,6 +3988,8 @@ show_success_dialog() {
     local retained_log=''
     local success_action=''
     local success_status
+    local restart_failure='The file was saved, but a new download could not be started.'
+    local removal_status
     local -a success_dialog_arguments=()
 
     if [[ -n ${RESULT_FILE:-} && -d ${RESULT_FILE}.audio-tail && ! -L ${RESULT_FILE}.audio-tail ]]; then
@@ -4038,9 +4040,16 @@ show_success_dialog() {
                 return 1
             fi
             # shellcheck disable=SC2310 # Re-exec would discard ownership.
-            remove_zenity_capture || return 1
+            if ! remove_zenity_capture; then
+                show_error "${restart_failure}"
+                return 1
+            fi
             if [[ -n ${TEMP_DIR} && -d ${TEMP_DIR} ]]; then
-                rm -rf -- "${TEMP_DIR}"
+                rm -rf -- "${TEMP_DIR}" || {
+                    removal_status=$?
+                    show_error "${restart_failure}"
+                    return "${removal_status}"
+                }
             fi
             TEMP_DIR=''
             exec bash "${SCRIPT_PATH}"

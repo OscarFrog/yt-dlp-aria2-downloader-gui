@@ -288,7 +288,10 @@ claiming post-return immutability.
    from being interpreted as Cancel (1).
    If removal fails, keep that registration for the next
    dialog or EXIT. Refuse a new capture or re-exec while ownership or removal
-   is uncertain. This check detects a replaced directory at inspection time
+   is uncertain. If capture or session cleanup blocks New download, report
+   the saved file and the failed restart. Preserve the cleanup status and
+   let EXIT retry. A blocked capture can leave only the stderr fallback.
+   This check detects a replaced directory at inspection time
    and does not exclude a concurrent same-UID rename.
    A separate temporary diagnostic owns one private directory and its
    single-link `diagnostic.txt`. Record both devices and inodes, plus birth

@@ -2572,6 +2572,59 @@ wait
                 if keep_log:
                     self.assertEqual((root / 'live').read_bytes(), b'synthetic log')
 
+    def test_refused_restart_keeps_saved_media_and_cleanup_status(self):
+        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+RUNTIME_TMPDIR=$PWD OUTPUT_DIR=$PWD RESULT_FILE=$PWD/result
+TEMP_DIR=$PWD/session SCRIPT_PATH=$PWD/restart WORKER_STATUS=0
+fault=$1
+exec 3>&1
+trap cleanup EXIT
+exec_zenity() {
+    case $1 in
+        --question) printf 'New download\n'; return 1 ;;
+        --error) printf '%s\n' "$3" >&3 ;;
+        *) exit 81 ;;
+    esac
+}
+rm() {
+    [[ $# == 3 && $1 == -rf && $2 == -- ]] || exit 82
+    if [[ $3 == "$PWD/session" ]]; then
+        if [[ $fault == session && $CLEANUP_DONE == false ]]; then return 37; fi
+    elif [[ $3 == "$PWD"/zenity-capture.???????? ]]; then
+        if [[ $fault == capture ]]; then return 1; fi
+    else
+        exit 83
+    fi
+    command rm "$@"
+}
+# Keep errexit active across the same simple calls as in main.
+handle_worker_result
+exit 84
+'''
+        message = b'The file was saved, but a new download could not be started.'
+        warning = b'Warning: unable to remove the private Zenity capture.\n'
+        for fault, status, stdout, stderr in (
+            ('session', 37, b'--text=' + message + b'\n', b''),
+            ('capture', 1, b'', warning * 3 + b'Error: ' + message + b'\n' + warning),
+        ):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as work:
+                root = Path(work).resolve()
+                media = root / 'media'
+                media.write_bytes(b'complete')
+                record = os.fsencode(media) + b'\n'
+                (root / 'result').write_bytes(record)
+                (root / 'session').mkdir()
+                (root / 'restart').write_text('exit 85\n', encoding='ascii')
+                result = subprocess.run(['bash', '-s', '--', fault], cwd=root, input=actor.encode(),
+                                        capture_output=True, timeout=10)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (status, stdout, stderr))
+                self.assertEqual(media.read_bytes(), b'complete')
+                self.assertEqual((root / 'result').read_bytes(), record)
+                self.assertFalse((root / 'session').exists())
+                self.assertEqual(len(list(root.glob('zenity-capture.*'))), int(fault == 'capture'))
+
     def test_zenity_capture_retains_ownership_after_failed_removal(self):
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))
