@@ -3742,7 +3742,8 @@ run_progress_dialog() {
     local worker_status=''
     local shutdown_confirmed=true
     local cancellation_text='The download was canceled.'
-    local timeout_text='The progress dialog timed out; the download was stopped.'
+    local dialog_failure=''
+    local retry_advice='Check the destination folder before retrying. The file may already be there.'
 
     begin_signal_registration
     # On Linux an O_RDWR guard lets each child open its own direction
@@ -3840,7 +3841,6 @@ run_progress_dialog() {
         fi
         if [[ ${shutdown_confirmed} != true ]]; then
             cancellation_text='Cancellation was requested, but process shutdown could not be confirmed. Active private temporary files will be preserved until shutdown is confirmed.'
-            timeout_text='The progress dialog timed out and process shutdown could not be confirmed. Active private temporary files will be preserved until shutdown is confirmed.'
         fi
 
         # A late Cancel may race with TERM after publication. Only a collected
@@ -3862,21 +3862,19 @@ run_progress_dialog() {
                 --width=420
             : "${ignored_output}"
             exit 130
-        elif ((zenity_status == 5)); then
-            append_session_diagnostic \
-                "${PROGRESS_DIALOG_ERROR_FILE}" \
-                'Progress dialog diagnostic:'
-            show_error_with_log \
-                'Download failed' \
-                "${timeout_text}"
-            exit 1
         else
+            # A dialog failure can race with a successful publication.
+            if ((zenity_status != 5)); then
+                dialog_failure="The progress dialog exited with status ${zenity_status}."
+            elif [[ ${shutdown_confirmed} == true ]]; then
+                dialog_failure='The progress dialog timed out.'
+            else
+                dialog_failure='The progress dialog timed out and process shutdown could not be confirmed. Active private temporary files will be preserved until shutdown is confirmed.'
+            fi
             append_session_diagnostic \
                 "${PROGRESS_DIALOG_ERROR_FILE}" \
                 'Progress dialog diagnostic:'
-            show_error_with_log \
-                'Download failed' \
-                "The progress dialog exited with status ${zenity_status}."
+            show_error_with_log 'Download failed' "${dialog_failure} ${retry_advice}"
             exit 1
         fi
     fi
@@ -3889,9 +3887,7 @@ run_progress_dialog() {
         append_session_diagnostic \
             "${PROGRESS_MONITOR_ERROR_FILE}" \
             'Progress monitor diagnostic:'
-        show_error_with_log \
-            'Download failed' \
-            "${monitor_failure} Check the destination folder before retrying. The file may already be there."
+        show_error_with_log 'Download failed' "${monitor_failure} ${retry_advice}"
         exit 1
     fi
 

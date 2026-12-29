@@ -315,9 +315,11 @@ claiming post-return immutability.
    HUP, INT or TERM (129, 130 or 143). The GUI requests TERM. The timer
    inherits neither the open log nor the progress channel. A failed timer
    preserves its own status. After normal dialog closure the GUI reports
-   the monitor failure and advises checking the destination before retrying.
-   The worker may already have saved the file. The monitor error still
-   yields status 1. Otherwise the dialog outcome retains priority.
+   the monitor failure. Otherwise the dialog outcome retains priority.
+   A monitor failure after normal closure, a dialog timeout or another
+   technical dialog error yields status 1. Advise checking the destination
+   before retrying because the worker may already have saved the file.
+   Only Cancel can be reconciled with a completed download.
    This ordering covers signals Bash can catch, excluding forced KILL and
    dispositions already ignored on entry.
    Graceful delivery targets the authenticated session leader's group

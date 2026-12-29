@@ -2842,7 +2842,9 @@ The automated suite checks, among other things:
   from its start ticks and compare a terminal task with an unreadable task list.
   Require each injected row to be consumed. Live members, changed inventories
   and read/parse/permission errors cannot authorize cleanup;
-- Zenity timeout and unexpected-error handling;
+- Zenity timeout and unexpected-error handling, including after publication.
+  Require status 1, the dialog diagnostic and the advice to check the destination
+  even with worker status 0 or 143. Keep both the file and its receipt intact;
 - folder-chooser fallback behavior on Zenity 4;
 - distinguish a missing `setsid --wait` option from a failed search after
   matching it. Keep status 1 in the engine and 127 in the GUI, including

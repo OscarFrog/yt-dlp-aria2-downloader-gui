@@ -2180,7 +2180,8 @@ esac
         for stage, cancelled, failed in (
             ('capture', b'capture 1\n', b'capture 70\n'),
             ('analysis', b'', b'failure The track analysis dialog failed.\n'),
-            ('progress', b'info\n', b'failure The progress dialog exited with status 70.\n'),
+            ('progress', b'info\n', b'failure The progress dialog exited with status 70. '
+                                    b'Check the destination folder before retrying. The file may already be there.\n'),
         ):
             for mode in ('cancel', 'refused'):
                 with self.subTest(stage=stage, mode=mode), tempfile.TemporaryDirectory() as work:
@@ -2377,12 +2378,13 @@ exit "$code"
                 self.assertEqual((root / 'dialog.err').read_bytes(), b'')
 
     def test_late_cancel_preserves_collected_worker_errors(self):
-        """A late cancel must not hide a worker error or an unconfirmed shutdown."""
+        """Only Cancel can reconcile a saved file, and it cannot override a worker error."""
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))
         actor = source.removesuffix('main "$@"\n') + r'''
 OUTPUT_DIR=$PWD RESULT_FILE=$PWD/result
-ZENITY_COMMAND=(false)
+dialog_status=$3
+ZENITY_COMMAND=(bash -c 'exit "$1"' dialog "$dialog_status")
 PROGRESS_PIPE=$PWD/channel PROGRESS_MONITOR=/dev/null PROGRESS_PROFILE=video
 PROGRESS_DIALOG_ERROR_FILE=/dev/null PROGRESS_MONITOR_ERROR_FILE=/dev/null
 requested=$1 monitor_state=$2
@@ -2410,7 +2412,9 @@ stop_worker() {
 show_success_dialog() { [[ $1 == "$PWD/video.mkv" ]] || exit 83; printf 'success\n'; }
 show_error_with_log() {
     [[ $1 == 'Download failed' ]] || exit 84
-    if [[ $WORKER_STATUS == 0 ]]; then
+    if [[ $dialog_status != 1 ]]; then
+        printf '%s\n' "$2"
+    elif [[ $WORKER_STATUS == 0 ]]; then
         [[ $2 == *'final media file could not be confirmed'* ]] || exit 86
         printf 'unconfirmed\n'
     else
@@ -2433,25 +2437,40 @@ handle_worker_result
                 '--text=Cancellation was requested, but process shutdown could not be confirmed.'
                 ' Active private temporary files will be preserved until shutdown is confirmed.'
             )
-            for status, published, monitor_state, expected, message in (
-                ('0', True, 'stopped', 0, 'success'),
-                ('143', True, 'stopped', 0, 'success'),
-                ('13', True, 'stopped', 13, 'error 13'),
-                ('73', True, 'stopped', 73, 'error 73'),
-                ('missing', True, 'stopped', 130, cancel),
-                ('143', False, 'stopped', 130, cancel),
-                ('73', False, 'stopped', 130, cancel),
-                ('0', False, 'stopped', 1, 'unconfirmed'),
-                ('0', True, 'unconfirmed', 130, uncertain),
-                ('143', True, 'unconfirmed', 130, uncertain),
+            advice = ' Check the destination folder before retrying. The file may already be there.'
+            timeout = 'The progress dialog timed out.' + advice
+            failed = 'The progress dialog exited with status 42.' + advice
+            uncertain_timeout = (
+                'The progress dialog timed out and process shutdown could not be confirmed.'
+                ' Active private temporary files will be preserved until shutdown is confirmed.' + advice
+            )
+            for dialog, status, published, monitor_state, expected, message in (
+                (1, '0', True, 'stopped', 0, 'success'),
+                (1, '143', True, 'stopped', 0, 'success'),
+                (1, '13', True, 'stopped', 13, 'error 13'),
+                (1, '73', True, 'stopped', 73, 'error 73'),
+                (1, 'missing', True, 'stopped', 130, cancel),
+                (1, '143', False, 'stopped', 130, cancel),
+                (1, '73', False, 'stopped', 130, cancel),
+                (1, '0', False, 'stopped', 1, 'unconfirmed'),
+                (1, '0', True, 'unconfirmed', 130, uncertain),
+                (1, '143', True, 'unconfirmed', 130, uncertain),
+                (5, '0', True, 'stopped', 1, timeout),
+                (5, '143', True, 'stopped', 1, timeout),
+                (42, '0', True, 'stopped', 1, failed),
+                (42, '143', True, 'stopped', 1, failed),
+                (5, '0', True, 'unconfirmed', 1, uncertain_timeout),
+                (42, '0', True, 'unconfirmed', 1, failed),
             ):
-                with self.subTest(status=status, published=published, monitor=monitor_state):
+                with self.subTest(dialog=dialog, status=status, published=published, monitor=monitor_state):
                     if published:
                         record.write_bytes(os.fsencode(media) + b'\n')
                     else:
                         record.unlink(missing_ok=True)
-                    result = subprocess.run(['bash', '-s', '--', status, monitor_state], input=actor.encode('utf-8'),
-                                            cwd=root, capture_output=True, timeout=10, check=False)
+                    result = subprocess.run(
+                        ['bash', '-s', '--', status, monitor_state, str(dialog)], input=actor.encode('utf-8'),
+                        cwd=root, capture_output=True, timeout=10, check=False,
+                    )
                     events = f'monitor\ncollected {status}\n{message}\n'.encode('ascii')
                     warning = b'Warning: progress monitor shutdown could not be confirmed.\n'
                     stderr = warning if monitor_state == 'unconfirmed' else b''
