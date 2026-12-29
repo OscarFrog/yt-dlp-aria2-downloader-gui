@@ -2875,10 +2875,11 @@ The automated suite checks, among other things:
   ASCII decimal without leading zeroes, with a default of 20 for an unset or
   empty value. The wait compares elapsed seconds with the requested duration.
   An out-of-range value fails before the GIO launch.
-- Check the portable installer's own refusals with captured, closed and
-  broken stderr. Confirm each diagnostic on the working stream, preserve
-  status 2 for usage, 127 for a missing command, 69 for an unsupported
-  platform and 1 for an invalid data path, with no stdout or installation.
+- Check the portable installer's own refusals without `cat` on PATH. Use
+  captured, closed, full and broken stderr. Compare the complete diagnostics
+  on the working stream, including the final newline. Preserve status 2
+  for usage, 127 for missing Python, 69 for an unsupported platform and 1
+  for an invalid data path, with no stdout or installation.
 - Under inherited Bash job control, stop a disposable launcher helper after
   its PID and the waiter's PID argument agree. Observe the stopped state,
   resume the same helper by pidfd and require its completion message before
