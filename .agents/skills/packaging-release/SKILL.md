@@ -43,13 +43,10 @@ separate release-only boundary.
 
 ## Validate
 
-Use focused package or cleanup integration tests during development. Before
-delivery, run:
-
-```bash
-./tests/run-all.sh --full --jobs 4
-git diff --check
-```
+Use focused package or cleanup integration tests during development.
+Apply [Validation discipline](../../../AGENTS.md#validation-discipline)
+for the shared FULL decision, including any maintainer limit on local scope.
+Run `git diff --check` and inspect staged and unstaged changes.
 
 Then run the applicable package, upgrade, real-tool, preflight, or release
 qualification documented in `TESTING.md` when its prerequisites and the task's

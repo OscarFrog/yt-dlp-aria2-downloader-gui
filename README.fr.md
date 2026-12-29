@@ -184,13 +184,19 @@ chmod +x test-static.sh tests/*.sh
 Pour ZIP/Git, conservez le dossier source : le lanceur pointe vers celui-ci.
 Après un déplacement, relancez `./install-gui.sh install`.
 
+Si `install-gui.sh` signale que son programme auxiliaire a renvoyé le code
+129, 130, 137 ou 143 pendant l’installation ou le retrait, vérifiez les fichiers
+du lanceur avant de réessayer. La commande renvoie 1 même si les fichiers
+ont déjà changé.
+
 ### Prérequis
 
 Fedora 45 x86_64 pour les runtimes gérés, avec :
 
 - Bash **5.3 ou plus récent**, Python **3.15 ou plus récent**, aria2 **1.37.0 ou plus récent** ;
 - FFmpeg et `ffprobe`, Zenity, certificats CA, curl, GnuPG et unzip ;
-- GNU coreutils/grep, diffutils (`cmp`), findutils et util-linux (`setsid`, `flock`) ;
+- La commande `rpm` pour vérifier l’architecture, GNU coreutils/grep,
+  diffutils (`cmp`), findutils et util-linux (`setsid`, `flock`) ;
 - pidfds Linux et WNOWAIT utilisables, informations procfs des processus/threads lisibles.
 
 L’interface graphique a besoin de l’utilitaire `locale` et d’une locale UTF-8
@@ -252,6 +258,9 @@ Depuis un dossier ZIP ou Git, utilisez plutôt :
    encore indiquer la fin du téléchargement. Dans ce cas, toute erreur de
    publication signalée reste prioritaire. Après un succès, utilisez
    **Open folder** (ouvrir le dossier), **New download** (nouveau téléchargement) ou **Close** (fermer).
+   L’ouverture du dossier nécessite `xdg-open` du paquet `xdg-utils` et un
+   gestionnaire de fichiers configuré. Si le dossier ne s’ouvre pas, le fichier
+   téléchargé reste dans le répertoire choisi.
 
 ### Vidéo YouTube HLS authentifiée
 
@@ -533,8 +542,13 @@ sudo dnf remove yt-dlp-aria2-downloader-gui
 
 La désinstallation finale du RPM tente de nettoyer les runtimes gérés vérifiés
 et les anciens fichiers utilisateur reconnus. Les mises à niveau les préservent.
-Le nettoyage automatique ignore sans avertissement les répertoires personnels
-absents ou appartenant à un autre compte. Les échecs de nettoyage restent signalés.
+Le nettoyage automatique concerne uniquement les comptes énumérés par le
+système. Si la recherche échoue ou dépasse le délai, il émet un avertissement
+et traite les comptes locaux disponibles. Il ignore sans avertissement les
+répertoires personnels absents ou appartenant à un autre compte. Les échecs
+de nettoyage restent signalés.
+Si un chemin personnalisé et le chemin par défaut désignent le même
+répertoire de données, le nettoyage du répertoire par défaut s’applique.
 Le nettoyage des paquets conserve les liens des lanceurs portables.
 
 Pour un lanceur installé depuis une archive ZIP portable ou un checkout Git, exécutez depuis son dossier source :
@@ -543,10 +557,43 @@ Pour un lanceur installé depuis une archive ZIP portable ou un checkout Git, ex
 ./install-gui.sh uninstall
 ```
 
-Si une modification du lanceur est interrompue ou si sa restauration échoue,
-recherchez les fichiers cachés `.*.recovery.*.backup` à côté de l’entrée de
+L’installateur portable doit pouvoir lire et traverser chaque dossier parent.
+En cas de refus `EACCES`, vérifiez l’accès au chemin indiqué. L’installateur
+précise quel dossier il n’a pas pu inspecter ou quel lien il n’a pas pu
+publier. Pour l’entrée de bureau et l’icône, il indique si l’échec a eu
+lieu lors de la préparation du fichier ou de sa publication. Le code
+`ENOSPC` signale un manque de place sur le système de fichiers. Si l’installateur
+ne peut pas confirmer un chemin lors d’une seconde vérification, consultez
+la cause indiquée avant de réessayer.
+
+Si un fichier ordinaire ou un dossier occupe la place du lien `launch`,
+l’installation et la désinstallation s’arrêtent avant de modifier les droits
+du dossier du lanceur ou de nettoyer les anciens fichiers temporaires.
+Vérifiez cet élément avant de réessayer.
+
+Si un signal interrompt `desktop-file-validate`, l’installateur indique
+le numéro du signal et conserve le lanceur précédent. Réessayez lorsque
+le validateur peut terminer son travail.
+
+L’installateur exige un chemin de données absolu. Vérifiez `XDG_DATA_HOME`
+si cette variable est définie et non vide. Sinon, vérifiez `HOME`, qui
+détermine le chemin par défaut.
+
+Conservez une copie de toute entrée `yt-dlp-aria2-downloader.desktop`
+personnalisée dans `$XDG_DATA_HOME/applications` (par défaut
+`~/.local/share/applications`). L’installateur portable remplace cette
+entrée à l’installation et la retire à la désinstallation.
+Si le lanceur est incomplet, la désinstallation ne retire que les éléments
+qu’elle a pu sauvegarder. Une erreur de sauvegarde arrête le retrait.
+
+Après une interruption ou un avertissement sur la restauration, vérifiez
+les fichiers installés. La modification ou son annulation peut déjà être
+terminée. Recherchez les fichiers cachés `.*.recovery.*.backup` à côté de l’entrée de
 bureau, de l’icône ou du lien de lancement. Les exécutions suivantes de
 l’installateur conservent ces copies pour une récupération manuelle.
+Un avertissement de nettoyage de la sauvegarde signifie qu’un second nom
+peut subsister même si le fichier d’origine est en place. Vérifiez le fichier
+installé avant de restaurer une copie.
 
 ## Documentation complémentaire
 

@@ -46,7 +46,10 @@ from a checkout with native development tools and an ordinary terminal.
 Agents share the same [repository instructions](AGENTS.md).
 
 Run from the repository root. The doctor checks your environment before the
-complete local suite:
+complete local suite. For agent tasks, apply the
+[shared validation decision](AGENTS.md#validation-discipline). If the maintainer
+limits local scope, report that limit and verify the full contract in required
+PR CI.
 
 ```bash
 python3 -B scripts/check-push-version.py coherence

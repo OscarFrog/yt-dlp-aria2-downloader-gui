@@ -177,13 +177,18 @@ chmod +x test-static.sh tests/*.sh
 For ZIP/Git, keep the source directory: the launcher points to it. Run
 `./install-gui.sh install` again after moving it.
 
+If `install-gui.sh` reports helper status 129, 130, 137 or 143 during
+installation or removal, check the launcher files before retrying. The
+command returns 1 even if the files have already changed.
+
 ### Requirements
 
 Fedora 45 x86_64 for the managed runtimes, with:
 
 - Bash **5.3 or newer**, Python **3.15 or newer**, aria2 **1.37.0 or newer**;
 - FFmpeg and `ffprobe`, Zenity, CA certificates, curl, GnuPG and unzip;
-- GNU coreutils/grep, diffutils (`cmp`), findutils and util-linux (`setsid`, `flock`);
+- The `rpm` command for the architecture check, GNU coreutils/grep,
+  diffutils (`cmp`), findutils and util-linux (`setsid`, `flock`);
 - usable Linux pidfds, WNOWAIT and readable procfs process/thread information.
 
 The GUI needs the `locale` utility and an installed UTF-8 locale to display
@@ -240,7 +245,9 @@ From a ZIP or Git directory instead:
    has already been saved and the result is confirmed, the GUI can still show
    completion. In that case, any reported publication error takes precedence.
    After success, use
-   **Open folder**, **New download** or **Close**.
+   **Open folder**, **New download** or **Close**. Opening the folder requires
+   `xdg-open` from `xdg-utils` and a configured file manager. If the folder
+   does not open, the downloaded file stays in the selected directory.
 
 ### Authenticated YouTube HLS video
 
@@ -495,9 +502,12 @@ sudo dnf remove yt-dlp-aria2-downloader-gui
 ```
 
 Final RPM removal attempts cleanup of verified managed runtimes and known legacy
-user files. Upgrades preserve them. Automatic cleanup quietly skips missing
+user files. Upgrades preserve them. Automatic cleanup covers only accounts
+listed by the system. If the account lookup fails or times out, cleanup
+warns and continues with available local records. It quietly skips missing
 home directories and homes owned by another account. Cleanup failures still
-produce warnings.
+produce warnings. If a custom data path and the default data path name the
+same directory, cleanup of the default directory still applies.
 Portable launcher links are preserved by package cleanup.
 
 For a launcher installed from a portable ZIP or Git checkout, run from its source directory:
@@ -506,9 +516,37 @@ For a launcher installed from a portable ZIP or Git checkout, run from its sourc
 ./install-gui.sh uninstall
 ```
 
-If a launcher change is interrupted or cannot be rolled back, look for hidden
+The portable installer needs read and search permissions on every parent
+directory. If it reports `EACCES`, check access to the named path.
+The installer identifies the directory it could not inspect or the link it
+could not publish. For the desktop entry and icon, it distinguishes a failure
+while preparing the file from a failure while publishing it.
+`ENOSPC` indicates that the filesystem ran out of space. If the installer
+cannot confirm a path during a second check, inspect the reported cause
+before retrying.
+
+If a regular file or directory occupies the launcher's `launch` link location,
+installation and removal stop before changing the launcher directory mode
+or clearing stale files. Check the conflicting item before retrying.
+
+If a signal stops `desktop-file-validate`, the installer reports the signal
+and leaves the previous launcher in place. Retry once the validator can finish.
+
+The installer needs an absolute data path. Check `XDG_DATA_HOME` if set
+and nonempty. Otherwise, check `HOME`, which supplies the default path.
+
+Save a copy of any custom `yt-dlp-aria2-downloader.desktop` entry under
+`$XDG_DATA_HOME/applications` (by default `~/.local/share/applications`).
+The portable installer replaces that entry and removes it on uninstall.
+If part of the launcher is already missing, uninstall removes only the
+components it could back up. A backup error stops removal.
+
+After an interruption or a rollback warning, check the installed files.
+The change or its reversal may already have completed. Look for hidden
 `.*.recovery.*.backup` files beside the desktop entry, icon or launcher link.
 Later installer runs preserve these copies for manual recovery.
+A backup cleanup warning means an extra name may remain even when the
+original file is in place. Check the installed file before restoring a copy.
 
 ## More documentation
 

@@ -86,94 +86,21 @@ evidence. For a small edit the diff and its focused check usually suffice.
   once in each actual execution context. Reuse an approved private toolset
   and its verified receipts. Investigate changes before relying on old results.
   Keep command discovery, functional probes and live service access separate.
-- Resume audits from the existing register. Use stable IDs and the caller/callee
-  index to find affected sites. For a registered candidate, use the
-  [batch register reader](TESTING.md#query-a-local-contract-register) for the
-  affected files. For Bash, Python or Rust contract changes, run the
-  [source scan](TESTING.md#incremental-source-review) on the changed files
-  and relevant callers. For a full direct-source review, use the
-  [verified selection](TESTING.md#resume-a-full-source-selection) before
-  scanning. Keep exact argument arrays, source and collector identities,
-  per-function dependencies, open boundaries and their evidence. Use a previous
-  detailed scan with its independently recorded digest when resuming the same
-  selection on another branch. If a parser or earlier evidence is unavailable,
-  record the affected sites and review them directly.
-  Reuse earlier review while its assumptions about
-  callers, dependencies, inputs and error paths still hold. Link shared evidence
-  to each site it covers. For repeated calls, review the common contract once
-  and record each site's arguments, result handling and exceptions. Keep body
-  review, argument binding, behavior and observed execution distinct.
-  [Group equivalent calls](TESTING.md#group-equivalent-calls) by resolved
-  contract and path. Split exceptions. Use `site_partition` to reconcile
-  reviewed groups and pending IDs against the independent selection.
-  For every progress update, use the [same call counts](TESTING.md#report-call-progress)
-  from `site_progress`. Keep priority, review, continuity, closure and execution
-  distinct. Reconcile scope changes before comparing snapshots. For per-function
-  exports include embedded owners and top-level calls. Check every row against
-  its site IDs and reconcile the columns with both source totals.
-- For repeated lookups in any review, build or reuse the
-  [private contract index](TESTING.md#look-up-functions-and-calls) with
-  `scripts/review-index.py` from the verified detailed scan. Batch names,
-  caller IDs and note IDs. For frequent Bash calls, use `lookup --bash-groups`
-  to separate guards and status consumers before checking equivalence.
-  When refreshing an existing scan, start with the
-  [compact comparison](TESTING.md#compare-detailed-scans) of both verified
-  receipts. For a known change set, require its exact paths with
-  `--expect-changed`. Use [one comparison pass](TESTING.md#compare-detailed-scans)
-  for `--pair-sources`, directory counts and
-  [recorded dependencies](TESTING.md#check-recorded-declaration-dependencies).
-  Check both sides of each pairing and reconcile all declaration ranges. Reuse a digest
-  only for the same immutable bytes within a verification pass. Reopen and
-  rehash independently at the next boundary. Keep missing mappings open. Require
-  the builder's site lookup checks and review possible importers even at
-  equal counts. [Reconcile indexed IDs](TESTING.md#reconcile-indexed-ids)
-  in one batch against the original scan and any supplied ledgers before
-  reusing results. Require exact call and note IDs per label and role,
-  including multiplicity. Check homonyms, dynamic calls, exits, unowned
-  records and embedded code separately.
-  Keep the index outside Git. If it is stale or unavailable, use the complete
-  records, document the gap and rebuild before relying on indexed results.
-  A missing hit never proves that an entry point or caller is absent.
-- Work in bounded batches. Within the assigned scope, prioritize shared
-  functions with many open callers and failures that affect test verdicts.
-  Use the [pending call queue](TESTING.md#prioritize-pending-call-sites)
-  when a verified register is available. Start with compact counts, then
-  retrieve the IDs for the selected groups. Reconcile each spelling with
-  its actual targets. For comparable numbers of open callers, prioritize
-  complex branches and ownership of processes, streams or sensitive data.
-  Use the [optional Python complexity scan](TESTING.md#python-complexity)
-  when the reviewed Radon environment is available. Keep unmeasured units
-  visible. A score grants no review credit. Keep auxiliary records and unresolved evidence in
-  the review. On a fresh checkout, use the source scan before assigning
-  priorities. Keep detailed exports and logs private and share only relevant
-  excerpts, source identities and evidence references with other agents.
-  At each checkpoint, record the candidate, decisions, remaining IDs and next
-  step so another session can resume directly. Compare sets of site IDs
-  when reconciling changes, including every caller of a renamed function and
-  every outgoing call in a changed body. Equal totals can hide substitutions.
-- Give parallel agents distinct open items and a concrete deliverable. Use
-  independent review for sensitive changes, oracles and conclusions. Batch
-  related searches, read relevant excerpts and keep full logs in the evidence
-  directory. Share conclusions and references in progress updates.
-- Select focused checks using the [task routing table](TESTING.md#codex-session-setup-and-task-routing).
-  Reuse completed FULL groups and overlapping FAST checks under its evidence
-  rules.
-  [Verify each evidence set once](TESTING.md#one-verification-pass-per-evidence-set).
-  Use the shared helpers for FULL reports, declarations and Bash calls.
-  Pair named declarations only under matched lexical owners. Never assign
-  an ambiguous name or a reused coordinate to a different owner.
-  Match owners, operands and local guards, including equal-width edits.
-  Keep unresolved sites open and publish only complete results.
-  Before starting an expensive run, check for a matching run already
-  in progress and designate one owner to collect its result. Preserve first
-  failures and state what a retry will establish.
-  [Size parallel work](TESTING.md#fast-feedback-timing-and-concurrency) from
-  measured durations and effective resource limits. Use `plan_checks` only
-  for independent local checks with comparable timings. Reserve capacity for
-  observers and signal handling. Serialize shared fixtures. Prefer bounded observation
-  of readiness to fixed delays. Measure repeated I/O, conversions and external
-  calls before optimizing application code. Preserve failure paths, locale
-  boundaries, privacy, cancellation and cleanup in any comparison.
+- For audits, changes to Bash, Python or Rust contracts and repeated lookups,
+  follow [incremental review and handoff](TESTING.md#incremental-review-and-handoff).
+  Resume the verified register by stable ID. Scan affected sources and callers.
+  Reuse only evidence whose dependencies and assumptions still hold. Reconcile
+  exact IDs, not totals. Report [site progress](TESTING.md#report-call-progress)
+  separately from execution and closure. Keep unresolved boundaries visible.
+- Give each parallel agent distinct work and a concrete deliverable. Assign
+  one owner per expensive run. Require independent review of sensitive changes,
+  oracles and conclusions. Keep a compact private checkpoint with the next
+  action. Share only relevant excerpts, source identities and proof references.
+- Use the [task table](TESTING.md#codex-session-setup-and-task-routing),
+  [shared verification helpers](TESTING.md#one-verification-pass-per-evidence-set)
+  and [measured concurrency](TESTING.md#fast-feedback-timing-and-concurrency).
+  Check for ongoing runs, reuse applicable results and publish only complete
+  evidence. Preserve first failures and explain what a retry can establish.
 - Keep related changes in separate, reviewable local commits. For ongoing
   audits, aim for four such commits per authorized push, up to five when the
   batch remains easy to review. Publish a smaller batch at a delivery boundary
@@ -374,7 +301,13 @@ During development, run focused tests and, when useful:
 
 When the maintainer limits local qualification to the changed contract, run the
 focused checks locally and verify the full contract in the required PR CI.
-Otherwise, run the complete local contract before review.
+Otherwise, run the complete local contract once on the frozen candidate
+before review. Apply this same decision to all relevant skills together.
+A partial run never establishes a full pass. Preserve protected CI and all
+repetitions and specialist checks required by the task, change or release.
+When graphical qualification applies, include
+[the real graphical journey](TESTING.md#real-world-checks-on-fedora-45).
+A documentation-only change does not itself require a graphical campaign.
 
 ```bash
 ./tests/run-all.sh --full --jobs 4

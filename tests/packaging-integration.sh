@@ -131,6 +131,40 @@ RPM_PROBE
     done
 }
 
+test_rpm_version_check() {
+    local stage="${root}/rpm-version"
+    local spec="${PROJECT_DIR}/packaging/rpm/yt-dlp-aria2-downloader-gui.spec"
+    local probe="${stage}/usr/bin/yt-dlp-aria2-downloader"
+    local desktop='yt-dlp-aria2-downloader.desktop'
+
+    mkdir -p -- "${stage}/usr/bin" "${stage}/usr/share/applications"
+    cp -- "${PROJECT_DIR}/packaging/${desktop}" "${stage}/usr/share/applications/"
+    # Exercise the spec's check phase without requiring rpm-build in FULL.
+    # Only the numeric version is interpolated. The private root is the cwd.
+    sed -n '/^%check$/,/^%post$/{
+        /^%check$/d
+        /^%post$/d
+        s|%{buildroot}|.|g
+        s|%{_bindir}|/usr/bin|g
+        s|%{_datadir}|/usr/share|g
+        s|%{version}|'"${version}"'|g
+        p
+    }' "${spec}" >"${stage}/check.sh"
+    cat >"${probe}" <<'RPM_VERSION'
+#!/bin/sh
+[ "$#" -eq 1 ] && [ "$1" = --version ] || exit 98
+printf 'yt-dlp-aria2-downloader version %s\n' "${FIXTURE_VERSION}" || exit 99
+exit "${FIXTURE_STATUS}"
+RPM_VERSION
+    chmod 700 -- "${probe}"
+    assert_status 0 'RPM check accepts the expected version on success' \
+        env -C "${stage}" FIXTURE_VERSION="${version}" FIXTURE_STATUS=0 /bin/sh -e check.sh
+    assert_status 1 'RPM check rejects a different version on success' \
+        env -C "${stage}" FIXTURE_VERSION="${version}.0" FIXTURE_STATUS=0 /bin/sh -e check.sh
+    assert_status 73 'RPM check rejects correct output followed by failure' \
+        env -C "${stage}" FIXTURE_VERSION="${version}" FIXTURE_STATUS=73 /bin/sh -e check.sh
+}
+
 test_rejected_private_directories() {
     local invalid_private_dir=''
     local invalid_root=''
@@ -139,6 +173,9 @@ test_rejected_private_directories() {
         '/usr/' \
         '/usr/.' \
         '/usr/..' \
+        '/usr' \
+        '/usr/lib/'$'a\nb' \
+        '/usr/lib/'$'a\rb' \
         '/usr//lib/yt-dlp-aria2-downloader' \
         '/usr/lib/yt-dlp-aria2-downloader/' \
         '/usr/lib/../lib/yt-dlp-aria2-downloader' \
@@ -151,6 +188,13 @@ test_rejected_private_directories() {
         [[ ! -e ${invalid_root} && ! -L ${invalid_root} ]] \
             || fail "Rejected PRIVATE_DIR left a staging path: ${invalid_private_dir}"
     done
+
+    # A case-insensitive pattern match would build launchers for a different root.
+    invalid_root="${root}/case-sensitive-prefix"
+    assert_status_split 2 'install-tree keeps the private prefix case-sensitive' \
+        bash -O nocasematch "${PROJECT_DIR}/packaging/install-tree.sh" "${invalid_root}" "${version}" /uSr/lib/app
+    assert_equals 'Error: invalid PRIVATE_DIR.' "${ASSERT_STDERR}" 'install-tree rejects a mixed-case prefix'
+    [[ ! -e ${invalid_root} && ! -L ${invalid_root} ]] || fail 'Mixed-case prefix left a staging path.'
 }
 
 test_install_tree_source_identity() {
@@ -183,6 +227,10 @@ test_alternate_private_directory() {
         "${alternate_root}/usr/bin/yt-dlp-aria2-downloader" \
         '../libexec/yt-dlp-aria2-downloader/download-video.sh' \
         'packaged CLI libexec symlink target'
+    assert_link_target \
+        "${alternate_root}/usr/bin/yt-dlp-aria2-downloader-gui" \
+        '../libexec/yt-dlp-aria2-downloader/download-video-gui.sh' \
+        'packaged GUI libexec symlink target'
     assert_packaged_executables \
         "${alternate_root}/usr/libexec/yt-dlp-aria2-downloader"
     assert_package_helper_behavior \
@@ -336,6 +384,7 @@ run_staging_checks() {
     trap 'exit 143' TERM
     test_rpm_build_target_refusal
     test_rpm_transaction_routing
+    test_rpm_version_check
     test_rejected_private_directories
     test_install_tree_source_identity
     test_alternate_private_directory

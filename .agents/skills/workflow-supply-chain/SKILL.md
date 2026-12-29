@@ -34,12 +34,10 @@ Changes to protections, keys or secrets require specific authorization.
 
 ## Validate
 
-Run focused static or integration coverage while developing, followed by:
-
-```bash
-./tests/run-all.sh --full --jobs 4
-git diff --check
-```
+Run focused static and integration checks for the affected jobs.
+Apply [Validation discipline](../../../AGENTS.md#validation-discipline)
+for the shared FULL decision, including any maintainer limit on local scope.
+Run `git diff --check` and inspect staged and unstaged changes.
 
 Run specialized workflow or release qualifications only when the environment
 and task scope support them, and report exactly what ran.

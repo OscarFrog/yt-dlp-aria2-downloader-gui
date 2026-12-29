@@ -41,9 +41,11 @@ links are read on demand. Codex discovers global guidance first, then the
 project-to-working-directory chain, preferring `AGENTS.override.md` over
 `AGENTS.md` in each directory. The default combined budget is 32 KiB.
 Project `.codex/rules` requires a trusted, active project configuration layer.
-Skills under `.agents/skills` are discovered upward from the startup directory,
-not by scanning unrelated child repositories. Their descriptions are loaded
-before their full instructions. See the official
+Codex discovers `.agents/skills` upward from the startup directory.
+Since CLI 0.176.0, the default initial list contains names and paths.
+[Descriptions can be omitted](https://learn.chatgpt.com/docs/build-skills#skill-descriptions-in-codex-cli)
+even when a skill is available. Use the change-type table in `AGENTS.md`
+to choose the relevant skill and read its `SKILL.md` on demand. See the official
 [instruction discovery](https://learn.chatgpt.com/docs/agent-configuration/agents-md),
 [rules](https://learn.chatgpt.com/docs/agent-configuration/rules) and
 [skills](https://learn.chatgpt.com/docs/build-skills) documentation.
@@ -63,6 +65,19 @@ in the dedicated Codex profile. Keep its existing sandbox, network policy and
 test-process credential exclusions. A `prompt` sends the specific action to
 the configured reviewer. A denial remains binding. Never dump configuration,
 historical rules or session logs without redaction. [Codex Auto-review](https://learn.chatgpt.com/docs/sandboxing/auto-review)
+
+After a change of client, machine, project root or instructions, verify
+discovery in a fresh session. Where supported, run `codex debug prompt-input`
+locally and check the complete guidance and skill entries in memory. Compare
+with a parent-directory launch. Do not retain or transmit the rendered prompt.
+Check expected review and refusal cases with `codex execpolicy check`, then
+confirm actual sandbox and reviewer settings separately. Inspect the active
+pre-push hook on each checkout. Never extend trust to repair discovery.
+In Claude Code, check `/context all` and the
+[loaded instructions](https://code.claude.com/docs/en/memory) for `CLAUDE.md`
+and its `AGENTS.md` import when supported. A desktop chat or file attachment
+alone does not demonstrate agent startup. If project skills are absent, open
+the relevant `.agents/skills/<name>/SKILL.md` by the path in `AGENTS.md`.
 
 Choose focused tests from this table; `tests/run-all.sh --list` and
 `tests/mock-integration.sh --list-groups` are the authoritative accepted names.
@@ -91,8 +106,12 @@ change, not repeated identical test runs. External GitHub reads still need
 their own authorized network access; a hermetic full pass does not check live
 release-tag availability.
 
-Schedule one native FULL run for a frozen candidate. A suite or mock group
-that passed in FULL can use that result for its individual qualification.
+Follow [Validation discipline](AGENTS.md#validation-discipline) for the
+local FULL decision throughout this guide. A maintainer limit on local
+checks does not qualify a full audit, an external environment or a release.
+When required, schedule one native FULL run for the frozen candidate.
+A suite or mock group that passed in FULL can use that result for its
+individual qualification.
 Match the commit, tree, environment, tool versions and requested selection.
 Link the canonical suite ID to its start, completion, exit status and log.
 Keep individual skips visible. If FULL stops early, retain the successful
@@ -119,6 +138,79 @@ Expected result and acceptance criteria: ...
 Task-specific constraints: ... (or none)
 Delivery: standing delegation, or a narrower limit such as local-only or stop at PR.
 ```
+
+### Incremental review and handoff
+
+For a review, keep one private checkpoint per objective outside the worktree.
+Use the existing register, not a second list of calls. On another machine,
+transfer the required records privately and verify their identities again.
+
+| Field | Record or link |
+| --- | --- |
+| Scope | Objective, acceptance criteria, delivery limit, branch, full commit and tree, local edits |
+| Work | Implementer, independent reviewer, completed and active groups, dependencies, pending IDs and next action for each owner |
+| Decisions | Assumptions, open risks, defects, disputed claims, counterexamples and their resolution |
+| Evidence | Trusted receipts, first failure, environment, commands, actual results, skips and missing proof |
+
+Before resuming, compare both checkouts with the checkpoint. Reconcile edits
+without overwriting work. Send only the changed scope, source identity,
+evidence references and specific questions. Keep proposed, delivered,
+acknowledged and independently verified results distinct. For a disagreement,
+record both hypotheses and run the smallest discriminating case. Each batch
+has one writer per file and one collector per expensive check. Use a separate
+checkout for incompatible candidates. Keep functional fixes, refactoring
+and performance experiments independently reviewable.
+
+1. **Select.** [Query the register](#query-a-local-contract-register) once for
+   affected files. For Bash, Python and Rust contract changes,
+   [scan changed files and relevant callers](#incremental-source-review).
+   On a fresh checkout scan before ranking. For all direct sources verify
+   [the selection](#resume-a-full-source-selection) first. Carry the exact
+   argument array, source and collector identities, per-function dependencies
+   and open boundaries. For the same selection across branches supply the
+   previous detailed scan and independently recorded digest. If unavailable
+   or a parser is missing, record the affected sites and review them directly.
+2. **Compare.** Start a refresh with [one comparison](#compare-detailed-scans)
+   of verified receipts. Combine `--expect-changed` for known paths,
+   `--pair-sources`, directory counts and [recorded dependencies](#check-recorded-declaration-dependencies).
+   Check both sides, declaration ranges, possible importers and the builder's
+   site lookups even when counts agree. Reuse a digest only for immutable
+   bytes in this pass. Reopen and rehash at the next boundary.
+3. **Locate.** For repeated queries use the [private index](#look-up-functions-and-calls).
+   Batch names, caller IDs and note IDs. For frequent Bash calls separate
+   guards and status consumers with `lookup --bash-groups`.
+   [Reconcile IDs](#reconcile-indexed-ids) in one batch against the original
+   scan and supplied ledgers by label, role and multiplicity. Check homonyms,
+   dynamic calls, exits, unowned records and embedded code separately. An empty
+   hit cannot exclude a caller or an entry point. For an absent or stale index
+   use complete records, note the gap and rebuild before relying on the index.
+4. **Prioritize and review.** Start with [queue counts](#prioritize-pending-call-sites),
+   then fetch selected IDs. In bounded batches prioritize shared functions
+   with many open callers and failures affecting test verdicts. Break ties by
+   branch complexity and ownership of processes, streams or sensitive data.
+   Use [Radon](#python-complexity) when available. Keep unmeasured units and
+   auxiliary records visible. Scores grant no credit. Resolve each spelling.
+   [Group equivalent calls](#group-equivalent-calls) by contract and path,
+   linking common proof to each site's operands, result handling and exceptions.
+   Recheck callers, inputs, dependencies and error paths before reuse.
+5. **Account.** Use `site_partition` against an independent selection and
+   [`site_progress`](#report-call-progress) at every update. Reconcile changed
+   scopes by ID, including every caller of renamed functions and every outgoing
+   call in changed bodies. Include embedded owners and top-level calls in
+   per-function exports. Check each row's IDs and both source totals.
+   Keep body review, target, binding, behavior, priority, continuity, closure
+   and observed execution distinct. Keep unresolved mappings open.
+
+Use [one verification pass](#one-verification-pass-per-evidence-set) for FULL
+reports, declarations and Bash calls. Pair named declarations only under
+matched lexical owners. Never reassign ambiguous names or reused coordinates.
+Match owners, operands and local guards even for equal-width edits. Use
+[measured concurrency](#fast-feedback-timing-and-concurrency) and `plan_checks`
+only for independent checks with comparable timings. Serialize shared fixtures,
+leave capacity for observers and signals and prefer bounded readiness checks
+to sleeps. Measure repeated I/O, conversions and external calls before changes.
+Preserve and compare failure paths, locale boundaries, privacy, cancellation
+and cleanup as well as speed.
 
 ### Root cause and recovery
 
@@ -2795,13 +2887,23 @@ The automated suite checks, among other things:
   broken stderr. Confirm each diagnostic on the working stream, preserve
   status 2 for usage, 127 for a missing command, 69 for an unsupported
   platform and 1 for an invalid data path, with no stdout or installation.
-- Under inherited Bash job control, stop a disposable launcher helper after
+- During installation and removal, let the helper alone return 129, 130,
+  137 or 143. Require wrapper status 1 and a diagnostic naming the helper
+  status after any earlier message. Check closed stderr separately.
+  Confirm no extra diagnostic on 0, 65, 70 or 75. Also let the disposable
+  helper terminate itself with SIGKILL. Require status 1 and exactly one
+  wrapper advisory for status 137 even if Bash prints its own notice.
+- Start the wrapper with inherited Bash job control in a new session.
+  Confirm its disposable launcher helper stays in the wrapper's process
+  group and job control is disabled during the wait. Stop the helper after
   its PID and the waiter's PID argument agree. Observe the stopped state,
   resume the same helper by pidfd and require its completion message before
   the collected PID and status zero. A stop status cannot finish the wrapper.
+  Check that the caller regains job control on return.
 - After installer cancellation, check the exit status and rollback separately
   from the captured diagnostics. Require a readable regular log without a
-  symlink. An empty log is valid. A traceback in the wrapper or process-group
+  symlink. An empty log is valid. Reject the helper status advisory when
+  the wrapper itself received a signal. A traceback in the wrapper or process-group
   cases, or an installation announcement after early INT, fails the test.
   In the early INT case, verify a real helper name containing both LF and
   a closing delimiter. Its TERM handler must acknowledge the same PID
@@ -2813,7 +2915,12 @@ The automated suite checks, among other things:
   Supply a stale parent and stale start ticks separately at the first
   observation. Require identity refusal after pidfd binding in each case.
   The child with mismatched ticks must accept a release and exit normally.
-  The delayed helper shim must let the isolated signal sender run directly.
+  Verify that the wrapper restores all three handlers after a rejected
+  identity check. The delayed helper shim checks the wrapper's ignored
+  signal mask and sends a second INT to the sender before starting
+  the real Python interpreter. Require the helper's own TERM
+  acknowledgement, collection and absence of any installed files even
+  when the wrapper has already selected status 130.
   A missing log or failed search is a harness error (exit 2).
   Move the validator's real capture pipe above descriptor 1023 when the
   hard limit allows. Check the exact 64 KiB prefix, truncation notice,
@@ -2832,7 +2939,14 @@ The automated suite checks, among other things:
   status 70 and its diagnostic.
 - `.desktop` launcher installation through a stable private link, exact Exec
   escaping, restrictive-path handling, validation, permissions, reinstall, and
-  removal. Compare every byte of the stable link target after reinstall
+  removal. With a regular file in place of `launch`, require uninstall to
+  refuse with helper status 65 and wrapper status 1. Check the inode, mode
+  and contents of the conflicting file alone and with the desktop entry and icon.
+  Verify that a directory in place of a managed file and a failed backup
+  link both identify the affected name without assuming an installation.
+  On install, an existing conflict must leave the launcher directory mode
+  and a stale desktop file with a recognized token unchanged.
+  Compare every byte of the stable link target after reinstall
   and failed validation. An adjacent source directory that differs only
   by a trailing LF must never supply the launcher or the GUI's private
   helpers. The fixture checks the installed link and stops at the first
@@ -2852,15 +2966,55 @@ The automated suite checks, among other things:
   cases preserved. A real staging `mkdir` collision after stale cleanup must preserve the
   original directory, link and target while removing owned temporary files.
   An open failure after successful creation must remove the new stage.
+  Omit the desktop entry, link or icon in turn, retaining its parent.
+  Require exactly the other two removal attempts in order and verify
+  the final state, including the absence of backup files.
+  Refuse icon publication or removal before the original changes, then
+  refuse removal of its extra backup name. Require the original exception,
+  unchanged launcher state, both names on the original inode and exactly
+  one backup cleanup warning.
+  Refuse the final lookup of the icon backup after a rollback and after
+  a successful install or removal. Require one warning in each case.
+  Rollback preserves the initial error and consumes the backup. A committed
+  operation still reports success and retains the old icon backup.
+  Fail the last publication, then refuse restoration of the icon or the
+  launcher link in turn and cleanup of the extra desktop name. Check
+  reverse order, both surviving backups (identity and content or link
+  target), the final state of all three entries and the original exception.
+  Require the rollback warning before the cleanup warning, each exactly once.
   Inject a failure after the last removal and refuse all three restores.
   Require the original exception, reverse restoration order and all three
-  diagnostics. Check each surviving inode and its content or link target
+  diagnostics. Also raise an error after restoring the icon. Check the
+  warning about unconfirmed rollback, the original removal failure and
+  the restored launcher state. For the three failed restores, check each
+  surviving inode and its content or link target
   before and after the next removal, reinstallation and removal.
+  With a relative HOME, check the resolved data path diagnostic when
+  XDG_DATA_HOME is absent and when it is empty. Preserve status 1 with
+  closed or broken stderr and check that the refused path stays absent.
+  Begin the HUP publication test with HUP ignored. The helper must install
+  its own handler, return status 129 and restore the previous entries.
   Overlapping install/uninstall transactions must follow a serial order, each
   publication/removal fault must restore the prior three-leaf state, late root
   or executable-target replacement must reject success, lock/validator waits
   and validator output must remain bounded, and cleanup must retain the primary
-  failure diagnostic. The descriptor ownership fixture injects a late close
+  failure diagnostic. Compare validator exit 9 with a signal 9 that ends
+  only the validator. Require distinct diagnostics, wrapper status 1,
+  cleanup and preservation of the previously installed launcher.
+  Inject directory creation, open, lock, asset inspection and backup errors.
+  Verify the numeric and symbolic cause, including an unknown number.
+  Preserve the original exception without displaying its extra filename or
+  message and check that all original entries remain intact.
+  Fail the child directory lookup during installation and removal. Stop each
+  temporary write after seven bytes. Fail publication of the launcher link,
+  icon and desktop entry separately. For each file, check both access denial
+  and lack of space at publication.
+  Require helper status 70 with the correct operation, numeric and symbolic
+  cause and no new launcher file, link or staging entry.
+  Fail a second open of the data home, a managed branch and the launcher
+  target. Require the system cause without claiming a replacement.
+  Keep the existing missing-target and changed-inode assertions.
+  The descriptor ownership fixture injects a late close
   error on the inspected inode only. Icon, executable and directory refusals
   and an interrupted target inspection must survive it even with closed stderr.
   A close error after successful inspection must still fail the operation.
@@ -2895,15 +3049,34 @@ The automated suite checks, among other things:
 - construct the native RPM with phase scripts confined to the private build
   workspace. Verify the extracted package license is a regular file matching
   the source bytes with mode `0644`. A failing install-tree command must stop
-  the RPM install phase before copying the license.
+  the RPM install phase before copying the license. The staging suite runs
+  the spec's check phase with a local command that reports the expected
+  version, reports a different version or prints the expected version and
+  exits with status 73. Only the first case may pass. As a separate manual
+  check, stage into two fresh trees to test the final message, once with
+  standard output open and once with it closed. Compare file contents,
+  modes and link targets. The latter run must fail even when the trees
+  match.
 - package install-tree layout, stable command symlinks, system desktop entry,
   dedicated hicolor icon, documentation permissions, positive inclusion of the
   native aria2 helper, and exclusion of tests, obsolete images, and the
   portable-only launcher helper. The staging test distinguishes sibling
   source directories by the first missing input with an empty search path,
   the current directory and a competing package directory in `CDPATH`.
+  Check that the private path starts with the literal `/usr/` even with
+  Bash `nocasematch` enabled. Reject line breaks and empty components
+  before creating a staging directory.
   The coordination suite verifies the install-tree refusal statuses 2, 66,
   69 and 127 with ordinary, closed, full and broken diagnostic streams;
+- the static suite checks the complete `Requires:       rpm` line for the
+  architecture check. After building, verify that `rpm -qp --requires`
+  lists `rpm` on its own line. The `rpmlib(...)` entries describe package
+  features and cannot satisfy this check.
+- Python is a declared scriptlet dependency for both RPM migration and
+  final erase so the missing home check can run during either transaction.
+  Before installation, the lifecycle test reads dependency types from the
+  built RPM. It requires separate `python3 post` and `python3 preun` rows
+  and an ordinary `rpm manual` row, in addition to the two diffutils checks.
 - Fedora RPM install/upgrade migration of every verified historical per-user
   desktop schema that used `video-x-generic` and masks the system launcher:
   the three strict direct-Exec comment variants (including an exact 302-byte
@@ -3548,6 +3721,9 @@ The automated suite checks, among other things:
   Keep earlier complete records and the other source, including an empty
   shell. Check a complete local last line without LF. No failed record
   or later line from the interrupted source may reach a worker.
+  For both automatic actions, have the fake getent return 2 or 124 after
+  producing a record. Require one warning, status zero and dispatch of
+  only the local record.
   Neither worker may enter its action after observing a missing home
   or uncertain owner. Empty passwd and NSS sources must produce a warning;
 - adversarial cleanup coverage for forged, multi-line, NUL-containing and oversized
@@ -3559,6 +3735,18 @@ The automated suite checks, among other things:
   through the predicate alone. Exercise cleanup and migration on owned homes
   with one trailing slash. Require their normal effects and preserve unrelated
   files. Reject double separators before normalization.
+  Point the default data directory at a temporary directory and write its
+  physical path to the marker without an ownership record. Check that the
+  warning describes default cleanup. Verify the exact link target and
+  compare an unrelated file in the physical directory byte for byte,
+  including its final newline. Record each
+  call to `cleanup_registered_data_home` in a test copy of the helper.
+  Require exactly one call with the default path. A second visit can be
+  silent after the first removal. Repeat with a valid ownership record
+  for the physical directory. Both names are then eligible. Require
+  cleanup of the runtime, ownership record and marker without a warning
+  or damage to the link and unrelated file. Do not prescribe a visit
+  count in this case. Retain the distinct-directory assertion.
   Include a non-UTF-8 byte in both an allowed
   name and one with a control character. Check both UTF-8 line separators.
   Under `C` and `C.UTF-8`, a root containing
@@ -5434,6 +5622,21 @@ or provide a production override.
 
 ## Real-world checks on Fedora 45
 
+Keep separate verdicts for synthetic cases, real tools, the actual Fedora 45
+Workstation graphical session and live providers. No category substitutes for
+another. Follow the [controlled Zenity procedure](#controlled-real-zenity-qualification)
+and keep the full graphical journey on one candidate in one campaign.
+Use authorized examples for each provider in the private campaign plan,
+including the authenticated video profile and a multilingual catalogue.
+Record unavailable media, permissions or providers as gaps. Keep URLs,
+credentials and private destinations out of shared evidence.
+
+Exercise URL entry, analysis, video and audio choices, resolutions, formats,
+audio tracks, subtitles, destination, progress, cancellation and errors.
+Verify persistence, inspect and open the saved files. Include sequential and
+simultaneous transfers and a new successful request after cancellation and
+after an error. Record each expected and observed outcome separately.
+
 After the automated suite passes, perform lawful manual tests:
 
 1. download one complete MKV video;
@@ -5874,13 +6077,17 @@ paths and injected descriptor filesystem observations. Removing its CIFS check
 must fail the same no-mutation/refusal oracle. These controlled positive CIFS
 probes exercise classification only and never qualify a real mount.
 
-After focused tests, run the canonical contract:
+After focused tests, follow [Validation discipline](AGENTS.md#validation-discipline).
+This network qualification includes both runner profiles. For ordinary
+changes, reuse overlapping checks under [the evidence rules](#codex-session-setup-and-task-routing).
+Do not infer FAST scheduling or selection from FULL.
 
 ```bash
+python3 -B scripts/check-push-version.py coherence
 ./tests/run-all.sh --doctor
+./scripts/check-shell-format.sh
 ./tests/run-all.sh --fast --jobs 4
 ./tests/run-all.sh --full --jobs 4
-./scripts/check-shell-format.sh
 ./scripts/git-inspect.sh diff-check
 ```
 
