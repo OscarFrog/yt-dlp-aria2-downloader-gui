@@ -5724,8 +5724,24 @@ read() {
 }
 signal_download_worker KILL || exit 101
 signal_download_worker TERM || exit 122
+# A failed reread can still fill the buffer. Do not even split it.
+mapfile() {
+    builtin mapfile "$@" || exit 102
+    [[ ${*: -1} == worker_stat ]] || return 0
+    [[ ${worker_stat[0]} == "900005 ("*$' 12345\n' ]] || exit 103
+    printf 'session reread %s\n' "$fault"
+    case $fault in
+        failed) return 1 ;;
+        wrong-pid) worker_stat[0]=${worker_stat[0]/#900005/900006} ;;
+        no-lf) worker_stat[0]=${worker_stat[0]%$'\n'} ;;
+    esac
+}
+for fault in failed wrong-pid no-lf; do
+    signal_download_worker TERM || exit 123
+done
+unset -v fault
 printf 'returned\n'
-unset -f read
+unset -f read mapfile
 {
     printf '900005 (ui) Z\nchild) S %s 700002 700000' "$BASHPID"
     printf ' 0%.0s' {1..15}
@@ -5750,7 +5766,8 @@ mapfile() {
 }
 signal_download_worker TERM
 ''', recovered + 'wrapper refused\nforce 900005 12345 700000\nsession split failed\n'
-                 'session split failed\nreturned\nforce 900005 12345 700000\n'
+                 'session split failed\nsession reread failed\nsession reread wrong-pid\n'
+                 'session reread no-lf\nreturned\nforce 900005 12345 700000\n'
                  'changed generation\nchanged generation\nchanged parent\n'),
             ('src/download-video-gui.sh', direct + ('recover_worker_pgid', 'worker_pid_is_current', 'signal_worker_tree',
                                                 'process_directory_is_absent'),
@@ -7770,7 +7787,9 @@ read() {
         fi
         printf 'token read\n'
     elif [[ ${*: -1} == process_fields && $injected == false ]] &&
-        { [[ $scenario == recheck && $reads == 2 ]] || [[ $scenario == subgroup && $reads == 3 ]]; }; then
+        { [[ $scenario == recheck && $reads == 2 ]] ||
+          [[ $scenario == subgroup && $reads == 3 ]] ||
+          [[ $scenario == final && $reads == 4 ]]; }; then
         [[ ${process_fields[19]} == 12345 ]] || exit 84
         injected=true
         printf 'split failed\n'
@@ -7827,7 +7846,7 @@ mapfile() {
     fi
 }
 case $scenario in
-    recheck|subgroup|veto|wrapper|*_lookup)
+    recheck|subgroup|final|veto|wrapper|*_lookup)
         # stop_worker is used as a predicate, so errexit cannot guard the reads.
         signal_worker_tree "$1" || exit 87 ;;
     *) signal_worker_tree "$1" ;;
@@ -7866,7 +7885,8 @@ exit 143
             if role == 'member':
                 scenarios.append('multiline')
             if action == 'TERM':
-                scenarios.append('subgroup')
+                # The last identity read follows the separate subgroup observation.
+                scenarios.extend(('subgroup', 'final'))
             elif role == 'leader':
                 scenarios.extend(('veto', 'veto_short', 'veto_thread', 'veto_consumer_pid', 'retired',
                                   'veto_bad_sid', 'veto_padded_sid', 'retired_zero_sid'))
@@ -7924,7 +7944,7 @@ exit 143
                         if scenario in ('folded_exact', 'folded_thread'):
                             observed = 'case fixture\n' + observed
                         observed += f'observed {scenario}\n'
-                        if scenario in ('recheck', 'subgroup'):
+                        if scenario in ('recheck', 'subgroup', 'final'):
                             observed += 'split failed\n'
                     # A token-only group leader still needs an unambiguous name.
                     deliver = scenario in ('stable', 'folded_exact', 'folded_thread', 'multiline', 'retired', 'retired_zero_sid',

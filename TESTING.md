@@ -5541,6 +5541,10 @@ to the PGID, check CONT by registered generation even without a token.
 For a multiline name, only the current direct child may be escalated.
 A failed SID split or a generation change on the final read must prevent escalation
 without changing the supervisor's status.
+For GUI TERM, make the final identity read fail after the token and subgroup
+checks, even though it assigned plausible fields. Require no individual send.
+For direct engine fallback, a failed reread that fills the buffer, a
+different PID prefix or a missing final LF must stop before field splitting.
 Fail the 10 ms startup pause in both engine registration modes. Require
 two isolated timer recoveries before the fixture announces readiness.
 If both timers fail, reject even a marker written during the failed pause.
