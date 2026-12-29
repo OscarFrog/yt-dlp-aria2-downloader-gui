@@ -856,8 +856,7 @@ def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
         )
 
     process: subprocess.Popen[bytes] | None = None
-    output_chunks: list[bytes] = []
-    output_size = 0
+    output = bytearray()
     output_truncated = False
     deadline = time.monotonic() + VALIDATOR_TIMEOUT_SECONDS
     timed_out = False
@@ -904,13 +903,10 @@ def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
                             continue
                         if not chunk:
                             break
-                        retained = chunk[
-                            : max(0, MAX_VALIDATOR_OUTPUT_BYTES - output_size)
-                        ]
-                        if retained:
-                            output_chunks.append(retained)
-                            output_size += len(retained)
-                        if len(retained) != len(chunk):
+                        room = MAX_VALIDATOR_OUTPUT_BYTES - len(output)
+                        if room:
+                            output.extend(chunk[:room])
+                        if len(chunk) > room:
                             output_truncated = True
         except BaseException:
             operation_interrupted = True
@@ -1009,7 +1005,7 @@ def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
     if process.returncode == 0:
         return
 
-    validator_output = b"".join(output_chunks).decode("utf-8", "replace")
+    validator_output = output.decode("utf-8", "replace")
     report_diagnostic(
         "Error: the generated desktop launcher failed validation "
         f"(status {process.returncode})."
