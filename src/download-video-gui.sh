@@ -1208,18 +1208,14 @@ stop_gui_children() {
 }
 
 worker_tree_alive() {
-    if [[ -n ${WORKER_PGID} ]]; then
-        # shellcheck disable=SC2310 # Unauthenticated presence still vetoes cleanup.
-        if worker_group_may_be_alive; then
-            return 0
-        fi
+    # Unauthenticated group presence still vetoes cleanup.
+    # shellcheck disable=SC2310
+    if [[ -n ${WORKER_PGID} ]] && worker_group_may_be_alive; then
+        return 0
     fi
-    if [[ -n ${WORKER_PID} ]]; then
-        # shellcheck disable=SC2310 # Expected failure means the worker exited or lost identity.
-        if worker_pid_is_current false; then
-            return 0
-        fi
-        return 1
+    # shellcheck disable=SC2310 # The child may be gone or have a new identity.
+    if [[ -n ${WORKER_PID} ]] && worker_pid_is_current false; then
+        return 0
     fi
     return 1
 }

@@ -1737,7 +1737,7 @@ wait_for_download_exit() {
             DOWNLOAD_WORKER_PGID_START_TIME=''
         fi
 
-        if [[ ${worker_alive} != true && ( -n ${DOWNLOAD_SESSION_ID} || -n ${DOWNLOAD_WORKER_PGID} ) ]]; then
+        if [[ ${worker_alive} != true && (-n ${DOWNLOAD_SESSION_ID} || -n ${DOWNLOAD_WORKER_PGID}) ]]; then
             # A live member vetoes cleanup in either mode. Only a separate
             # worker group also needs a current leader or confirmed absence.
             # shellcheck disable=SC2310 # Presence does not authorize signaling.
