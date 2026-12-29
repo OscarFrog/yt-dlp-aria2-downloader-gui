@@ -4772,6 +4772,45 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
             self.assertFalse(state['replacement_signaled'], 'signaled an unrelated recycled PID')
             close.assert_called_once_with(900001)
 
+    def test_timeout_handoff_skips_the_leader_only_after_an_accepted_term(self):
+        module = self.supervisor_module()
+        leader, member = 42000, 42001
+        paths = [Path(f'/proc/{pid}/stat') for pid in (leader, member)]
+        fields = ['S', '12', '42000', '42000'] + ['0'] * 15 + ['777']
+        starting = [*fields[:2], '7', '7', *fields[4:]]
+        term, kill = signal.SIGTERM, signal.SIGKILL
+        # The first close fails after the direct request. Only an accepted
+        # TERM lets the next scan skip the leader. KILL always includes it.
+        for case, direct, now, targets, delivery, status in (
+                ('accepted', None, 1.1, [member], term, 124),
+                ('refused', ProcessLookupError(), 1.1, [leader, member], term, 124),
+                ('expired', None, 2, [leader, member], kill, 137)):
+            handles = list(range(901, 902 + len(targets)))
+            observations = [starting] + [fields] * (1 + 2 * len(targets))
+            later = [None] * len(targets)
+            with (self.subTest(case=case),
+                  mock.patch.object(module, 'check_capabilities'),
+                  mock.patch.object(signal, 'signal'),
+                  mock.patch.object(signal, 'pthread_sigmask', return_value=set()),
+                  mock.patch.object(os, 'fork', return_value=leader),
+                  mock.patch.object(os, 'waitid', side_effect=[None, None, object()]),
+                  mock.patch.object(os, 'waitpid', return_value=(leader, 0)) as reap,
+                  mock.patch.object(time, 'monotonic', side_effect=[0, 1, now]),
+                  mock.patch.object(time, 'sleep'),
+                  mock.patch.object(module, 'session_alive', side_effect=[True, False]),
+                  mock.patch.object(module, 'process_paths', return_value=paths) as scan,
+                  mock.patch.object(module, 'process_stat', side_effect=observations),
+                  mock.patch.object(os, 'pidfd_open', side_effect=handles) as opened,
+                  mock.patch.object(os, 'close', side_effect=[OSError(), *later]) as closed,
+                  mock.patch.object(signal, 'pidfd_send_signal', side_effect=[direct, *later]) as send):
+                self.assertEqual(module.supervise(['unused-command'], 1, 1), status)
+                scan.assert_called_once_with()
+                self.assertEqual(opened.call_args_list, [mock.call(pid) for pid in [leader, *targets]])
+                expected = [mock.call(901, term)] + [mock.call(fd, delivery) for fd in handles[1:]]
+                self.assertEqual(send.call_args_list, expected)
+                self.assertEqual(closed.call_args_list, [mock.call(fd) for fd in handles])
+                reap.assert_called_once_with(leader, 0)
+
     def test_timeout_distinguishes_accepted_kill_from_attempt(self):
         module = self.supervisor_module()
         member = Path('/proc/42001/stat')

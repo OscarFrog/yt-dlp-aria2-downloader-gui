@@ -80,6 +80,20 @@ def session_alive(session: int) -> bool:
     return False
 
 
+def signal_starting_child(pid: int, number: int) -> bool:
+    """Signal our unreaped child before its session is confirmed."""
+    sent = False
+    with suppress(OSError):
+        descriptor = os.pidfd_open(pid)
+        try:
+            signal.pidfd_send_signal(descriptor, number)
+            # A late close failure cannot undo an accepted request.
+            sent = True
+        finally:
+            os.close(descriptor)
+    return sent
+
+
 def signal_session(session: int, number: int, *, skip_leader: bool = False) -> bool:
     """Report any accepted send to this pinned SID, without inferring exit."""
     try:
@@ -453,25 +467,16 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
             delivery = signal.SIGKILL
             skip_leader = False
         if delivery is not None:
-            try:
-                if starting:
-                    # Queue the request on our unreaped child only. It can
-                    # complete setsid concurrently. Keep the original grace
-                    # and check its entire SID even after an early exit.
-                    descriptor = os.pidfd_open(pid)
-                    try:
-                        signal.pidfd_send_signal(descriptor, delivery)
-                        queued = delivery
-                        if delivery == signal.SIGKILL:
-                            kill_sent = True
-                    finally:
-                        os.close(descriptor)
-                else:
-                    sent = signal_session(session, delivery, skip_leader=skip_leader)
-                    if sent and delivery == signal.SIGKILL:
-                        kill_sent = True
-            except OSError:
-                pass
+            if starting:
+                # The child can complete setsid concurrently. Keep the original
+                # grace and check the whole session even after an early exit.
+                sent = signal_starting_child(pid, delivery)
+                if sent:
+                    queued = delivery
+            else:
+                sent = signal_session(session, delivery, skip_leader=skip_leader)
+            if sent and delivery == signal.SIGKILL:
+                kill_sent = True
         # If KILL cannot stop an uninterruptible consumer, stay alive and keep
         # inherited resource reservations. Returning would authorize cleanup.
         try:
