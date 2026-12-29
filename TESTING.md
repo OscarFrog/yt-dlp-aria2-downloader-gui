@@ -3921,6 +3921,10 @@ The automated suite checks, among other things:
   bootstrap if the lookup cannot establish whether `previous` exists.
   Reject a directory at previous or at
   the installed executable before allocating a download workspace.
+  For Deno, return a plausible workspace path from a failed allocation.
+  Do not register it. Refuse registration separately after a successful
+  allocation. End signal deferral before returning failure, or exit 143
+  if TERM was recorded during registration. Never start the transfer.
   For both components, deny read access to a regular cached executable.
   When the running user cannot read it, require only the two latest-version
   lookups. Preserve its mode, inode, bytes and activation links. Also exercise

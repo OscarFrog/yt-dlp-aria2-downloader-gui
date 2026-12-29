@@ -884,8 +884,24 @@ recover_invalid_active_runtime yt-dlp
 DENO_ROOT="$PWD"
 RUNTIME_ROOT="$PWD"
 reuse_installed_deno_version() { return 1; }
-create_runtime_temporary() { : >started; return 93; }
-bootstrap_deno_version 2.8.0
+fault=${2:-create}
+DENO_ASSET=fixture
+create_runtime_temporary() {
+    printf 'create %s\n' "$RUNTIME_TEMP_REGISTRATION_ACTIVE" >>started || exit 91
+    printf '%s\n' "$PWD/work"
+    [[ $fault != create ]] || return 93
+}
+register_runtime_temporary() {
+    [[ $1 == work && $2 == "$PWD/work" && $3 == directory ]] || exit 92
+    [[ $fault != pending ]] || request_runtime_shutdown 143
+    printf 'register %s\n' "$RUNTIME_TEMP_REGISTRATION_ACTIVE" >>started || exit 93
+    return 73
+}
+run_curl() { exit 94; }
+status=0
+bootstrap_deno_version 2.8.0 || status=$?
+[[ $RUNTIME_TEMP_REGISTRATION_ACTIVE == false ]] || exit 95
+exit "$status"
 '''
     for leaf, diagnostic in (('previous', b'not a symbolic link'), ('2.8.0/deno', b'unsupported installed')):
         case = partial_case / ('blocked-' + Path(leaf).name)
@@ -894,6 +910,17 @@ bootstrap_deno_version 2.8.0
                                 capture_output=True, timeout=5)
         if result.returncode != 1 or diagnostic not in result.stderr or (case / 'started').exists():
             raise AssertionError(('unusable runtime destination', leaf, result.returncode))
+
+    # A plausible directory name cannot override the allocator's failure.
+    for fault, status in (('create', 1), ('register', 1), ('pending', 143)):
+        case = partial_case / ('allocation-' + fault)
+        (case / 'work').mkdir(parents=True, mode=0o700)
+        result = subprocess.run(['bash', '-c', preflight, 'bash', str(source), fault],
+                                cwd=case, capture_output=True, timeout=5)
+        events = b'create true\n' + (b'' if fault == 'create' else b'register true\n')
+        if ((result.returncode, result.stdout, result.stderr) != (status, b'', b'')
+                or (case / 'started').read_bytes() != events):
+            raise AssertionError(('bootstrap registration', fault, result.returncode, result.stderr))
 
     repair = r'''source "$1" || exit 78
 check_runtime_download_paths "$PWD" 2.8.0 Deno || exit 81
