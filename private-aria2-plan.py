@@ -2474,46 +2474,47 @@ def publish_without_overwrite(
 def rollback_publication(
     moved: list[tuple[Path, Path, tuple[int, int]]],
 ) -> list[str]:
+    """Restore published components to staging in reverse order and report unrestored names."""
     failures: list[str] = []
 
-    for source, destination, identity in reversed(moved):
+    for staged, published, identity in reversed(moved):
         try:
-            destination_is_ours = path_matches_identity(destination, identity)
-            source_is_ours = path_matches_identity(source, identity)
+            published_is_ours = path_matches_identity(published, identity)
+            staged_is_ours = path_matches_identity(staged, identity)
         except OSError:
-            failures.append(destination.name)
+            failures.append(published.name)
             continue
 
-        if not destination_is_ours:
-            if not source_is_ours:
-                failures.append(destination.name)
+        if not published_is_ours:
+            if not staged_is_ours:
+                failures.append(published.name)
             continue
 
         try:
-            if source_is_ours:
-                # A post-link step failed before source unlink. Removing only our
-                # matching destination restores the original staging-only state.
-                destination.unlink()
+            if staged_is_ours:
+                # The staging link survived publication. Remove only the
+                # matching published link to restore the staging-only state.
+                published.unlink()
                 continue
 
-            if os.path.lexists(source):
+            if os.path.lexists(staged):
                 # Never overwrite a path another process created in staging.
-                failures.append(destination.name)
+                failures.append(published.name)
                 continue
 
             try:
-                os.link(destination, source, follow_symlinks=False)
+                os.link(published, staged, follow_symlinks=False)
             except OSError as exc:
                 if exc.errno not in NO_REPLACE_UNSUPPORTED | {errno.EPERM}:
                     raise
-                rename_without_overwrite(destination, source)
+                rename_without_overwrite(published, staged)
                 continue
-            if path_matches_identity(destination, identity):
-                destination.unlink()
+            if path_matches_identity(published, identity):
+                published.unlink()
             else:
-                failures.append(destination.name)
+                failures.append(published.name)
         except OSError:
-            failures.append(destination.name)
+            failures.append(published.name)
 
     return failures
 
