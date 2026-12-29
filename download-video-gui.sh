@@ -2184,13 +2184,6 @@ validated_retained_log_path() {
     validate_retained_log_candidate "${output_variable}" "${RETAINED_LOG_FILE}"
 }
 
-view_retained_log() {
-    view_diagnostic_file \
-        retained '' "${RETAINED_LOG_FILE}" \
-        "Sanitized diagnostic log - ${APP_NAME}"
-    return 0
-}
-
 show_error_with_log() {
     (($# == 2)) || return 2
     local title=$1
@@ -3985,12 +3978,10 @@ show_success_dialog() {
     (($# == 1)) || return 2
     local final_path=$1
     local success_text='The download is complete.'
-    local retained_log=''
     local success_action=''
     local success_status
     local restart_failure='The file was saved, but a new download could not be started.'
     local removal_status
-    local -a success_dialog_arguments=()
 
     if [[ -n ${RESULT_FILE:-} && -d ${RESULT_FILE}.audio-tail && ! -L ${RESULT_FILE}.audio-tail ]]; then
         success_text+=$'\n\nWarning: Audio reached the expected end, but the last video frames could not be verified. Check the end of the file.'
@@ -3998,32 +3989,18 @@ show_success_dialog() {
     success_text+=$'\n\nFile: '
     success_text+="${final_path}"
 
-    success_dialog_arguments=(
-        --question
-        --title="${APP_DIALOG_TITLE}"
-        --text="${success_text}"
-        --no-markup
-        --extra-button='New download'
-        --ok-label='Open folder'
-        --cancel-label='Close'
+    run_zenity_capture success_action \
+        --question \
+        --title="${APP_DIALOG_TITLE}" \
+        --text="${success_text}" \
+        --no-markup \
+        --extra-button='New download' \
+        --ok-label='Open folder' \
+        --cancel-label='Close' \
         --width=700
-    )
-    # shellcheck disable=SC2310 # Availability controls the optional action.
-    if validated_retained_log_path retained_log \
-        && [[ -n ${retained_log} ]]; then
-        success_dialog_arguments+=(--extra-button='View log')
-    fi
-    while true; do
-        run_zenity_capture success_action "${success_dialog_arguments[@]}"
-        success_status=${ZENITY_STATUS}
-        # A failed dialog can leave a button label on stdout.
-        ((success_status == 0 || success_status == 1)) || break
-
-        if test "${success_action}" = 'View log'; then
-            view_retained_log
-            success_action=''
-            continue
-        fi
+    success_status=${ZENITY_STATUS}
+    # A failed dialog can leave a button label on stdout.
+    if ((success_status == 0 || success_status == 1)); then
         # shellcheck disable=SC2310 # Failure retains a safe diagnostic for the warning dialog.
         if ! discard_success_log; then
             show_error_with_log \
@@ -4054,8 +4031,7 @@ show_success_dialog() {
             TEMP_DIR=''
             exec bash "${SCRIPT_PATH}"
         fi
-        break
-    done
+    fi
 
     case ${success_status} in
         0)

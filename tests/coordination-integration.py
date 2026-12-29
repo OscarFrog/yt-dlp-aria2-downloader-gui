@@ -2516,10 +2516,14 @@ fi
 exec_zenity() {
     [[ $1 == --question ]] || return 81
     if [[ -e answered ]]; then
-        [[ $fault != view-timeout ]] || return 5
         printf 'close\n' >&3
         return 1
     fi
+    for argument in "$@"; do
+        case $argument in
+            --extra-button=*|--ok-label=*|--cancel-label=*) printf '%s\n' "$argument" >&3 ;;
+        esac
+    done
     : >answered
     printf 'reply %s %s\n' "$code" "$reply" >&3
     printf '%s\n' "$reply"
@@ -2529,7 +2533,6 @@ exec_zenity() {
     return "$code"
 }
 validated_retained_log_path() { printf -v "$1" '%s' retained; }
-view_retained_log() { printf 'view\n'; }
 show_error_with_log() {
     if [[ $1 == 'Cleanup warning' ]]; then
         [[ $2 == 'The download completed, but its private live diagnostic log could not be deleted.' ]] || exit 85
@@ -2548,13 +2551,13 @@ show_zenity_error() {
 show_success_dialog /synthetic/completed
 wait
 '''
-        cases = [(0, '', 'open\n'), (1, '', ''), (0, 'Unknown', '')]
-        for reply, accepted in (('View log', 'view\nclose\n'), ('New download', 'restart\n')):
+        cases = [(0, '', 'open\n'), (1, '', ''), (0, 'Unknown', ''), (1, 'Unknown', '')]
+        for reply, accepted in (('View log', ''), ('New download', 'restart\n')):
             cases.extend(((0, reply, accepted), (1, reply, accepted), (5, reply, 'timeout\n'), (42, reply, 'error\n'),
                           (0, reply.lower(), ''), (1, reply.lower(), '')))
         scenarios = [(*case, '') for case in cases]
-        scenarios.extend(((0, '', 'refuse\nwarning\nopen\n', 'cleanup'),
-                          (0, 'View log', 'view\ntimeout\n', 'view-timeout')))
+        scenarios.append((0, '', 'refuse\nwarning\nopen\n', 'cleanup'))
+        buttons = b'--extra-button=New download\n--ok-label=Open folder\n--cancel-label=Close\n'
         for code, reply, expected, fault in scenarios:
             with self.subTest(reply=reply, code=code, fault=fault), tempfile.TemporaryDirectory() as work:
                 root = Path(work)
@@ -2567,7 +2570,7 @@ wait
                 self.assertEqual((result.returncode, result.stderr), (0, b''))
                 keep_log = bool(fault) or code in (5, 42)
                 self.assertEqual((result.stdout, sorted(item.name for item in root.iterdir())),
-                                 (f'reply {code} {reply}\n{expected}'.encode('ascii'),
+                                 (buttons + f'reply {code} {reply}\n{expected}'.encode('ascii'),
                                   ['answered', 'live', 'restart'] if keep_log else ['answered', 'restart']))
                 if keep_log:
                     self.assertEqual((root / 'live').read_bytes(), b'synthetic log')

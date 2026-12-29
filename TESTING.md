@@ -3273,8 +3273,10 @@ The automated suite checks, among other things:
   child writes synthetic input. Verify the retry on EXIT or before the next
   dialog, preservation of the dialog and shell statuses, absence of the input
   in diagnostics, refusal to overwrite a persistent registration and survival
-  of a replacement directory. Pair each completion button label with statuses
-  0, 1, 5 and a technical failure. Only 0 and 1 allow actions. On failure
+  of a replacement directory. Check all three completion buttons even with
+  a retained log available. Pair New download and a stale View log reply
+  with statuses 0, 1, 5 and a technical failure. Only 0 and 1 allow actions.
+  A stale reply must never reopen the dialog. On failure
   require the matching diagnostic and the unchanged live log. Check capture
   removal and actual handoff to a private restart fixture. With errexit
   active, refuse capture and session removal separately. Require no restart,

@@ -361,9 +361,11 @@ claiming post-return immutability.
    status or a technical failure into success. If the worker returns zero
    but the final path cannot be confirmed, advise checking the destination
    before retrying, even when the worker finished before the progress dialog.
-   Completion actions require
-   exact button labels even under inherited case-insensitive matching. Open
-   folder requires status zero and an empty response.
+   The completion dialog offers Open folder, New download and Close.
+   Only a diagnostic dialog can offer View log. If log removal fails, the
+   cleanup warning and viewer must preserve the original completion choice.
+   New download requires an exact label even under case-insensitive matching.
+   Open folder requires status zero and an empty response.
    Once the final path is confirmed, a timeout or technical failure of the
    completion dialog leaves the download successful. The diagnostic tells
    the user the file was saved. Ignore any button text from the failed dialog.

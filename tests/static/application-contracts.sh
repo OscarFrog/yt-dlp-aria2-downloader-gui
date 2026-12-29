@@ -118,15 +118,20 @@ test_static_application_contracts() {
         'GUI never leaves a diagnostic path behind an OK-only error'
     assert_file_fragments_ordered \
         "${SCRIPT_DIR}/download-video-gui.sh" \
-        'successful-download log viewing returns to the completion dialog' \
+        'completion actions keep the original reply through cleanup' \
         'show_success_dialog() {' \
-        '    while true; do' \
-        "if test \"\${success_action}\" = 'View log'; then" \
-        '            view_retained_log' \
-        '            continue' \
+        'run_zenity_capture success_action' \
+        "--extra-button='New download'" \
+        "--ok-label='Open folder'" \
+        "--cancel-label='Close'" \
+        "success_status=\${ZENITY_STATUS}" \
+        'if ! discard_success_log; then' \
+        "'Cleanup warning'" \
         "if test \"\${success_action}\" = 'New download'; then" \
-        '        break' \
         "if [[ -z \${success_action} ]] && command -v xdg-open"
+    assert_file_not_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+        "--extra-button='View log'" \
+        'log viewing belongs to diagnostic dialogs'
     assert_file_contains "${SCRIPT_DIR}/tests/lib/test-runner.sh" \
         'TEST_RUNNER_STARTING_CHILD=true' \
         'test runner marks the launch/registration critical section'
