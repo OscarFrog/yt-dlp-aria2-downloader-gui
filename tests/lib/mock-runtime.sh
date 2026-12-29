@@ -781,10 +781,10 @@ MACHINE_PROGRESS=true
 REUSE_CURRENT_SESSION=true
 YTDLP_ARIA2_GUI_TAIL_NOTICE=true
 PRIVATE_ARIA2_HELPER=unused
-RESULT_FILE=$1/tail-result
-RESULT_FILE_PARENT=$1
-PATH_RECORD_TMP=$1/path-record
-get_path_identity RESULT_FILE_PARENT_IDENTITY "$1" directory
+RESULT_FILE_PARENT=$1/notice
+RESULT_FILE=$RESULT_FILE_PARENT/result
+PATH_RECORD_TMP=$RESULT_FILE_PARENT/path-record
+get_path_identity RESULT_FILE_PARENT_IDENTITY "${RESULT_FILE_PARENT}" directory
 open_private_path_record "$PATH_RECORD_TMP"
 validate_final_media_file() { VIDEO_TAIL_USES_AUDIO=true; }
 python3() {
@@ -807,14 +807,21 @@ ln() {
 validate_and_publish_result
 [[ ${notice_calls[*]} == 'mkdir ln' ]] || exit 96
 '''
-notice = root / 'tail-result.audio-tail'
+notice_dir = root / 'notice'
+notice_dir.mkdir(mode=0o700)
+notice_media = notice_dir / 'video.mkv'
+notice_media.write_bytes(b'validated media')
+expected_record = bytes(notice_media) + b'\n'
+(notice_dir / 'path-record').write_bytes(expected_record)
+notice = notice_dir / 'result.audio-tail'
 notice.write_bytes(b'occupied')
 result = run(tail_notice)
 assert result.returncode == 0, result
 assert result.stderr == 'Warning: unable to notify the interface about the video end.\n', result
 assert not notice.is_symlink() and notice.read_bytes() == b'occupied'
-receipt = root / 'tail-result'
-assert not receipt.is_symlink() and receipt.read_bytes() == bytes(media) + b'\n'
+assert notice_media.read_bytes() == b'validated media'
+receipt = notice_dir / 'result'
+assert not receipt.is_symlink() and receipt.read_bytes() == expected_record
 
 snapshot_code = '''
 def snapshot(directory):
@@ -983,7 +990,7 @@ test_mock_runtime_media_validation() {
     rm -f -- "${valid_tail_skew_result}" \
         "${OUTPUT_DIR}/Mock media [abc123].webm"
     assert_status_split 0 \
-        'video remains valid when audio reaches the declared tail after content video ends' \
+        'video remains valid when only audio reaches the tail threshold' \
         env MOCK_FFPROBE_VIDEO_TAIL_PTS='117.599999' \
         MOCK_FFPROBE_VIDEO_TAIL_DURATION='0.000000' \
         MOCK_FFPROBE_AUDIO_TAIL_PTS='117.100000' \
