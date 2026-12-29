@@ -10281,9 +10281,14 @@ DOWNLOAD_WORKER_PGID_START_TIME=14
 DOWNLOAD_PGID_FILE=''
 attempts=0
 download_group_is_current() {
-    (( ++attempts > 1 )) && [[ $scenario != lost ]]
+    (( ++attempts ))
+    if [[ $scenario == current || $scenario == empty ]]; then
+        (( attempts == 1 ))
+    else
+        (( attempts > 1 )) && [[ $scenario != lost ]]
+    fi
 }
-download_group_has_live_member() { return 0; }
+download_group_has_live_member() { [[ $scenario != empty ]]; }
 download_worker_is_current() { printf 'direct\n'; return 1; }
 signal_owned_process() {
     printf 'send %s\n' "$*"
@@ -10302,6 +10307,8 @@ fi
 printf 'checks %s\n' "$attempts"
 '''
         for case, expected in (
+                ('current', 'send 31 14 31 INT group\nmembers INT 31 0\nchecks 1\n'),
+                ('empty', 'direct\nchecks 1\n'),
                 ('transient', 'send 31 14 31 INT group\nmembers INT 31 0\nchecks 2\n'),
                 ('ambiguous', 'send 31 14 31 INT group\nmembers INT 31 1\nchecks 2\n'),
                 ('lost', 'direct\nchecks 2\n'),
@@ -10314,6 +10321,7 @@ printf 'checks %s\n' "$attempts"
                     ['bash', '-c', script, 'bash', str(source), case],
                     cwd=self.root, capture_output=True, text=True, timeout=5)
                 self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, '')
                 self.assertEqual(result.stdout, expected)
 
     def test_engine_registration_limits(self):
