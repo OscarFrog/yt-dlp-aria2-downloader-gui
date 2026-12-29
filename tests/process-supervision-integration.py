@@ -6565,8 +6565,14 @@ sys.exit(status)
                     self.assertEqual(foreign_reads, ['first', 'second'])
                     if stage == 'reordered':
                         self.assertEqual(injected, [vanished / 'stat'])
+                    # Compare inventories without order, then recheck in the
+                    # original order. Each witness needs both task snapshots.
+                    expected = []
                     for item in witnesses:
-                        self.assertIn(item / 'task' / item.name / 'stat', checked)
+                        stat = item / 'stat'
+                        task = item / 'task' / item.name / 'stat'
+                        expected.extend((stat, stat, task, stat, task))
+                    self.assertEqual(checked, expected)
                 else:
                     self.assertEqual(injected, [(observer_dir if stage in ('first', 'second') else leader) / 'stat'])
                 self.assertIs(type(result.exception.code), int)
