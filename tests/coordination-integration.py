@@ -226,6 +226,8 @@ class DiagnosticStatusTests(unittest.TestCase):
         self.assertTrue(source.endswith('main "$@"\n'))
         actor = source.removesuffix('main "$@"\n') + r'''
 trap cleanup EXIT
+trap 'request_shutdown TERM 143' TERM
+trap -p PIPE >before
 YOUTUBE_HLS_FIREFOX=false ARTE_ENABLED=false MACHINE_PROGRESS=$1 DOWNLOAD_STATUS=0
 DOWNLOAD_READY_FILE=$PWD/ready
 normalize_successful_path_record() { :; }
@@ -234,7 +236,19 @@ validate_and_publish_result() {
     printf '%s\n' "$PWD/media" >receipt
     printf 'ready\n' >"$DOWNLOAD_READY_FILE"
 }
+if [[ $2 == interrupted ]]; then
+    # Signal the engine alone at the ordinary write. If it is waiting
+    # for another writer, that writer will run past this barrier.
+    printf() {
+        if [[ $'\nDownload completed successfully.' == ${2-} ]]; then
+            builtin kill -s TERM "$$" || exit 81
+            : >continued
+        fi
+        builtin printf "$@"
+    }
+fi
 finalize_download
+trap -p PIPE >after
 '''
         notice = b'\nDownload completed successfully.\n'
         with ExitStack() as stack:
@@ -243,13 +257,21 @@ finalize_download
             stack.callback(os.close, writer)
             os.close(reader)
             for machine in ('false', 'true'):
-                for sink, target in (('normal', subprocess.PIPE), ('full', full), ('broken-pipe', writer)):
+                sinks = [('normal', subprocess.PIPE), ('full', full), ('broken-pipe', writer)]
+                if machine == 'false':
+                    sinks.append(('interrupted', subprocess.PIPE))
+                for sink, target in sinks:
                     with self.subTest(machine=machine, sink=sink), tempfile.TemporaryDirectory() as work:
                         root = Path(work).resolve()
                         stdout, stderr = (target, subprocess.PIPE) if machine == 'false' else (subprocess.PIPE, target)
-                        result = subprocess.run(['bash', '-s', '--', machine], cwd=root, input=actor.encode(),
+                        result = subprocess.run(['bash', '-s', '--', machine, sink], cwd=root, input=actor.encode(),
                                                 stdout=stdout, stderr=stderr, timeout=5)
-                        self.assertEqual(result.returncode, 0)
+                        if sink == 'interrupted':
+                            self.assertEqual((result.returncode, result.stdout), (143, b''))
+                            self.assertFalse((root / 'continued').exists())
+                        else:
+                            self.assertEqual(result.returncode, 0)
+                            self.assertEqual((root / 'before').read_bytes(), (root / 'after').read_bytes())
                         if sink == 'normal':
                             self.assertEqual((result.stdout, result.stderr),
                                              (notice, b'') if machine == 'false' else (b'', notice))
