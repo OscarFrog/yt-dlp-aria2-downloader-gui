@@ -41,9 +41,11 @@ links are read on demand. Codex discovers global guidance first, then the
 project-to-working-directory chain, preferring `AGENTS.override.md` over
 `AGENTS.md` in each directory. The default combined budget is 32 KiB.
 Project `.codex/rules` requires a trusted, active project configuration layer.
-Skills under `.agents/skills` are discovered upward from the startup directory,
-not by scanning unrelated child repositories. Their descriptions are loaded
-before their full instructions. See the official
+Codex discovers `.agents/skills` upward from the startup directory.
+Since CLI 0.176.0, the default initial list contains names and paths.
+[Descriptions can be omitted](https://learn.chatgpt.com/docs/build-skills#skill-descriptions-in-codex-cli)
+even when a skill is available. Use the change-type table in `AGENTS.md`
+to choose the relevant skill and read its `SKILL.md` on demand. See the official
 [instruction discovery](https://learn.chatgpt.com/docs/agent-configuration/agents-md),
 [rules](https://learn.chatgpt.com/docs/agent-configuration/rules) and
 [skills](https://learn.chatgpt.com/docs/build-skills) documentation.
@@ -63,6 +65,19 @@ in the dedicated Codex profile. Keep its existing sandbox, network policy and
 test-process credential exclusions. A `prompt` sends the specific action to
 the configured reviewer. A denial remains binding. Never dump configuration,
 historical rules or session logs without redaction. [Codex Auto-review](https://learn.chatgpt.com/docs/sandboxing/auto-review)
+
+After a change of client, machine, project root or instructions, verify
+discovery in a fresh session. Where supported, run `codex debug prompt-input`
+locally and check the complete guidance and skill entries in memory. Compare
+with a parent-directory launch. Do not retain or transmit the rendered prompt.
+Check expected review and refusal cases with `codex execpolicy check`, then
+confirm actual sandbox and reviewer settings separately. Inspect the active
+pre-push hook on each checkout. Never extend trust to repair discovery.
+In Claude Code, check `/context all` and the
+[loaded instructions](https://code.claude.com/docs/en/memory) for `CLAUDE.md`
+and its `AGENTS.md` import when supported. A desktop chat or file attachment
+alone does not demonstrate agent startup. If project skills are absent, open
+the relevant `.agents/skills/<name>/SKILL.md` by the path in `AGENTS.md`.
 
 Choose focused tests from this table; `tests/run-all.sh --list` and
 `tests/mock-integration.sh --list-groups` are the authoritative accepted names.
@@ -91,8 +106,12 @@ change, not repeated identical test runs. External GitHub reads still need
 their own authorized network access; a hermetic full pass does not check live
 release-tag availability.
 
-Schedule one native FULL run for a frozen candidate. A suite or mock group
-that passed in FULL can use that result for its individual qualification.
+Follow [Validation discipline](AGENTS.md#validation-discipline) for the
+local FULL decision throughout this guide. A maintainer limit on local
+checks does not qualify a full audit, an external environment or a release.
+When required, schedule one native FULL run for the frozen candidate.
+A suite or mock group that passed in FULL can use that result for its
+individual qualification.
 Match the commit, tree, environment, tool versions and requested selection.
 Link the canonical suite ID to its start, completion, exit status and log.
 Keep individual skips visible. If FULL stops early, retain the successful
@@ -119,6 +138,79 @@ Expected result and acceptance criteria: ...
 Task-specific constraints: ... (or none)
 Delivery: standing delegation, or a narrower limit such as local-only or stop at PR.
 ```
+
+### Incremental review and handoff
+
+For a review, keep one private checkpoint per objective outside the worktree.
+Use the existing register, not a second list of calls. On another machine,
+transfer the required records privately and verify their identities again.
+
+| Field | Record or link |
+| --- | --- |
+| Scope | Objective, acceptance criteria, delivery limit, branch, full commit and tree, local edits |
+| Work | Implementer, independent reviewer, completed and active groups, dependencies, pending IDs and next action for each owner |
+| Decisions | Assumptions, open risks, defects, disputed claims, counterexamples and their resolution |
+| Evidence | Trusted receipts, first failure, environment, commands, actual results, skips and missing proof |
+
+Before resuming, compare both checkouts with the checkpoint. Reconcile edits
+without overwriting work. Send only the changed scope, source identity,
+evidence references and specific questions. Keep proposed, delivered,
+acknowledged and independently verified results distinct. For a disagreement,
+record both hypotheses and run the smallest discriminating case. Each batch
+has one writer per file and one collector per expensive check. Use a separate
+checkout for incompatible candidates. Keep functional fixes, refactoring
+and performance experiments independently reviewable.
+
+1. **Select.** [Query the register](#query-a-local-contract-register) once for
+   affected files. For Bash, Python and Rust contract changes,
+   [scan changed files and relevant callers](#incremental-source-review).
+   On a fresh checkout scan before ranking. For all direct sources verify
+   [the selection](#resume-a-full-source-selection) first. Carry the exact
+   argument array, source and collector identities, per-function dependencies
+   and open boundaries. For the same selection across branches supply the
+   previous detailed scan and independently recorded digest. If unavailable
+   or a parser is missing, record the affected sites and review them directly.
+2. **Compare.** Start a refresh with [one comparison](#compare-detailed-scans)
+   of verified receipts. Combine `--expect-changed` for known paths,
+   `--pair-sources`, directory counts and [recorded dependencies](#check-recorded-declaration-dependencies).
+   Check both sides, declaration ranges, possible importers and the builder's
+   site lookups even when counts agree. Reuse a digest only for immutable
+   bytes in this pass. Reopen and rehash at the next boundary.
+3. **Locate.** For repeated queries use the [private index](#look-up-functions-and-calls).
+   Batch names, caller IDs and note IDs. For frequent Bash calls separate
+   guards and status consumers with `lookup --bash-groups`.
+   [Reconcile IDs](#reconcile-indexed-ids) in one batch against the original
+   scan and supplied ledgers by label, role and multiplicity. Check homonyms,
+   dynamic calls, exits, unowned records and embedded code separately. An empty
+   hit cannot exclude a caller or an entry point. For an absent or stale index
+   use complete records, note the gap and rebuild before relying on the index.
+4. **Prioritize and review.** Start with [queue counts](#prioritize-pending-call-sites),
+   then fetch selected IDs. In bounded batches prioritize shared functions
+   with many open callers and failures affecting test verdicts. Break ties by
+   branch complexity and ownership of processes, streams or sensitive data.
+   Use [Radon](#python-complexity) when available. Keep unmeasured units and
+   auxiliary records visible. Scores grant no credit. Resolve each spelling.
+   [Group equivalent calls](#group-equivalent-calls) by contract and path,
+   linking common proof to each site's operands, result handling and exceptions.
+   Recheck callers, inputs, dependencies and error paths before reuse.
+5. **Account.** Use `site_partition` against an independent selection and
+   [`site_progress`](#report-call-progress) at every update. Reconcile changed
+   scopes by ID, including every caller of renamed functions and every outgoing
+   call in changed bodies. Include embedded owners and top-level calls in
+   per-function exports. Check each row's IDs and both source totals.
+   Keep body review, target, binding, behavior, priority, continuity, closure
+   and observed execution distinct. Keep unresolved mappings open.
+
+Use [one verification pass](#one-verification-pass-per-evidence-set) for FULL
+reports, declarations and Bash calls. Pair named declarations only under
+matched lexical owners. Never reassign ambiguous names or reused coordinates.
+Match owners, operands and local guards even for equal-width edits. Use
+[measured concurrency](#fast-feedback-timing-and-concurrency) and `plan_checks`
+only for independent checks with comparable timings. Serialize shared fixtures,
+leave capacity for observers and signals and prefer bounded readiness checks
+to sleeps. Measure repeated I/O, conversions and external calls before changes.
+Preserve and compare failure paths, locale boundaries, privacy, cancellation
+and cleanup as well as speed.
 
 ### Root cause and recovery
 
@@ -5396,6 +5488,21 @@ or provide a production override.
 
 ## Real-world checks on Fedora 45
 
+Keep separate verdicts for synthetic cases, real tools, the actual Fedora 45
+Workstation graphical session and live providers. No category substitutes for
+another. Follow the [controlled Zenity procedure](#controlled-real-zenity-qualification)
+and keep the full graphical journey on one candidate in one campaign.
+Use authorized examples for each provider in the private campaign plan,
+including the authenticated video profile and a multilingual catalogue.
+Record unavailable media, permissions or providers as gaps. Keep URLs,
+credentials and private destinations out of shared evidence.
+
+Exercise URL entry, analysis, video and audio choices, resolutions, formats,
+audio tracks, subtitles, destination, progress, cancellation and errors.
+Verify persistence, inspect and open the saved files. Include sequential and
+simultaneous transfers and a new successful request after cancellation and
+after an error. Record each expected and observed outcome separately.
+
 After the automated suite passes, perform lawful manual tests:
 
 1. download one complete MKV video;
@@ -5836,13 +5943,17 @@ paths and injected descriptor filesystem observations. Removing its CIFS check
 must fail the same no-mutation/refusal oracle. These controlled positive CIFS
 probes exercise classification only and never qualify a real mount.
 
-After focused tests, run the canonical contract:
+After focused tests, follow [Validation discipline](AGENTS.md#validation-discipline).
+This network qualification includes both runner profiles. For ordinary
+changes, reuse overlapping checks under [the evidence rules](#codex-session-setup-and-task-routing).
+Do not infer FAST scheduling or selection from FULL.
 
 ```bash
+python3 -B scripts/check-push-version.py coherence
 ./tests/run-all.sh --doctor
+./scripts/check-shell-format.sh
 ./tests/run-all.sh --fast --jobs 4
 ./tests/run-all.sh --full --jobs 4
-./scripts/check-shell-format.sh
 ./scripts/git-inspect.sh diff-check
 ```
 
