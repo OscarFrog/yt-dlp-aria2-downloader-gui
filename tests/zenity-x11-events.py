@@ -520,8 +520,7 @@ class Display:
                     raise RuntimeError('Keyboard event was refused')
 
             if action == 'new-download':
-                # Traverse from Open folder through Close and any optional
-                # View log button to the actual New download button.
+                # Shift+Tab moves from Open folder through Close to New download.
                 key(0xffe1, 1)
                 for _ in range(extra_buttons + 1):
                     key(0xff09, 1)

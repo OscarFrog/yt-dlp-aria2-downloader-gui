@@ -486,6 +486,7 @@ lorsque vous signalez un problème.
 
 | Problème | Première vérification |
 | --- | --- |
+| **Open folder** ne réagit pas | Votre fichier est enregistré. Utilisez le chemin affiché en fin de téléchargement pour ouvrir le dossier dans votre gestionnaire de fichiers. Le bouton utilise `xdg-open`, fourni par le paquet `xdg-utils`. |
 | Dépendance manquante | Prérequis système et version de l'outil signalé ; sous Fedora, utilisez le bootstrap avec le FFmpeg complet de RPM Fusion. |
 | YouTube HLS indisponible | Connexion Firefox, profil sélectionné et disponibilité actuelle pour cette session. |
 | `HLS_LIVE_UNSAFE` | Le HLS en direct ou incertain est refusé avant le transfert du média. Utilisez un enregistrement à la demande validé ; changer les cookies ne contourne pas cette protection. |

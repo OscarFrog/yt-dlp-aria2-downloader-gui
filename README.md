@@ -450,6 +450,7 @@ Include the application version and diagnostic identifier when reporting a probl
 
 | Problem | First check |
 | --- | --- |
+| **Open folder** does nothing | Your file is saved. Use the path shown in the completion dialog to open the folder in your file manager. The button uses `xdg-open` from `xdg-utils`. |
 | Missing dependency | System requirements and the reported tool version; on Fedora use the bootstrap with full RPM Fusion FFmpeg. |
 | YouTube HLS unavailable | Firefox login, the selected profile and current availability for that session. |
 | `HLS_LIVE_UNSAFE` | Live or uncertain HLS is refused before media transfer. Use a validated on-demand recording; changing cookies does not bypass this protection. |
