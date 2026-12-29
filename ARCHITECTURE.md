@@ -863,9 +863,11 @@ process directories and provides identity-bound signaling and escalation.
 
 Both launchers read the parent and start time of a direct child from one
 procfs record. The engine records the start time without a signal probe.
-The GUI also requires a successful signal-zero probe before storing either
-the start time or the optional session ID. A refused probe leaves both
-outputs untouched. The separate session-leader check verifies the process
+For its download worker the GUI also requires a successful signal-zero
+probe before storing either the start time or the optional session ID.
+A refused probe leaves both outputs untouched. For Zenity and the progress
+monitor the GUI reads the same record without a signal probe and rejects
+terminal states. The separate session-leader check verifies the process
 group, session and any expected parent before returning the start time.
 
 Each caller validates its own group ID and owns its traps, grace periods and

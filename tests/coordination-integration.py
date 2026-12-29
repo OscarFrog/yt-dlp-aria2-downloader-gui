@@ -205,6 +205,15 @@ run_final_ytdlp_transfer
 '''
 
 
+def gui_dialog_functions():
+    """Load the dialog dependencies when an actor skips the GUI entry point."""
+    source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+    entrypoint = 'main "$@"\n'
+    if not source.endswith(entrypoint):
+        raise AssertionError('GUI entry point changed')
+    return source.removesuffix(entrypoint) + (PROJECT / 'private-process-signals.sh').read_text(encoding='utf-8')
+
+
 class DiagnosticStatusTests(unittest.TestCase):
     def test_engine_requires_requested_text(self):
         engine = str(PROJECT / 'download-video.sh')
@@ -837,11 +846,9 @@ main "$@"
 
     def test_url_whitespace_and_controls_are_locale_independent(self):
         """Keep the supplied URL private and verify what reaches the next step."""
-        gui = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
         engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
-        for script in (gui, engine):
-            self.assertTrue(script.endswith('main "$@"\n'))
-        dialog = gui.removesuffix('main "$@"\n') + r'''
+        self.assertTrue(engine.endswith('main "$@"\n'))
+        dialog = gui_dialog_functions() + r'''
 RUNTIME_TMPDIR=$PWD
 original=$LC_ALL
 shopt -s nocasematch
@@ -976,9 +983,8 @@ done
                                  + b'2 unset\n0 youtube-hls\n0 audio\n' + b'2 unset\n' * 3)
 
     def test_folder_capture_rejects_nul_and_size_changes(self):
-        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
-        self.assertTrue(source.endswith('main "$@"\n'))
-        actor = source.removesuffix('main "$@"\n') + r'''
+        functions = gui_dialog_functions()
+        actor = functions + r'''
 answer=unchanged
 set +e
 read_zenity_output answer capture "$1" folder
@@ -999,7 +1005,7 @@ exit "$code"
 
         # Exercise the same byte boundary through the public dialog paths.
         # Change only the measured stdout, after stat emitted the real size.
-        dialog = source.removesuffix('main "$@"\n') + r'''
+        dialog = functions + r'''
 RUNTIME_TMPDIR=$PWD
 fault=$1
 exec 3>&1
@@ -1083,9 +1089,7 @@ acquire_output_lock() {
 prepare_output_directory
 exit 82
 '''
-        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
-        self.assertTrue(source.endswith('main "$@"\n'))
-        actor = source.removesuffix('main "$@"\n') + r'''
+        actor = gui_dialog_functions() + r'''
 RUNTIME_TMPDIR=$PWD
 answer=unchanged
 choice=$1
@@ -2206,10 +2210,7 @@ handle_worker_result
 
     def test_dialog_setup_failure_is_not_cancel(self):
         """Only an executed dialog may supply Cancel, even after file admission."""
-        gui = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
-        self.assertTrue(gui.endswith('main "$@"\n'))
-        signals = (PROJECT / 'private-process-signals.sh').read_text(encoding='utf-8')
-        actor = gui.removesuffix('main "$@"\n') + signals + r'''
+        actor = gui_dialog_functions() + r'''
 RUNTIME_TMPDIR=$PWD
 stage=$1
 mode=$2
@@ -2469,9 +2470,7 @@ exit "$code"
 
     def test_late_cancel_preserves_collected_worker_errors(self):
         """Only Cancel can reconcile a saved file, and it cannot override a worker error."""
-        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
-        self.assertTrue(source.endswith('main "$@"\n'))
-        actor = source.removesuffix('main "$@"\n') + r'''
+        actor = gui_dialog_functions() + r'''
 OUTPUT_DIR=$PWD RESULT_FILE=$PWD/result
 dialog_status=$3
 ZENITY_COMMAND=(bash -c 'exit "$1"' dialog "$dialog_status")
@@ -2571,9 +2570,7 @@ handle_worker_result
                         self.assertEqual(record.read_bytes(), os.fsencode(media) + b'\n')
 
     def test_completion_actions_require_a_valid_dialog_status(self):
-        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
-        self.assertTrue(source.endswith('main "$@"\n'))
-        actor = source.removesuffix('main "$@"\n') + r'''
+        actor = gui_dialog_functions() + r'''
 RUNTIME_TMPDIR=$PWD
 SCRIPT_PATH=$PWD/restart
 LOG_FILE=$PWD/live
@@ -2656,9 +2653,7 @@ wait
                     self.assertEqual((root / 'live').read_bytes(), b'synthetic log')
 
     def test_refused_restart_keeps_saved_media_and_cleanup_status(self):
-        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
-        self.assertTrue(source.endswith('main "$@"\n'))
-        actor = source.removesuffix('main "$@"\n') + r'''
+        actor = gui_dialog_functions() + r'''
 RUNTIME_TMPDIR=$PWD OUTPUT_DIR=$PWD RESULT_FILE=$PWD/result
 TEMP_DIR=$PWD/session SCRIPT_PATH=$PWD/restart WORKER_STATUS=0
 fault=$1
@@ -2723,9 +2718,7 @@ exit 84
                 self.assertEqual(len(list(root.glob('zenity-capture.*'))), int(fault == 'capture'))
 
     def test_zenity_capture_retains_ownership_after_failed_removal(self):
-        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
-        self.assertTrue(source.endswith('main "$@"\n'))
-        actor = source.removesuffix('main "$@"\n') + r'''
+        actor = gui_dialog_functions() + r'''
 RUNTIME_TMPDIR=$PWD
 mode=$1
 exec 3>&1
@@ -6306,9 +6299,7 @@ exit "$2"
 
     def test_gui_cleanup_survives_lost_warning_output(self):
         """A warning cannot interrupt either child shutdown or private URL removal."""
-        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
-        self.assertTrue(source.endswith('main "$@"\n'))
-        (self.root / 'gui-functions.sh').write_text(source.removesuffix('main "$@"\n'), encoding='utf-8')
+        (self.root / 'gui-functions.sh').write_text(gui_dialog_functions(), encoding='utf-8')
         actor = r'''
 source ./gui-functions.sh
 TEMP_DIR=$1
@@ -6364,7 +6355,6 @@ exit 7
         tracks = r'''
 source ./gui-functions.sh
 TEMP_DIR=$1 fault=$2 SCRIPT_DIR=$3 RUNTIME_TMPDIR=$PWD
-source "$SCRIPT_DIR/private-process-signals.sh"
 ARTE_CATALOG_FILE=$TEMP_DIR/catalogue.json ARTE_SELECTION_FILE=$TEMP_DIR.handoff
 LOG_FILE=$TEMP_DIR/live.log PGID_FILE=$TEMP_DIR/pgid WORKER_IDENTITY_TOKEN=$TEMP_DIR/identity
 exec 3>&1

@@ -1630,7 +1630,9 @@ from pathlib import Path
 import subprocess
 import sys
 
-source = Path(sys.argv[1]).read_text().rsplit('\nmain "$@"', 1)[0]
+gui = Path(sys.argv[1])
+source = gui.read_text(encoding="utf-8").rsplit('\nmain "$@"', 1)[0]
+source += "\n" + gui.with_name("private-process-signals.sh").read_text(encoding="utf-8")
 root = Path(sys.argv[2]) / "gui-url-cases"
 root.mkdir(mode=0o700)
 state = root / "state"
@@ -1703,7 +1705,7 @@ show_zenity_error 'Expected capture failure'
 '''
     outcome = subprocess.run(["bash", "-s", "--", str(case), str(raw), str(captured_diagnostic)],
                              input=capture_program, text=True, capture_output=True, timeout=15)
-    if outcome.returncode or not captured_diagnostic.is_file():
+    if outcome.returncode or outcome.stderr or not captured_diagnostic.is_file():
         raise AssertionError(f"Zenity capture boundary fixture failed: {name}")
     captured = captured_diagnostic.read_bytes()
     if token in captured or len(captured) > 65536 or captured_diagnostic.stat().st_mode & 0o077:

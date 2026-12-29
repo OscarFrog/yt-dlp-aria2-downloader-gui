@@ -6026,6 +6026,22 @@ write_gui_child() {
         printf ' %s\n' "$3"
     } >"$1/stat"
 }
+# Analysis can check the dialog without requesting a result. None of the
+# dialog or monitor identity reads should require a signal-zero probe.
+(
+    kill() { exit 127; }
+    write_gui_child 900001 "$BASHPID" 12345
+    ignored_start=unchanged
+    gui_child_is_confirmed_running "$ZENITY_PID" || exit 128
+    [[ $ignored_start == unchanged ]] || exit 133
+    gui_child_is_confirmed_running "$ZENITY_PID" ticks || exit 129
+    gui_child_is_confirmed_running "$ZENITY_PID" started sid || exit 130
+    [[ $ticks == 12345 && $started == 12345 && $sid == 700000 ]] || exit 131
+    write_gui_child 900001 "$((BASHPID + 1))" 12345
+    result=0
+    gui_child_is_confirmed_running "$ZENITY_PID" || result=$?
+    [[ $result == 1 ]] || exit 132
+)
 write_gui_child 900001 "$BASHPID" 12345
 gui_child_is_confirmed_running "$ZENITY_PID" ZENITY_START_TIME || exit 119
 signal_gui_children TERM

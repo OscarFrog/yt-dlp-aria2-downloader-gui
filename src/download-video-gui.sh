@@ -1061,31 +1061,10 @@ process_is_running() {
 # Optional outputs capture the launch generation or bind a later delivery.
 gui_child_is_confirmed_running() {
     (($# >= 1 && $# <= 3)) || return 2
-    local pid=$1
-    local -a stat_record=()
-    local -a process_fields=()
+    # shellcheck disable=SC2034 # Keep the reader's output local for a status-only check.
+    local ignored_start=''
 
-    [[ ${pid} =~ ^[1-9][0-9]*$ ]] || return 1
-    if [[ ! -r /proc/${pid}/stat ]]; then
-        return 1
-    fi
-    if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
-        || [[ ${stat_record[0]-} != "${pid} ("*$'\n' ]]; then
-        return 1
-    fi
-    IFS=' ' read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
-    ((${#process_fields[@]} >= 20)) || return 1
-    [[ ${process_fields[1]} == "${BASHPID}" &&
-        ${process_fields[0]} != Z && ${process_fields[0]} != X &&
-        ${process_fields[19]} =~ ^[1-9][0-9]*$ ]] || return 1
-
-    if (($# == 3)); then
-        [[ ${process_fields[3]} =~ ^[1-9][0-9]*$ ]] || return 1
-        printf -v "$3" '%s' "${process_fields[3]}" || return 1
-    fi
-    if (($# >= 2)); then
-        printf -v "$2" '%s' "${process_fields[19]}" || return 1
-    fi
+    read_direct_child_start stat "$1" "${BASHPID}" "${2-ignored_start}" false "${@:3}"
 }
 
 signal_gui_children() {

@@ -77,8 +77,8 @@ read_session_leader_start() {
     return 0
 }
 
-# Read one child generation. Only the GUI requires a successful probe
-# before publishing the start time and, optionally, the session ID.
+# Read one child generation. The GUI probes its worker before publishing
+# the start time or session ID. Dialogs and the monitor use stat alone.
 read_direct_child_start() {
     (($# == 5 || $# == 6)) || return 2
     [[ $1 == stat || $1 == probe ]] || return 2

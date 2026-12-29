@@ -5512,10 +5512,13 @@ session or in the zombie and its task. Remove only the final newline or
 fail one field split after assignment, isolating the process inventory,
 first task read and final leader recheck. Each fault must be observed
 and veto retirement.
-For Zenity and the monitor, verify that the delivery helper receives the
-registered start ticks, current SID and intended signal. Reject a changed
-generation under the same parent, a different parent and missing launch
-ticks. Refusing pidfd delivery must never lead to a numeric retry.
+For Zenity and the monitor, check the direct child without a signal-zero
+probe, with zero, one or two output variables. Verify that the delivery helper
+receives the registered start ticks, current SID and intended signal.
+Reject a changed generation under the same parent, a different parent and
+missing launch ticks. Refusing pidfd delivery must never lead to a numeric
+retry. In the locale fixture, require a clean stderr and collect the
+monitor double's distinct status before accepting the progress dialog.
 For each GUI child slot, a refused signal-zero probe with a visible process
 or a terminal leader with a live sibling must exhaust both shutdown phases
 without entering wait. Confirm collection after all tasks terminate or
