@@ -5810,6 +5810,8 @@ for state in terminal unknown; do
 done
 ''', 'terminal 1\nleader\nunknown 0\n'),
             ('src/download-video.sh', direct + ('signal_download_session_members', 'signal_download_worker'), common + r'''
+process_is_session_group_leader 900001 '' alone false
+[[ $alone == 12345 ]]
 REUSE_CURRENT_SESSION=false
 DOWNLOAD_WORKER_PGID=900010 DOWNLOAD_WORKER_PGID_START_TIME=12345
 download_group_is_current() { [[ ${anchor:-current} == current ]]; }
@@ -7624,7 +7626,7 @@ mapfile() {
             write_state 900000002 S
         fi
         comm=fixture
-        [[ $scenario != zombie ]] || comm=$'a) Z\nthread'
+        [[ $scenario != zombie && $scenario != directory-only ]] || comm=$'a) Z\nthread'
         case $scenario in
             member-ticks) write_state 900000001 Z "$comm" "$fixture_session" 1_7 ;;
             missing-tasks)
@@ -7736,7 +7738,7 @@ printf '%s\n' "$status"
                       'bad-sid', 'negative-sid', 'padded-sid', 'double-zero-sid', 'missing-tasks', 'lost-tasks')
             foreign = ('foreign', 'foreign-zero', 'foreign-ticks', 'foreign-zero-ticks')
             lookups = ('open-loop', 'open-gone', 'read-loop', 'read-gone')
-            for scenario in ('fork', 'one-pass', *foreign, 'zombie', 'empty-ifs', *faults, *lookups):
+            for scenario in ('fork', 'one-pass', *foreign, 'zombie', 'empty-ifs', *faults, *lookups, 'directory-only'):
                 with self.subTest(target=label, scenario=scenario):
                     code = probe if scenario != 'one-pass' else probe.replace(
                         'for observation in 1 2; do', 'for observation in 1; do', 1)
@@ -7749,6 +7751,9 @@ printf '%s\n' "$status"
                         setup += "sleep() { printf 'held\\n'; exit 64; }\n"
                     directory = self.root / f'proc model {label} {scenario}'
                     directory.mkdir()
+                    if scenario == 'directory-only':
+                        # Only the GUI enumerates numeric directories before opening their stat files.
+                        (directory / '900000005').mkdir()
                     if scenario in lookups:
                         setup += 'lookup_role=$2\n'
                         if label != 'sentinel':
@@ -7780,7 +7785,8 @@ printf '%s\n' "$status"
                             with self.assertRaises(OSError) as caught:
                                 os.lstat(path)
                             self.assertEqual(caught.exception.errno, expected)
-                    veto = scenario == 'fork' or scenario in faults or scenario.endswith('-loop')
+                    veto = (scenario == 'fork' or scenario in faults or scenario.endswith('-loop')
+                            or (scenario == 'directory-only' and label == 'gui-current-leader'))
                     wanted_status = 64 if label == 'sentinel' and veto else 0
                     self.assertEqual(completed.returncode, wanted_status, completed.stdout)
                     self.assertEqual(completed.stdout, retained if veto else released,
