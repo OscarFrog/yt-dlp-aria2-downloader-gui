@@ -894,6 +894,34 @@ def master_requests(items: list[dict], plan_origin: str | None, request_headers:
     return masters
 
 
+def read_master_manifests(masters: dict, fetch) -> tuple[dict, dict, dict]:
+    """Parse each manifest before requesting the next one."""
+    renditions = {"audio": [], "subtitle": []}
+    origins = {}
+    dash = {}
+    for url, master_headers, aliases in masters.values():
+        payload = fetch(url, master_headers, MAX_MANIFEST)
+        if payload.removeprefix(b"\xef\xbb\xbf").lstrip().startswith(b"<"):
+            dash.update(dict.fromkeys(aliases, dash_roles(payload)))
+            continue
+        manifest = hls_text(payload)
+        for line in manifest.replace("\r\n", "\n").split("\n"):
+            if not line.startswith("#EXT-X-MEDIA:"):
+                continue
+            attrs = attributes(line.partition(":")[2])
+            kind = {"AUDIO": "audio", "SUBTITLES": "subtitle"}.get(attrs.get("TYPE"))
+            if kind and attrs.get("URI"):
+                attrs["URI"] = request_url(urllib.parse.urljoin(url, attrs["URI"]))
+                entry_origins = origins.setdefault(attrs["URI"], [])
+                if (url, master_headers) not in entry_origins:
+                    entry_origins.append((url, master_headers))
+                if attrs not in renditions[kind]:
+                    renditions[kind].append(attrs)
+                    if len(renditions[kind]) > MAX_TRACKS * 4:
+                        raise ArteError("Rendition inventory exceeds its limit")
+    return renditions, origins, dash
+
+
 def group_audio_tracks(entries, dash: dict) -> list[DiscoveredTrack]:
     """Keep the last variant in each group's first position."""
     groups: dict[tuple[object, ...], DiscoveredTrack] = {}
@@ -1016,29 +1044,7 @@ def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict
                 raise ArteError("Subtitle variant is invalid")
             raw_sources.append((raw_key, entry))
     masters = master_requests([*formats, *(value for _, value in raw_sources)], plan_origin, request_headers)
-    renditions = {"audio": [], "subtitle": []}
-    origins = {}
-    dash = {}
-    for url, master_headers, aliases in masters.values():
-        payload = fetch(url, master_headers, MAX_MANIFEST)
-        if payload.removeprefix(b"\xef\xbb\xbf").lstrip().startswith(b"<"):
-            dash.update(dict.fromkeys(aliases, dash_roles(payload)))
-            continue
-        manifest = hls_text(payload)
-        for line in manifest.replace("\r\n", "\n").split("\n"):
-            if not line.startswith("#EXT-X-MEDIA:"):
-                continue
-            attrs = attributes(line.partition(":")[2])
-            kind = {"AUDIO": "audio", "SUBTITLES": "subtitle"}.get(attrs.get("TYPE"))
-            if kind and attrs.get("URI"):
-                attrs["URI"] = request_url(urllib.parse.urljoin(url, attrs["URI"]))
-                entry_origins = origins.setdefault(attrs["URI"], [])
-                if (url, master_headers) not in entry_origins:
-                    entry_origins.append((url, master_headers))
-                if attrs not in renditions[kind]:
-                    renditions[kind].append(attrs)
-                    if len(renditions[kind]) > MAX_TRACKS * 4:
-                        raise ArteError("Rendition inventory exceeds its limit")
+    renditions, origins, dash = read_master_manifests(masters, fetch)
 
     def bind_headers(source, url):
         parents = origins.get(url) or [(plan_origin, request_headers)]

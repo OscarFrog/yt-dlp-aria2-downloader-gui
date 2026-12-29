@@ -110,6 +110,7 @@ class CatalogueTests(unittest.TestCase):
         return ARTE.apply_selection(self.plan, catalogue, selection, fetch=self.fetch)
 
     def test_master_header_must_be_a_complete_first_line(self):
+        self.plan["formats"][1]["manifest_url"] = MASTER + "?unavailable"
         master = self.resources[MASTER]
         for header, first_separator in ((b"#EXTM3U-suffix", b"\n"), (b"#EXTM3U:x", b"\n"),
                                         (b"#EXTM3U ", b"\n"), (b"#EXTM3U", b"\r")):
