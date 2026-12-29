@@ -203,7 +203,7 @@ Depuis un dossier ZIP ou Git, utilisez plutôt :
    s’y trouver. Après un succès, utilisez
    **Open folder** (ouvrir le dossier), **New download** (nouveau téléchargement) ou **Close** (fermer).
 
-Pour les vidéos hors ARTE, si le son atteint la fin prévue mais que les
+Pour les vidéos ordinaires, si le son atteint la fin prévue mais que les
 dernières images n’ont pas pu être vérifiées, le fichier est conservé.
 Un avertissement apparaît dans la fenêtre de fin ou sur la sortie
 d’erreur du terminal. Vérifiez la fin de la vidéo. Un son qui se prolonge

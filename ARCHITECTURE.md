@@ -245,8 +245,9 @@ claiming post-return immutability.
    The GUI passes the URL through `--url-file`. Both entry points disable
    automatic export and strip inherited export attributes from request
    variables before assignment to keep the address out of child environments.
-   For video outside ARTE, audio can confirm the expected end when video
-   packets cannot. The engine stages an empty `.audio-tail` directory next
+   For videos outside the track catalogue workflow, audio can confirm the
+   expected end when video packets cannot.
+   The engine stages an empty `.audio-tail` directory next
    to the receipt in the private GUI session before publishing the receipt.
    A late cancellation can then still show the warning on confirmed success.
    Only the success dialog checks the marker. It uses fixed text and ignores
