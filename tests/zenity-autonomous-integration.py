@@ -3366,6 +3366,35 @@ class WindowTitleTests(unittest.TestCase):
                 else:
                     driver.validate_native_dialogs([keyboard, *records], {'entry-window-close'})
 
+    def test_multi_progress_gestures_keep_the_observed_window(self):
+        driver = load_module('multi_progress', PROJECT / 'tests/multi-instance-real.py')
+        session = ADAPTER.Session.__new__(ADAPTER.Session)
+        session.env = {'FIXTURE_X11_EVENTS': 'events'}
+        for label, action in (('cycle0-A', 'window-close'), ('cycle1-A', 'cancel')):
+            with self.subTest(label=label):
+                title = f'qualification:{label}:progress'
+                session.display = mock.create_autospec(ADAPTER.Display, instance=True)
+                session.display.wait_window.return_value = 17
+                driver.request_progress_closure(session, label)
+                self.assertEqual(session.display.method_calls, [
+                    mock.call.wait_window(title),
+                    mock.call.action(title, action, 'events', expected_window=17),
+                ])
+
+    def test_multi_progress_rejects_replaced_window_before_input(self):
+        driver = load_module('multi_replaced', PROJECT / 'tests/multi-instance-real.py')
+        session = ADAPTER.Session.__new__(ADAPTER.Session)
+        session.env = {'FIXTURE_X11_EVENTS': 'events'}
+        session.display = self.display()
+        title = 'qualification:cycle0-A:progress'
+        session.display.mapped_windows = mock.Mock(side_effect=[
+            [dict(title=title, window=17)], [dict(title=title, window=18)]])
+        with mock.patch.object(ADAPTER, 'record_event') as record:
+            with self.assertRaisesRegex(AssertionError, 'progress window changed'):
+                driver.request_progress_closure(session, 'cycle0-A')
+            record.assert_not_called()
+        session.display.x.XSendEvent.assert_not_called()
+
     def test_multi_native_dialog_verdict_refuses_missing_or_crossed_records(self):
         driver = load_module('multi_native_dialogs', PROJECT / 'tests/multi-instance-real.py')
         self.assertTrue(hasattr(driver, 'validate_native_dialogs'), 'native dialog acknowledgement consumer missing')

@@ -242,6 +242,12 @@ NATIVE_PROGRESS = {'cycle0-A', 'cycle0-B', 'cycle0-C', 'cycle1-A', 'cycle1-C', '
 NATIVE_PROGRESS_ACTIONS = {'cycle0-A': 'window-close', 'cycle1-A': 'cancel'}
 
 
+def request_progress_closure(dialogs, label):
+    """Bind the gesture to the progress window observed for this transfer."""
+    window = dialogs.wait_window(label, 'progress')
+    dialogs.progress_action(label, NATIVE_PROGRESS_ACTIONS[label], expected_window=window)
+
+
 def validate_native_dialogs(rows, labels):
     """Reconcile native requests, responses and post-cleanup receipts after the selected GUIs exit."""
     expected = {f'qualification:{label}:{kind}': action for label in labels
@@ -982,7 +988,7 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                 wait_until(lambda: Path(f'/proc/{ffpid}/comm').read_text().strip() == 'ffmpeg', 'FFmpeg did not exec')
             events.append((time.monotonic_ns(), a[0], 'closure-request'))
             if dialogs is not None and cycle < 2:
-                dialogs.progress_action(a[0], 'window-close' if cycle == 0 else 'cancel')
+                request_progress_closure(dialogs, a[0])
                 finish(a, 130)
             else:
                 a[1].send_signal(signal.SIGTERM)
