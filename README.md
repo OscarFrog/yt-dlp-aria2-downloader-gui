@@ -355,6 +355,10 @@ For packaged help:
 yt-dlp-aria2-downloader --help
 ```
 
+Once the file and any requested result record are saved, losing the final
+success message does not change the download status. For scripts, use
+`--result-file` to get the saved path.
+
 Separate a short option from its value with a space, as in `-m audio`.
 The engine rejects `-maudio` with status 2 and reports an unsupported
 form of `-m`. The diagnostic omits the attached value.

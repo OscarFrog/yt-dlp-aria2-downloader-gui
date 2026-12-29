@@ -58,6 +58,10 @@ must preserve that decision. Isolate the stderr writer from SIGPIPE without
 changing signal handling in the parent or its workers. The same rule applies
 to fallback dialog messages, transfer failures, recovery notices and EXIT
 warnings. Record an HLS cleanup veto before reporting the mismatch.
+After successful publication and any requested receipt, isolate the final
+human notice from write failures and SIGPIPE. Preserve the download status
+and EXIT cleanup. Explicit help and version requests still require delivery
+on stdout. Machine progress records retain their own delivery rules.
 Closing the Zenity reader ends the monitor normally on SIGPIPE. If the
 parent ignored SIGPIPE, the monitor checks the pipe for reader loss after
 a failed write. Other progress output failures return 74, including a full

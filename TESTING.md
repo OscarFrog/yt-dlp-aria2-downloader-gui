@@ -2124,6 +2124,12 @@ failure or skipped second search cannot substitute for a no-match.
 In `engine-core`, check the version banner of the invoked `download-video.sh`
 on both channels, regardless of an inherited `SCRIPT_NAME`. Machine progress
 belongs on stdout and the human banners belong on stderr.
+In the coordination suite, run the engine directly for help and version.
+Require success on ordinary stdout and failure on closed or full stdout
+without moving the requested text to stderr. After simulated publication,
+check the exact completion notice on the appropriate channel. With that
+channel full or lacking a reader, require success, intact media and receipt,
+and removal of the readiness file by EXIT cleanup.
 
 The two `engine-core` PLAN filter failures require separate EXIT receipts
 from the mocked producer (0 then 23) and diagnostic filter (75 in each

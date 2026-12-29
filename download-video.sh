@@ -5646,8 +5646,8 @@ finalize_download() {
     if [[ ${VIDEO_TAIL_USES_AUDIO:-false} == true ]]; then
         engine_stderr 'Warning: Audio reached the expected end, but the last video frames could not be verified. Check the end of the file.'
     fi
-    print_human_line ''
-    print_human_line 'Download completed successfully.'
+    # shellcheck disable=SC2310 # Only the final notice may fail after successful publication.
+    (print_human_line $'\nDownload completed successfully.') || :
 }
 
 main() {

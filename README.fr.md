@@ -378,6 +378,10 @@ Aide de la commande installée par paquet :
 yt-dlp-aria2-downloader --help
 ```
 
+Une fois le fichier et le reçu éventuel enregistrés, la perte du message
+final ne change pas le code de sortie du téléchargement. Dans un script,
+utilisez `--result-file` pour obtenir le chemin du fichier enregistré.
+
 Séparez une option courte de sa valeur par un espace, comme dans `-m audio`.
 Le moteur refuse `-maudio` avec le code 2 et indique que cette forme de
 `-m` est incorrecte. Le diagnostic omet la valeur accolée.

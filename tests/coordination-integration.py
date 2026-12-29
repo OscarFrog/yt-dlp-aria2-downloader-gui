@@ -206,6 +206,59 @@ run_final_ytdlp_transfer
 
 
 class DiagnosticStatusTests(unittest.TestCase):
+    def test_engine_requires_requested_text(self):
+        engine = str(PROJECT / 'download-video.sh')
+        for option, marker in (('--help', b'Usage:'), ('--version', b'download-video.sh version ')):
+            with self.subTest(option=option), open('/dev/full', 'wb', buffering=0) as full:
+                normal = subprocess.run([engine, option], capture_output=True, timeout=5)
+                self.assertEqual((normal.returncode, normal.stderr), (0, b''))
+                self.assertTrue(normal.stdout.startswith(marker) and normal.stdout.endswith(b'\n'))
+                failed = subprocess.run([engine, option], stdout=full, stderr=subprocess.PIPE, timeout=5)
+                closed = subprocess.run(['bash', '-c', 'exec "$@" >&-', 'closed', engine, option],
+                                        capture_output=True, timeout=5)
+                self.assertEqual(closed.stdout, b'')
+                for result in (failed, closed):
+                    self.assertEqual(result.returncode, 1)
+                    self.assertNotIn(marker, result.stderr)
+
+    def test_completion_notice_preserves_published_result(self):
+        source = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+trap cleanup EXIT
+YOUTUBE_HLS_FIREFOX=false ARTE_ENABLED=false MACHINE_PROGRESS=$1 DOWNLOAD_STATUS=0
+DOWNLOAD_READY_FILE=$PWD/ready
+normalize_successful_path_record() { :; }
+validate_and_publish_result() {
+    printf 'completed\n' >media
+    printf '%s\n' "$PWD/media" >receipt
+    printf 'ready\n' >"$DOWNLOAD_READY_FILE"
+}
+finalize_download
+'''
+        notice = b'\nDownload completed successfully.\n'
+        with ExitStack() as stack:
+            full = stack.enter_context(open('/dev/full', 'wb', buffering=0))
+            reader, writer = os.pipe()
+            stack.callback(os.close, writer)
+            os.close(reader)
+            for machine in ('false', 'true'):
+                for sink, target in (('normal', subprocess.PIPE), ('full', full), ('broken-pipe', writer)):
+                    with self.subTest(machine=machine, sink=sink), tempfile.TemporaryDirectory() as work:
+                        root = Path(work).resolve()
+                        stdout, stderr = (target, subprocess.PIPE) if machine == 'false' else (subprocess.PIPE, target)
+                        result = subprocess.run(['bash', '-s', '--', machine], cwd=root, input=actor.encode(),
+                                                stdout=stdout, stderr=stderr, timeout=5)
+                        self.assertEqual(result.returncode, 0)
+                        if sink == 'normal':
+                            self.assertEqual((result.stdout, result.stderr),
+                                             (notice, b'') if machine == 'false' else (b'', notice))
+                        elif machine == 'true':
+                            self.assertEqual(result.stdout, b'')
+                        self.assertEqual((root / 'media').read_bytes(), b'completed\n')
+                        self.assertEqual((root / 'receipt').read_bytes(), os.fsencode(root / 'media') + b'\n')
+                        self.assertFalse((root / 'ready').exists())
+
     def test_plan_help_requires_delivery_to_stdout(self):
         def run(*args, output=subprocess.PIPE, unbuffered=False, closed=False):
             command = [sys.executable, '-IBu' if unbuffered else '-IB', str(HELPER), *args]
