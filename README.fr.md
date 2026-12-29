@@ -203,11 +203,11 @@ Depuis un dossier ZIP ou Git, utilisez plutôt :
    s’y trouver. Après un succès, utilisez
    **Open folder** (ouvrir le dossier), **New download** (nouveau téléchargement) ou **Close** (fermer).
 
-Pour les vidéos ordinaires, si le son atteint la fin prévue mais que les
-dernières images n’ont pas pu être vérifiées, le fichier est conservé.
-Un avertissement apparaît dans la fenêtre de fin ou sur la sortie
-d’erreur du terminal. Vérifiez la fin de la vidéo. Un son qui se prolonge
-après l’image peut être un choix de montage.
+Si la fenêtre de fin ou le terminal signale que le son atteint la fin
+prévue mais que les dernières images n’ont pas pu être vérifiées, le
+fichier est conservé. Vérifiez la fin de la vidéo. Un son qui se prolonge
+après l’image peut être un choix de montage. Dans le terminal, cet
+avertissement apparaît sur la sortie d’erreur.
 
 ### Vidéo YouTube HLS authentifiée
 

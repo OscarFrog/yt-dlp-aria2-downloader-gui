@@ -539,7 +539,7 @@ for operation, expected_status, expected_value, selectors in (
     if operation.endswith('-video'):
         (directory / 'audio').write_text('{"packets":[{"pts_time":"5"}]}', encoding='ascii')
     if operation == 'short-video':
-        (directory / 'video').write_text('{"packets":[{"pts_time":"4"}]}', encoding='ascii')
+        (directory / 'video').write_text('{"packets":[{"pts_time":"4.999999"}]}', encoding='ascii')
     elif operation == 'empty-video':
         (directory / 'video').write_text('{"packets":[]}', encoding='ascii')
     elif operation == 'complete-video':
@@ -774,6 +774,48 @@ for status in (124, 137):
     assert 'FFprobe' not in result.stderr and 'track-validation' not in result.stderr
     assert media.read_bytes() == b'unchanged retained fixture'
 
+# The GUI can read the receipt immediately. Even a failed notice must be attempted first.
+tail_notice = r'''
+MODE=video
+MACHINE_PROGRESS=true
+REUSE_CURRENT_SESSION=true
+YTDLP_ARIA2_GUI_TAIL_NOTICE=true
+PRIVATE_ARIA2_HELPER=unused
+RESULT_FILE=$1/tail-result
+RESULT_FILE_PARENT=$1
+PATH_RECORD_TMP=$1/path-record
+get_path_identity RESULT_FILE_PARENT_IDENTITY "$1" directory
+open_private_path_record "$PATH_RECORD_TMP"
+validate_final_media_file() { VIDEO_TAIL_USES_AUDIO=true; }
+python3() {
+    if [[ ${3-} == "${PRIVATE_ARIA2_HELPER}" && ${4-} == share-media ]]; then
+        return 0
+    fi
+    command python3 "$@"
+}
+notice_calls=()
+mkdir() {
+    [[ $# == 4 && $1 == -m && $2 == 700 && $3 == -- &&
+        $4 == "${RESULT_FILE}.audio-tail" ]] || exit 95
+    notice_calls+=(mkdir)
+    command mkdir "$@"
+}
+ln() {
+    notice_calls+=(ln)
+    command ln "$@"
+}
+validate_and_publish_result
+[[ ${notice_calls[*]} == 'mkdir ln' ]] || exit 96
+'''
+notice = root / 'tail-result.audio-tail'
+notice.write_bytes(b'occupied')
+result = run(tail_notice)
+assert result.returncode == 0, result
+assert result.stderr == 'Warning: unable to notify the interface about the video end.\n', result
+assert not notice.is_symlink() and notice.read_bytes() == b'occupied'
+receipt = root / 'tail-result'
+assert not receipt.is_symlink() and receipt.read_bytes() == bytes(media) + b'\n'
+
 snapshot_code = '''
 def snapshot(directory):
     result = {}
@@ -942,9 +984,9 @@ test_mock_runtime_media_validation() {
         "${OUTPUT_DIR}/Mock media [abc123].webm"
     assert_status_split 0 \
         'video remains valid when audio reaches the declared tail after content video ends' \
-        env MOCK_FFPROBE_VIDEO_TAIL_PTS='90.000000' \
+        env MOCK_FFPROBE_VIDEO_TAIL_PTS='117.599999' \
         MOCK_FFPROBE_VIDEO_TAIL_DURATION='0.000000' \
-        MOCK_FFPROBE_AUDIO_TAIL_PTS='119.500000' \
+        MOCK_FFPROBE_AUDIO_TAIL_PTS='117.100000' \
         MOCK_FFPROBE_AUDIO_TAIL_DURATION='0.500000' \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode video \

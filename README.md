@@ -197,10 +197,10 @@ From a ZIP or Git directory instead:
    retrying. The file may already be there.
    After success, use **Open folder**, **New download** or **Close**.
 
-For ordinary videos, the file is kept if the audio reaches the
-expected end but the last video frames cannot be confirmed. A warning
-appears in the completion dialog or on standard error in the terminal.
-Check the end of the video. The audio may intentionally run longer.
+If the completion dialog or terminal warns that the audio reached the
+expected end but the last video frames could not be verified, the file
+has been kept. Check the end of the video. The audio may intentionally
+run longer. In the terminal, the warning appears on standard error.
 
 ### Authenticated YouTube HLS video
 
