@@ -6539,6 +6539,20 @@ sys.exit(status)
         self.assertEqual(source.count(opening), 1)
         return source.split(opening, 1)[1].split(f'\n{marker}\n', 1)[0]
 
+    def test_group_absence_and_escalation_agree_on_procfs_predicates(self):
+        names = ('process_paths', 'process_stat', 'process_quiescent')
+
+        def definitions(marker):
+            tree = ast.parse(self.embedded_signal_probe(marker), filename=marker)
+            shared = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+            self.assertCountEqual([node.name for node in shared], names, marker)
+            return {node.name: node for node in shared}
+
+        absence = definitions('PY_GROUP_ABSENT')
+        escalation = definitions('PY_ESCALATE_OWNED')
+        for name in names:
+            self.assertTrue(ast.compare(absence[name], escalation[name]), name)
+
     def test_group_absence_wrappers_forward_only_their_own_group_and_probe_status(self):
         # Distinguish each PGID from both leader PIDs and the other wrapper's PGID.
         checks = r'''
