@@ -204,8 +204,8 @@ Depuis un dossier ZIP ou Git, utilisez plutôt :
    Le fichier peut déjà s’y trouver.
    Après un succès, utilisez
    **Open folder** (ouvrir le dossier), **New download** (nouveau téléchargement) ou **Close** (fermer).
-   Si le nettoyage empêche le démarrage d’un nouveau téléchargement,
-   le fichier enregistré reste dans le dossier de destination.
+   Si le nettoyage échoue ou si l’application n’est plus disponible pour un
+   nouveau téléchargement, le fichier reste dans le dossier de destination.
 
 Si la fenêtre de fin ou le terminal signale que le son atteint la fin
 prévue mais que les dernières images n’ont pas pu être vérifiées, le

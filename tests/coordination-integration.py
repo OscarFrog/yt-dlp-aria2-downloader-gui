@@ -2602,6 +2602,9 @@ rm() {
     fi
     command rm "$@"
 }
+if [[ $fault == bash ]]; then
+    PATH=$PWD/bin
+fi
 # Keep errexit active across the same simple calls as in main.
 handle_worker_result
 exit 84
@@ -2609,6 +2612,9 @@ exit 84
         message = b'The file was saved, but a new download could not be started.'
         warning = b'Warning: unable to remove the private Zenity capture.\n'
         for fault, status, stdout, stderr in (
+            ('missing', 127, b'--text=' + message + b'\n', b''),
+            ('directory', 126, b'--text=' + message + b'\n', b''),
+            ('bash', 127, b'--text=' + message + b'\n', b''),
             ('session', 37, b'--text=' + message + b'\n', b''),
             ('capture', 1, b'', warning * 3 + b'Error: ' + message + b'\n' + warning),
         ):
@@ -2619,7 +2625,15 @@ exit 84
                 record = os.fsencode(media) + b'\n'
                 (root / 'result').write_bytes(record)
                 (root / 'session').mkdir()
-                (root / 'restart').write_text('exit 85\n', encoding='ascii')
+                restart = root / 'restart'
+                if fault == 'directory':
+                    restart.mkdir()
+                elif fault != 'missing':
+                    restart.write_text('exit 85\n', encoding='ascii')
+                if fault == 'bash':
+                    (root / 'bin').mkdir()
+                    for tool in ('mktemp', 'realpath', 'rm', 'stat', 'tail'):
+                        (root / 'bin' / tool).symlink_to(Path('/usr/bin') / tool)
                 result = subprocess.run(['bash', '-s', '--', fault], cwd=root, input=actor.encode(),
                                         capture_output=True, timeout=10)
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (status, stdout, stderr))

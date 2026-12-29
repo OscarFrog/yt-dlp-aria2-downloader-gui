@@ -293,6 +293,10 @@ claiming post-return immutability.
    let EXIT retry. A blocked capture can leave only the stderr fallback.
    This check detects a replaced directory at inspection time
    and does not exclude a concurrent same-UID rename.
+   After session cleanup, check for Bash and a readable regular GUI script
+   before handing off New download. Report the saved file and return 127
+   for a missing program or script, 126 for an unusable script. A change
+   after this check can still prevent the next interpreter from starting.
    A separate temporary diagnostic owns one private directory and its
    single-link `diagnostic.txt`. Record both devices and inodes, plus birth
    times where supported. Write the sanitized text through the original

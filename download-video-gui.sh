@@ -4029,6 +4029,15 @@ show_success_dialog() {
                 }
             fi
             TEMP_DIR=''
+            # After exec, a missing script can only be reported by the new Bash.
+            if [[ ! -e ${SCRIPT_PATH} ]] || ! type -P bash >/dev/null; then
+                show_error "${restart_failure}"
+                return 127
+            fi
+            if [[ ! -f ${SCRIPT_PATH} || ! -r ${SCRIPT_PATH} ]]; then
+                show_error "${restart_failure}"
+                return 126
+            fi
             exec bash "${SCRIPT_PATH}"
         fi
     fi

@@ -3281,7 +3281,10 @@ The automated suite checks, among other things:
   removal and actual handoff to a private restart fixture. With errexit
   active, refuse capture and session removal separately. Require no restart,
   the cleanup status, the saved-file diagnostic via the dialog or stderr,
-  and unchanged media and receipt bytes. Check that the GUI rejects a
+  and unchanged media and receipt bytes. After successful cleanup, remove
+  Bash from the search path, omit the restart script or supply a directory.
+  Require the same diagnostic, no restart and statuses 127, 127 and 126
+  respectively. Check that the GUI rejects a
   failed final path resolution even when its full or partial
   output identifies a regular file inside the destination. Require a real
   call to the resolver double and a positive control for the same record.
