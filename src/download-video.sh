@@ -1924,7 +1924,7 @@ run_supervised_command() {
                         ((${#fields[@]} > 19)) || return 1
                         [[ ${fields[19]} =~ ^[0123456789]+$ ]] || return 1
                         [[ ${fields[0]} == Z || ${fields[0]} == X ]] || return 1
-                        tasks+="${task_path}:${fields[19]} "
+                        tasks+="${task_id}:${fields[19]}/"
                     done
                     [[ -n ${tasks} ]] || return 1
                     [[ ${task_observation} != 2 || ${tasks} == "${previous_tasks}" ]] || return 1
