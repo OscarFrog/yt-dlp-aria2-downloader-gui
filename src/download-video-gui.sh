@@ -1470,14 +1470,12 @@ wait_for_worker_exit() {
                     # shellcheck disable=SC2310 # An uncertain lookup vetoes cleanup.
                     process_directory_is_absent "/proc/${WORKER_PID}" || worker_alive=true
                 fi
-                if [[ ${worker_alive} == false ]]; then
-                    WORKER_PID=''
-                    WORKER_PID_START_TIME=''
-                fi
             fi
         fi
 
         if [[ ${worker_alive} == false && ${group_alive} == false ]]; then
+            WORKER_PID=''
+            WORKER_PID_START_TIME=''
             WORKER_PGID=''
             WORKER_PGID_START_TIME=''
             return 0

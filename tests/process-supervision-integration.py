@@ -6110,6 +6110,23 @@ for saved in '' 143; do
     [[ -z $WORKER_PID && -z $WORKER_PID_START_TIME && -z $WORKER_PGID && -z $WORKER_PGID_START_TIME &&
         $WAITED_WORKER_STATUS == "${saved:-23}" ]] || exit 107
 done
+(
+    # A signal may interrupt retirement between clearing the PID and its
+    # start time. Re-entering cleanup must still respect the group veto.
+    WORKER_PID='' WORKER_PID_START_TIME=12345 WAITED_WORKER_STATUS=143
+    WORKER_PGID=900003 WORKER_PGID_START_TIME=67890
+    wait() { exit 122; }
+    worker_group_may_be_alive() { [[ $alive == true ]]; }
+    alive=true result=0
+    wait_for_worker_exit 1 || result=$?
+    [[ $result == 1 && -z $WORKER_PID && $WORKER_PID_START_TIME == 12345 &&
+        $WORKER_PGID == 900003 && $WORKER_PGID_START_TIME == 67890 &&
+        $WAITED_WORKER_STATUS == 143 ]] || exit 123
+    alive=false
+    wait_for_worker_exit 1 || exit 124
+    [[ -z $WORKER_PID && -z $WORKER_PID_START_TIME && -z $WORKER_PGID &&
+        -z $WORKER_PGID_START_TIME && $WAITED_WORKER_STATUS == 143 ]] || exit 125
+)
 # An unrelated live process may hold the number of the former worker.
 # Only Bash can supply the original result. A different direct child or
 # surviving session must veto wait even if the worker generation changed.
