@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import ModuleType
 
 
 MAX_JSON_BYTES = 16 * 1024 * 1024
@@ -250,22 +251,32 @@ def checked_expected(expected: dict) -> None:
         raise MediaError("Selection contains several default subtitles")
 
 
-@cache
-def track_validator():
-    source = Path(__file__).with_name("private-art-tracks.py")
-    spec = importlib.util.spec_from_file_location("art_tracks_validation", source)
+def load_media_helper(module_name: str, filename: str, unavailable: str, *,
+                      disable_bytecode_writes: bool) -> ModuleType:
+    """Load a sibling module without caching it or exposing its path in diagnostics."""
+    source = Path(__file__).with_name(filename)
+    spec = importlib.util.spec_from_file_location(module_name, source)
     if source.is_symlink() or spec is None or spec.loader is None:
-        raise MediaError("Provenance validator is unavailable")
-    sys.dont_write_bytecode = True
+        raise MediaError(unavailable)
+    if disable_bytecode_writes:
+        sys.dont_write_bytecode = True
     try:
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
     except (ImportError, OSError, SyntaxError, ValueError) as exc:
-        raise MediaError("Provenance validator is unavailable") from exc
+        raise MediaError(unavailable) from exc
+    return module
+
+
+@cache
+def track_validator():
+    unavailable = "Provenance validator is unavailable"
+    module = load_media_helper("art_tracks_validation", "private-art-tracks.py", unavailable,
+                               disable_bytecode_writes=True)
     if (not isinstance(getattr(module, "POLICY", None), str) or not module.POLICY
             or not isinstance(getattr(module, "KEY_RE", None), re.Pattern)
             or not isinstance(getattr(module, "LANGUAGE_TAG", None), re.Pattern)):
-        raise MediaError("Provenance validator is unavailable")
+        raise MediaError(unavailable)
     return module
 
 
@@ -288,20 +299,13 @@ def validate_provenance(plan: dict, expected: dict) -> None:
 
 
 def subtitle_parser():
-    source = Path(__file__).with_name("private-art-subtitle.py")
-    spec = importlib.util.spec_from_file_location("art_subtitle_validation", source)
-    if source.is_symlink() or spec is None or spec.loader is None:
-        raise MediaError("Subtitle reference parser is unavailable")
-    sys.dont_write_bytecode = True
-    try:
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-    except (ImportError, OSError, SyntaxError, ValueError) as exc:
-        raise MediaError("Subtitle reference parser is unavailable") from exc
+    unavailable = "Subtitle reference parser is unavailable"
+    module = load_media_helper("art_subtitle_validation", "private-art-subtitle.py", unavailable,
+                               disable_bytecode_writes=True)
     error = getattr(module, "SubtitleError", None)
     if (not callable(getattr(module, "parse_srt", None))
             or not isinstance(error, type) or not issubclass(error, Exception)):
-        raise MediaError("Subtitle reference parser is unavailable")
+        raise MediaError(unavailable)
     return module
 
 
@@ -723,15 +727,10 @@ def stream_evidence(path: Path, stream: dict, selected: dict, video_duration: De
 
 def component_paths(plan: dict, expected: dict) -> list[Path]:
     validate_provenance(plan, expected)
-    module_path = Path(__file__).with_name("private-aria2-plan.py")
-    spec = importlib.util.spec_from_file_location("arte_component_paths", module_path)
-    if module_path.is_symlink() or spec is None or spec.loader is None:
-        raise MediaError("Component path validator is unavailable")
-    try:
-        helper = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(helper)
-    except (ImportError, OSError, SyntaxError, ValueError) as exc:
-        raise MediaError("Component path validator is unavailable") from exc
+    helper = load_media_helper(
+        "arte_component_paths", "private-aria2-plan.py",
+        "Component path validator is unavailable", disable_bytecode_writes=False,
+    )
     try:
         selected = helper.selected_download(plan)
         destination = Path(selected.get("filename") or selected.get("_filename"))

@@ -405,7 +405,9 @@ class SubtitleReferenceTests(unittest.TestCase):
         self.write_reference([self.entry])
         source = self.root / "private-art-subtitle.py"
         failure = r"^Subtitle reference parser is unavailable\Z"
-        with mock.patch.object(MEDIA, "__file__", str(self.root / "private-art-media.py")):
+        # Only the parser lives in the fixture, even with a cold track validator cache.
+        with (mock.patch.object(MEDIA, "track_validator", return_value=TRACKS),
+              mock.patch.object(MEDIA, "__file__", str(self.root / "private-art-media.py"))):
             for content, cause in (("def parse_srt(:\n", SyntaxError),
                                    ("raise ImportError('private parser path')\n", ImportError),
                                    ("parse_srt = None\nSubtitleError = Exception\n", None),
