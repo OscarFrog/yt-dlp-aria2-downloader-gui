@@ -3394,6 +3394,8 @@ if REAL_TOOLS:
                 "if '--batch-file' in args:\n"
                 "    index = args.index('--batch-file'); del args[index:index + 2]\n"
                 "    args += ['--load-info-json', os.environ['ARTE_FIXTURE_SEED']]\n"
+                "if '--load-info-json' in args and args.count('--abort-on-unavailable-fragments') != 1:\n"
+                "    sys.exit('Expected one shared fragment failure policy')\n"
                 "os.execv(os.environ['ARTE_FIXTURE_REAL_YTDLP'], [os.environ['ARTE_FIXTURE_REAL_YTDLP'], *args])\n", encoding="utf-8")
             shim.chmod(0o700)
             home = cls.root / "home"

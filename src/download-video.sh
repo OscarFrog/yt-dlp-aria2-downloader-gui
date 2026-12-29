@@ -4183,7 +4183,7 @@ prepare_arte_selection() {
     # Preserve the shared source timeline during the native merger. Metadata
     # and optional timestamp fixups are unnecessary here; the final validated
     # remux writes only the selected public track labels and dispositions.
-    YT_DLP_OPTIONS+=("${arte_options[@]}" --abort-on-unavailable-fragments)
+    YT_DLP_OPTIONS+=("${arte_options[@]}")
     YT_DLP_MEDIA_OPTIONS+=(--fixup never --no-embed-metadata
         --postprocessor-args 'Merger+ffmpeg_i1:-copyts'
         --postprocessor-args 'Merger+ffmpeg_o:-avoid_negative_ts disabled')
@@ -4282,7 +4282,7 @@ prepare_arte_subtitles() {
         --ffmpeg-location "${PRIVATE_ARIA2_METADATA}" \
         --skip-download --write-subs --no-write-auto-subs --no-embed-subs \
         --convert-subs none --no-embed-metadata --keep-fragments \
-        --abort-on-unavailable-fragments --sub-format vtt \
+        --sub-format vtt \
         --sub-langs "${subtitle_languages}" --output "${subtitle_template}" \
         --load-info-json "${PRIVATE_ARIA2_METADATA}/transfer-plan.json"
     check_track_command 'subtitle source acquisition failed; no video or audio was downloaded.'
