@@ -870,6 +870,29 @@ def retire_validator_members(session_id: int) -> bool:
     return busy
 
 
+def stop_validator_session(process: subprocess.Popen[bytes]) -> None:
+    """Stop the private session while the unreaped child pins its ID."""
+
+    # WNOWAIT confirms child ownership without releasing the PID or PGID.
+    validator_child_has_exited(process)
+    # A descendant can outlive the original group in this private session.
+    with suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
+    stop_deadline = time.monotonic() + 2
+    empty_scans = 0
+    while empty_scans < 2:
+        if retire_validator_members(process.pid):
+            empty_scans = 0
+        else:
+            empty_scans += 1
+            continue
+        if time.monotonic() >= stop_deadline:
+            raise TemporaryLauncherError(
+                "desktop-file-validate group did not stop after termination"
+            )
+        time.sleep(0.01)
+
+
 def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
     raise_pending_shutdown()
     validator = shutil.which("desktop-file-validate")
@@ -971,27 +994,7 @@ def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
                     operation_interrupted = True
                 if process.returncode is None:
                     try:
-                        # WNOWAIT authenticates the still-owned child without
-                        # reaping an exited leader. Its PID/PGID cannot be
-                        # recycled before the collective termination below.
-                        validator_child_has_exited(process)
-                        # Even an absent original group cannot exclude a
-                        # descendant in another group of this private SID.
-                        with suppress(ProcessLookupError):
-                            os.killpg(process.pid, signal.SIGKILL)
-                        stop_deadline = time.monotonic() + 2
-                        empty_scans = 0
-                        while empty_scans < 2:
-                            if retire_validator_members(process.pid):
-                                empty_scans = 0
-                            else:
-                                empty_scans += 1
-                                continue
-                            if time.monotonic() >= stop_deadline:
-                                raise TemporaryLauncherError(
-                                    "desktop-file-validate group did not stop after termination"
-                                )
-                            time.sleep(0.01)
+                        stop_validator_session(process)
                     except (LauncherError, OSError) as exc:
                         # A capture exception may still be unwinding through
                         # this finally block. The timeout is reported below.
