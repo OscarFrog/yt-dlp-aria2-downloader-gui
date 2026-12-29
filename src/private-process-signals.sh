@@ -114,7 +114,7 @@ read_direct_child_start() {
 # Requests return 75 only before delivery or on a refused send.
 # Other failures (including close after delivery) must not trigger a retry.
 signal_owned_process() {
-    python3 -I -B - "$@" <<'PY_SIGNAL_OWNED'
+    python3 -I -S -B - "$@" <<'PY_SIGNAL_OWNED'
 import os
 from pathlib import Path
 import signal
@@ -160,7 +160,7 @@ PY_SIGNAL_OWNED
 # Keep an authenticated parent frozen while its same-session children stop.
 # pidfds pin delivery; a child in a private SID keeps its supervisor alive.
 escalate_owned_process() {
-    python3 -I -B - "$@" <<'PY_ESCALATE_OWNED'
+    python3 -I -S -B - "$@" <<'PY_ESCALATE_OWNED'
 import os
 from pathlib import Path
 import signal
@@ -350,7 +350,7 @@ PY_ESCALATE_OWNED
 # to send a real signal to a possibly recycled group.
 process_group_is_absent() {
     (($# == 1)) || return 1
-    python3 -I -B - "$1" <<'PY_GROUP_ABSENT'
+    python3 -I -S -B - "$1" <<'PY_GROUP_ABSENT'
 import os
 from pathlib import Path
 import sys

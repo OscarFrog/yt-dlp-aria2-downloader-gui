@@ -6665,7 +6665,7 @@ done
         expected = ['status 1'] * 9
         for group in (4242, 65535):
             for status in (0, 1, 127):
-                expected.extend([f'probe 4 -I -B - {group}', f'status {status}'])
+                expected.extend([f'probe 5 -I -S -B - {group}', f'status {status}'])
         for filename, wrapper, variable in (
                 ('download-video.sh', 'download_group_is_absent', 'DOWNLOAD_WORKER_PGID'),
                 ('download-video-gui.sh', 'worker_group_is_absent', 'WORKER_PGID')):
