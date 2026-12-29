@@ -5352,12 +5352,74 @@ publication_record_matches() {
     test "${reported}" = "${expected}"
 }
 
-# Validate the final media and atomically publish or discard its path record.
-validate_and_publish_result() {
+# Publish the validated path record only after staging any requested GUI notice.
+publish_result_receipt() {
     local current_parent_identity=''
-    local final_media_path=''
     local opened_record_identity=''
     local published_record_identity=''
+
+    # Reauthenticate both endpoints immediately before publication. The
+    # hard link is sourced from the open descriptor so a pathname swap
+    # after validation cannot select a different result-record inode.
+    # shellcheck disable=SC2310 # Failure rejects an unstable parent.
+    if ! get_path_identity \
+        current_parent_identity "${RESULT_FILE_PARENT}" directory \
+        || [[ ${current_parent_identity} != "${RESULT_FILE_PARENT_IDENTITY}" ]]; then
+        error 'the result-file directory changed before publication.'
+        exit 13
+    fi
+    opened_record_identity=$(LC_ALL=C stat -Lc '%d:%i' -- \
+        "${PATH_RECORD_FD_PATH}" 2>/dev/null) || {
+        error 'unable to reauthenticate the private result-path file.'
+        exit 13
+    }
+    if [[ ${opened_record_identity} != "${PATH_RECORD_IDENTITY}" ]]; then
+        error 'the private result-path identity changed before publication.'
+        exit 13
+    fi
+    # Stage a notice in the private GUI session before a late Cancel
+    # can observe the receipt. Only the success dialog consumes it.
+    if [[ ${VIDEO_TAIL_USES_AUDIO:-false} == true && ${MACHINE_PROGRESS:-false} == true &&
+        ${REUSE_CURRENT_SESSION:-false} == true && ${YTDLP_ARIA2_GUI_TAIL_NOTICE:-false} == true ]]; then
+        if ! mkdir -m 700 -- "${RESULT_FILE}.audio-tail" 2>/dev/null; then
+            engine_stderr 'Warning: unable to notify the interface about the video end.'
+        fi
+    fi
+    if ! ln -LT -- "${PATH_RECORD_FD_PATH}" "${RESULT_FILE}"; then
+        if [[ -e ${RESULT_FILE} || -L ${RESULT_FILE} ]]; then
+            error 'the result file appeared during publication; refusing to overwrite it.'
+            exit 13
+        fi
+        # shellcheck disable=SC2310 # Recheck the parent after the failed link.
+        if ! private_directory_chain_is_safe "${RESULT_FILE_PARENT}" \
+            || ! get_path_identity current_parent_identity "${RESULT_FILE_PARENT}" directory \
+            || [[ ${current_parent_identity} != "${RESULT_FILE_PARENT_IDENTITY}" ]]; then
+            error 'the result-file directory changed before fallback publication.'
+            exit 13
+        fi
+        # shellcheck disable=SC2310 # A changed pathname forbids fallback publication.
+        if ! path_record_temp_identity_matches "${PATH_RECORD_TMP}"; then
+            error 'the private result-path pathname changed during publication.'
+            exit 13
+        fi
+        if ! mv -nT -- "${PATH_RECORD_TMP}" "${RESULT_FILE}" \
+            || [[ -e ${PATH_RECORD_TMP} || -L ${PATH_RECORD_TMP} ]]; then
+            error 'unable to publish the result file without overwriting an existing path.'
+            exit 13
+        fi
+    fi
+    # shellcheck disable=SC2310 # Failure rejects a changed publication.
+    if ! get_path_identity \
+        published_record_identity "${RESULT_FILE}" regular-file \
+        || [[ ${published_record_identity} != "${opened_record_identity}" ]]; then
+        error 'the published result-file identity changed during publication.'
+        exit 13
+    fi
+}
+
+# Validate the final media and atomically publish or discard its path record.
+validate_and_publish_result() {
+    local final_media_path=''
     local current_source_identity=''
     local validation_status
 
@@ -5518,63 +5580,7 @@ validate_and_publish_result() {
     fi
 
     if [[ -n ${RESULT_FILE} ]]; then
-        # Reauthenticate both endpoints immediately before publication. The
-        # hard link is sourced from the open descriptor so a pathname swap
-        # after validation cannot select a different result-record inode.
-        # shellcheck disable=SC2310 # Failure rejects an unstable parent.
-        if ! get_path_identity \
-            current_parent_identity "${RESULT_FILE_PARENT}" directory \
-            || [[ ${current_parent_identity} != "${RESULT_FILE_PARENT_IDENTITY}" ]]; then
-            error 'the result-file directory changed before publication.'
-            exit 13
-        fi
-        opened_record_identity=$(LC_ALL=C stat -Lc '%d:%i' -- \
-            "${PATH_RECORD_FD_PATH}" 2>/dev/null) || {
-            error 'unable to reauthenticate the private result-path file.'
-            exit 13
-        }
-        if [[ ${opened_record_identity} != "${PATH_RECORD_IDENTITY}" ]]; then
-            error 'the private result-path identity changed before publication.'
-            exit 13
-        fi
-        # Stage a notice in the private GUI session before a late Cancel
-        # can observe the receipt. Only the success dialog consumes it.
-        if [[ ${VIDEO_TAIL_USES_AUDIO:-false} == true && ${MACHINE_PROGRESS:-false} == true &&
-            ${REUSE_CURRENT_SESSION:-false} == true && ${YTDLP_ARIA2_GUI_TAIL_NOTICE:-false} == true ]]; then
-            if ! mkdir -m 700 -- "${RESULT_FILE}.audio-tail" 2>/dev/null; then
-                engine_stderr 'Warning: unable to notify the interface about the video end.'
-            fi
-        fi
-        if ! ln -LT -- "${PATH_RECORD_FD_PATH}" "${RESULT_FILE}"; then
-            if [[ -e ${RESULT_FILE} || -L ${RESULT_FILE} ]]; then
-                error 'the result file appeared during publication; refusing to overwrite it.'
-                exit 13
-            fi
-            # shellcheck disable=SC2310 # Recheck the parent after the failed link.
-            if ! private_directory_chain_is_safe "${RESULT_FILE_PARENT}" \
-                || ! get_path_identity current_parent_identity "${RESULT_FILE_PARENT}" directory \
-                || [[ ${current_parent_identity} != "${RESULT_FILE_PARENT_IDENTITY}" ]]; then
-                error 'the result-file directory changed before fallback publication.'
-                exit 13
-            fi
-            # shellcheck disable=SC2310 # A changed pathname forbids fallback publication.
-            if ! path_record_temp_identity_matches "${PATH_RECORD_TMP}"; then
-                error 'the private result-path pathname changed during publication.'
-                exit 13
-            fi
-            if ! mv -nT -- "${PATH_RECORD_TMP}" "${RESULT_FILE}" \
-                || [[ -e ${PATH_RECORD_TMP} || -L ${PATH_RECORD_TMP} ]]; then
-                error 'unable to publish the result file without overwriting an existing path.'
-                exit 13
-            fi
-        fi
-        # shellcheck disable=SC2310 # Failure rejects a changed publication.
-        if ! get_path_identity \
-            published_record_identity "${RESULT_FILE}" regular-file \
-            || [[ ${published_record_identity} != "${opened_record_identity}" ]]; then
-            error 'the published result-file identity changed during publication.'
-            exit 13
-        fi
+        publish_result_receipt
     fi
 
     # The authenticated descriptor, rather than this mutable pathname, owns
