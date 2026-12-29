@@ -5388,6 +5388,13 @@ for route in children marker direct ${extra-}; do
         printf '%s %s\n' "$route" "$case"
     done
 done
+# Swap both fields after mapfile. The direct caller must receive only the
+# original identity, even when no generation check follows.
+printf '%s\n' "$wrapper" >900005/stat
+replacement=${wrapper/ S "$BASHPID" 900005 900005/ S "$BASHPID" 700001 700001}
+replacement=${replacement%12345}12346
+route=direct case=swapped fired=false ticks='' sid=''
+
 '''
         cases = ('original', 'stale', 'missing', 'swapped')
         admissions = ''.join(f'{route} {case}\n' for route in ('children', 'marker', 'direct') for case in cases)
@@ -5410,7 +5417,10 @@ discover() {
     recover_download_pgid || status=$?
     actual="$DOWNLOAD_WORKER_PGID $DOWNLOAD_WORKER_PGID_START_TIME"
 }
-''' + generation, admissions),
+''' + generation + r'''
+process_is_direct_child_of 900005 "$BASHPID" ticks false
+[[ $fired == true && $ticks == 12345 ]] || exit 118
+''', admissions),
             ('src/download-video-gui.sh', direct + ('recover_worker_pgid', 'worker_pid_is_current',
                                                 'wait_for_worker_pgid', 'process_directory_is_absent'), r'''
 extra=direct_unpublished
@@ -5421,7 +5431,10 @@ discover() {
     wait_for_worker_pgid "$record" "$WORKER_PID" || status=$?
     actual="$WORKER_PGID $WORKER_PGID_START_TIME"
 }
-''' + generation, admissions + ''.join(f'direct_unpublished {case}\n' for case in cases)),
+''' + generation + r'''
+process_is_direct_child_of 900005 "$BASHPID" ticks false sid
+[[ $fired == true && $ticks == 12345 && $sid == 900005 ]] || exit 119
+''', admissions + ''.join(f'direct_unpublished {case}\n' for case in cases)),
             ('src/download-video-gui.sh', direct + ('recover_worker_pgid', 'worker_pid_is_current',
                                                 'wait_for_worker_pgid', 'process_directory_is_absent'), launch + r'''
 # A failed first delay must end polling while the wrapper is still live.
