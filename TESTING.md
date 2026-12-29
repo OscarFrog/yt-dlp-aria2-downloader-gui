@@ -4253,6 +4253,13 @@ would reach the threshold. A missing packets array also fails. An explicit
 empty array or a parsed short video permits the audio fallback.
 No case may print the private capture path.
 
+When only audio confirms the end of a video, require success, the original
+media and a path-only receipt. Check for one warning on standard error and
+none on standard output. A CLI run must leave no GUI marker. Verify the
+exact completion dialog text with the warning for a short video track and
+without it for audio or a complete video. Reject two short tracks without
+the success warning.
+
 For each HLS duration probe, require one complete LF-terminated ASCII
 decimal record. Reject embedded NUL, surplus records and partial lines.
 Check the full value against 9 000 000 000 000 seconds before truncating

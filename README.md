@@ -197,6 +197,11 @@ From a ZIP or Git directory instead:
    retrying. The file may already be there.
    After success, use **Open folder**, **New download** or **Close**.
 
+For videos other than ARTE, the file is kept if the audio reaches the
+expected end but the last video frames cannot be confirmed. A warning
+appears in the completion dialog or on standard error in the terminal.
+Check the end of the video. The audio may intentionally run longer.
+
 ### Authenticated YouTube HLS video
 
 This video-only profile reads your local Firefox session and uses

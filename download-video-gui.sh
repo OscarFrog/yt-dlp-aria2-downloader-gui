@@ -3672,6 +3672,7 @@ start_download_worker() {
     begin_signal_registration
     # shellcheck disable=SC2016 # Expanded by the intentionally nested shell.
     YTDLP_ARIA2_GUI_WORKER_TOKEN="${WORKER_IDENTITY_TOKEN}" \
+        YTDLP_ARIA2_GUI_TAIL_NOTICE=true \
         YTDLP_ARIA2_SUPERVISED_SESSION=true \
         LC_ALL=C setsid --wait bash -c '
         pgid_file=$1
@@ -3993,6 +3994,9 @@ show_success_dialog() {
     local success_status
     local -a success_dialog_arguments=()
 
+    if [[ -n ${RESULT_FILE:-} && -d ${RESULT_FILE}.audio-tail && ! -L ${RESULT_FILE}.audio-tail ]]; then
+        success_text+=$'\n\nWarning: Audio reached the expected end, but the last video frames could not be verified. Check the end of the file.'
+    fi
     success_text+=$'\n\nFile: '
     success_text+="${final_path}"
 

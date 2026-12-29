@@ -40,6 +40,7 @@ ARIA2_HTTPS_DIRECT_SAFE=true
 FINAL_MEDIA_VALIDATION_REASON=''
 PROBE_OUTPUT_FILE=''
 MEDIA_TAIL_VALIDATION_REASON=''
+VIDEO_TAIL_USES_AUDIO=false
 JS_RUNTIME_AVAILABLE=false
 MANAGED_RUNTIME_ATTESTED=false
 MANAGED_YTDLP_VERSION=''
@@ -2883,6 +2884,7 @@ validate_media_tail_consistency() {
     local tail_probe_status=0
 
     MEDIA_TAIL_VALIDATION_REASON=''
+    VIDEO_TAIL_USES_AUDIO=false
 
     [[ ${start_microseconds} =~ ^-?[0-9]+$ ]] || return 0
     [[ ${duration_microseconds} =~ ^[1-9][0-9]*$ ]] || return 0
@@ -2933,7 +2935,12 @@ validate_media_tail_consistency() {
             "${media_path}" "${tail_selector}" "${seek_seconds}" "${target_seconds}"
         tail_probe_status=$?
         case ${tail_probe_status} in
-            0) return 0 ;;
+            0)
+                if [[ ${mode} == video && ${tail_selector} == a:0 ]]; then
+                    VIDEO_TAIL_USES_AUDIO=true
+                fi
+                return 0
+                ;;
             1) continue ;;
             *)
                 MEDIA_TAIL_VALIDATION_REASON='probe-tail-error'
@@ -3002,6 +3009,7 @@ validate_final_media_file() {
     local tail_status=0
 
     FINAL_MEDIA_VALIDATION_REASON='unknown'
+    VIDEO_TAIL_USES_AUDIO=false
     if [[ ! -f ${final_path} || ! -s ${final_path} ]]; then
         FINAL_MEDIA_VALIDATION_REASON='missing-or-empty-file'
         return 1
@@ -5519,6 +5527,14 @@ validate_and_publish_result() {
             error 'the private result-path identity changed before publication.'
             exit 13
         fi
+        # Stage a notice in the private GUI session before a late Cancel
+        # can observe the receipt. Only the success dialog consumes it.
+        if [[ ${VIDEO_TAIL_USES_AUDIO:-false} == true && ${MACHINE_PROGRESS:-false} == true &&
+            ${REUSE_CURRENT_SESSION:-false} == true && ${YTDLP_ARIA2_GUI_TAIL_NOTICE:-false} == true ]]; then
+            if ! mkdir -m 700 -- "${RESULT_FILE}.audio-tail" 2>/dev/null; then
+                engine_stderr 'Warning: unable to notify the interface about the video end.'
+            fi
+        fi
         if ! ln -LT -- "${PATH_RECORD_FD_PATH}" "${RESULT_FILE}"; then
             if [[ -e ${RESULT_FILE} || -L ${RESULT_FILE} ]]; then
                 error 'the result file appeared during publication; refusing to overwrite it.'
@@ -5603,6 +5619,9 @@ finalize_download() {
             engine_stderr 'Warning: the validated MKV was published. Source component cleanup could not be confirmed.'
         fi
         ARTE_MEDIA_VALIDATION_PENDING=false
+    fi
+    if [[ ${VIDEO_TAIL_USES_AUDIO:-false} == true ]]; then
+        engine_stderr 'Warning: Audio reached the expected end, but the last video frames could not be verified. Check the end of the file.'
     fi
     print_human_line ''
     print_human_line 'Download completed successfully.'

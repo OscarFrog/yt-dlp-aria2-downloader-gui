@@ -132,7 +132,37 @@ PY_GUI_FAILURE
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 }
 
+# Each profile has its own capture of the completion question.
+assert_gui_profile_completion() {
+    local question_log=$1 warning=${2:-}
+    local media="${OUTPUT_DIR}/Mock media [abc123].webm"
+    local resolved option expected='The download is complete.'
+    local -a arguments=() texts=()
+
+    [[ -f ${media} && ! -L ${media} ]] || fail 'The GUI lost the completed media.'
+    assert_file_text_lf "${media}" 'mock media payload' \
+        'The GUI changed the completed media.' 'Cannot compare the completed media'
+    resolved=$(realpath -e -- "${media}") || test_error 'Cannot resolve the completed media.'
+    if [[ -n ${warning} ]]; then
+        expected+=$'\n\n'"${warning}"
+    fi
+    expected+=$'\n\nFile: '"${resolved}"
+
+    read_arguments "${question_log}" arguments
+    assert_array_contains arguments '--question' 'GUI completion dialog'
+    for option in "${arguments[@]}"; do
+        if [[ ${option} == --text=* ]]; then
+            texts+=("${option#--text=}")
+        fi
+    done
+    assert_equals 1 "${#texts[@]}" 'GUI completion text count'
+    assert_equals "${expected}" "${texts[0]}" 'GUI completion text'
+}
+
 test_mock_gui_profiles() {
+    local audio_question="${TEST_ROOT}/gui-audio-question.bin"
+    local short_video_question="${TEST_ROOT}/gui-short-video-question.bin"
+    local video_question="${TEST_ROOT}/gui-video-question.bin"
     local profile_bundle="${TEST_ROOT}/profile-engine-bundle"
     local config_file profile_case removed_profile_label requested_url scenario
     local remembered_profile expected_profile youtube_expected
@@ -233,17 +263,27 @@ EOF_PROFILE_ENGINE
     prepare_argument_log 'gui-ytdlp-progress'
     MOCK_PLAN_PROTOCOL='m3u8_native' \
         MOCK_PROGRESS_CAPTURE="${YTDLP_PROGRESS_CAPTURE}" \
+        MOCK_QUESTION_ARGS_LOG="${audio_question}" \
         "${GUI_UNDER_TEST}"
     assert_file_has_line "${YTDLP_PROGRESS_CAPTURE}" '15' \
         'yt-dlp progress maps into the global download phase'
     assert_file_contains "${YTDLP_PROGRESS_CAPTURE}" \
         '# Downloading the audio track - 12% - 1.00MiB/s - 00:07 remaining' \
         'yt-dlp progress message'
+    assert_gui_profile_completion "${audio_question}"
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 
     prepare_argument_log 'gui-video'
-    MOCK_PROFILE='Complete video (MKV)' \
+    assert_status 0 'The GUI keeps a video when only the audio reaches the expected end' \
+        env MOCK_PROFILE='Complete video (MKV)' \
+        MOCK_FFPROBE_VIDEO_TAIL_PTS='90.000000' \
+        MOCK_FFPROBE_VIDEO_TAIL_DURATION='0.000000' \
+        MOCK_FFPROBE_AUDIO_TAIL_PTS='119.500000' \
+        MOCK_FFPROBE_AUDIO_TAIL_DURATION='0.500000' \
+        MOCK_QUESTION_ARGS_LOG="${short_video_question}" \
         "${GUI_UNDER_TEST}"
+    assert_gui_profile_completion "${short_video_question}" \
+        'Warning: Audio reached the expected end, but the last video frames could not be verified. Check the end of the file.'
     # shellcheck disable=SC2034 # Read indirectly through nameref helpers.
     video_gui_arguments=()
     read_arguments "${MOCK_ARG_LOG}" video_gui_arguments
@@ -287,6 +327,7 @@ EOF_PROFILE_ENGINE
     assert_status 0 'non-YouTube URL replaces an incompatible persisted profile' \
         env MOCK_USE_DEFAULT_PROFILE=1 \
         MOCK_ZENITY_ENTRY_VALUE='https://vimeo.com/123456789' \
+        MOCK_QUESTION_ARGS_LOG="${video_question}" \
         "${GUI_UNDER_TEST}"
     # shellcheck disable=SC2034 # Read indirectly through nameref helpers.
     list_arguments=()
@@ -302,6 +343,7 @@ EOF_PROFILE_ENGINE
     assert_array_not_contains incompatible_default_arguments \
         '--cookies-from-browser' \
         'incompatible persisted profile does not enable Firefox cookies'
+    assert_gui_profile_completion "${video_question}"
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 }
 

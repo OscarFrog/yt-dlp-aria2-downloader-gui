@@ -10,7 +10,7 @@
 # their existing readonly/export/array attributes, including function sourcing.
 declare -g \
     TEST_ROOT OUTPUT_DIR MOCK_RUNTIME_MANAGER_LOG \
-    MANAGED_ENGINE_UNDER_TEST ASSERT_OUTPUT PROJECT_DIR \
+    MANAGED_ENGINE_UNDER_TEST ASSERT_OUTPUT ASSERT_STDOUT ASSERT_STDERR PROJECT_DIR \
     MOCK_ARIA2_ARG_LOG MOCK_ARG_LOG MOCK_POST_CALL_LOG MOCK_NO_DENO_BIN \
     MOCK_PLAN_ARG_LOG MOCK_PLAN_CALL_LOG \
     MOCK_BIN GUI_UNDER_TEST HOME_DIR \
@@ -515,10 +515,11 @@ case $operation in
     duration) probe_duration_microseconds value unused ;;
     *)
         set +e
+        VIDEO_TAIL_USES_AUDIO=true
         validate_media_tail_consistency unused video 0 6000000
         status=$?
         set -e
-        value=$MEDIA_TAIL_VALIDATION_REASON
+        value=$MEDIA_TAIL_VALIDATION_REASON/$VIDEO_TAIL_USES_AUDIO
         ;;
 esac
 printf '<%s>\n' "$value"
@@ -527,9 +528,11 @@ exit "$status"
 for operation, expected_status, expected_value, selectors in (
     ('summary', 1, 'previous', ['json']),
     ('duration', 0, '', ['default=noprint_wrappers=1:nokey=1']),
-    ('lost-video', 1, 'probe-tail-error', ['V:0']),
-    ('incomplete-video', 1, 'probe-tail-error', ['V:0']),
-    ('short-video', 0, '', ['V:0', 'a:0']),
+    ('lost-video', 1, 'probe-tail-error/false', ['V:0']),
+    ('incomplete-video', 1, 'probe-tail-error/false', ['V:0']),
+    ('short-video', 0, '/true', ['V:0', 'a:0']),
+    ('empty-video', 0, '/true', ['V:0', 'a:0']),
+    ('complete-video', 0, '/false', ['V:0']),
 ):
     directory = root / operation
     directory.mkdir(mode=0o700)
@@ -537,6 +540,10 @@ for operation, expected_status, expected_value, selectors in (
         (directory / 'audio').write_text('{"packets":[{"pts_time":"5"}]}', encoding='ascii')
     if operation == 'short-video':
         (directory / 'video').write_text('{"packets":[{"pts_time":"4"}]}', encoding='ascii')
+    elif operation == 'empty-video':
+        (directory / 'video').write_text('{"packets":[]}', encoding='ascii')
+    elif operation == 'complete-video':
+        (directory / 'video').write_text('{"packets":[{"pts_time":"5"}]}', encoding='ascii')
     elif operation == 'incomplete-video':
         (directory / 'video').write_text('{}', encoding='ascii')
     result = run(lost_probe, operation)
@@ -925,6 +932,7 @@ test_mock_runtime_version_overflow() {
 }
 
 test_mock_runtime_media_validation() {
+    local warning='Warning: Audio reached the expected end, but the last video frames could not be verified. Check the end of the file.'
     local truncated_tail_result valid_tail_skew_result
     local tail_media="${OUTPUT_DIR}/Mock media [abc123].webm"
 
@@ -932,7 +940,7 @@ test_mock_runtime_media_validation() {
     valid_tail_skew_result="${TEST_ROOT}/valid-tail-skew-result.txt"
     rm -f -- "${valid_tail_skew_result}" \
         "${OUTPUT_DIR}/Mock media [abc123].webm"
-    assert_status 0 \
+    assert_status_split 0 \
         'video remains valid when audio reaches the declared tail after content video ends' \
         env MOCK_FFPROBE_VIDEO_TAIL_PTS='90.000000' \
         MOCK_FFPROBE_VIDEO_TAIL_DURATION='0.000000' \
@@ -942,6 +950,11 @@ test_mock_runtime_media_validation() {
         --output-dir "${OUTPUT_DIR}" --mode video \
         --result-file "${valid_tail_skew_result}" \
         -- 'https://example.com/watch?v=valid-av-tail-skew'
+    assert_text_contains "${ASSERT_STDERR}" "${warning}" 'A/V tail-skew warning'
+    assert_text_not_contains "${ASSERT_STDERR#*"${warning}"}" "${warning}" 'duplicate A/V tail-skew warning'
+    assert_text_not_contains "${ASSERT_STDOUT}" "${warning}" 'A/V tail-skew warning on stdout'
+    assert_mock_result_absent "${valid_tail_skew_result}.audio-tail" \
+        'A CLI result created a GUI notice.'
     [[ ! -L ${valid_tail_skew_result} ]] \
         || fail 'The A/V tail-skew result record is a symbolic link.'
     assert_mock_result_path "${valid_tail_skew_result}" \
@@ -963,6 +976,7 @@ test_mock_runtime_media_validation() {
         --output-dir "${OUTPUT_DIR}" --mode video \
         --result-file "${truncated_tail_result}" \
         -- 'https://example.com/watch?v=truncated-tail'
+    assert_text_not_contains "${ASSERT_OUTPUT}" "${warning}" 'tail warning on rejected media'
     assert_mock_result_absent "${truncated_tail_result}" \
         'Tail-truncated media published a result file.'
     assert_text_contains "${ASSERT_OUTPUT}" \
