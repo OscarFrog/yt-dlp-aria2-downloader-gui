@@ -5445,6 +5445,12 @@ must wake the non-consuming probe wait. Also simulate an exit after the
 stop, before CONT. Both must fail admission without resuming the probe.
 Simulate a missing retained exit after KILL. All three must fail admission
 and still reach child retirement, close and mask restoration.
+For each real admission refusal check the error reported by the supervisor,
+the number of forks and the absence of the consumer marker. Verify ECHILD
+for each probe after restoring the real waitid. PID reuse alone must not
+make the test fail. In the GUI and the engine with both managed and external
+tools, require the simulated supervisor's refusal followed by the exact
+launcher diagnostic, status 69, empty stdout and no media or dialog command.
 Reject ignored or handled SIGCHLD before forking the probe. Inject ECHILD
 at the stop, poll and exit observations independently. Require no further
 signal or wait on that PID, but still close the pidfd and restore the mask.

@@ -5045,9 +5045,14 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
 
     def test_capability_refusal_precedes_consumer_launch(self):
         module = self.supervisor_module()
-        real_fork = os.fork
+        real_fork, real_send = os.fork, signal.pidfd_send_signal
+        touch_marker = 'import sys; from pathlib import Path; Path(sys.argv[1]).touch()'
         for failure in ('api', 'open', 'send', 'continue', 'waitid', 'procfs'):
             with self.subTest(failure=failure):
+                marker = self.root / f'unexpected-consumer-{failure}'
+                command = [sys.executable, '-c', touch_marker, str(marker)]
+                refused_signal = {'send': 0, 'continue': signal.SIGCONT}.get(failure)
+                denied = PermissionError(errno.EACCES, 'injected probe refusal')
                 created = []
 
                 def fork():
@@ -5056,33 +5061,45 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                         created.append(pid)
                     return pid
 
-                real_send = signal.pidfd_send_signal
-
                 def send(descriptor, number):
-                    if failure == 'send' or (failure == 'continue' and number == signal.SIGCONT):
-                        raise PermissionError('synthetic pidfd delivery refused')
+                    if number == refused_signal:
+                        raise denied
                     return real_send(descriptor, number)
 
-                with mock.patch.object(os, 'fork', fork), mock.patch.object(signal, 'pidfd_send_signal', send):
-                    if failure == 'api':
-                        context = mock.patch.object(os, 'pidfd_open')
-                    elif failure == 'open':
-                        context = mock.patch.object(os, 'pidfd_open', side_effect=PermissionError('denied'))
-                    elif failure == 'waitid':
-                        context = mock.patch.object(os, 'waitid', side_effect=PermissionError('denied'))
-                    elif failure == 'procfs':
-                        context = denied_procfs_enumeration(PermissionError('denied'))
+                with ExitStack() as patches:
+                    patches.enter_context(mock.patch.object(os, 'fork', fork))
+                    patches.enter_context(mock.patch.object(signal, 'pidfd_send_signal', send))
+                    report = patches.enter_context(mock.patch.object(
+                        module, 'report_capability_error', wraps=module.report_capability_error))
+                    if failure == 'procfs':
+                        patches.enter_context(denied_procfs_enumeration(denied))
                     else:
-                        context = mock.patch.object(module, 'time', wraps=time)
-                    with context:
-                        if failure == 'api':
-                            del os.pidfd_open
-                        status = module.supervise([sys.executable, '-c',
-                            'from pathlib import Path; Path("' + str(self.root / 'unexpected-consumer') + '").touch()'], 1, .1)
+                        # Keep unrelated procfs churn out of the selected refusal.
+                        own = Path(f'/proc/{os.getpid()}/stat')
+                        patches.enter_context(mock.patch.object(module, 'process_paths', return_value=[own]))
+                    if failure == 'api':
+                        patches.enter_context(mock.patch.object(os, 'pidfd_open'))
+                        del os.pidfd_open
+                    elif failure == 'open':
+                        patches.enter_context(mock.patch.object(os, 'pidfd_open', side_effect=denied))
+                    elif failure == 'waitid':
+                        patches.enter_context(mock.patch.object(os, 'waitid', side_effect=denied))
+                    status = module.supervise(command, 1, .1)
                 self.assertEqual(status, 69)
-                self.assertFalse((self.root / 'unexpected-consumer').exists())
+                self.assertFalse(marker.exists())
+                self.assertEqual(len(created), 0 if failure in ('api', 'procfs') else 1)
+                report.assert_called_once()
+                error, = report.call_args_list[0].args
+                if failure == 'api':
+                    self.assertIs(type(error), OSError)
+                    self.assertEqual(str(error), 'required process supervision API is unavailable')
+                else:
+                    self.assertIs(error, denied)
                 for pid in created:
-                    self.assertFalse(Path(f'/proc/{pid}').exists(), 'capability probe was not reaped')
+                    # A numeric PID can already name an unrelated process.
+                    with self.assertRaises(ChildProcessError) as collected:
+                        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                    self.assertEqual(collected.exception.errno, errno.ECHILD)
 
     def test_capability_admission_requires_readable_process_inventory(self):
         module = self.supervisor_module()
@@ -8194,7 +8211,7 @@ printf '%s\n' "$status"
         source = (SOURCE_DIR / name).read_text(encoding='utf-8').removesuffix('main "$@"\n')
         return source + (SOURCE_DIR / 'private-process-signals.sh').read_text(encoding='utf-8')
 
-    def loaded_signal_functions(self, filename, *, omit=False, missing=None):
+    def loaded_signal_functions(self, filename, *, omit=False, missing=None, deny_probe=None):
         # Observe the shell definitions in the real entry point before it can
         # prepare runtimes, create a download, or interact with the desktop.
         with tempfile.TemporaryDirectory(dir=self.root) as temporary:
@@ -8206,7 +8223,7 @@ printf '%s\n' "$status"
             functions = ('process_is_session_group_leader signal_owned_process escalate_owned_process '
                          'process_group_is_absent process_threads_are_quiescent '
                          'read_session_leader_start read_direct_child_start')
-            probe = '' if missing else f'\n    declare -f {functions} || exit 43\n    exit 42'
+            probe = '' if missing or deny_probe else f'\n    declare -f {functions} || exit 43\n    exit 42'
             source, count = re.subn(r'^    source "[^"]+/private-process-signals[.]sh" [|][|] exit 66$',
                                     lambda match: ('' if omit else match[0]) + probe,
                                     entry.read_text(encoding='utf-8'), flags=re.M)
@@ -8216,6 +8233,14 @@ printf '%s\n' "$status"
             launcher.symlink_to(entry)
             library = SOURCE_DIR / 'private-process-signals.sh'
             shutil.copy2(library, bundle / library.name)
+            if deny_probe:
+                # The engine needs this file before the probe. Leave its runtime manager absent.
+                if filename == 'download-video.sh':
+                    (bundle / 'private-aria2-plan.py').touch()
+                (bundle / 'private-process-supervisor.py').write_text(
+                    "import sys\n"
+                    "if sys.argv[1:] != ['--check-capabilities']:\n    sys.exit(84)\n"
+                    "print('probe refused', file=sys.stderr)\nsys.exit(69)\n", encoding='utf-8')
             if missing:
                 # The file still loads. Only the selected definition is unavailable.
                 target = bundle / library.name
@@ -8231,11 +8256,18 @@ printf '%s\n' "$status"
             request.write_text('https://fixture.invalid/media\n')
             request.chmod(0o600)
             args = ['--mode', 'video', '--url-file', str(request)] if filename == 'download-video.sh' else []
-            result = subprocess.run([launcher, *args], cwd=root, stdin=subprocess.DEVNULL,
-                                    env=dict(PATH=str(root) + os.pathsep + os.defpath, HOME=str(root),
-                                             LC_ALL='C.UTF-8'), capture_output=True, encoding='utf-8', timeout=10)
+            env = dict(PATH=str(root) + os.pathsep + os.defpath, HOME=str(root), LC_ALL='C.UTF-8')
+            if deny_probe == 'external':
+                env.update(YTDLP_ARIA2_SKIP_RUNTIME_UPDATE='1', YTDLP_ARIA2_YTDLP_BIN=str(root / 'absent'))
+            result = subprocess.run([launcher, *args], cwd=root, stdin=subprocess.DEVNULL, env=env,
+                                    capture_output=True, encoding='utf-8', timeout=10)
             self.assertFalse((root / 'command-invoked').exists(), 'A presence-only command was invoked')
-            if missing:
+            if deny_probe:
+                action = 'start a download' if filename == 'download-video.sh' else 'open a download session'
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (69, '', 'probe refused\nError: Linux process supervision is unavailable; '
+                                  f'refusing to {action}.\n'))
+            elif missing:
                 self.assertEqual(result.returncode, 66, result.stderr)
                 self.assertIn('Error: process signal library is incomplete.', result.stderr)
             elif omit:
@@ -8262,6 +8294,10 @@ printf '%s\n' "$status"
                              'read_session_leader_start', 'read_direct_child_start'):
                     with self.subTest(missing=name):
                         self.loaded_signal_functions(filename, missing=name)
+                modes = ('managed', 'external') if filename == 'download-video.sh' else ('gui',)
+                for mode in modes:
+                    with self.subTest(denied=mode):
+                        self.loaded_signal_functions(filename, deny_probe=mode)
 
     def test_group_signal_requires_the_original_session_leader(self):
         source = self.loaded_signal_functions('download-video.sh')
