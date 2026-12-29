@@ -2132,7 +2132,10 @@ channel full or lacking a reader, require success, intact media and receipt,
 and removal of the readiness file by EXIT cleanup. Compare the PIPE
 disposition before and after the notice. Inject TERM to the engine alone
 at the ordinary write and require status 143 without crossing the write
-barrier. The same receipt, media and cleanup checks apply.
+barrier. The same receipt, media and cleanup checks apply. Require silent
+stderr for the ordinary notice, even on a failed write. Check that the CONT
+handler used during supervision is retired for this last stdout write.
+The timed FFprobe tests must still exercise the original escalation handler.
 
 The two `engine-core` PLAN filter failures require separate EXIT receipts
 from the mocked producer (0 then 23) and diagnostic filter (75 in each

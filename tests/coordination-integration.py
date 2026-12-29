@@ -227,6 +227,7 @@ class DiagnosticStatusTests(unittest.TestCase):
         actor = source.removesuffix('main "$@"\n') + r'''
 trap cleanup EXIT
 trap 'request_shutdown TERM 143' TERM
+trap ':' CONT
 trap -p PIPE >before
 YOUTUBE_HLS_FIREFOX=false ARTE_ENABLED=false MACHINE_PROGRESS=$1 DOWNLOAD_STATUS=0
 DOWNLOAD_READY_FILE=$PWD/ready
@@ -249,6 +250,7 @@ if [[ $2 == interrupted ]]; then
 fi
 finalize_download
 trap -p PIPE >after
+trap -p CONT >resume
 '''
         notice = b'\nDownload completed successfully.\n'
         with ExitStack() as stack:
@@ -272,6 +274,9 @@ trap -p PIPE >after
                         else:
                             self.assertEqual(result.returncode, 0)
                             self.assertEqual((root / 'before').read_bytes(), (root / 'after').read_bytes())
+                            self.assertEqual(bool((root / 'resume').read_bytes()), machine == 'true')
+                        if machine == 'false':
+                            self.assertEqual(result.stderr, b'')
                         if sink == 'normal':
                             self.assertEqual((result.stdout, result.stderr),
                                              (notice, b'') if machine == 'false' else (b'', notice))

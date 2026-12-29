@@ -5646,12 +5646,17 @@ finalize_download() {
     if [[ ${VIDEO_TAIL_USES_AUDIO:-false} == true ]]; then
         engine_stderr 'Warning: Audio reached the expected end, but the last video frames could not be verified. Check the end of the file.'
     fi
-    # Keep the ordinary write interruptible by TERM to the engine alone.
-    # Catch PIPE instead of passing an ignored signal to cleanup children.
-    trap ':' PIPE
-    # shellcheck disable=SC2310 # Only the final notice may fail after successful publication.
-    print_human_line $'\nDownload completed successfully.' || :
-    trap - PIPE
+    local notice=$'\nDownload completed successfully.'
+    if [[ ${MACHINE_PROGRESS} == true ]]; then
+        engine_stderr "${notice}"
+    else
+        # No worker remains to escalate. Let CONT resume the write, and
+        # keep a failed printf from blocking again on a shared stderr.
+        trap - CONT
+        trap ':' PIPE
+        printf '%s\n' "${notice}" 2>/dev/null || :
+        trap - PIPE
+    fi
 }
 
 main() {

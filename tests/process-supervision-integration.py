@@ -10440,7 +10440,8 @@ exit 23
         engine_code = self.source_without_main('download-video.sh')
         engine_source.write_text(engine_code, encoding='utf-8')
         cont_traps = [line.strip() for line in engine_code.splitlines()
-                      if line.strip().startswith('trap ') and line.endswith(' CONT')]
+                      if line.strip().startswith('trap ') and line.endswith(' CONT')
+                      and line.strip() != 'trap - CONT']
         self.assertEqual(len(cont_traps), 1)
         # A KILL from a later timeout or cleanup must not stand in for CONT.
         self.assertEqual(cont_traps[0].count('signal_download_worker KILL;'), 1)

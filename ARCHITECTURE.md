@@ -59,12 +59,14 @@ changing signal handling in the parent or its workers. The same rule applies
 to fallback dialog messages, transfer failures, recovery notices and EXIT
 warnings. Record an HLS cleanup veto before reporting the mismatch.
 After successful publication and any requested receipt, isolate the final
-human notice from write failures and SIGPIPE. The engine catches PIPE for
-this notice and restores its entry disposition afterwards. The ordinary
-stdout write stays in the engine so TERM to that process alone can interrupt
-a blocked write. Machine mode still uses the isolated stderr writer.
-Preserve the download status and EXIT cleanup. Explicit help and version requests still require delivery
-on stdout. Machine progress records retain their own delivery rules.
+human notice from write failures and SIGPIPE. Machine mode uses the isolated
+stderr writer. For ordinary stdout, the engine retires the worker escalation
+handler for CONT after the last worker is gone. It catches PIPE only for
+this write and suppresses the builtin's own diagnostic so TERM can interrupt
+the write even when stdout and stderr share a full pipe. Preserve the
+download status and EXIT cleanup. Explicit help and version requests still
+require delivery on stdout. Machine progress records retain their own
+delivery rules.
 Closing the Zenity reader ends the monitor normally on SIGPIPE. If the
 parent ignored SIGPIPE, the monitor checks the pipe for reader loss after
 a failed write. Other progress output failures return 74, including a full
