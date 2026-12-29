@@ -312,6 +312,21 @@ def capability_status() -> int:
     return 0
 
 
+def exec_private_session(command: list[str] | tuple[str, ...], owner: int,
+                         signals: tuple[signal.Signals, ...], old_mask: set[signal.Signals | int]) -> None:
+    """Replace the forked child or exit with status 127. Never return to the parent loop."""
+    try:
+        for number in (*signals, signal.SIGPIPE, signal.SIGCONT):
+            signal.signal(number, signal.SIG_DFL)
+        os.setsid()
+        if os.getppid() != owner:
+            os._exit(127)
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+        os.execvp(command[0], command)
+    except OSError:
+        os._exit(127)
+
+
 def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float) -> int:
     if status := capability_status():
         return status
@@ -354,16 +369,7 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
             return 128 + requested
         raise
     if pid == 0:
-        try:
-            for number in (*signals, signal.SIGPIPE, signal.SIGCONT):
-                signal.signal(number, signal.SIG_DFL)
-            os.setsid()
-            if os.getppid() != owner:
-                os._exit(127)
-            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
-            os.execvp(command[0], command)
-        except OSError:
-            os._exit(127)
+        exec_private_session(command, owner, signals, old_mask)
     session = pid
     mask_failure = None
     try:

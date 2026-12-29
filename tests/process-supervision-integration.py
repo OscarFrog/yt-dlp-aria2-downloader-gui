@@ -9503,6 +9503,11 @@ if marker.name in ('refused', 'cancelled', 'double-fault'):
     if signal.pthread_sigmask(signal.SIG_BLOCK, []) != previous:
         sys.exit(82)
     sys.exit(status)
+if marker.name == 'reparented':
+    # The child has lost its original supervisor. Executing anything is a failure.
+    os.getppid = lambda: 0
+    os.execvp = lambda *_: os._exit(83)
+    sys.exit(module.supervise(['/bin/true'], 3, .15))
 def hold():
     if marker.name == 'after':
         setsid()
@@ -9525,13 +9530,14 @@ sys.exit(module.supervise([sys.executable, '-c', 'raise SystemExit(83)'],
                           6 if marker.name == 'before' or live_fault else .3, .15))
 ''', encoding='utf-8')
         for phase, expected_status in (('refused', 81), ('cancelled', 130), ('double-fault', 81),
-                                       ('before', 130), ('after', 137), ('live-fault', 69), ('cancel-fault', 130)):
+                                       ('reparented', 127), ('before', 130), ('after', 137),
+                                       ('live-fault', 69), ('cancel-fault', 130)):
             with self.subTest(startup=phase):
                 pending = self.launch([sys.executable, '-I', '-B', str(startup),
                                        str(SOURCE_DIR / 'private-process-supervisor.py'), str(self.root / phase)])
-                if phase in ('refused', 'cancelled', 'double-fault'):
+                if phase in ('refused', 'cancelled', 'double-fault', 'reparented'):
                     out, err = pending.communicate(timeout=4)
-                    expected = b'fork\nrestore\n' if phase == 'double-fault' else b'fork\n'
+                    expected = {'double-fault': b'fork\nrestore\n', 'reparented': b''}.get(phase, b'fork\n')
                     self.assertEqual((out, err), (expected, b''))
                     self.assertEqual(pending.returncode, expected_status)
                     continue
