@@ -142,7 +142,7 @@ installer_helper_is_direct_child() {
     # Linux comm can contain both LF and ") ". Only split the fields after
     # the last delimiter of a complete record.
     if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
-        || [[ ${stat_record[0]-} != *$'\n' ]]; then
+        || [[ ${stat_record[0]-} != "${pid} ("*") "*$'\n' ]]; then
         return 2
     fi
     IFS=' ' read -r -a process_fields <<<"${stat_record[0]##*) }" || return 2
@@ -186,7 +186,7 @@ try:
         with open(f"/proc/{pid}/stat", "rb") as stream:
             record = stream.read()
         fields = record.rsplit(b") ", 1)[1].split()
-        if not record.endswith(b"\n") or len(fields) < 20:
+        if not record.startswith(b"%d (" % pid) or not record.endswith(b"\n") or len(fields) < 20:
             sys.exit(2)
         if int(fields[1]) != parent or int(fields[19]) != start:
             sys.exit(3)

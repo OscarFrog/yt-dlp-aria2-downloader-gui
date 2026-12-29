@@ -6375,6 +6375,14 @@ installer_helper_is_direct_child 900001 child
 status=0
 installer_helper_is_direct_child 900002 partial || status=$?
 [[ $status == 1 && ! -v partial ]]
+valid=$(<900001/stat)
+for record in "${valid/#900001/9000010}" "${valid##*) }" "900001 (open ${valid##*) }"; do
+    printf '%s\n' "$record" >900001/stat
+    status=0
+    installer_helper_is_direct_child 900001 partial || status=$?
+    [[ $status == 2 && ! -v partial ]] || exit 125
+done
+printf '%s\n' "$valid" >900001/stat
 printf 'direct\n'
 ''' + failed_split + r'''
 status=0
@@ -6719,11 +6727,40 @@ sys.exit(status)
                 self.assertIs(type(result.exception.code), int)
                 self.assertEqual(result.exception.code, 0 if success else 1)
 
-    def embedded_signal_probe(self, marker):
-        source = (SOURCE_DIR / 'private-process-signals.sh').read_text(encoding='utf-8')
+    def embedded_signal_probe(self, marker, filename='private-process-signals.sh'):
+        source = (SOURCE_DIR / filename).read_text(encoding='utf-8')
         opening = f"<<'{marker}'\n"
         self.assertEqual(source.count(opening), 1)
         return source.split(opening, 1)[1].split(f'\n{marker}\n', 1)[0]
+
+    def test_installer_rechecks_the_child_record_after_pidfd_open(self):
+        marker = 'PY_INSTALLER_TERM'
+        code = compile(self.embedded_signal_probe(marker, 'install-gui.sh'), marker, 'exec')
+        row = b'900001 (ui) Z\nchild) S 900000 900001 900001' + b' 0' * 15 + b' 12345\n'
+        for record, status in ((row, 0), (row.replace(b'900001 (', b'9000010 ('), 2),
+                               (row.replace(b'900000', b'900003'), 3), (row[:-1], 2)):
+            with self.subTest(record=record):
+                calls = mock.Mock()
+                calls.bind.return_value = 91
+                calls.read_record.return_value = io.BytesIO(record)
+                with (mock.patch.object(sys, 'argv', ['-', '900001', '900000', '12345']),
+                      mock.patch.object(os, 'getpid', return_value=900002),
+                      mock.patch.object(os, 'getppid', return_value=900000),
+                      mock.patch.object(os, 'pidfd_open', calls.bind),
+                      mock.patch('builtins.open', calls.read_record),
+                      mock.patch.object(signal, 'pidfd_send_signal', calls.send),
+                      mock.patch.object(os, 'kill', calls.numeric),
+                      mock.patch.object(os, 'close', calls.close)):
+                    if status:
+                        with self.assertRaises(SystemExit) as caught:
+                            exec(code, {})
+                        self.assertEqual(caught.exception.code, status)
+                    else:
+                        exec(code, {})
+                expected = [mock.call.bind(900001), mock.call.read_record('/proc/900001/stat', 'rb')]
+                if status == 0:
+                    expected.append(mock.call.send(91, signal.SIGTERM))
+                self.assertEqual(calls.method_calls, [*expected, mock.call.close(91)])
 
     def test_group_absence_and_escalation_agree_on_procfs_predicates(self):
         names = ('process_paths', 'process_stat', 'process_quiescent')

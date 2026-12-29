@@ -157,11 +157,12 @@ that code and returns 1. The files may already have changed. A status of
 137 can also arise from an abrupt termination before cleanup. The wrapper
 reports the status without inferring the cause. HUP, INT and TERM
 received by the wrapper retain their public 129/130/143 statuses. Before forwarding
-TERM the wrapper checks the direct parent in the complete procfs stat record.
+TERM the wrapper checks the requested PID and direct parent in the complete
+procfs stat record.
 The process name may contain a newline or a closing parenthesis. A failed
 read permits one fresh check. Neither an unverified PID nor an observed
 non-child is signalled. The isolated signal sender checks its own parent,
-opens a Linux pidfd and rechecks the target's direct parent and start ticks.
+opens a Linux pidfd and rechecks the target's PID, direct parent and start ticks.
 Only that descriptor can receive TERM. A changed identity or unavailable
 pidfd operation never triggers a numeric PID fallback.
 Once the helper has started and cancellation is pending, the wrapper

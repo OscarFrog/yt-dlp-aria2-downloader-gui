@@ -3000,6 +3000,9 @@ The automated suite checks, among other things:
   Exercise registration, waiting and idle separately with a retained
   non-child PID. During the wait, inject one failed read, require exactly
   one fresh probe and preserve the first status across a second signal.
+  Reject a mismatched PID or incomplete name in the first stat record as
+  unreadable. On a simulated second read after pidfd binding, change only
+  the PID and require refusal without delivery and one descriptor close.
   Supply a stale parent and stale start ticks separately at the first
   observation. Require identity refusal after pidfd binding in each case.
   The child with mismatched ticks must accept a release and exit normally.
