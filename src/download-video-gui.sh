@@ -2723,30 +2723,29 @@ wait_for_worker_pgid() {
 
     [[ ${worker_pid} == "${WORKER_PID}" ]] || return 3
     for ((attempt = 0; attempt < PGID_WAIT_ATTEMPTS; attempt++)); do
+        candidate=''
         # shellcheck disable=SC2310 # Never adopt a marker from a recycled launch.
-        if [[ -f ${pgid_file} ]] && worker_pid_is_current false; then
-            candidate=''
-            if { IFS= read -r candidate <"${pgid_file}"; } 2>/dev/null \
-                && [[ ${candidate} =~ ^[1-9][0-9]*$ ]]; then
-                candidate_start_time=''
+        if [[ -f ${pgid_file} ]] && worker_pid_is_current false \
+            && { IFS= read -r candidate <"${pgid_file}"; } 2>/dev/null \
+            && [[ ${candidate} =~ ^[1-9][0-9]*$ ]]; then
+            candidate_start_time=''
+            if [[ ${candidate} == "${worker_pid}" ]]; then
+                expected_parent=${BASHPID}
+            else
+                expected_parent=${worker_pid}
+            fi
+            # shellcheck disable=SC2310 # The published PGID is accepted only with full process identity.
+            if process_is_session_group_leader \
+                "${candidate}" "${expected_parent}" \
+                candidate_start_time false; then
                 if [[ ${candidate} == "${worker_pid}" ]]; then
-                    expected_parent=${BASHPID}
+                    [[ ${candidate_start_time} == "${WORKER_PID_START_TIME}" ]] || return 3
                 else
-                    expected_parent=${worker_pid}
+                    # shellcheck disable=SC2310 # The published child must belong to this launch.
+                    worker_pid_is_current false || return 3
                 fi
-                # shellcheck disable=SC2310 # The published PGID is accepted only with full process identity.
-                if process_is_session_group_leader \
-                    "${candidate}" "${expected_parent}" \
-                    candidate_start_time false; then
-                    if [[ ${candidate} == "${worker_pid}" ]]; then
-                        [[ ${candidate_start_time} == "${WORKER_PID_START_TIME}" ]] || return 3
-                    else
-                        # shellcheck disable=SC2310 # The published child must belong to this launch.
-                        worker_pid_is_current false || return 3
-                    fi
-                    WORKER_PGID=${candidate} WORKER_PGID_START_TIME=${candidate_start_time}
-                    return 0
-                fi
+                WORKER_PGID=${candidate} WORKER_PGID_START_TIME=${candidate_start_time}
+                return 0
             fi
         fi
 

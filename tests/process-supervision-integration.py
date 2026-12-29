@@ -5632,12 +5632,20 @@ sleep() {
 status=0
 wait_for_worker_pgid missing "$WORKER_PID" || status=$?
 printf '%s|%s|%s\n' "$status" "$WORKER_PGID" "$WORKER_PGID_START_TIME"
+# The empty child list leaves only the marker to identify this leader.
+for content in 900006 $'900006\n'; do
+    printf '%s' "$content" >marker
+    status=0
+    wait_for_worker_pgid marker "$WORKER_PID" || status=$?
+    printf '%s|%s|%s\n' "$status" "$WORKER_PGID" "$WORKER_PGID_START_TIME"
+done
+WORKER_PGID='' WORKER_PGID_START_TIME=''
 # An unrelated replacement is detectable before the first polling delay.
 { printf '900005 (other) S 1 800000 800000'; printf ' 0%.0s' {1..15}; printf ' 12346\n'; } >900005/stat
 status=0
 wait_for_worker_pgid missing "$WORKER_PID" || status=$?
 printf '%s|%s|%s\n' "$status" "$WORKER_PGID" "$WORKER_PGID_START_TIME"
-''', 'delay failed\n4||\n3||\n'),
+''', 'delay failed\n4||\ndelay failed\n4||\n0|900006|12345\n3||\n'),
             ('src/download-video.sh', direct + ('recover_download_pgid', 'download_worker_is_current',
                                             'wait_for_download_registration',
                                             'run_supervised_command', 'process_directory_is_absent'), launch + r'''
