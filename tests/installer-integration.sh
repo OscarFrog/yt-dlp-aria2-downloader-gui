@@ -2958,7 +2958,7 @@ with tempfile.TemporaryDirectory(dir=sys.argv[2]) as work:
     with subprocess.Popen(
         ["bash", "./install-gui.sh", "uninstall"], cwd=work,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, pipesize=4096,
-        env=dict(os.environ, XDG_DATA_HOME=work, ACTION="uninstall", STATUS="kill", NOTE=""),
+        env=dict(os.environ, LC_ALL="C", XDG_DATA_HOME=work, ACTION="uninstall", STATUS="kill", NOTE=""),
     ) as wrapper:
         try:
             wrapper.wait(timeout=10)
@@ -2970,6 +2970,35 @@ with tempfile.TemporaryDirectory(dir=sys.argv[2]) as work:
     advice = b"Error: launcher helper returned status 137. Check the launcher files before retrying."
     if wrapper.returncode != 1 or output or errors.splitlines().count(advice) != 1 or b"wait_for:" in errors:
         raise RuntimeError(("terminated helper", wrapper.returncode, output, errors))
+
+    # Exercise interrupted and missing waits without starting a helper.
+    before, after = (root / "install-gui.sh").read_text(encoding="utf-8").split(
+        '    python3 -I -B "${PRIVATE_LAUNCHER_HELPER}" "$@" &\n    INSTALLER_HELPER_PID=$!')
+    actor = before + "    INSTALLER_HELPER_PID=900001" + after[:after.index('\nmain "$@"')] + r'''
+installer_stderr() { printf '%s %s\n' "$scenario" "$@" >&2; }
+wait() {
+    [[ $# == 3 && $1 == -p && $3 == 900001 && $INSTALLER_HELPER_PHASE == waiting ]] || exit 81
+    ((++calls))
+    case $scenario:$calls in
+        collected:1) printf -v "$2" '%s' "$3"; return 127 ;;
+        missing:1) return 127 ;;
+        interrupted:1) INSTALLER_REQUESTED_EXIT_STATUS=143; return 143 ;;
+        interrupted:2) printf -v "$2" '%s' "$3"; return 137 ;;
+        *) exit 82 ;;
+    esac
+}
+for scenario in collected missing interrupted; do
+    calls=0 status=0 INSTALLER_REQUESTED_EXIT_STATUS=''
+    run_private_launcher_helper uninstall || status=$?
+    [[ -z $INSTALLER_HELPER_PID && $INSTALLER_HELPER_PHASE == idle ]] || exit 83
+    printf '%s %s %s\n' "$scenario" "$calls" "$status"
+done
+'''
+    result = subprocess.run(["bash", "-s"], cwd=work, input=actor.encode("utf-8"), capture_output=True, timeout=5)
+    if (result.returncode, result.stdout, result.stderr) != (
+            0, b"collected 1 1\nmissing 1 1\ninterrupted 2 143\n",
+            b"missing Error: unable to collect the launcher helper status.\n"):
+        raise RuntimeError(("helper collection", result))
 
 # The helper cannot exit successfully until the controller resumes it.
 helper = """
@@ -4176,7 +4205,8 @@ if ("validator output truncated at 64 KiB" not in diagnostic or len(diagnostic) 
 real_wait = original_popen.wait
 real_members = module.retire_validator_members
 real_observe = module.validator_child_has_exited
-for failure in ("capture", "clock", "group", "wait", "timeout-group", "timeout-wait"):
+for failure in ("capture", "clock", "timeout-eof", "group", "wait", "timeout-group", "timeout-wait"):
+    post_eof = failure == "timeout-eof"
     clock_fault = OSError(errno.EIO, "injected post-EOF clock failure")
     capture_fault = OSError(errno.EMFILE, "injected capture failure")
     group_fault = module.LauncherError("injected group observation failure")
@@ -4185,6 +4215,10 @@ for failure in ("capture", "clock", "group", "wait", "timeout-group", "timeout-w
     children = []
 
     def launch(*args, **kwargs):
+        if post_eof:
+            # Close both writers but keep the child alive until the simulated deadline.
+            code = "import os, time\nos.close(1)\nos.close(2)\ntime.sleep(30)"
+            args = ([sys.executable, "-I", "-B", "-c", code],)
         child = original_popen(*args, **kwargs)
         children.append(child)
         return child
@@ -4197,14 +4231,21 @@ for failure in ("capture", "clock", "group", "wait", "timeout-group", "timeout-w
         # Keep the first post-EOF poll pending. Ownership must still be
         # checked by the real observer before the group can be signalled.
         if not events:
+            if post_eof and (os.read(child.stdout.fileno(), 1) != b"" or real_observe(child)):
+                raise AssertionError("expected EOF with a live validator")
             events.append("pending")
             return False
+        if post_eof:
+            events.append("stop")
         return real_observe(child)
 
     def clock():
         if events == ["pending"]:
             events.append("clock")
-            raise clock_fault
+            if not post_eof:
+                raise clock_fault
+        if post_eof and events:
+            return time.monotonic() + module.VALIDATOR_TIMEOUT_SECONDS
         return time.monotonic()
 
     def inspect_group(pid):
@@ -4223,7 +4264,7 @@ for failure in ("capture", "clock", "group", "wait", "timeout-group", "timeout-w
             raise AssertionError("wrong validator child")
         status = real_wait(child, timeout=timeout)
         events.append("wait")
-        if failure == "timeout-group":
+        if failure == "timeout-group" or post_eof:
             return status
         raise wait_fault
 
@@ -4235,10 +4276,10 @@ for failure in ("capture", "clock", "group", "wait", "timeout-group", "timeout-w
             patches.enter_context(contextlib.redirect_stderr(io.StringIO()))
             if failure == "capture":
                 patches.enter_context(mock.patch.object(module.PollSelector, "select", fail_capture))
-            if failure == "clock":
+            if failure == "clock" or post_eof:
                 patches.enter_context(mock.patch.object(module, "validator_child_has_exited", observe))
                 patches.enter_context(mock.patch.object(module, "time", monotonic=clock, sleep=time.sleep))
-            if deadline:
+            if deadline and not post_eof:
                 patches.enter_context(mock.patch.object(module, "VALIDATOR_TIMEOUT_SECONDS", 0))
             patches.enter_context(mock.patch.object(module.subprocess, "Popen", launch))
             patches.enter_context(mock.patch.object(module, "retire_validator_members", inspect_group))
@@ -4247,7 +4288,8 @@ for failure in ("capture", "clock", "group", "wait", "timeout-group", "timeout-w
                 module.validate_desktop_file(applications_fd, temporary_name)
             except (OSError, module.LauncherError) as error:
                 if deadline:
-                    if type(error) is not module.TemporaryLauncherError or "safety limit" not in str(error):
+                    if (type(error) is not module.TemporaryLauncherError
+                            or str(error) != "desktop-file-validate exceeded the ten-second safety limit"):
                         raise AssertionError(f"validator lost its deadline: {failure}") from error
                 elif error is not expected:
                     raise AssertionError(f"validator lost its first failure: {failure}") from error
@@ -4257,6 +4299,8 @@ for failure in ("capture", "clock", "group", "wait", "timeout-group", "timeout-w
         if failure == "wait":
             scans = 4
         prefix = {"capture": ["capture"], "clock": ["pending", "clock"]}.get(failure, [])
+        if post_eof:
+            prefix = ["pending", "clock", "stop"]
         if events != prefix + ["group"] * scans + ["wait"]:
             raise AssertionError(f"validator injections not reached in order: {events}")
         child, = children

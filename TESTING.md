@@ -2983,6 +2983,10 @@ The automated suite checks, among other things:
   wrapper advisory for status 137 even if Bash prints its own notice.
   Bound the captured output of this case before reading it. A repeated
   missing-process diagnostic or a blocked wait must fail the test.
+  Simulate status 127 with and without a collected PID. Only the missing
+  PID should trigger the collection diagnostic. After an interrupted wait
+  with TERM pending, require a second wait on the same child and preserve
+  status 143 without reporting the child's subsequent 137.
 - Start the wrapper with inherited Bash job control in a new session.
   Confirm its disposable launcher helper stays in the wrapper's process
   group and job control is disabled during the wait. Require `wait -p`
@@ -3117,6 +3121,9 @@ The automated suite checks, among other things:
   by identity, the injection order, reaping and pipe closure before fixture
   cleanup. Fail the clock once after a pending observation and require two
   idle scans before the final wait.
+  Separately, let the child close both output descriptors and stay alive.
+  Verify EOF and a pending child before advancing the validator clock to
+  the deadline. Require the exact timeout error after cleanup and reaping.
   For each descendant case, wait for the real child marker and match the
   inherited directory before injecting TERM or advancing the validator
   clock. Only the timeout case advances that clock, after a real poll on
