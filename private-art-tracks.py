@@ -1608,6 +1608,17 @@ def validate_plan_provenance(plan: dict, expected: dict) -> None:
     # nonempty track list, and an obsolete selection schema cannot be revived.
     projection = {"version": 1, "policy": POLICY, "id": selection.get("catalogue_id"),
                   "audio": selected_audio, "subtitles": selected_subtitles + removed}
+    video = _validate_expected_tracks(binding, selection, expected)
+    # Replay retains the chosen tracks and merged aliases, not the original
+    # inventory. Recomputing automatic choices here could change a confirmed plan.
+    validate_catalogue(projection)
+    _validate_selection_fields(projection, requested)
+    _validate_selection_fields(projection, selection)
+    _validate_executed_components(plan, expected, sources, selection, video)
+
+
+def _validate_expected_tracks(binding: dict, selection: dict, expected: dict) -> dict:
+    """Match expected tracks and defaults to the selection and return the bound video."""
     video = expected.get("video")
     if not isinstance(video, dict):
         raise ArteError("Expected video provenance is invalid")
@@ -1623,11 +1634,11 @@ def validate_plan_provenance(plan: dict, expected: dict) -> None:
         identities[kind] = [item.get("source_identity") for item in targets]
     if binding.get("sources") != identities:
         raise ArteError("Source identity binding differs from the expected tracks")
-    # Replay retains the chosen tracks and merged aliases, not the original
-    # inventory. Recomputing automatic choices here could change a confirmed plan.
-    validate_catalogue(projection)
-    _validate_selection_fields(projection, requested)
-    _validate_selection_fields(projection, selection)
+    return video
+
+
+def _validate_executed_components(plan: dict, expected: dict, sources: dict, selection: dict, video: dict) -> None:
+    """Compare frozen components only after validating both selections against the catalogue."""
     selected = selected_root(plan)
     formats = selected.get("requested_formats")
     if not isinstance(formats, list) or len(formats) != len(expected["audio"]) + 1:

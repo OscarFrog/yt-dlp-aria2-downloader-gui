@@ -2901,6 +2901,23 @@ select_arte_tracks
         with self.assertRaisesRegex(ARTE.ArteError, "does not match"):
             ARTE.validate_plan_provenance(selected, expected)
 
+    def test_selection_errors_precede_executed_component_errors(self):
+        catalogue = self.catalogue()
+        plan, expected, _ = self.apply(catalogue, ARTE.choose(catalogue, "all"))
+        for bad_message, missing_audio in ((True, False), (False, True), (True, True)):
+            with self.subTest(bad_message=bad_message, missing_audio=missing_audio):
+                changed = copy.deepcopy(plan)
+                selection = changed["arte_selection"]["selection"]
+                if bad_message:
+                    selection["messages"] = ["unknown"]
+                if missing_audio:
+                    changed["requested_downloads"][0]["requested_formats"].pop()
+                updated = dict(expected, selection_digest=ARTE.canonical_digest(selection),
+                               plan_digest=ARTE.canonical_digest(changed))
+                message = "Selection messages are invalid" if bad_message else "Executed component count changed"
+                with self.assertRaisesRegex(ARTE.ArteError, f"^{message}$"):
+                    ARTE.validate_plan_provenance(changed, updated)
+
     def test_expected_labels_cannot_relabel_frozen_sources(self):
         catalogue = self.catalogue()
         selected, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
