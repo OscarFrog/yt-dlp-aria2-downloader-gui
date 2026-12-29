@@ -5352,6 +5352,48 @@ publication_record_matches() {
     test "${reported}" = "${expected}"
 }
 
+# Explain a failed validation without changing the caller's exit decision.
+report_final_media_refusal() {
+    local final_media_path=$1
+
+    error "the final media file failed validation: ${final_media_path}"
+    engine_stderr "Media validation reason: ${FINAL_MEDIA_VALIDATION_REASON:-unknown}"
+    case ${FINAL_MEDIA_VALIDATION_REASON:-unknown} in
+        missing-or-empty-file)
+            engine_stderr '[MEDIA_VALIDATION] Final media validation failed: the file is missing or empty. Inspect the reported media location before retrying.'
+            ;;
+        missing-audio)
+            engine_stderr '[MEDIA_VALIDATION] Final media validation found no audio stream. Inspect the reported media location and selected format before retrying.'
+            ;;
+        missing-content-video)
+            engine_stderr '[MEDIA_VALIDATION] Final media validation found no content video stream. Inspect the reported media location and selected video format before retrying.'
+            ;;
+        unexpected-content-video)
+            engine_stderr '[MEDIA_VALIDATION] Final audio validation found a content video stream. Inspect the reported media location and selected audio format before retrying.'
+            ;;
+        probe-timeout)
+            if [[ ${ARTE_ENABLED} == true ]]; then
+                report_arte_probe_stop
+            else
+                engine_stderr '[MEDIA_VALIDATION] FFprobe validation stopped. A timeout or an early process exit is possible. Inspect the reported media location and storage availability before retrying.'
+            fi
+            ;;
+        probe-error | probe-tail-error)
+            engine_stderr '[MEDIA_VALIDATION] The media contents could not be verified. Inspect the reported media location before retrying.'
+            ;;
+        tail-inconsistent)
+            engine_stderr '[MEDIA_VALIDATION] Final media validation could not confirm the declared end of the media. Inspect the reported media location before retrying.'
+            ;;
+        *)
+            engine_stderr '[MEDIA_VALIDATION] Final media validation could not confirm a usable result. Inspect the reported media location and diagnostic output before retrying.'
+            ;;
+    esac
+    engine_stderr 'Validation did not confirm a usable media result. Inspect the media location and any remaining files; no successful result was published.'
+    if [[ -n ${HLS_SOURCE_TO_CLEAN} ]]; then
+        engine_stderr "Last known remux source path (verify before use): ${HLS_SOURCE_TO_CLEAN}"
+    fi
+}
+
 # Publish the validated path record only after staging any requested GUI notice.
 publish_result_receipt() {
     local current_parent_identity=''
@@ -5464,42 +5506,7 @@ validate_and_publish_result() {
 
     if ((validation_status != 0)); then
         emit_machine_postprocess error MediaValidation
-        error "the final media file failed validation: ${final_media_path}"
-        engine_stderr "Media validation reason: ${FINAL_MEDIA_VALIDATION_REASON:-unknown}"
-        case ${FINAL_MEDIA_VALIDATION_REASON:-unknown} in
-            missing-or-empty-file)
-                engine_stderr '[MEDIA_VALIDATION] Final media validation failed: the file is missing or empty. Inspect the reported media location before retrying.'
-                ;;
-            missing-audio)
-                engine_stderr '[MEDIA_VALIDATION] Final media validation found no audio stream. Inspect the reported media location and selected format before retrying.'
-                ;;
-            missing-content-video)
-                engine_stderr '[MEDIA_VALIDATION] Final media validation found no content video stream. Inspect the reported media location and selected video format before retrying.'
-                ;;
-            unexpected-content-video)
-                engine_stderr '[MEDIA_VALIDATION] Final audio validation found a content video stream. Inspect the reported media location and selected audio format before retrying.'
-                ;;
-            probe-timeout)
-                if [[ ${ARTE_ENABLED} == true ]]; then
-                    report_arte_probe_stop
-                else
-                    engine_stderr '[MEDIA_VALIDATION] FFprobe validation stopped. A timeout or an early process exit is possible. Inspect the reported media location and storage availability before retrying.'
-                fi
-                ;;
-            probe-error | probe-tail-error)
-                engine_stderr '[MEDIA_VALIDATION] The media contents could not be verified. Inspect the reported media location before retrying.'
-                ;;
-            tail-inconsistent)
-                engine_stderr '[MEDIA_VALIDATION] Final media validation could not confirm the declared end of the media. Inspect the reported media location before retrying.'
-                ;;
-            *)
-                engine_stderr '[MEDIA_VALIDATION] Final media validation could not confirm a usable result. Inspect the reported media location and diagnostic output before retrying.'
-                ;;
-        esac
-        engine_stderr 'Validation did not confirm a usable media result. Inspect the media location and any remaining files; no successful result was published.'
-        if [[ -n ${HLS_SOURCE_TO_CLEAN} ]]; then
-            engine_stderr "Last known remux source path (verify before use): ${HLS_SOURCE_TO_CLEAN}"
-        fi
+        report_final_media_refusal "${final_media_path}"
         exit 65
     fi
     if [[ -z ${MEDIA_WORKSPACE} ]]; then

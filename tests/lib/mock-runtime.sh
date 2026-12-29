@@ -707,6 +707,9 @@ PATH_RECORD_FD_PATH=$1/path-record
 MODE=video
 MACHINE_PROGRESS=true
 HLS_SOURCE_TO_CLEAN=''
+if [[ ${fixture_reason} == missing-audio ]]; then
+    HLS_SOURCE_TO_CLEAN=$1/source.mp4
+fi
 if [[ ${fixture_reason} == track-probe ]]; then
     ARTE_ENABLED=true
     ARTE_COMPONENT_RECORDS=$1/components
@@ -746,6 +749,16 @@ for reason, explanation in (
     ('unknown', 'could not confirm a usable result'),
 ):
     result = run(validation, reason)
+    if reason == 'missing-audio':
+        assert result.stderr == (
+            f'Error: the final media file failed validation: {media}\n'
+            'Media validation reason: missing-audio\n'
+            '[MEDIA_VALIDATION] Final media validation found no audio stream. '
+            'Inspect the reported media location and selected format before retrying.\n'
+            'Validation did not confirm a usable media result. Inspect the media location and any remaining files; '
+            'no successful result was published.\n'
+            f'Last known remux source path (verify before use): {root}/source.mp4\n'
+        ), result.stderr
     if reason == 'probe-error':
         assert json.loads((root / 'invalid-cover.json').read_bytes()) == {
             "streams": [{"codec_type": "video", "disposition": {"attached_pic": "1"}}, audio]}
