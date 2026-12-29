@@ -347,6 +347,11 @@ class ObservationFailureTests(unittest.TestCase):
         row = ['S', '0', '101', '101', *(['0'] * 15), '14']
         old_mask = {signal.SIGUSR1}
         blocked = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+        rejected = {
+            'early-exit': 'unable to observe the supervision probe stop',
+            'stopped-exit': 'the stopped supervision probe unexpectedly exited',
+            'missing-exit': 'unable to retain the supervision probe status',
+        }
         for mode in ('nominal', 'send-close', 'close', 'close-restore',
                      'send-close-restore', 'fork-restore', 'cli-send-close', 'restore',
                      'send-reap-close-restore', 'supervise-send-close',
@@ -354,7 +359,7 @@ class ObservationFailureTests(unittest.TestCase):
                      'send-reap-io-close-restore', 'send-reap-io-pending-close-restore',
                      'send-kill-close-restore', 'kill', 'kill-reap', 'interrupt-restore',
                      'send-interrupt-restore', 'interrupt-send-close',
-                     'child-complete', 'child-interrupted', 'early-exit',
+                     'child-complete', 'child-interrupted', *rejected,
                      'lost-stop', 'lost-poll', 'lost-exit-close-restore'):
             with self.subTest(mode=mode), ExitStack() as patches:
                 events = []
@@ -406,9 +411,10 @@ class ObservationFailureTests(unittest.TestCase):
                         self.assertEqual(options, first)
                         events.append('waitid-exit')
                         return SimpleNamespace(si_code=os.CLD_EXITED)
+                    exit_event = SimpleNamespace(si_code=os.CLD_KILLED)
                     replies = {first: SimpleNamespace(si_code=os.CLD_STOPPED),
-                               os.WEXITED | os.WNOHANG | os.WNOWAIT: None,
-                               os.WEXITED | os.WNOWAIT: SimpleNamespace()}
+                               os.WEXITED | os.WNOHANG | os.WNOWAIT: exit_event if mode == 'stopped-exit' else None,
+                               os.WEXITED | os.WNOWAIT: None if mode == 'missing-exit' else exit_event}
                     self.assertIn(options, replies, 'unexpected capability probe wait flags')
                     events.append('waitid')
                     if ((mode == 'lost-stop' and options == first)
@@ -441,9 +447,16 @@ class ObservationFailureTests(unittest.TestCase):
                 patches.enter_context(mock.patch.object(module, 'os', fake_os))
                 patches.enter_context(mock.patch.object(module, 'signal', fake_signal))
                 patches.enter_context(mock.patch.object(module, 'process_paths', return_value=[target]))
-                patches.enter_context(mock.patch.object(module, 'process_stat', return_value=row))
-                read = patches.enter_context(mock.patch.object(Path, 'read_text', autospec=True,
-                                                               return_value=''))
+                own = Path('/proc/101/task/101')
+
+                def read_stat(path):
+                    events.append(('stat', path))
+                    return row
+
+                patches.enter_context(mock.patch.object(module, 'process_stat', read_stat))
+                read_children = operation('children', (own / 'children',), '')
+                patches.enter_context(mock.patch.object(Path, 'read_text', autospec=True, side_effect=read_children))
+                expected = [('stat', target), ('stat', own / 'stat'), 'children', 'block', 'fork']
                 if child:
                     exit_status = 1 if mode == 'child-interrupted' else 0
                     terminated = SystemExit(exit_status)
@@ -453,7 +466,7 @@ class ObservationFailureTests(unittest.TestCase):
                     # The mock never exits this Python interpreter.
                     with self.assertRaises((SystemExit, KeyboardInterrupt)) as stopped:
                         module.check_capabilities()
-                    self.assertEqual(events, ['block', 'fork', 'sleep', 'exit'])
+                    self.assertEqual(events, expected + ['sleep', 'exit'])
                     self.assertIs(stopped.exception, terminated)
                     continue
                 if 'interrupt' in mode:
@@ -468,15 +481,14 @@ class ObservationFailureTests(unittest.TestCase):
                     self.assertEqual(status, 69)
                 elif mode == 'nominal':
                     self.assertIsNone(module.check_capabilities())
-                elif mode == 'early-exit':
-                    with self.assertRaisesRegex(OSError, r'^unable to observe the supervision probe stop\Z'):
+                elif mode in rejected:
+                    with self.assertRaises(OSError) as refusal:
                         module.check_capabilities()
+                    self.assertEqual(str(refusal.exception), rejected[mode])
                 else:
                     with self.assertRaises(OSError) as caught:
                         module.check_capabilities()
 
-                read.assert_called_once_with(Path('/proc/101/task/101/children'))
-                expected = ['block', 'fork']
                 if 'fork' not in mode:
                     expected.extend(('open', 'send-0'))
                     if mode == 'early-exit':
@@ -485,7 +497,7 @@ class ObservationFailureTests(unittest.TestCase):
                         expected.extend((f'send-{int(signal.SIGSTOP)}', 'waitid'))
                         if mode != 'lost-stop':
                             expected.append('waitid')
-                        if mode not in ('lost-stop', 'lost-poll'):
+                        if mode not in ('lost-stop', 'lost-poll', 'stopped-exit'):
                             expected.extend((f'send-{int(signal.SIGCONT)}', f'send-{int(signal.SIGKILL)}',
                                              'waitid'))
                     # ECHILD ends all operations on the numeric PID, including retirement.
@@ -508,7 +520,7 @@ class ObservationFailureTests(unittest.TestCase):
                     self.assertEqual(output.getvalue(),
                                      'Error: required Linux process supervision capabilities are unavailable. '
                                      f'cause=PermissionError errno={errno.EACCES}\n')
-                elif mode not in ('nominal', 'early-exit'):
+                elif mode != 'nominal' and mode not in rejected:
                     if mode.startswith('lost-'):
                         primary = lost
                     elif 'fork' in mode or 'send' in mode:

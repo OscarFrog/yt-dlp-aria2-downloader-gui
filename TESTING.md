@@ -5439,8 +5439,12 @@ share a two-read limit. Tests cover every known kernel state sampled before
 reap, a fresh valid identity, disappearance, persistent/transposed transient
 errors, permission/I/O errors and malformed identity fields. Refusals precede
 even the disposable capability probe; invalid tuples cannot request a retry.
-An exit before the initial stop must wake the non-consuming probe wait,
-fail admission and still reach child retirement, close and mask restoration.
+Trace the selected process stat, our own task stat and children read in
+order before blocking signals or forking. An exit before the initial stop
+must wake the non-consuming probe wait. Also simulate an exit after the
+stop, before CONT. Both must fail admission without resuming the probe.
+Simulate a missing retained exit after KILL. All three must fail admission
+and still reach child retirement, close and mask restoration.
 Reject ignored or handled SIGCHLD before forking the probe. Inject ECHILD
 at the stop, poll and exit observations independently. Require no further
 signal or wait on that PID, but still close the pidfd and restore the mask.
