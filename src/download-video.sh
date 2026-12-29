@@ -1737,21 +1737,14 @@ wait_for_download_exit() {
             DOWNLOAD_WORKER_PGID_START_TIME=''
         fi
 
-        if [[ ${worker_alive} != true && -n ${DOWNLOAD_SESSION_ID} ]]; then
-            # The supervisor itself is excluded by the observation predicate.
-            # shellcheck disable=SC2310 # Presence alone vetoes resource cleanup.
+        if [[ ${worker_alive} != true && ( -n ${DOWNLOAD_SESSION_ID} || -n ${DOWNLOAD_WORKER_PGID} ) ]]; then
+            # A live member vetoes cleanup in either mode. Only a separate
+            # worker group also needs a current leader or confirmed absence.
+            # shellcheck disable=SC2310 # Presence does not authorize signaling.
             if download_group_has_live_member; then
                 group_alive=true
-            fi
-        fi
-
-        if [[ ${worker_alive} != true && -n ${DOWNLOAD_WORKER_PGID} ]]; then
-            # Liveness can veto cleanup without authorizing a group signal.
-            # A missing/recycled leader must never hide a surviving descendant.
-            # shellcheck disable=SC2310 # Failed absence proof preserves tracking.
-            if download_group_has_live_member; then
-                group_alive=true
-            elif ! download_group_is_current && ! download_group_is_absent; then
+            elif [[ -n ${DOWNLOAD_WORKER_PGID} ]] \
+                && ! download_group_is_current && ! download_group_is_absent; then
                 group_alive=true
             fi
         fi
