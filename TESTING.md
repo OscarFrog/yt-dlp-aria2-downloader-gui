@@ -3898,8 +3898,10 @@ The automated suite checks, among other things:
   of `current` and `rejected`. Verify status 1, the actual links, journal replay
   and diagnostics that account for possible changes despite the error.
 - runtime marker cleanup before lock acquisition. Deliver TERM to the
-  manager during successful allocation and during failed chmod and rename
-  for each record. Require status 143, no unpublished temporary and an
+  manager during successful allocation, successful or failed chmod and
+  failed rename for each record. After interruption during allocation,
+  forbid chmod. After successful chmod, forbid rename. Require no warning
+  in those two cases. Require status 143, no unpublished temporary and an
   intact ownership sentinel when the second record is interrupted.
 - temporary registration and retirement under process group cancellation.
   Gate each of the three registration probes, both removal probes and the

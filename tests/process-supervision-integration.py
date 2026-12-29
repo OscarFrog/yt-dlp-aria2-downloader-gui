@@ -10190,12 +10190,20 @@ main require
             tool.write_text(r'''#!/usr/bin/env bash
 set -eu
 tool=${0##*/}
-if [[ $tool == "$STEP" && $* == *"$TARGET."* ]]; then
+if [[ $* == *"$TARGET."* && -s $HOME/interruptions ]]; then
+    printf 'unexpected %s\n' "$tool" >>"$HOME/interruptions"
+    exit 82
+fi
+if [[ $tool == "${STEP%-ok}" && $* == *"$TARGET."* ]]; then
     if [[ $tool == mktemp ]]; then path=$(/usr/bin/mktemp "$@"); fi
-    printf '%s\n' "$tool" >>"$HOME/interruptions"
+    printf '%s\n' "$STEP" >>"$HOME/interruptions"
     IFS= read -rt 5 answer <>"$HOME/gate"
     if [[ $tool == mktemp ]]; then
         printf '%s\n' "$path"
+        exit 0
+    elif [[ $STEP == chmod-ok ]]; then
+        /usr/bin/chmod "$@"
+        printf 'secured\n' >>"$HOME/interruptions"
         exit 0
     fi
     exit 1
@@ -10204,7 +10212,7 @@ exec "/usr/bin/$tool" "$@"
 ''', encoding='utf-8')
             tool.chmod(0o700)
         for target in ('.runtime-owner', '.runtime-data-home'):
-            for step in steps:
+            for step in (*steps, 'chmod-ok'):
                 with self.subTest(target=target, step=step), ExitStack() as stack:
                     home = self.root / f'{target}-{step}'
                     home.mkdir(mode=0o700)
@@ -10224,7 +10232,12 @@ exec "/usr/bin/$tool" "$@"
                     out, err = p.communicate(timeout=6)
                     self.assertEqual(p.returncode, 143, err)
                     self.assertEqual(out, b'')
-                    self.assertEqual((home / 'interruptions').read_text(), step + '\n')
+                    expected = step + '\n'
+                    if step == 'chmod-ok':
+                        expected += 'secured\n'
+                    if step in ('mktemp', 'chmod-ok'):
+                        self.assertEqual(err, b'')
+                    self.assertEqual((home / 'interruptions').read_text(), expected)
                     files = sorted(x.name for x in home.rglob('*') if not x.is_dir() and x.name != 'gate')
                     prior = ['.package-runtime-owner-v1'] if target == '.runtime-data-home' else []
                     self.assertEqual(files, [*prior, 'interruptions'])
