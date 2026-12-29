@@ -1300,50 +1300,51 @@ signal_worker_tree() {
         fi
     done
 
-    # Revalidate every snapshotted direct child
-    # immediately before using it as either a group or direct-process target.
-    if [[ ${group_status} == 75 ]]; then
-        for candidate in "${child_pids[@]}"; do
-            [[ ${candidate} == *' ' ]] || continue
-            candidate=${candidate% }
-            [[ ${candidate} =~ ^[1-9][0-9]*$ ]] || continue
+    # Only refusal or an unavailable group permits fallback. A late close
+    # failure after delivery must never cause a duplicate request.
+    [[ ${group_status} == 75 ]] || return 0
 
-            candidate_start_time=''
-            # shellcheck disable=SC2310 # Each branch authenticates the current child before signaling.
-            if process_is_session_group_leader \
-                "${candidate}" "${WORKER_PID}" candidate_start_time false; then
-                candidate_sid=${candidate}
-                # A second group send could hit members already handled
-                # by token. Only a previously unknown leader is eligible.
-                if [[ ${candidate} != "${WORKER_PGID}" ]]; then
-                    # shellcheck disable=SC2310 # Revalidate the launcher after the child probe.
-                    worker_pid_is_current false || continue
-                    child_status=0
-                    # shellcheck disable=SC2310 # Refusal permits direct delivery to this child.
-                    signal_owned_process "${candidate}" "${candidate_start_time}" \
-                        "${candidate_sid}" "${signal_name}" group || child_status=$?
-                    if [[ ${child_status} != 75 ]]; then
-                        [[ ${child_status} != 0 ]] || signaled_target=true
-                        continue
-                    fi
+    # Revalidate each recorded child immediately before delivery.
+    for candidate in "${child_pids[@]}"; do
+        [[ ${candidate} == *' ' ]] || continue
+        candidate=${candidate% }
+        [[ ${candidate} =~ ^[1-9][0-9]*$ ]] || continue
+
+        candidate_start_time=''
+        # shellcheck disable=SC2310 # Each branch authenticates the current child before signaling.
+        if process_is_session_group_leader \
+            "${candidate}" "${WORKER_PID}" candidate_start_time false; then
+            candidate_sid=${candidate}
+            # A second group send could hit members already handled
+            # by token. Only a previously unknown leader is eligible.
+            if [[ ${candidate} != "${WORKER_PGID}" ]]; then
+                # shellcheck disable=SC2310 # Revalidate the launcher after the child probe.
+                worker_pid_is_current false || continue
+                child_status=0
+                # shellcheck disable=SC2310 # Refusal permits direct delivery to this child.
+                signal_owned_process "${candidate}" "${candidate_start_time}" \
+                    "${candidate_sid}" "${signal_name}" group || child_status=$?
+                if [[ ${child_status} != 75 ]]; then
+                    [[ ${child_status} != 0 ]] || signaled_target=true
+                    continue
                 fi
-            elif ! process_is_direct_child_of \
-                "${candidate}" "${WORKER_PID}" candidate_start_time false candidate_sid; then
-                continue
             fi
-            # shellcheck disable=SC2310 # Recheck the launcher before direct fallback.
-            if [[ ${attempted[${candidate}]-} != "${candidate_start_time}" ]] \
-                && worker_pid_is_current false \
-                && signal_owned_process "${candidate}" "${candidate_start_time}" "${candidate_sid}" "${signal_name}"; then
-                signaled_target=true
-            fi
-        done
-    fi
+        elif ! process_is_direct_child_of \
+            "${candidate}" "${WORKER_PID}" candidate_start_time false candidate_sid; then
+            continue
+        fi
+        # shellcheck disable=SC2310 # Recheck the launcher before direct fallback.
+        if [[ ${attempted[${candidate}]-} != "${candidate_start_time}" ]] \
+            && worker_pid_is_current false \
+            && signal_owned_process "${candidate}" "${candidate_start_time}" "${candidate_sid}" "${signal_name}"; then
+            signaled_target=true
+        fi
+    done
 
     # Avoid a redundant direct graceful signal after a group member was reached.
     # KILL always uses frozen inspection above, including before PGID discovery.
     # shellcheck disable=SC2310 # The launch identity gates direct-PID fallback delivery.
-    if [[ ${group_status} == 75 && ${signaled_target} == false && -n ${WORKER_PID} ]] \
+    if [[ ${signaled_target} == false && -n ${WORKER_PID} ]] \
         && [[ ${attempted[${WORKER_PID}]-} != "${WORKER_PID_START_TIME}" ]] \
         && worker_pid_is_current false wrapper_sid; then
         wrapper_status=0

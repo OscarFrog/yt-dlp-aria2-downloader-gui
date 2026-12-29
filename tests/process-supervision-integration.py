@@ -5713,6 +5713,13 @@ signal_owned_process() {
 for outcome in 0 75 1; do
     signal_worker_tree TERM || exit 107
 done
+# A marked subgroup in the same session still needs individual delivery
+# even when the main group accepted the signal or its handle failed to close.
+subgroup=${child/#900006/900004}
+printf '%s\n' "${subgroup/900005 900006/900005 900004}" >900004/stat
+for outcome in 0 1 75; do
+    signal_worker_tree TERM || exit 116
+done
 # A direct refusal can mean that the launch child has just called setsid.
 # Only that transition permits one more pass, bounded by the new group.
 # A close failure after delivery (1) must never cause a second request.
@@ -5747,6 +5754,8 @@ done
                  'wrapper changed\nwrapper changed\nchild sent\nchild refused\nwrapper refused\n'
                  'new 75\ndirect 900006\nnew 1\ndirect 900005\n'
                  'session 0\nsession 75\nfallback 900004\nfallback 900006\nsession 1\n'
+                 'session 0\nfallback 900004\nsession 1\nfallback 900004\n'
+                 'session 75\nfallback 900004\nfallback 900006\n'
                  'entered 700000 direct\nentered 900005 group\nentered registered 900005\n'
                  'refused 700000 direct\nrefused 900005 group\nrefused 900005 direct\n'
                  'refused registered 900005\ndelivered 700000 direct\ndelivered registered -\n'
