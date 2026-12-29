@@ -88,11 +88,26 @@ The portable desktop entry uses the RPM entry's localized names, keywords,
 categories and startup notification setting. Its stable per-user launcher
 path is a single string in `TryExec` and a quoted command in `Exec`.
 
+The installer checks the resolved data path before dispatch. When
+`XDG_DATA_HOME` is unset or empty, it checks `$HOME/.local/share`.
+A relative path in either case fails with status 1.
+
 The portable launcher manager requires the data root and managed directories to
 be owned by the current user and not writable by group or others, rejects the
 filesystem root, rejects data paths that are not valid UTF-8 desktop-entry
 input, and opens every `XDG_DATA_HOME` component with
-`O_DIRECTORY|O_NOFOLLOW`. Every ancestor, including the intermediate icon
+`O_RDONLY|O_DIRECTORY|O_NOFOLLOW`. Parents must be readable and searchable.
+Directory creation, opening and lock failures use a numeric errno and symbolic
+code when available. The same applies to asset opens and backup link failures.
+Keep the operation on the original OS error through rollback and cleanup.
+This covers inspecting a child directory, preparing the desktop entry or
+icon and publishing the link, icon or desktop entry. The helper reports
+the failed operation with status 70.
+Do not include the underlying exception text in these diagnostics.
+When a second open fails for lack of resources, I/O or access, report that
+the identity could not be confirmed. A missing entry or mismatched inode
+still produces the path-change diagnostic.
+Every ancestor, including the intermediate icon
 directories, must be owned by root or the current user; group/other write
 permission is accepted only with sticky protection. This ancestor exception
 does not relax the stricter ownership and mode checks on the data root and
@@ -110,7 +125,13 @@ link backups in each destination directory allow every already-attempted leaf
 publication or removal to roll back in reverse order when a later step fails.
 Each new backup uses `<prefix>recovery.<24 hex digits>.backup` from creation.
 The owning transaction removes it after commit or successful restoration.
-Later sweeps never claim it. If restoration or cleanup fails, or the process
+When publication or removal fails before changing the original, replacing
+it with a hard link to itself leaves both names in place. The transaction
+reports a failure to remove the extra name as a backup cleanup warning.
+It leaves backups for unconfirmed restorations untouched.
+Later sweeps never claim them. A rollback warning means restoration could
+not be confirmed. A final check can fail after the original is back in
+place. If restoration or cleanup fails, or the process
 dies abruptly, a hidden copy may remain for manual recovery. Earlier
 `<prefix><24 hex digits>.backup` files carry no restoration status and
 remain subject to the historical cleanup rules.
@@ -125,7 +146,11 @@ the original error takes precedence and the close failure is a warning.
 The Bash entrypoint isolates diagnostic writes so a closed descriptor or a
 broken pipe cannot replace the original refusal. It supervises the Python
 helper and keeps ordinary helper failures normalized to status 1.
-HUP, INT, and TERM retain their public 129/130/143 statuses. Before forwarding
+When only the helper returns 129, 130, 137 or 143, the wrapper reports
+that code and returns 1. The files may already have changed. A status of
+137 can also arise from an abrupt termination before cleanup. The wrapper
+reports the status without inferring the cause. HUP, INT and TERM
+received by the wrapper retain their public 129/130/143 statuses. Before forwarding
 TERM the wrapper checks the direct parent in the complete procfs stat record.
 The process name may contain a newline or a closing parenthesis. A failed
 read permits one fresh check. Neither an unverified PID nor an observed
@@ -133,12 +158,23 @@ non-child is signalled. The isolated signal sender checks its own parent,
 opens a Linux pidfd and rechecks the target's direct parent and start ticks.
 Only that descriptor can receive TERM. A changed identity or unavailable
 pidfd operation never triggers a numeric PID fallback.
-During registration the first signal is deferred. Once the helper starts,
-only Bash's `wait -f -p` result confirms collection. With inherited job
-control, a stopped helper still owns its transaction until it terminates.
+Once the helper has started and cancellation is pending, the wrapper
+ignores further HUP, INT and TERM while checking identity and starting
+the sender. The sender inherits this protection from creation. The wrapper
+restores its handlers even when the identity check refuses delivery.
+During registration the first signal is deferred. The wrapper disables
+inherited job control locally before starting the helper. Otherwise Bash
+can report a stop status even with `wait -f` when the helper resumes and
+exits before Bash processes both changes. The helper stays in the wrapper's
+process group and owns its transaction until it terminates. The wrapper
+uses `wait -f -p` for collection and restores shell options on return.
 The wrapper resumes an interrupted wait even if procfs was unreadable.
 Persistent observation failure can prevent cancellation, so the helper may finish normally while
 the wrapper preserves the requested signal status.
+A late signal can also leave the wrapper reporting 129, 130 or 143 after
+the helper has committed the transaction.
+The Python helper installs its own handlers for HUP, INT and TERM even
+when it inherits an ignored disposition, including an ignored HUP.
 The Python handler records the first request without
 raising at an arbitrary bytecode; explicit checkpoints convert it into a
 transaction exception only after the affected resource is registered. Later
@@ -162,7 +198,10 @@ decimal group, session and start fields. A truncated SID cannot exclude a
 member from the group. ESRCH or the kernel's transient reap tuple allows a
 single fresh read. Only a missing path establishes disappearance.
 Capture, exit observation and deadline failures retain priority over later
-group and wait errors. A failed wait still closes the capture pipe. Neither
+group and wait errors. A signal ending only the validator yields no verdict.
+The helper reports the signal number and keeps validation status 65
+(wrapper status 1). A positive exit code remains a validation failure.
+A failed wait still closes the capture pipe. Neither
 closing it nor reporting a warning establishes successful child reaping.
 This covers descendants retaining stdout or the directory FD in the validator
 session. A process that creates a separate session is outside this contract.
@@ -180,6 +219,14 @@ interpreter shutdown. Transaction errors retain their diagnostics and status.
 An absent optional branch remains represented by `None` only at orchestration
 boundaries; backup and rollback helpers explicitly reject or skip it so Python
 can never reinterpret it as the process working directory.
+Installation checks the link type before setting launcher directory permissions
+or clearing stale entries and checks again after the sweep.
+Before the uninstall sweep or any backup, check that an existing `launch`
+entry is a symbolic link, as required at installation. A conflicting file
+or directory stops the transaction before removal of any launcher component.
+An absent link or an absent launcher directory permits partial cleanup.
+Uninstall attempts removal and rollback only for entries that had a backup.
+A missing entry has no prior contents to remove or restore.
 Stale cleanup recognizes only the current and legacy private token formats.
 After that sweep, transaction cleanup owns a launcher stage only once its
 `mkdir` succeeds, even if opening the new directory subsequently fails.
@@ -2537,14 +2584,33 @@ installs. Only system operations go through sudo. The runtime manager,
 yt-dlp, Deno and all version probes run as the invoking user. A different
 HOME cannot substitute for a different process identity.
 
+After the account check, the installer expects a package path optionally
+preceded by `--allow-unsigned-dev`. The option alone or repeated in
+place of the path gives usage status 2 before platform detection. Other
+leading dashes in the path are preserved. After platform detection,
+check sudo last among the required commands, before resolving the RPM
+path. A missing sudo at this stage returns 127. Keep the check at the
+point of use in case command availability changes. A path that cannot
+be resolved returns 66. Require the resolved target to be a regular file
+with a `.rpm` suffix before querying RPM. A directory with that suffix
+is a path error (64). A link to a regular RPM file remains valid.
+
 The standalone installer authenticates the staged signed application RPM
 against its isolated keyring before configuring RPM Fusion. The persistent
 application key import runs immediately before the signed DNF transaction,
 after media dependencies. An installation failure reports possible persistent
-changes according to the stages attempted, preserving the original status.
+changes according to the stages attempted. Warnings and cleanup preserve
+the status selected by the failing stage. For example, a child returning
+130 during staging can lead to status 70 for a failed copy or 65 for a
+failed RPM query. This differs from an interrupt received by the installer
+itself, which requests exit status 130.
 Shared keys, repositories and packages have no exclusive installer ownership.
-Only private staging belongs to the cleanup path. A signature state change
-always fails with 65 before the development warning. An explicitly allowed
+Only private staging belongs to the cleanup path. If the explicit release
+of application staging fails after the package transaction, exit with 70
+before the final checks. The exit handler retries the recorded path once,
+reports it if the retry fails and preserves 70 even if the retry succeeds.
+A signature state change always fails with 65 before the development
+warning. An explicitly allowed
 unsigned application still requires that warning to succeed. Lost output
 stops installation with 74 and retains the normal staging cleanup.
 The root staging name
@@ -2560,6 +2626,32 @@ record can establish absence. Recheck `ffmpeg-free` after the transaction.
 Reject a query failure with 69 and an ambiguous reply with 65. This observes
 the local database at each decision, without assuming that it remains unchanged.
 
+The post-install queries for the application, ffmpeg and its vendor
+preserve the failing RPM command's status and stderr. The installer names
+the failed check. A query failure alone cannot establish that the package
+is absent. A successful vendor query with an unexpected vendor still
+fails validation with 65. The report names the vendor of the installed
+FFmpeg package. The version comes from the command found in the calling
+environment, which may be a different copy. Failure to find a required
+command does not establish that its package is missing.
+
+The managed runtime update runs after the package checks. On failure,
+retain the manager's diagnostic, identify the failed stage and return
+the original status without requesting either path.
+
+After updating the managed runtimes, request the yt-dlp path and then
+the Deno path before starting either version probe. If a request fails,
+name the runtime and return the manager's status even if it printed a
+path. Do not issue any remaining requests or run either probe.
+
+Before announcing installation success, require a successful version
+probe and a nonempty first line from the application, FFmpeg and aria2.
+A failed or empty result from these final checks stops the report with
+status 65. Reuse the two managed runtime versions already obtained.
+The earlier yt-dlp and Deno probes name the runtime on failure and
+preserve the command's status. A successful command with an empty first
+line produces the same diagnostic with status 65.
+
 The Fedora 45 RPM Fusion Free URL follows packaging revisions. Both the
 installed query and the staged file must identify exactly one
 `rpmfusion-free-release:0:45:noarch` (name, numeric epoch, version and
@@ -2572,12 +2664,20 @@ Fedora 45 x86_64 is the only officially supported platform. The graphical refere
 `packaging/install-tree.sh` assembles the shared payload from the physical
 parent of its packaging directory. A relative invocation must ignore
 `CDPATH` and preserve trailing newlines in the source directory name.
+Stage into a fresh tree with both public command names unoccupied. The
+final status message can fail after all payload files and links have been
+placed. Treat a nonzero result as a failed stage even in that case.
 The staging destination still rejects CR and LF. A diagnostic write failure
 preserves the original refusal status. The format-specific builders wrap
 that tree:
 
 - `packaging/rpm/build-rpm.sh` archives committed sources, builds the x86_64 RPM
-  through the spec, and validates the produced payload;
+  through the spec, and validates the produced payload. The RPM check phase
+  requires the staged command to exit successfully before comparing its
+  version output with the requested package version.
+- the CLI, GUI and runtime manager use `rpm --eval` to check the architecture
+  at runtime. The package therefore requires `rpm` even though the version
+  check exits before platform initialization.
 - the RPM keeps `package-user-cleanup.sh` for two allowlisted lifecycle tasks:
   its install/upgrade scriptlet retires only exact historical project desktop
   entries that used the generic icon and would mask the system entry. The
@@ -2601,21 +2701,33 @@ that tree:
   byte coverage of the open regular file. NSS input always ends in LF.
   An empty read at status 1 is indistinguishable from EOF. Require
   all six separators and a successful field split even for an empty shell.
-  Keep earlier complete records and the independent source. In both
-  automatic passes the dispatcher silently skips missing homes and directories
+  Keep earlier complete records and the independent source. A failed or
+  timed-out `getent` command contributes no records, even if it produced
+  output. Warn once about that source when local records are available.
+  Otherwise, the empty-list warning covers both sources. In both
+  automatic passes the dispatcher uses Python to distinguish an absent
+  home from an inspection error. Declare Python for both `%post` and
+  `%preun` as well as for normal runtime use. The dispatcher silently
+  skips missing homes and directories
   owned by another UID before launching a worker. It warns on owner lookup
   failure or a path inspection error. An empty local and NSS account list
   also raises a warning. A worker stops at a missing HOME. Otherwise it must
   establish ownership under its effective UID before entering either action.
-  Explicit single-home requests keep their diagnostics. Both modes
-  reject the placeholder homes `/nonexistent` and `/var/empty` even with a
+  Explicit single-home requests keep their diagnostics. After successful
+  argument and caller checks, a zero status from `--numeric-home` means
+  the dispatcher handled the request. A warning can still indicate a
+  skipped home or a failed worker. Both cleanup and migration reject
+  the placeholder homes `/nonexistent` and `/var/empty` even with a
   trailing slash. After validating HOME, single-home workers drop one final
   slash before building child paths, as in account enumeration. Repeated
   separators remain invalid. Cleanup rejects ASCII controls, UTF-8 C1 controls and the
   UTF-8 line and paragraph separators even alongside other non-UTF-8 bytes.
   The caller's locale does not affect the decision. Usage text, warnings and
   removal notices are best effort. A broken output pipe must preserve the
-  helper's status and let independent cleanup continue;
+  helper's status and let independent cleanup continue. If an unverified
+  marker names the default data directory through another path, report
+  that the default selection already covers it. The identity comparison
+  changes only the diagnostic and never selects a directory for removal.
 
 The RPM jobs test install/remove/reinstall and an upgrade from the
 previous immutable release. Each workflow selects its own predecessor, then

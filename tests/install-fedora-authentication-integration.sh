@@ -901,6 +901,38 @@ print('Fedora staging acquisition, registration, repeated signals, chmod and cle
 PY_STAGING_SIGNALS
 }
 
+test_application_stage_retry() {
+    local library_copy=$1
+    local stage="${TEST_ROOT}/application-stage"
+    local failure='Error: unable to remove root-owned application staging.'
+    local retry_status='' diagnostic=''
+
+    for retry_status in 0 9; do
+        assert_status_split 70 "application staging retry status ${retry_status}" \
+            bash -s -- "${library_copy}" "${stage}" "${retry_status}" <<'EOF_STAGE_RETRY'
+source "$1"
+ROOT_APPLICATION_STAGE=$2
+retry_status=$3
+attempt=0
+remove_root_stage() {
+    printf '%s\n' "$1"
+    attempt=$((attempt + 1))
+    if ((attempt == 1)); then return 7; fi
+    return "$retry_status"
+}
+trap cleanup EXIT
+release_application_stage
+exit 91
+EOF_STAGE_RETRY
+        assert_equals "${stage}"$'\n'"${stage}" "${ASSERT_STDOUT}" 'retry the same staging path once'
+        diagnostic=${failure}
+        if ((retry_status != 0)); then
+            diagnostic+=$'\n'"Warning: unable to remove root-owned application staging: ${stage}"
+        fi
+        assert_equals "${diagnostic}" "${ASSERT_STDERR}" 'report a remaining directory only after a failed retry'
+    done
+}
+
 test_runtime_version_report() {
     local library_copy=$1
     local root="${TEST_ROOT}/version probes"
@@ -917,29 +949,88 @@ test_runtime_version_report() {
 #!/usr/bin/env bash
 if [[ $# == 1 && $1 == update ]]; then
     printf 'update %s\n' "${YTDLP_ARIA2_YTDLP_CHANNEL:?}" >&3 || exit 92
+    if [[ ${FIXTURE_REPORT_MODE:?} == runtime-update ]]; then
+        printf 'fixture update error\n' >&2
+        exit 23
+    fi
     exit 0
 fi
 [[ $# == 2 && $1 == path ]] || exit 92
 printf 'path %s\n' "$2" >&3 || exit 92
+case ${FIXTURE_REPORT_MODE:?}:$2 in
+    missing-ytdlp-path:yt-dlp | missing-deno-path:deno) exit 1 ;;
+esac
 case $2 in
     yt-dlp) printf '%s\n' fixture_ytdlp ;;
     deno) printf '%s\n' fixture_deno ;;
     *) exit 92 ;;
 esac
+case ${FIXTURE_REPORT_MODE}:$2 in
+    failed-ytdlp-path:yt-dlp | failed-deno-path:deno)
+        printf 'fixture path error\n' >&2
+        if [[ $2 == yt-dlp ]]; then exit 23; fi
+        exit 73
+        ;;
+esac
 EOF_VERSION_MANAGER
+    chmod 0600 -- "${root}/runtime-manager.sh"
+    # shellcheck disable=SC2016 # The child receives the fixture directory as $2.
+    assert_status_split 65 'the installed runtime manager is not executable' \
+        bash -c 'source "$1"; update_managed_runtimes ytdlp_version deno_version' \
+        bash "${root}/report.sh" "${root}"
+    assert_equals '' "${ASSERT_STDOUT}" 'no runtime update when the manager cannot run'
+    assert_equals "Error: runtime manager is missing or not executable: ${root}/runtime-manager.sh" \
+        "${ASSERT_STDERR}" 'non-executable runtime manager diagnostic'
     chmod 0700 -- "${root}/runtime-manager.sh"
-    for mode in success nightly failed-ytdlp failed-deno empty-ytdlp empty-deno; do
+    for mode in success nightly runtime-update missing-ytdlp-path missing-deno-path failed-ytdlp-path failed-deno-path \
+        failed-ytdlp failed-deno empty-ytdlp empty-deno \
+        empty-application empty-ffmpeg empty-aria2 \
+        failed-application failed-ffmpeg failed-aria2; do
         diagnostic=''
         case ${mode} in
             success | nightly) expected=0 ;;
-            failed-ytdlp | failed-deno) expected=23 ;;
-            empty-ytdlp)
+            runtime-update)
+                expected=23
+                diagnostic=$'fixture update error\n'
+                diagnostic+='Error: unable to prepare the managed yt-dlp and Deno runtimes after package installation.'
+                ;;
+            missing-ytdlp-path | failed-ytdlp-path)
+                expected=1
+                diagnostic='Error: unable to locate the managed yt-dlp runtime.'
+                if [[ ${mode} == failed-ytdlp-path ]]; then
+                    expected=23
+                    diagnostic=$'fixture path error\n'"${diagnostic}"
+                fi
+                ;;
+            missing-deno-path | failed-deno-path)
+                expected=1
+                diagnostic='Error: unable to locate the managed Deno runtime.'
+                if [[ ${mode} == failed-deno-path ]]; then
+                    expected=73
+                    diagnostic=$'fixture path error\n'"${diagnostic}"
+                fi
+                ;;
+            empty-ytdlp | failed-ytdlp)
                 expected=65
+                [[ ${mode} != failed-ytdlp ]] || expected=23
                 diagnostic='Error: unable to read the managed yt-dlp version.'
                 ;;
-            empty-deno)
+            empty-deno | failed-deno)
                 expected=65
+                [[ ${mode} != failed-deno ]] || expected=23
                 diagnostic='Error: unable to read the managed Deno version.'
+                ;;
+            empty-application | failed-application)
+                expected=65
+                diagnostic='Error: unable to read the installed application version.'
+                ;;
+            empty-ffmpeg | failed-ffmpeg)
+                expected=65
+                diagnostic='Error: unable to read the installed FFmpeg version.'
+                ;;
+            empty-aria2 | failed-aria2)
+                expected=65
+                diagnostic='Error: unable to read the installed aria2 version.'
                 ;;
             *) test_error "Unknown version probe case: ${mode}" ;;
         esac
@@ -949,12 +1040,31 @@ EOF_VERSION_MANAGER
 source "$1"
 [[ ${PRIVATE_DIR} == "$2" ]] || exit 91
 mode=$3
+export FIXTURE_REPORT_MODE="${mode}"
 export YTDLP_ARIA2_YTDLP_CHANNEL=stable
 [[ ${mode} != nightly ]] || YTDLP_ARIA2_YTDLP_CHANNEL=nightly
 exec 3>"$2/calls"
-fixture_application() { printf 'fixture application\n'; }
-ffmpeg() { printf 'fixture ffmpeg\n'; }
-aria2c() { printf 'fixture aria2\n'; }
+fixture_application() {
+    printf 'application\n' >&3
+    [[ $mode == empty-application ]] && return 0
+    printf 'fixture application\n'
+    [[ ${mode} != failed-application ]] || return 23
+}
+ffmpeg() {
+    printf 'ffmpeg\n' >&3
+    if [[ $mode == empty-ffmpeg ]]; then
+        printf '\nother details\n'
+        return 0
+    fi
+    printf 'fixture ffmpeg\n'
+    [[ ${mode} != failed-ffmpeg ]] || return 23
+}
+aria2c() {
+    printf 'aria2\n' >&3
+    [[ $mode == empty-aria2 ]] && return 0
+    printf 'fixture aria2\n'
+    [[ ${mode} != failed-aria2 ]] || return 23
+}
 fixture_ytdlp() {
     printf 'yt-dlp\n' >&3
     [[ ${LC_ALL:-} == C && ${YTDLP_NO_PLUGINS:-} == 1 && $# == 4 && $1 == --ignore-config &&
@@ -982,8 +1092,22 @@ report_fedora_installation 'RPM Fusion' "${ytdlp_version}" "${deno_version}"
 EOF_VERSION_REPORT
         expected_calls='update stable'
         [[ ${mode} != nightly ]] || expected_calls='update nightly'
-        expected_calls+=$'\npath yt-dlp\npath deno\nyt-dlp'
-        [[ ${mode} == *-ytdlp ]] || expected_calls+=$'\ndeno'
+        case ${mode} in
+            runtime-update) : ;;
+            *-ytdlp-path) expected_calls+=$'\npath yt-dlp' ;;
+            *-deno-path) expected_calls+=$'\npath yt-dlp\npath deno' ;;
+            *)
+                expected_calls+=$'\npath yt-dlp\npath deno\nyt-dlp'
+                [[ ${mode} == *-ytdlp ]] || expected_calls+=$'\ndeno'
+                ;;
+        esac
+        case ${mode} in
+            success | nightly | *-aria2) expected_calls+=$'\napplication\nffmpeg\naria2' ;;
+            *-ffmpeg) expected_calls+=$'\napplication\nffmpeg' ;;
+            *-application) expected_calls+=$'\napplication' ;;
+            runtime-update | *-path | *-ytdlp | *-deno) : ;;
+            *) test_error "Unknown probe sequence: ${mode}" ;;
+        esac
         assert_equals "${expected_calls}" "$(<"${root}/calls")" "runtime update, path and probe order (${mode})"
         if [[ ${mode} == success || ${mode} == nightly ]]; then
             reported_version=2026.01.01
@@ -992,7 +1116,15 @@ EOF_VERSION_REPORT
                 "${ASSERT_STDOUT%%$'\n'*}" 'channel-neutral runtime announcement'
             assert_text_contains "${ASSERT_STDOUT}" $'\n'"${reported_version}"$'\ndeno 2.0.0\n' 'initial runtime versions'
             assert_text_contains "${ASSERT_STDOUT}" "yt-dlp      : ${reported_version}"$'\nDeno        : deno 2.0.0' 'reported versions'
+            assert_text_contains "${ASSERT_STDOUT}" $'FFmpeg      : fixture ffmpeg\nFFmpeg package vendor: RPM Fusion\n' \
+                'distinguish the invoked FFmpeg from the installed package vendor'
             assert_text_not_contains "${ASSERT_STDOUT}" 'engine details' 'Deno version first line only'
+        elif [[ ${mode} == runtime-update || ${mode} == *-path ]]; then
+            assert_equals 'Installing/updating verified yt-dlp and Deno runtimes for the current user...' \
+                "${ASSERT_STDOUT}" "no version or success after a manager failure (${mode})"
+        elif [[ ${mode} == *-application || ${mode} == *-ffmpeg || ${mode} == *-aria2 ]]; then
+            assert_text_contains "${ASSERT_STDOUT}" 'deno 2.0.0' 'both managed probes completed before the report'
+            assert_text_not_contains "${ASSERT_STDOUT}" 'Installation completed successfully.' 'no incomplete version report'
         else
             assert_text_not_contains "${ASSERT_STDOUT}" 'Installation completed successfully.' 'no premature success'
             assert_text_not_contains "${ASSERT_STDOUT}" 'deno 2.0.0' 'no failed or unprobed Deno version'
@@ -1001,6 +1133,90 @@ EOF_VERSION_REPORT
             fi
         fi
         assert_equals "${diagnostic}" "${ASSERT_STDERR}" "runtime probe diagnostic ${mode}"
+    done
+}
+
+test_required_package_queries() {
+    local library_copy=$1
+    local trace="${TEST_ROOT}/required-queries"
+    local variant='' mode='' expected=0 diagnostic='' queries=''
+
+    for variant in yt-dlp-aria2-downloader-gui ffmpeg vendor other-vendor missing-command \
+        yt-dlp-aria2-downloader-gui:stderr ffmpeg:stderr; do
+        mode=${variant%:stderr}
+        case ${mode} in
+            yt-dlp-aria2-downloader-gui)
+                expected=1
+                queries=${mode}
+                diagnostic="Error: unable to confirm installed package ${mode}."
+                ;;
+            ffmpeg)
+                expected=2
+                queries=$'yt-dlp-aria2-downloader-gui\nffmpeg'
+                diagnostic='Error: unable to confirm installed package ffmpeg.'
+                ;;
+            vendor)
+                expected=23
+                queries=$'yt-dlp-aria2-downloader-gui\nffmpeg\nffmpeg-free\nvendor'
+                diagnostic=$'fixture rpm failure\nError: unable to query the installed ffmpeg vendor.'
+                ;;
+            other-vendor | missing-command)
+                expected=65
+                queries=$'yt-dlp-aria2-downloader-gui\nffmpeg\nffmpeg-free\nvendor'
+                if [[ ${mode} == other-vendor ]]; then
+                    diagnostic='Error: ffmpeg is not provided by RPM Fusion: vendor=Other'
+                else
+                    diagnostic='Error: cannot find required command after installation: ffmpeg'
+                fi
+                ;;
+            *) test_error "Unknown required package query: ${mode}" ;;
+        esac
+        if [[ ${variant} == *:stderr ]]; then
+            diagnostic=$'fixture rpm failure\n'"${diagnostic}"
+        fi
+        assert_status_split "${expected}" "failed post-install query ${variant}" \
+            bash -s -- "${library_copy}" "${trace}" "${variant}" <<'EOF_REQUIRED_QUERIES'
+source "$1"
+exec 3>"$2"
+failed_query=${3%:stderr}
+variant=$3
+rpm() {
+    if [[ $# == 2 && $1 == -q ]]; then
+        printf '%s\n' "$2" >&3
+        if [[ $2 == "$failed_query" ]]; then
+            if [[ $variant == *:stderr ]]; then printf 'fixture rpm failure\n' >&2; fi
+            [[ $2 == ffmpeg ]] && return 2
+            printf 'fixture package missing\n'
+            return 1
+        fi
+        return 0
+    fi
+    if [[ $# == 5 && $1 == -qa && $5 == name=ffmpeg-free ]]; then
+        printf 'ffmpeg-free\n' >&3
+        printf 'rpm:0:6.1.0:x86_64\n'
+        return 0
+    fi
+    [[ $# == 4 && $1 == -q && $2 == --qf && $3 == '%{VENDOR}\n' && $4 == ffmpeg ]] || return 92
+    printf 'vendor\n' >&3
+    if [[ $variant == other-vendor ]]; then
+        printf 'Other\n'
+        return 0
+    fi
+    printf 'RPM Fusion\n'
+    [[ $variant != missing-command ]] || return 0
+    printf 'fixture rpm failure\n' >&2
+    return 23
+}
+if [[ $variant == missing-command ]]; then
+    unset -f ffmpeg
+    PATH=$2.empty
+fi
+validate_installed_system vendor
+exit 93
+EOF_REQUIRED_QUERIES
+        assert_equals "${queries}" "$(<"${trace}")" "stop at failed query ${variant}"
+        assert_equals '' "${ASSERT_STDOUT}" "no success after failed query ${variant}"
+        assert_equals "${diagnostic}" "${ASSERT_STDERR}" "post-install query diagnostic ${variant}"
     done
 }
 
@@ -1052,12 +1268,101 @@ test_installed_package_queries() {
             install_media_dependencies' bash "${library_copy}"
     assert_equals $'Replacing Fedora ffmpeg-free with RPM Fusion ffmpeg...\nswap-requested' "${ASSERT_STDOUT}" \
         'installed ffmpeg-free swap action'
+    # shellcheck disable=SC2016 # The child checks the complete argument list without running DNF.
+    assert_status_split 0 'absent ffmpeg-free requires all media dependencies' \
+        env PATH="${mock_bin}:/usr/bin:/bin" MOCK_FREE_INSTALLED=0 \
+        bash -c 'source "$1"
+            run_root() {
+                [[ $# == 11 && $1 == dnf && $2 == install && $3 == --assumeyes &&
+                    $4 == --allowerasing && $5 == ffmpeg && $6 == aria2 && $7 == python3 &&
+                    $8 == zenity && $9 == curl && ${10} == gnupg2 && ${11} == unzip ]] || exit 92
+                printf "%s\n" install-requested
+            }
+            install_media_dependencies' bash "${library_copy}"
+    assert_equals $'Installing RPM Fusion ffmpeg and required system dependencies...\ninstall-requested' \
+        "${ASSERT_STDOUT}" 'absent ffmpeg-free install action'
+    assert_equals '' "${ASSERT_STDERR}" 'no warning on the dependency install path'
     # shellcheck disable=SC2016 # Bind the result variable only in the fixture.
     assert_status_split 65 'remaining ffmpeg-free prevents success' \
         env PATH="${mock_bin}:/usr/bin:/bin" MOCK_FREE_INSTALLED=1 \
         bash -c 'source "$1"; validate_installed_system vendor' bash "${library_copy}"
     assert_equals 'Error: ffmpeg-free is still installed.' "${ASSERT_STDERR}" \
         'post-transaction ffmpeg-free diagnostic'
+}
+
+test_fedora_arguments() {
+    local library_copy=$1
+    local path=''
+    local -a arguments=(--allow-unsigned-dev)
+
+    while ((${#arguments[@]} <= 2)); do
+        # shellcheck disable=SC2016 # Parse in the child without starting the installer.
+        assert_status_split 2 'development option requires an RPM argument' \
+            bash -c 'source "$1"; shift; parse_fedora_arguments allow path "$@"' \
+            bash "${library_copy}" "${arguments[@]}"
+        assert_text_contains "${ASSERT_STDERR}" 'Usage:' 'missing development RPM usage'
+        assert_equals '' "${ASSERT_STDOUT}" 'missing development RPM produces no result'
+        arguments+=(--allow-unsigned-dev)
+    done
+    for path in -name.rpm ./-name.rpm ./--allow-unsigned-dev; do
+        assert_status_split 0 'a leading dash in a package path is preserved' \
+            bash -s -- "${library_copy}" "${path}" <<'EOF_FEDORA_ARGUMENTS'
+source "$1"
+parse_fedora_arguments allow path "$2"
+[[ $allow == false && $path == "$2" ]] || exit 91
+parse_fedora_arguments allow path --allow-unsigned-dev "$2"
+[[ $allow == true && $path == "$2" ]] || exit 92
+EOF_FEDORA_ARGUMENTS
+        assert_equals '' "${ASSERT_STDERR}" 'valid package path has no diagnostic'
+    done
+}
+
+test_missing_sudo() {
+    local library_copy=$1
+    local tools="${TEST_ROOT}/no-sudo"
+    local present="${TEST_ROOT}/present.rpm"
+    local name='' path=''
+
+    # Only command availability is under test. No executable can stage a package.
+    mkdir -- "${tools}"
+    assert_status_split 69 'platform refusal precedes the command check' \
+        bash -s -- "${library_copy}" "${tools}" <<'EOF_PLATFORM_FIRST'
+source "$1"
+export PATH="$2"
+detect_supported_fedora() { exit 69; }
+initialize_fedora_paths() { exit 91; }
+install_fedora absent.rpm
+EOF_PLATFORM_FIRST
+    assert_equals '' "${ASSERT_STDERR}" 'no missing tool diagnostic before platform check'
+    assert_equals '' "${ASSERT_STDOUT}" 'no preparation before platform check'
+
+    for name in awk chmod dnf install mkdir mktemp rm rpm rpmkeys; do
+        ln -s -- /usr/bin/false "${tools}/${name}"
+    done
+    assert_status_split 127 'realpath is checked before sudo' \
+        bash -s -- "${library_copy}" "${tools}" <<'EOF_REALPATH_FIRST'
+source "$1"
+export PATH="$2"
+require_fedora_installer_commands
+EOF_REALPATH_FIRST
+    assert_equals 'Error: required installer command is absent: realpath' \
+        "${ASSERT_STDERR}" 'report the first missing command'
+    assert_equals '' "${ASSERT_STDOUT}" 'missing realpath prevents preparation'
+    ln -s -- /usr/bin/false "${tools}/realpath"
+    : >"${present}"
+    for path in "${present}" "${TEST_ROOT}/missing.rpm"; do
+        assert_status_split 127 'missing sudo precedes RPM path resolution' \
+            bash -s -- "${library_copy}" "${tools}" "${path}" <<'EOF_MISSING_SUDO'
+source "$1"
+export PATH="$2"
+detect_supported_fedora() { printf -v "$1" '%s' 45; }
+initialize_fedora_paths() { exit 91; }
+install_fedora "$3"
+EOF_MISSING_SUDO
+        assert_equals 'Error: required installer command is absent: sudo' \
+            "${ASSERT_STDERR}" 'missing sudo diagnostic'
+        assert_equals '' "${ASSERT_STDOUT}" 'missing sudo prevents preparation'
+    done
 }
 
 test_installer_account() {
@@ -1115,7 +1420,11 @@ main() {
     mock_bin="${TEST_ROOT}/bin"
     : >"${TEST_ROOT}/dnf.log"
     prepare_fixture "${library_copy}" "${mock_bin}"
+    test_application_stage_retry "${library_copy}"
     test_runtime_version_report "${library_copy}"
+    test_fedora_arguments "${library_copy}"
+    test_missing_sudo "${library_copy}"
+    test_required_package_queries "${library_copy}"
     test_installed_package_queries "${library_copy}" "${mock_bin}"
     # A terminal LF in a symlink target must not select its RPM sibling.
     path_case=${TEST_ROOT}/$'path\n'
@@ -1134,6 +1443,21 @@ main() {
         bash -c 'source "$1"; initialize_fedora_paths "$2" resolved; [[ ${resolved} -ef $2 ]] && printf resolved' \
         bash "${library_copy}" "${path_case}/candidate.rpm"
     assert_equals resolved "${ASSERT_OUTPUT}" 'valid resolved RPM identity'
+    mkdir -- "${path_case}/directory.rpm"
+    ln -s -- directory.rpm "${path_case}/directory-link.rpm"
+    ln -s -- candidate.rpm "${path_case}/package-link.rpm"
+    # shellcheck disable=SC2016 # Resolve the fixture path in the child.
+    assert_status_split 64 'an RPM suffix on a directory does not make it a package' \
+        bash -c 'source "$1"; initialize_fedora_paths "$2" resolved' \
+        bash "${library_copy}" "${path_case}/directory-link.rpm"
+    assert_equals '' "${ASSERT_STDOUT}" 'no result for an RPM directory'
+    assert_text_contains "${ASSERT_STDERR}" 'Error: not an RPM file: ' 'RPM file type diagnostic'
+    assert_text_contains "${ASSERT_STDERR}" '/directory.rpm' 'name the resolved directory'
+    # shellcheck disable=SC2016 # Compare the resolved target in the child.
+    assert_status_split 0 'a link to a regular RPM file remains valid' \
+        bash -c 'source "$1"; initialize_fedora_paths "$2" resolved; [[ ${resolved} -ef $3 ]]' \
+        bash "${library_copy}" "${path_case}/package-link.rpm" "${path_case}/candidate.rpm"
+    assert_equals '' "${ASSERT_STDERR}" 'no diagnostic for a regular RPM target'
     test_staging_signal_registration "${library_copy}" "${mock_bin}"
 
     assert_status 0 'authenticated RPM Fusion bootstrap' \

@@ -199,6 +199,28 @@ def enable_immediate_shutdown_delivery() -> None:
     raise_pending_shutdown()
 
 
+def filesystem_error_code(error: OSError) -> str:
+    """Describe the OS error without printing exception text or extra paths."""
+    number = error.errno
+    if type(number) is not int:
+        return "(errno=unknown, code=UNKNOWN)"
+    return f"(errno={number}, code={errno.errorcode.get(number, 'UNKNOWN')})"
+
+
+class LauncherDiagnostic(str):
+    """Only these exception notes are meant for the installer's user."""
+
+
+@contextmanager
+def launcher_operation(operation: str) -> Iterator[None]:
+    """Keep the original I/O error through rollback and report its operation in main."""
+    try:
+        yield
+    except OSError as exc:
+        exc.add_note(LauncherDiagnostic(f"unable to {operation} {filesystem_error_code(exc)}"))
+        raise
+
+
 def directory_open_flags() -> int:
     required_flags = ("O_CLOEXEC", "O_DIRECTORY", "O_NOFOLLOW")
 
@@ -258,7 +280,8 @@ def open_child_directory(
     for _attempt in range(MAX_DIRECTORY_BIND_ATTEMPTS):
         validate_directory_ancestor(parent_fd, os.path.dirname(display_path))
         try:
-            path_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            with launcher_operation(f"inspect installation directory: {display_path}"):
+                path_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
             if not create:
                 if missing_ok:
@@ -272,7 +295,7 @@ def open_child_directory(
                 continue
             except OSError as exc:
                 raise LauncherError(
-                    f"unable to create installation directory: {display_path}"
+                    f"unable to create installation directory: {display_path} {filesystem_error_code(exc)}"
                 ) from exc
             continue
 
@@ -295,7 +318,7 @@ def open_child_directory(
                     f"refusing an unsafe installation directory: {display_path}"
                 ) from exc
             raise LauncherError(
-                f"unable to open installation directory: {display_path}"
+                f"unable to open installation directory: {display_path} {filesystem_error_code(exc)}"
             ) from exc
 
         try:
@@ -410,7 +433,7 @@ def lock_data_home(descriptor: int, display_path: str) -> None:
         except OSError as exc:
             if exc.errno not in {errno.EACCES, errno.EAGAIN}:
                 raise LauncherError(
-                    f"unable to lock the launcher data directory: {display_path}"
+                    f"unable to lock the launcher data directory: {display_path} {filesystem_error_code(exc)}"
                 ) from exc
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -480,12 +503,20 @@ def open_managed_directories(
     return data_fd, applications_fd, launcher_fd, icon_fd
 
 
+def reinspection_error(error: LauncherError, label: str, changed: str) -> LauncherError:
+    """Distinguish unavailable metadata from a confirmed path change."""
+    cause = error.__cause__
+    if isinstance(cause, OSError) and cause.errno not in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+        return LauncherError(f"unable to confirm {label} during the transaction {filesystem_error_code(cause)}")
+    return LauncherError(changed)
+
+
 def validate_data_home_path_identity(data_home: str, anchored_fd: int) -> None:
     try:
         current_fd = open_data_home(data_home, create=False)
     except LauncherError as exc:
-        raise LauncherError(
-            "XDG data home changed during the launcher transaction"
+        raise reinspection_error(
+            exc, "XDG data home", "XDG data home changed during the launcher transaction"
         ) from exc
     if current_fd is None:
         raise LauncherError("XDG data home changed during the launcher transaction")
@@ -510,9 +541,10 @@ def validate_directory_branch_identity(
             create=False,
         )
     except LauncherError as exc:
-        raise LauncherError(
-            "managed launcher directory changed during the transaction: "
-            + "/".join(components)
+        branch = "/".join(components)
+        raise reinspection_error(
+            exc, f"managed launcher directory {branch}",
+            f"managed launcher directory changed during the transaction: {branch}",
         ) from exc
 
     if current_fd is None:
@@ -574,7 +606,7 @@ def read_bounded_regular_file(path: str, label: str) -> bytes:
     try:
         descriptor = os.open(path, flags)
     except OSError as exc:
-        raise LauncherError(f"unable to open {label}") from exc
+        raise LauncherError(f"unable to open {label} {filesystem_error_code(exc)}") from exc
 
     with owned_descriptor(descriptor):
         source_stat = os.fstat(descriptor)
@@ -602,7 +634,7 @@ def read_icon_content(path: str) -> bytes:
     except FileNotFoundError:
         return EMBEDDED_ICON
     except OSError as exc:
-        raise LauncherError("unable to inspect icon source") from exc
+        raise LauncherError(f"unable to inspect icon source {filesystem_error_code(exc)}") from exc
 
     if stat.S_ISLNK(source_stat.st_mode) or not stat.S_ISREG(source_stat.st_mode):
         return EMBEDDED_ICON
@@ -628,7 +660,7 @@ def open_launcher_target(path: str) -> int:
     try:
         descriptor = os.open(path, flags)
     except OSError as exc:
-        raise LauncherError(f"launcher target is absent or unsafe: {path}") from exc
+        raise LauncherError(f"launcher target is absent or unsafe: {path} {filesystem_error_code(exc)}") from exc
 
     try:
         target_stat = os.fstat(descriptor)
@@ -648,8 +680,8 @@ def validate_launcher_target_identity(path: str, anchored_fd: int) -> None:
     try:
         current_fd = open_launcher_target(path)
     except LauncherError as exc:
-        raise LauncherError(
-            f"launcher target changed during the transaction: {path}"
+        raise reinspection_error(
+            exc, f"launcher target {path}", f"launcher target changed during the transaction: {path}"
         ) from exc
     with owned_descriptor(current_fd):
         if not os.path.samestat(os.fstat(anchored_fd), os.fstat(current_fd)):
@@ -1006,10 +1038,15 @@ def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
         return
 
     validator_output = output.decode("utf-8", "replace")
-    report_diagnostic(
-        "Error: the generated desktop launcher failed validation "
-        f"(status {process.returncode})."
-    )
+    if process.returncode is not None and process.returncode < 0:
+        report_diagnostic(
+            f"Error: desktop-file-validate was terminated by signal {-process.returncode}."
+        )
+    else:
+        report_diagnostic(
+            "Error: the generated desktop launcher failed validation "
+            f"(status {process.returncode})."
+        )
     if validator_output:
         report_diagnostic(validator_output.rstrip("\n"))
     if output_truncated:
@@ -1069,7 +1106,7 @@ def create_backup_link(
         return ""
     if stat.S_ISDIR(source_stat.st_mode):
         raise LauncherError(
-            f"refusing to replace a directory at managed leaf {source_name}"
+            f"cannot back up {source_name} because it is a directory"
         )
 
     for _attempt in range(32):
@@ -1088,7 +1125,7 @@ def create_backup_link(
             continue
         except OSError as exc:
             raise LauncherError(
-                f"unable to preserve managed leaf {source_name} before publication"
+                f"unable to create a backup for {source_name} {filesystem_error_code(exc)}"
             ) from exc
         return backup_name
     raise LauncherError(f"unable to allocate a backup for managed leaf {source_name}")
@@ -1110,9 +1147,8 @@ def restore_published_leaf(
             src_dir_fd=directory_fd,
             dst_dir_fd=directory_fd,
         )
-        # rename(2) is a successful no-op when both names are hard links to
-        # the same inode, so explicitly remove a surviving backup name.
-        remove_nondirectory_at(directory_fd, backup_name)
+        # If both names link to the same inode, replace succeeds and leaves
+        # both in place. The transaction cleans the extra name in its finally block.
         return
 
     try:
@@ -1135,15 +1171,13 @@ def restore_or_record_failure(
     *,
     label: str,
     rollback_failures: list[tuple[str, BaseException]],
-) -> str:
-    """Clear the backup name only after a confirmed restoration."""
+) -> None:
+    """Record failed restores and leave surplus backup removal to cleanup."""
     try:
         restore_published_leaf(directory_fd, target_name, backup_name)
     except Exception as rollback_error:
         # Cleanup uses this label to preserve the backup after a failed restore.
         rollback_failures.append((label, rollback_error))
-        return backup_name
-    return ""
 
 
 def remove_launcher_staging_directory(parent_fd: int, name: str) -> None:
@@ -1380,6 +1414,35 @@ def ensure_launcher_target_is_replaceable(launcher_fd: int, display_path: str) -
         )
 
 
+def cleanup_backups_and_report_failures(
+    *,
+    desktop: tuple[int | None, str],
+    icon: tuple[int | None, str],
+    launcher: tuple[int | None, str],
+    rollback_failures: list[tuple[str, BaseException]],
+    cleanup_failures: list[tuple[str, BaseException]],
+) -> None:
+    """Keep backups after uncertain restores and report cleanup failures last."""
+    failed_rollback_labels = {label for label, _error in rollback_failures}
+    for label, (directory_fd, backup_name) in (
+        ("desktop entry", desktop),
+        ("application icon", icon),
+        ("launcher link", launcher),
+    ):
+        if directory_fd is None or not backup_name or label in failed_rollback_labels:
+            continue
+        try:
+            remove_nondirectory_at(directory_fd, backup_name)
+        except Exception as cleanup_error:
+            cleanup_failures.append((f"{label} backup", cleanup_error))
+
+    # Cleanup cannot undo a committed change or replace the original error.
+    for label, rollback_error in rollback_failures:
+        report_diagnostic(f"Warning: unable to confirm rollback of the {label}: {rollback_error}.")
+    for label, cleanup_error in cleanup_failures:
+        report_diagnostic(f"Warning: unable to confirm cleanup of the {label}: {cleanup_error}.")
+
+
 def install_launcher(
     data_home: str,
     launcher_target: str,
@@ -1411,13 +1474,14 @@ def install_launcher(
         validate_managed_path_identities(
             data_home, data_fd, applications_fd, launcher_fd, icon_fd
         )
+        launch_path = child_display_path(child_display_path(data_home, APP_ID), "launch")
+        # Reject an existing conflict before changing permissions or clearing
+        # stale files. Recheck the entry after the sweep as well.
+        ensure_launcher_target_is_replaceable(launcher_fd, launch_path)
         os.fchmod(launcher_fd, 0o700)
         remove_stale_artifacts(applications_fd, launcher_fd, icon_fd)
         raise_pending_shutdown()
-        ensure_launcher_target_is_replaceable(
-            launcher_fd,
-            child_display_path(child_display_path(data_home, APP_ID), "launch"),
-        )
+        ensure_launcher_target_is_replaceable(launcher_fd, launch_path)
         raise_pending_shutdown()
 
         if after_anchor is not None:
@@ -1437,14 +1501,14 @@ def install_launcher(
         rollback_failures: list[tuple[str, BaseException]] = []
         cleanup_failures: list[tuple[str, BaseException]] = []
         try:
-            with defer_shutdown_interruptions():
+            with defer_shutdown_interruptions(), launcher_operation("prepare the desktop entry"):
                 desktop_temporary = create_temporary_file(
                     applications_fd,
                     f".{APP_ID}.",
                     ".desktop",
                     desktop_content,
                 )
-            with defer_shutdown_interruptions():
+            with defer_shutdown_interruptions(), launcher_operation("prepare the application icon"):
                 icon_temporary = create_temporary_file(
                     icon_fd,
                     f".{APP_ID}.",
@@ -1453,7 +1517,8 @@ def install_launcher(
                 )
             with defer_shutdown_interruptions():
                 candidate = f".install.{secrets.token_hex(12)}"
-                os.mkdir(candidate, mode=0o700, dir_fd=launcher_fd)
+                with launcher_operation("prepare the launcher staging directory"):
+                    os.mkdir(candidate, mode=0o700, dir_fd=launcher_fd)
                 # Only a successful mkdir transfers cleanup responsibility.
                 launcher_temporary = candidate
                 launcher_temporary_fd = open_child_directory(
@@ -1466,7 +1531,8 @@ def install_launcher(
                     raise LauncherError("unable to open launcher staging directory")
 
             validate_desktop_file(applications_fd, desktop_temporary)
-            os.symlink(launcher_target, "launch", dir_fd=launcher_temporary_fd)
+            with launcher_operation("prepare the launcher link"):
+                os.symlink(launcher_target, "launch", dir_fd=launcher_temporary_fd)
             raise_pending_shutdown()
             with defer_shutdown_interruptions():
                 desktop_backup = create_backup_link(
@@ -1490,33 +1556,36 @@ def install_launcher(
             validate_managed_path_identities(
                 data_home, data_fd, applications_fd, launcher_fd, icon_fd
             )
-            launcher_publication_attempted = True
-            os.replace(
-                "launch",
-                "launch",
-                src_dir_fd=launcher_temporary_fd,
-                dst_dir_fd=launcher_fd,
-            )
+            with launcher_operation(f"publish the launcher link: {launch_path}"):
+                launcher_publication_attempted = True
+                os.replace(
+                    "launch",
+                    "launch",
+                    src_dir_fd=launcher_temporary_fd,
+                    dst_dir_fd=launcher_fd,
+                )
             raise_pending_shutdown()
             if os.readlink("launch", dir_fd=launcher_fd) != launcher_target:
                 raise LauncherError("published launcher target is incorrect")
             raise_pending_shutdown()
             icon_publication_attempted = True
-            os.replace(
-                icon_temporary,
-                ICON_NAME,
-                src_dir_fd=icon_fd,
-                dst_dir_fd=icon_fd,
-            )
+            with launcher_operation("publish the application icon"):
+                os.replace(
+                    icon_temporary,
+                    ICON_NAME,
+                    src_dir_fd=icon_fd,
+                    dst_dir_fd=icon_fd,
+                )
             icon_temporary = ""
             raise_pending_shutdown()
             desktop_publication_attempted = True
-            os.replace(
-                desktop_temporary,
-                DESKTOP_NAME,
-                src_dir_fd=applications_fd,
-                dst_dir_fd=applications_fd,
-            )
+            with launcher_operation("publish the desktop entry"):
+                os.replace(
+                    desktop_temporary,
+                    DESKTOP_NAME,
+                    src_dir_fd=applications_fd,
+                    dst_dir_fd=applications_fd,
+                )
             desktop_temporary = ""
             raise_pending_shutdown()
             validate_launcher_target_identity(launcher_target, launcher_target_fd)
@@ -1533,17 +1602,17 @@ def install_launcher(
         except BaseException:
             with defer_shutdown_interruptions():
                 if desktop_publication_attempted:
-                    desktop_backup = restore_or_record_failure(
+                    restore_or_record_failure(
                         applications_fd, DESKTOP_NAME, desktop_backup,
                         label="desktop entry", rollback_failures=rollback_failures,
                     )
                 if icon_publication_attempted:
-                    icon_backup = restore_or_record_failure(
+                    restore_or_record_failure(
                         icon_fd, ICON_NAME, icon_backup,
                         label="application icon", rollback_failures=rollback_failures,
                     )
                 if launcher_publication_attempted:
-                    launcher_backup = restore_or_record_failure(
+                    restore_or_record_failure(
                         launcher_fd, "launch", launcher_backup,
                         label="launcher link", rollback_failures=rollback_failures,
                     )
@@ -1574,28 +1643,13 @@ def install_launcher(
                         cleanup_failures.append(
                             ("launcher staging directory", cleanup_error)
                         )
-                failed_rollback_labels = {
-                    label for label, _error in rollback_failures
-                }
-                for label, directory_fd, backup_name in (
-                    ("desktop entry", applications_fd, desktop_backup),
-                    ("application icon", icon_fd, icon_backup),
-                    ("launcher link", launcher_fd, launcher_backup),
-                ):
-                    if not backup_name or label in failed_rollback_labels:
-                        continue
-                    try:
-                        remove_nondirectory_at(directory_fd, backup_name)
-                    except Exception as cleanup_error:
-                        cleanup_failures.append((f"{label} backup", cleanup_error))
-
-                for label, rollback_error in rollback_failures:
-                    report_diagnostic(f"Warning: unable to roll back the {label}: {rollback_error}.")
-                for label, cleanup_error in cleanup_failures:
-                    report_diagnostic(f"Warning: unable to clean the {label}: {cleanup_error}.")
-                # Publication is already committed after final validation. Cleanup
-                # failures are reported but must not turn that committed state into
-                # an error that can no longer be rolled back.
+                cleanup_backups_and_report_failures(
+                    desktop=(applications_fd, desktop_backup),
+                    icon=(icon_fd, icon_backup),
+                    launcher=(launcher_fd, launcher_backup),
+                    rollback_failures=rollback_failures,
+                    cleanup_failures=cleanup_failures,
+                )
 
     raise_pending_shutdown()
     desktop_path = child_display_path(
@@ -1619,6 +1673,7 @@ def uninstall_launcher(
     desktop_path = child_display_path(
         child_display_path(data_home, "applications"), DESKTOP_NAME
     )
+    launch_path = child_display_path(child_display_path(data_home, APP_ID), "launch")
 
     with ExitStack() as stack:
         # Registered first so it runs after every descriptor callback, including
@@ -1650,6 +1705,8 @@ def uninstall_launcher(
             validate_managed_path_identities(
                 data_home, data_fd, applications_fd, launcher_fd, icon_fd
             )
+            if launcher_fd is not None:
+                ensure_launcher_target_is_replaceable(launcher_fd, launch_path)
             remove_stale_artifacts(applications_fd, launcher_fd, icon_fd)
             raise_pending_shutdown()
             with defer_shutdown_interruptions():
@@ -1674,7 +1731,7 @@ def uninstall_launcher(
             validate_managed_path_identities(
                 data_home, data_fd, applications_fd, launcher_fd, icon_fd
             )
-            if applications_fd is not None:
+            if applications_fd is not None and desktop_backup:
                 desktop_removal_attempted = True
                 launcher_removed = unlink_known_file(
                     applications_fd,
@@ -1682,20 +1739,13 @@ def uninstall_launcher(
                     desktop_path,
                 )
                 raise_pending_shutdown()
-            if launcher_fd is not None:
+            if launcher_fd is not None and launcher_backup:
                 launcher_removal_attempted = True
                 launcher_removed = (
-                    unlink_known_file(
-                        launcher_fd,
-                        "launch",
-                        child_display_path(
-                            child_display_path(data_home, APP_ID), "launch"
-                        ),
-                    )
-                    or launcher_removed
+                    unlink_known_file(launcher_fd, "launch", launch_path) or launcher_removed
                 )
                 raise_pending_shutdown()
-            if icon_fd is not None:
+            if icon_fd is not None and icon_backup:
                 icon_removal_attempted = True
                 launcher_removed = (
                     unlink_known_file(
@@ -1723,44 +1773,30 @@ def uninstall_launcher(
         except BaseException:
             with defer_shutdown_interruptions():
                 if icon_removal_attempted:
-                    icon_backup = restore_or_record_failure(
+                    restore_or_record_failure(
                         icon_fd, ICON_NAME, icon_backup,
                         label="application icon", rollback_failures=rollback_failures,
                     )
                 if launcher_removal_attempted:
-                    launcher_backup = restore_or_record_failure(
+                    restore_or_record_failure(
                         launcher_fd, "launch", launcher_backup,
                         label="launcher link", rollback_failures=rollback_failures,
                     )
                 if desktop_removal_attempted:
-                    desktop_backup = restore_or_record_failure(
+                    restore_or_record_failure(
                         applications_fd, DESKTOP_NAME, desktop_backup,
                         label="desktop entry", rollback_failures=rollback_failures,
                     )
             raise
         finally:
             with defer_shutdown_interruptions():
-                failed_rollback_labels = {
-                    label for label, _error in rollback_failures
-                }
-                for label, directory_fd, backup_name in (
-                    ("desktop entry", applications_fd, desktop_backup),
-                    ("application icon", icon_fd, icon_backup),
-                    ("launcher link", launcher_fd, launcher_backup),
-                ):
-                    if directory_fd is None or not backup_name or label in failed_rollback_labels:
-                        continue
-                    try:
-                        remove_nondirectory_at(directory_fd, backup_name)
-                    except Exception as cleanup_error:
-                        cleanup_failures.append((f"{label} backup", cleanup_error))
-
-                for label, rollback_error in rollback_failures:
-                    report_diagnostic(f"Warning: unable to roll back the {label}: {rollback_error}.")
-                for label, cleanup_error in cleanup_failures:
-                    report_diagnostic(f"Warning: unable to clean the {label}: {cleanup_error}.")
-                # Removal is already committed after final validation. Cleanup
-                # failures are reported but must not create a non-restorable error.
+                cleanup_backups_and_report_failures(
+                    desktop=(applications_fd, desktop_backup),
+                    icon=(icon_fd, icon_backup),
+                    launcher=(launcher_fd, launcher_backup),
+                    rollback_failures=rollback_failures,
+                    cleanup_failures=cleanup_failures,
+                )
 
         try:
             remove_anchored_directory_if_empty(data_fd, APP_ID, launcher_fd)
@@ -1820,7 +1856,11 @@ def main() -> int:
             report_diagnostic(f"Error: {exc}.")
             result_status = EXIT_VALIDATION
         except OSError as exc:
-            report_diagnostic(f"Error: launcher filesystem operation failed: {exc}.")
+            notes = getattr(exc, "__notes__", ())
+            detail = next((note for note in notes if isinstance(note, LauncherDiagnostic)), None)
+            if detail is None:
+                detail = f"launcher filesystem operation failed: {exc}"
+            report_diagnostic(f"Error: {detail}.")
             result_status = EXIT_IO
 
         raise_pending_shutdown()

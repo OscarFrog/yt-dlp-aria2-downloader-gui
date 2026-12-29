@@ -516,6 +516,9 @@ discover_cleanup_data_homes() {
         elif [[ ${candidate} != "${default_data}" ]]; then
             if custom_runtime_root_is_owned "${candidate}" "${home}"; then
                 discovered_data_homes+=("${candidate}")
+            elif [[ ${candidate} -ef ${default_data} ]]; then
+                # Both names refer to the entry already selected above.
+                warn 'custom runtime marker lacks a matching ownership sentinel; already covered by the default data directory'
             else
                 warn "custom runtime marker lacks a matching ownership sentinel; preserving: ${candidate}"
             fi
@@ -750,6 +753,9 @@ enumerate_users() {
                 append_account_records records getent 2>/dev/null <<<"${getent_output}" \
                     || warn 'unable to finish reading getent account records'
             fi
+        elif ((${#records[@]} > 0)); then
+            # The empty-list case below already warns when both sources fail.
+            warn 'getent account enumeration failed or timed out'
         fi
     fi
 

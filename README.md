@@ -64,10 +64,22 @@ packages=(./*-1.fc45.x86_64.rpm)
 (( ${#packages[@]} == 1 )) && [[ -f ${packages[0]} ]] && bash ./install-fedora.sh "${packages[0]}"
 ```
 
+If the last command does nothing, check that exactly one file matches
+`*-1.fc45.x86_64.rpm` in the current directory. The installer accepts a
+link to a regular file ending in `.rpm`. It rejects a directory with
+that suffix before inspecting the package (exit 64).
+
 Run the installer from your own account, without prefixing it with `sudo`.
 It calls `sudo` for system operations. It refuses to start as root (exit 77),
 including for development RPMs. This keeps runtime installation and version
 checks under the account that will use the application.
+
+The installer needs `awk`, provided by Fedora’s `gawk` package. After
+checking the platform, it checks for the required commands, including
+`awk` and `sudo`, before opening your RPM. If a command in this list is
+missing, it names the first one it cannot find and exits with status 127.
+If `grep`, `uname` or `rpm` is missing during the earlier platform check,
+the installer cannot confirm the platform and exits with status 69.
 
 Use the bootstrap rather than installing the RPM directly on a fresh Fedora
 system. It verifies the signatures, enables RPM Fusion Free when needed,
@@ -75,15 +87,49 @@ replaces `ffmpeg-free` with the full `ffmpeg`, installs dependencies and prepare
 the verified per-user yt-dlp and Deno runtimes.
 
 The installer verifies the application RPM in isolation before enabling RPM
-Fusion. It imports the application signing key into the system database only
-after the media dependencies are ready. If installation stops, review the
-warnings and DNF history. Shared keys, repositories and package changes are
-not automatically undone.
+Fusion. If `ffmpeg-free` is installed, DNF first swaps it for `ffmpeg`.
+Otherwise DNF requests `ffmpeg` and six other dependencies together.
+The installer imports the application signing key only after that transaction
+succeeds. Installing the application RPM then resolves any remaining
+dependencies.
+
+If installation stops, review the warnings and DNF history. Shared keys,
+repositories and package changes are not automatically undone.
+Keep the output stream open until the installer
+exits. If a reader closes the pipe early, the installer can stop before
+printing its final warnings.
+If cleanup fails, a staging directory may remain in `/tmp`. Status 70 can
+also occur after package installation. Check the diagnostic and DNF
+history before retrying.
+
 The RPM Fusion Free release package may change revision within Fedora 45.
 The installer checks its name, epoch, Fedora version and architecture. A
 downloaded package must also verify against the pinned signing certificate.
 If the local RPM database cannot establish whether RPM Fusion Free or
 `ffmpeg-free` is installed, the installer stops and reports the failed check.
+
+If RPM cannot confirm that the application and `ffmpeg` are installed or
+cannot query the `ffmpeg` vendor, the installer identifies the failed
+check and keeps RPM's exit status. The report shows the vendor of the
+installed FFmpeg package and the version of the `ffmpeg` command it ran.
+If you have more than one copy, check which one your `PATH` selects.
+
+If the installer cannot find a required command, check your `PATH`. If
+it cannot run the runtime manager, check that the reported file exists
+and is executable.
+
+The installer prepares yt-dlp and Deno after checking the installed
+packages. If that update fails, it reports the stage, keeps the runtime
+manager's exit status and stops before looking up either program.
+
+If a path lookup or version check fails for yt-dlp or Deno, the installer
+names the affected runtime and keeps the failed command's exit status.
+If a version command succeeds but its first line is empty, the installer
+exits with status 65.
+
+Before reporting success, the installer checks that the application,
+FFmpeg and aria2 each return a version. If a check fails or the first
+line is empty, the installer names the affected program and exits with 65.
 
 With the RPM, the launcher and icon are installed automatically in the desktop application menu.
 **Do not run `install-gui.sh` after installing a package.**
@@ -131,13 +177,18 @@ chmod +x test-static.sh tests/*.sh
 For ZIP/Git, keep the source directory: the launcher points to it. Run
 `./install-gui.sh install` again after moving it.
 
+If `install-gui.sh` reports helper status 129, 130, 137 or 143 during
+installation or removal, check the launcher files before retrying. The
+command returns 1 even if the files have already changed.
+
 ### Requirements
 
 Fedora 45 x86_64 for the managed runtimes, with:
 
 - Bash **5.3 or newer**, Python **3.15 or newer**, aria2 **1.37.0 or newer**;
 - FFmpeg and `ffprobe`, Zenity, CA certificates, curl, GnuPG and unzip;
-- GNU coreutils/grep, diffutils (`cmp`), findutils and util-linux (`setsid`, `flock`);
+- The `rpm` command for the architecture check, GNU coreutils/grep,
+  diffutils (`cmp`), findutils and util-linux (`setsid`, `flock`);
 - usable Linux pidfds, WNOWAIT and readable procfs process/thread information.
 
 The GUI needs the `locale` utility and an installed UTF-8 locale to display
@@ -197,8 +248,10 @@ From a ZIP or Git directory instead:
    result, check the destination folder before retrying. The file may
    already be there.
    After success, use **Open folder**, **New download** or **Close**.
-   If cleanup fails or the app is no longer available for **New download**, the saved file
-   remains in the destination folder.
+   Opening the folder requires `xdg-open` from `xdg-utils` and a configured
+   file manager. If the folder does not open, cleanup fails or the app is
+   no longer available for **New download**, the saved file remains in
+   the destination folder.
 
 If the completion dialog or terminal warns that the audio reached the
 expected end but the last video frames could not be verified, the file
@@ -560,9 +613,12 @@ sudo dnf remove yt-dlp-aria2-downloader-gui
 ```
 
 Final RPM removal attempts cleanup of verified managed runtimes and known legacy
-user files. Upgrades preserve them. Automatic cleanup quietly skips missing
+user files. Upgrades preserve them. Automatic cleanup covers only accounts
+listed by the system. If the account lookup fails or times out, cleanup
+warns and continues with available local records. It quietly skips missing
 home directories and homes owned by another account. Cleanup failures still
-produce warnings.
+produce warnings. If a custom data path and the default data path name the
+same directory, cleanup of the default directory still applies.
 Portable launcher links are preserved by package cleanup.
 
 For a launcher installed from a portable ZIP or Git checkout, run from its source directory:
@@ -571,9 +627,37 @@ For a launcher installed from a portable ZIP or Git checkout, run from its sourc
 ./install-gui.sh uninstall
 ```
 
-If a launcher change is interrupted or cannot be rolled back, look for hidden
+The portable installer needs read and search permissions on every parent
+directory. If it reports `EACCES`, check access to the named path.
+The installer identifies the directory it could not inspect or the link it
+could not publish. For the desktop entry and icon, it distinguishes a failure
+while preparing the file from a failure while publishing it.
+`ENOSPC` indicates that the filesystem ran out of space. If the installer
+cannot confirm a path during a second check, inspect the reported cause
+before retrying.
+
+If a regular file or directory occupies the launcher's `launch` link location,
+installation and removal stop before changing the launcher directory mode
+or clearing stale files. Check the conflicting item before retrying.
+
+If a signal stops `desktop-file-validate`, the installer reports the signal
+and leaves the previous launcher in place. Retry once the validator can finish.
+
+The installer needs an absolute data path. Check `XDG_DATA_HOME` if set
+and nonempty. Otherwise, check `HOME`, which supplies the default path.
+
+Save a copy of any custom `yt-dlp-aria2-downloader.desktop` entry under
+`$XDG_DATA_HOME/applications` (by default `~/.local/share/applications`).
+The portable installer replaces that entry and removes it on uninstall.
+If part of the launcher is already missing, uninstall removes only the
+components it could back up. A backup error stops removal.
+
+After an interruption or a rollback warning, check the installed files.
+The change or its reversal may already have completed. Look for hidden
 `.*.recovery.*.backup` files beside the desktop entry, icon or launcher link.
 Later installer runs preserve these copies for manual recovery.
+A backup cleanup warning means an extra name may remain even when the
+original file is in place. Check the installed file before restoring a copy.
 
 ## More documentation
 

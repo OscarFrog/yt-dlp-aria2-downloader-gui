@@ -17,47 +17,20 @@ install_tree_error() {
     exit "$1"
 }
 
-valid_staging_dir() {
+valid_install_path() {
     local path=$1
+    local prefix=$2
     local rest=''
     local component=''
 
-    [[ ${path} == /* &&
-        ${path} != / &&
-        ${path} != */ &&
-        ${path} != *$'\n'* &&
-        ${path} != *$'\r'* ]] || return 1
+    # Literal prefix removal stays case-sensitive even with nocasematch.
+    rest=${path#"${prefix}"}
+    [[ ${rest} != "${path}" &&
+        -n ${rest} &&
+        ${rest} != */ &&
+        ${rest} != *$'\n'* &&
+        ${rest} != *$'\r'* ]] || return 1
 
-    rest=${path#/}
-    while [[ -n ${rest} ]]; do
-        if [[ ${rest} == */* ]]; then
-            component=${rest%%/*}
-            rest=${rest#*/}
-        else
-            component=${rest}
-            rest=''
-        fi
-
-        [[ -n ${component} &&
-            ${component} != . &&
-            ${component} != .. ]] || return 1
-    done
-
-    return 0
-}
-
-valid_private_dir() {
-    local path=$1
-    local rest=''
-    local component=''
-
-    [[ ${path} == /usr/* &&
-        ${path} != /usr/ &&
-        ${path} != */ &&
-        ${path} != *$'\n'* &&
-        ${path} != *$'\r'* ]] || return 1
-
-    rest=${path#/usr/}
     while [[ -n ${rest} ]]; do
         if [[ ${rest} == */* ]]; then
             component=${rest%%/*}
@@ -88,10 +61,10 @@ parse_install_tree_arguments() {
 validate_install_tree_arguments() {
     # These predicates are intentionally handled as validation branches.
     # shellcheck disable=SC2310
-    valid_staging_dir "${DESTDIR}" \
+    valid_install_path "${DESTDIR}" / \
         || install_tree_error 2 'Error: DESTDIR must be an absolute canonical staging path.'
     # shellcheck disable=SC2310
-    valid_private_dir "${PRIVATE_DIR}" || install_tree_error 2 'Error: invalid PRIVATE_DIR.'
+    valid_install_path "${PRIVATE_DIR}" /usr/ || install_tree_error 2 'Error: invalid PRIVATE_DIR.'
     [[ ${VERSION} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || install_tree_error 2 'Error: invalid version.'
 }
 

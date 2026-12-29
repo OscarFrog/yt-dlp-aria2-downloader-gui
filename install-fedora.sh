@@ -198,7 +198,7 @@ parse_fedora_arguments() {
         parsed_allow_unsigned_dev=true
         shift
     fi
-    if (($# != 1)); then
+    if (($# != 1)) || [[ $1 == '--allow-unsigned-dev' ]]; then
         # shellcheck disable=SC2310 # The usage text cannot replace the argument error.
         usage || :
         exit 2
@@ -212,7 +212,7 @@ parse_fedora_arguments() {
 require_fedora_installer_commands() {
     local command_name=''
 
-    for command_name in awk chmod dnf install mkdir mktemp rm rpm rpmkeys realpath; do
+    for command_name in awk chmod dnf install mkdir mktemp rm rpm rpmkeys realpath sudo; do
         command -v "${command_name}" >/dev/null 2>&1 || {
             error "required installer command is absent: ${command_name}"
             exit 127
@@ -241,7 +241,7 @@ initialize_fedora_paths() {
         exit 66
     fi
     resolved_rpm=${resolved_rpm%$'\n.'}
-    [[ ${resolved_rpm} == *.rpm ]] || {
+    [[ ${resolved_rpm} == *.rpm && -f ${resolved_rpm} ]] || {
         error "not an RPM file: ${resolved_rpm}"
         exit 64
     }
@@ -812,16 +812,27 @@ validate_installed_system() {
     local detected_ffmpeg_vendor=''
     local free_id=''
     local command_name=''
+    local query_status=0
+    local package=''
 
-    rpm -q "${PACKAGE_NAME}" >/dev/null
-    rpm -q ffmpeg >/dev/null
+    for package in "${PACKAGE_NAME}" ffmpeg; do
+        rpm -q "${package}" >/dev/null || {
+            query_status=$?
+            error "unable to confirm installed package ${package}."
+            exit "${query_status}"
+        }
+    done
     read_installed_rpm ffmpeg-free free_id
     if [[ -n ${free_id} ]]; then
         error 'ffmpeg-free is still installed.'
         exit 65
     fi
 
-    detected_ffmpeg_vendor=$(rpm -q --qf '%{VENDOR}\n' ffmpeg)
+    detected_ffmpeg_vendor=$(rpm -q --qf '%{VENDOR}\n' ffmpeg) || {
+        query_status=$?
+        error 'unable to query the installed ffmpeg vendor.'
+        exit "${query_status}"
+    }
     if [[ ${detected_ffmpeg_vendor} != *'RPM Fusion'* ]]; then
         error "ffmpeg is not provided by RPM Fusion: vendor=${detected_ffmpeg_vendor}"
         exit 65
@@ -829,7 +840,7 @@ validate_installed_system() {
 
     for command_name in ffmpeg ffprobe aria2c python3 zenity; do
         command -v "${command_name}" >/dev/null 2>&1 || {
-            error "required command is absent after installation: ${command_name}"
+            error "cannot find required command after installation: ${command_name}"
             exit 65
         }
     done
@@ -843,29 +854,50 @@ update_managed_runtimes() {
     local managed_ytdlp=''
     local managed_deno=''
     local detected_ytdlp='' detected_deno=''
+    local probe_status=0
 
     runtime_manager="${PRIVATE_DIR}/runtime-manager.sh"
     [[ -x ${runtime_manager} ]] || {
-        error "runtime manager is missing: ${runtime_manager}"
+        error "runtime manager is missing or not executable: ${runtime_manager}"
         exit 65
     }
 
     printf 'Installing/updating verified yt-dlp and Deno runtimes for the current user...\n'
-    "${runtime_manager}" update
+    "${runtime_manager}" update || {
+        probe_status=$?
+        error 'unable to prepare the managed yt-dlp and Deno runtimes after package installation.'
+        return "${probe_status}"
+    }
 
-    managed_ytdlp=$("${runtime_manager}" path yt-dlp)
-    managed_deno=$("${runtime_manager}" path deno)
+    managed_ytdlp=$("${runtime_manager}" path yt-dlp) || {
+        probe_status=$?
+        error 'unable to locate the managed yt-dlp runtime.'
+        return "${probe_status}"
+    }
+    managed_deno=$("${runtime_manager}" path deno) || {
+        probe_status=$?
+        error 'unable to locate the managed Deno runtime.'
+        return "${probe_status}"
+    }
 
     # Report the same successful probes without launching either runtime again.
     detected_ytdlp=$(LC_ALL=C YTDLP_NO_PLUGINS=1 "${managed_ytdlp}" \
-        --ignore-config --no-plugin-dirs --no-update --version) || return "$?"
+        --ignore-config --no-plugin-dirs --no-update --version) || {
+        probe_status=$?
+        error 'unable to read the managed yt-dlp version.'
+        return "${probe_status}"
+    }
     detected_ytdlp=${detected_ytdlp%%$'\n'*}
     [[ -n ${detected_ytdlp} ]] || {
         error 'unable to read the managed yt-dlp version.'
         return 65
     }
     printf '%s\n' "${detected_ytdlp}"
-    detected_deno=$(LC_ALL=C "${managed_deno}" --version) || return "$?"
+    detected_deno=$(LC_ALL=C "${managed_deno}" --version) || {
+        probe_status=$?
+        error 'unable to read the managed Deno version.'
+        return "${probe_status}"
+    }
     detected_deno=${detected_deno%%$'\n'*}
     [[ -n ${detected_deno} ]] || {
         error 'unable to read the managed Deno version.'
@@ -884,25 +916,25 @@ report_fedora_installation() {
     local ffmpeg_version=''
     local aria2_version=''
 
-    application_version=$(/usr/bin/yt-dlp-aria2-downloader --version) || {
+    if ! application_version=$(/usr/bin/yt-dlp-aria2-downloader --version) || [[ -z ${application_version%%$'\n'*} ]]; then
         error 'unable to read the installed application version.'
         exit 65
-    }
-    ffmpeg_version=$(ffmpeg -version) || {
+    fi
+    if ! ffmpeg_version=$(ffmpeg -version) || [[ -z ${ffmpeg_version%%$'\n'*} ]]; then
         error 'unable to read the installed FFmpeg version.'
         exit 65
-    }
+    fi
     ffmpeg_version=${ffmpeg_version%%$'\n'*}
-    aria2_version=$(aria2c --version) || {
+    if ! aria2_version=$(aria2c --version) || [[ -z ${aria2_version%%$'\n'*} ]]; then
         error 'unable to read the installed aria2 version.'
         exit 65
-    }
+    fi
     aria2_version=${aria2_version%%$'\n'*}
 
     printf '\nInstallation completed successfully.\n'
     printf 'Application : %s\n' "${application_version}"
     printf 'FFmpeg      : %s\n' "${ffmpeg_version}"
-    printf 'FFmpeg vendor: %s\n' "${ffmpeg_vendor}"
+    printf 'FFmpeg package vendor: %s\n' "${ffmpeg_vendor}"
     printf 'aria2       : %s\n' "${aria2_version}"
     printf 'yt-dlp      : %s\n' "${ytdlp_version}"
     printf 'Deno        : %s\n' "${deno_version}"

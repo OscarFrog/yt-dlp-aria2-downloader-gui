@@ -252,6 +252,28 @@ EOF_VALIDATE
         "${COPIED_PROJECT}/download-video-gui.sh" \
         'failed validation preserves the stable launcher link'
     assert_no_install_temporary_files 'temporary cleanup after failed validation'
+
+    # A signal affecting only the validator yields no desktop verdict.
+    cat >"${VALIDATION_MOCK_BIN}/desktop-file-validate" <<'EOF_VALIDATE_SIGNAL'
+#!/usr/bin/env bash
+kill -KILL "$$"
+EOF_VALIDATE_SIGNAL
+    assert_status 1 'a terminated validator prevents publication' \
+        env PATH="${VALIDATION_MOCK_BIN}:${PATH}" XDG_DATA_HOME="${DATA_HOME}" \
+        bash "${COPIED_PROJECT}/install-gui.sh" install
+    assert_text_contains "${ASSERT_OUTPUT}" 'desktop-file-validate was terminated by signal 9' \
+        'validator signal diagnostic'
+    assert_text_not_contains "${ASSERT_OUTPUT}" 'launcher failed validation' \
+        'a terminated validator supplied no verdict'
+    assert_text_contains "${ASSERT_OUTPUT}" 'previously installed launcher' \
+        'terminated validator preservation diagnostic'
+    cmp -s -- "${launcher_snapshot}" "${DESKTOP_FILE}" \
+        || fail 'Validator termination replaced the existing desktop entry.'
+    assert_link_target \
+        "${LAUNCHER_LINK}" \
+        "${COPIED_PROJECT}/download-video-gui.sh" \
+        'validator termination preserves the stable launcher link'
+    assert_no_install_temporary_files 'temporary cleanup after validator termination'
 }
 
 # The adjacent installed copy without the final LF is a valid but wrong source.
@@ -311,7 +333,7 @@ env = {"PATH": str(bin_dir), "XDG_DATA_HOME": str(root / "refused-home")}
 
 def check(args, status, marker):
     command = ["/usr/bin/bash", str(installer), *args]
-    target = root / env["XDG_DATA_HOME"]
+    target = root / (env.get("XDG_DATA_HOME") or f"{env['HOME']}/.local/share")
     # Prove which rejection is reached before making the diagnostic unreadable.
     for sink in ("capture", "closed", "full", "broken"):
         writer = subprocess.PIPE
@@ -352,7 +374,13 @@ check(["UNINSTALL"], 2, usage)
 del env["BASHOPTS"]
 check(["install"], 69, b"Error: launcher installation requires Fedora 45 x86_64.\n")
 env["XDG_DATA_HOME"] = "relative"
-check(["uninstall"], 1, b"Error: XDG_DATA_HOME must resolve to an absolute path: relative\n")
+check(["uninstall"], 1, b"Error: the XDG data path must resolve to an absolute path: relative\n")
+env["HOME"] = "relative-home"
+del env["XDG_DATA_HOME"]
+fallback = b"Error: the XDG data path must resolve to an absolute path: relative-home/.local/share\n"
+check(["install"], 1, fallback)
+env["XDG_DATA_HOME"] = ""
+check(["uninstall"], 1, fallback)
 PYTHON_INSTALLER_STDERR
 
     readonly MISSING_PROJECT="${TEST_ROOT}/missing-gui-project"
@@ -449,11 +477,13 @@ test_installer_ancestor_directory_policy() {
         "${TEST_ROOT}/ancestor-directory-policy" \
         "${COPIED_PROJECT}/download-video-gui.sh" <<'PYTHON_ANCESTOR_POLICY'
 import contextlib
+import errno
 import importlib.util
 import io
 import os
 import pathlib
 import sys
+from unittest.mock import patch
 
 helper_path, test_root_raw, launcher_target = sys.argv[1:]
 test_root = pathlib.Path(test_root_raw)
@@ -468,6 +498,84 @@ case_count = 0
 foreign_uid = max(1, os.geteuid() + 1)
 ancestors = ("parent", "icons", "hicolor", "scalable")
 strict_leaves = ("data", "applications", "launcher", "apps")
+
+
+def check_filesystem_diagnostics():
+    existing = test_root / "existing"
+    existing.mkdir(mode=0o700)
+    leaf = existing / "icon"
+    leaf.write_bytes(b"fixture")
+    descriptor = os.open(existing, module.directory_open_flags())
+    try:
+        cases = (
+            (module.os, "mkdir", errno.ENOSPC, module.open_child_directory,
+             (descriptor, "new", str(existing / "new")), {"create": True}),
+            (module.os, "open", errno.EACCES, module.open_child_directory,
+             (descriptor, "icon-dir", str(existing / "icon-dir")), {"create": False}),
+            (module.fcntl, "flock", errno.ENOLCK, module.lock_data_home, (descriptor, str(existing)), {}),
+            (module.os, "open", errno.EIO, module.read_bounded_regular_file, (str(leaf), "icon"), {}),
+            (module.os, "stat", errno.ESTALE, module.read_icon_content, (str(leaf),), {}),
+            (module.os, "open", errno.EACCES, module.open_launcher_target, (str(leaf),), {}),
+            (module.os, "link", errno.EPERM, module.create_backup_link, (descriptor, "icon", ".icon."), {}),
+            (module.os, "link", 99999, module.create_backup_link, (descriptor, "icon", ".icon."), {}),
+        )
+        (existing / "icon-dir").mkdir(mode=0o700)
+        try:
+            module.create_backup_link(descriptor, "icon-dir", ".icon.")
+        except module.LauncherError as exc:
+            if str(exc) != "cannot back up icon-dir because it is a directory":
+                raise AssertionError("directory conflict must describe both install and uninstall") from exc
+        else:
+            raise AssertionError("accepted a directory as a managed file")
+        for owner, operation, number, function, args, kwargs in cases:
+            failure = OSError(number, "injected message", "injected filename")
+            expected = f"errno={number}, code={errno.errorcode.get(number, 'UNKNOWN')}"
+            with patch.object(owner, operation, side_effect=failure) as call:
+                try:
+                    function(*args, **kwargs)
+                except module.LauncherError as exc:
+                    if exc.__cause__ is not failure or expected not in str(exc) or "injected" in str(exc):
+                        raise AssertionError((function.__name__, expected, str(exc))) from exc
+                    if operation == "link" and str(exc) != f"unable to create a backup for icon ({expected})":
+                        raise AssertionError("misleading backup diagnostic") from exc
+                else:
+                    raise AssertionError(f"{function.__name__} ignored {operation} failure")
+            call.assert_called_once()
+        # A failed second open provides no comparison with the original inode.
+        real_open = os.open
+        for function, args, affected, number in (
+            (module.validate_data_home_path_identity, (str(existing), descriptor), existing.name, errno.EMFILE),
+            (module.validate_directory_branch_identity,
+             (descriptor, str(existing), ("icon-dir",), None), "icon-dir", errno.EACCES),
+            (module.validate_launcher_target_identity, (str(leaf), descriptor), str(leaf), errno.EIO),
+        ):
+            failure = OSError(number, "injected message", "injected filename")
+
+            def reopen(path, *values, **options):
+                if path == affected:
+                    raise failure
+                return real_open(path, *values, **options)
+
+            with patch.object(module.os, "open", reopen):
+                try:
+                    function(*args)
+                except module.LauncherError as exc:
+                    expected = f"errno={number}, code={errno.errorcode[number]}"
+                    if not exc.__cause__ or exc.__cause__.__cause__ is not failure:
+                        raise AssertionError("lost reopen failure") from exc
+                    if expected not in str(exc) or "unable to confirm" not in str(exc):
+                        raise AssertionError("missing reinspection cause") from exc
+                    if "changed" in str(exc) or "injected" in str(exc):
+                        raise AssertionError("unverified replacement or raw exception") from exc
+                else:
+                    raise AssertionError("reinspection failure ignored")
+        if leaf.read_bytes() != b"fixture" or {p.name for p in existing.iterdir()} != {"icon", "icon-dir"}:
+            raise AssertionError("an injected failure changed a launcher fixture")
+    finally:
+        os.close(descriptor)
+
+
+check_filesystem_diagnostics()
 
 
 def identity(path):
@@ -788,6 +896,58 @@ test_installer_uninstall_symlink_boundaries() {
     local launcher_victim="${TEST_ROOT}/uninstall-launcher-victim"
     local scalable_data="${TEST_ROOT}/uninstall-scalable-link"
     local scalable_victim="${TEST_ROOT}/uninstall-scalable-victim"
+
+    assert_status 0 'installer preserves files and mode on launcher conflict' \
+        python3 -I -B - "${COPIED_PROJECT}" "${TEST_ROOT}/uninstall-file" <<'PY_LAUNCHER_FILE'
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+project, root = map(Path, sys.argv[1:])
+app = "yt-dlp-aria2-downloader"
+
+
+def snapshot(data):
+    return {p.relative_to(data): (p.lstat().st_ino, p.lstat().st_mode, p.read_bytes())
+            for p in data.rglob("*") if not p.is_dir()}
+
+
+for complete in (False, True):
+    data = root / ("complete" if complete else "file-only")
+    entries = [data / app / "launch"]
+    if complete:
+        entries.extend([data / "applications" / f"{app}.desktop",
+                        data / "icons/hicolor/scalable/apps" / f"{app}.svg"])
+    for entry in entries:
+        entry.parent.mkdir(mode=0o700, parents=True)
+        entry.write_bytes(entry.name.encode())
+
+    before = snapshot(data)
+    for expected, command in (
+        (65, [sys.executable, "-IB", project / "private-launcher-manager.py", "uninstall", "--data-home", data]),
+        (1, ["bash", project / "install-gui.sh", "uninstall"]),
+    ):
+        result = subprocess.run(command, env={**os.environ, "XDG_DATA_HOME": str(data)},
+                                capture_output=True, timeout=15, check=False)
+        if result.returncode != expected or result.stdout or b"not a symbolic link" not in result.stderr:
+            raise AssertionError((expected, result.returncode, result.stdout, result.stderr))
+        if snapshot(data) != before:
+            raise AssertionError("uninstall changed files beside a conflicting launcher")
+    if complete:
+        # A conflicting launch entry must be refused before the install sweep.
+        entries[0].parent.chmod(0o755)
+        previous = data / "applications" / f".{app}.{'a' * 24}.desktop"
+        previous.write_bytes(b"earlier partial")
+        initial = snapshot(data)
+        result = subprocess.run(["bash", project / "install-gui.sh", "install"],
+                                env={**os.environ, "XDG_DATA_HOME": str(data)},
+                                capture_output=True, timeout=15, check=False)
+        if result.returncode != 1 or b"not a symbolic link" not in result.stderr:
+            raise AssertionError((result.returncode, result.stdout, result.stderr))
+        if entries[0].parent.stat().st_mode & 0o777 != 0o755 or snapshot(data) != initial:
+            raise AssertionError("installation changed directory mode or entries before refusal")
+PY_LAUNCHER_FILE
 
     mkdir -p -- \
         "${data_home_victim}/applications" \
@@ -1223,6 +1383,7 @@ import pathlib
 import signal
 import stat
 import sys
+from unittest.mock import patch
 
 helper_path, test_root_raw = sys.argv[1:]
 test_root = pathlib.Path(test_root_raw)
@@ -1445,6 +1606,133 @@ for failure_step in (1, 2, 3):
     assert_no_private_artifacts(data_home)
 
 
+# A refused mutation leaves the original and its backup on the same inode.
+# Restoring it succeeds even if removing the extra name later fails.
+for action in ("install", "uninstall"):
+    data_home = test_root / f"surplus-backup-{action}"
+    module.install_launcher(str(data_home), str(old_target), str(old_icon))
+    state_before = launcher_state(data_home)
+    icon = data_home / "icons/hicolor/scalable/apps" / module.ICON_NAME
+    identity = icon.lstat()
+    original_unlink = module.os.unlink
+    removal_error = OSError(errno.EACCES, "injected icon removal failure")
+    surplus_errors: list[OSError] = []
+
+    def refuse_surplus(name: str, *, dir_fd: int | None = None) -> None:
+        if action == "uninstall" and name == module.ICON_NAME:
+            raise removal_error
+        if name.endswith(".backup") and os.path.samestat(
+            identity, os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        ):
+            surplus_errors.append(OSError(errno.EACCES, "injected surplus cleanup failure", name))
+            raise surplus_errors[-1]
+        original_unlink(name, dir_fd=dir_fd)
+
+    diagnostics = io.StringIO()
+    module.os.unlink = refuse_surplus
+    try:
+        with contextlib.redirect_stderr(diagnostics):
+            if action == "install":
+                fail_install_publication(data_home, new_target, new_icon, 2)
+            else:
+                try:
+                    module.uninstall_launcher(str(data_home))
+                except OSError as error:
+                    if error is not removal_error:
+                        raise
+                else:
+                    raise RuntimeError("icon removal refusal was not observed")
+    finally:
+        module.os.unlink = original_unlink
+    if launcher_state(data_home) != state_before or not os.path.samestat(identity, icon.lstat()):
+        raise RuntimeError(f"{action} changed the previous launcher")
+    if len(surplus_errors) != 1 or not os.path.samestat(
+        identity, icon.with_name(surplus_errors[0].filename).lstat()
+    ):
+        raise RuntimeError(f"{action} did not retain the surplus backup after one attempt")
+    if diagnostics.getvalue() != f"Warning: unable to confirm cleanup of the application icon backup: {surplus_errors[0]}.\n":
+        raise RuntimeError(f"incorrect {action} backup warning: {diagnostics.getvalue()}")
+
+
+# A lookup failure cannot tell whether restoring the icon consumed its backup.
+for action in ("rollback", "install", "uninstall"):
+    data_home = test_root / f"backup-lookup-{action}"
+    module.install_launcher(str(data_home), str(old_target), str(old_icon))
+    state_before = launcher_state(data_home)
+    icon = data_home / "icons/hicolor/scalable/apps" / module.ICON_NAME
+    icon_directory, original_icon = icon.parent.stat(), icon.lstat()
+    original_stat = module.os.stat
+    lookup_errors: list[OSError] = []
+
+    def refuse_icon_backup_lookup(name, *, dir_fd=None, follow_symlinks=True):
+        if dir_fd is not None and name.endswith(".backup") and os.path.samestat(
+            os.fstat(dir_fd), icon_directory
+        ):
+            lookup_errors.append(OSError(errno.EACCES, "injected backup lookup failure", name))
+            raise lookup_errors[-1]
+        return original_stat(name, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    output, diagnostics = io.StringIO(), io.StringIO()
+    with (
+        patch.object(module.os, "stat", refuse_icon_backup_lookup),
+        contextlib.redirect_stdout(output),
+        contextlib.redirect_stderr(diagnostics),
+    ):
+        if action == "rollback":
+            fail_install_publication(data_home, new_target, new_icon, 3)
+        elif action == "install":
+            module.install_launcher(str(data_home), str(new_target), str(new_icon))
+        else:
+            module.uninstall_launcher(str(data_home))
+    if len(lookup_errors) != 1 or diagnostics.getvalue() != (
+        f"Warning: unable to confirm cleanup of the application icon backup: {lookup_errors[0]}.\n"
+    ):
+        raise RuntimeError(f"incorrect {action} lookup warning: {diagnostics.getvalue()}")
+    if action == "rollback":
+        if output.getvalue() or launcher_state(data_home) != state_before:
+            raise RuntimeError("backup lookup failure changed the rollback result")
+        assert_no_private_artifacts(data_home)
+        continue
+    success, expected_icon = (
+        ("Launcher installed: ", ("file", 0o644, new_icon.read_bytes()))
+        if action == "install" else ("Launcher removed: ", ("absent",))
+    )
+    if not output.getvalue().startswith(success) or path_state(icon) != expected_icon:
+        raise RuntimeError(f"backup lookup failure changed the committed {action}")
+    backup = icon.with_name(lookup_errors[0].filename)
+    if not os.path.samestat(original_icon, backup.lstat()) or path_state(backup) != state_before[2]:
+        raise RuntimeError(f"committed {action} lost the old icon backup")
+
+
+# A partial installation must only attempt to remove entries it backed up.
+for missing in (module.DESKTOP_NAME, "launch", module.ICON_NAME):
+    data_home = test_root / f"partial-removal-{missing}"
+    module.install_launcher(str(data_home), str(old_target), str(old_icon))
+    entries = (
+        data_home / "applications" / module.DESKTOP_NAME,
+        data_home / module.APP_ID / "launch",
+        data_home / "icons/hicolor/scalable/apps" / module.ICON_NAME,
+    )
+    next(entry for entry in entries if entry.name == missing).unlink()
+    attempted = []
+    original_remove = module.unlink_known_file
+
+    def track_removal(directory_fd: int, name: str, label: str) -> bool:
+        attempted.append(name)
+        return original_remove(directory_fd, name, label)
+
+    module.unlink_known_file = track_removal
+    try:
+        module.uninstall_launcher(str(data_home))
+    finally:
+        module.unlink_known_file = original_remove
+    if attempted != [entry.name for entry in entries if entry.name != missing]:
+        raise RuntimeError(f"unexpected removal attempts for missing {missing}: {attempted}")
+    if any(map(os.path.lexists, entries)):
+        raise RuntimeError(f"partial cleanup left a component for missing {missing}")
+    assert_no_private_artifacts(data_home)
+
+
 # If removal and then restoration both fail, the remaining links can be
 # the only copies. A later transaction must not sweep them as stale stages.
 recovery_home = test_root / "failed-restoration"
@@ -1500,6 +1788,8 @@ if list(backups) != list(reversed(saved)) or any(map(os.path.lexists, originals)
     raise RuntimeError("rollback did not attempt all three removed leaves in reverse")
 if diagnostics.getvalue().count("injected restoration failure") != 3:
     raise RuntimeError("missing rollback diagnostics")
+if diagnostics.getvalue().count("unable to confirm rollback of the ") != 3:
+    raise RuntimeError("missing rollback confirmation warnings")
 check_recovery_copies()
 module.uninstall_launcher(str(recovery_home))
 check_recovery_copies()
@@ -1507,6 +1797,102 @@ module.install_launcher(str(recovery_home), str(new_target), str(new_icon))
 check_recovery_copies()
 module.uninstall_launcher(str(recovery_home))
 check_recovery_copies()
+
+
+# The restore may already have completed when its final check fails.
+late_home = test_root / "late-restore-error"
+module.install_launcher(str(late_home), str(old_target), str(old_icon))
+late_state = launcher_state(late_home)
+real_restore = module.restore_published_leaf
+
+
+def restore_then_fail(directory_fd: int, name: str, backup: str) -> None:
+    real_restore(directory_fd, name, backup)
+    if name == module.ICON_NAME:
+        raise OSError(errno.EIO, "injected after successful restore")
+
+
+diagnostics = io.StringIO()
+module.unlink_known_file = interrupt_after_removal
+module.restore_published_leaf = restore_then_fail
+try:
+    with contextlib.redirect_stderr(diagnostics):
+        module.uninstall_launcher(str(late_home))
+except OSError as error:
+    if error is not primary:
+        raise
+else:
+    raise RuntimeError("expected the original removal failure")
+finally:
+    module.restore_published_leaf = real_restore
+    module.unlink_known_file = real_unlink
+if launcher_state(late_home) != late_state:
+    raise RuntimeError("late restore error changed the previous launcher")
+if "unable to confirm rollback of the application icon" not in diagnostics.getvalue():
+    raise RuntimeError("late restore error was not described as an uncertain result")
+assert_no_private_artifacts(late_home)
+
+
+# Fail the last publication, then one restore and the cleanup of another
+# entry. The original error must survive both warnings in that order.
+def check_mixed_install(failed_name: str, failed_label: str) -> None:
+    mixed_home = test_root / f"mixed-backup-errors-{failed_name}"
+    module.install_launcher(str(mixed_home), str(old_target), str(old_icon))
+    desktop = mixed_home / "applications" / module.DESKTOP_NAME
+    icon = mixed_home / "icons/hicolor/scalable/apps" / module.ICON_NAME
+    link = mixed_home / module.APP_ID / "launch"
+    original = {leaf: (leaf.lstat(), path_state(leaf)) for leaf in (desktop, icon, link)}
+    mixed_unlink = module.os.unlink
+    restore_order: list[str] = []
+    copies: dict[str, str] = {}
+    restore_error = OSError(errno.EIO, "injected restore failure")
+    cleanup_error = OSError(errno.EACCES, "injected desktop cleanup failure")
+
+    def refuse_restore(directory_fd: int, name: str, backup: str) -> None:
+        restore_order.append(name)
+        copies[name] = backup
+        if name == failed_name:
+            raise restore_error
+        real_restore(directory_fd, name, backup)
+
+    def refuse_desktop_cleanup(name: str, *, dir_fd: int | None = None) -> None:
+        if name == copies.get(module.DESKTOP_NAME):
+            raise cleanup_error
+        mixed_unlink(name, dir_fd=dir_fd)
+
+    diagnostics = io.StringIO()
+    with (
+        patch.object(module, "restore_published_leaf", refuse_restore),
+        patch.object(module.os, "unlink", refuse_desktop_cleanup),
+        contextlib.redirect_stderr(diagnostics),
+    ):
+        fail_install_publication(mixed_home, new_target, new_icon, 3)
+    if restore_order != [module.DESKTOP_NAME, module.ICON_NAME, "launch"]:
+        raise RuntimeError(f"unexpected restore order: {restore_order}")
+    if diagnostics.getvalue() != (
+        f"Warning: unable to confirm rollback of the {failed_label}: {restore_error}.\n"
+        f"Warning: unable to confirm cleanup of the desktop entry backup: {cleanup_error}.\n"
+    ):
+        raise RuntimeError(f"unexpected mixed warnings: {diagnostics.getvalue()}")
+    for leaf, (identity, state) in original.items():
+        backup = leaf.with_name(copies[leaf.name])
+        if leaf == desktop or leaf.name == failed_name:
+            if not os.path.samestat(identity, backup.lstat()) or path_state(backup) != state:
+                raise RuntimeError(f"lost original copy of {leaf.name}")
+        elif os.path.lexists(backup):
+            raise RuntimeError(f"unexpected backup of {leaf.name}")
+        if leaf.name != failed_name:
+            if not os.path.samestat(identity, leaf.lstat()) or path_state(leaf) != state:
+                raise RuntimeError(f"unexpected state after restoring {leaf.name}")
+        elif leaf == icon:
+            if icon.read_bytes() != new_icon.read_bytes():
+                raise RuntimeError("unexpected icon after failed restore")
+        elif os.readlink(link) != str(new_target):
+            raise RuntimeError("unexpected link after failed restore")
+
+
+check_mixed_install(module.ICON_NAME, "application icon")
+check_mixed_install("launch", "launcher link")
 
 
 def expect_interrupted_install(
@@ -1529,6 +1915,8 @@ def expect_interrupted_install(
 
 
 module.shutil.which = lambda _name: None
+# The first publication must still roll back when HUP was initially ignored.
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
 for signal_number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
     data_home = test_root / f"signal-publication-{signal_number}"
     original_replace = module.os.replace
@@ -2474,6 +2862,8 @@ assert_installer_signal_log() {
     [[ -f ${log} && ! -L ${log} && -r ${log} ]] \
         || test_error "${label}: cannot verify the installer signal log."
     assert_file_not_contains "${log}" "${forbidden}" "${label}"
+    assert_file_not_contains "${log}" 'launcher helper returned status' "${label}"
+    assert_file_not_contains "${log}" 'Check the launcher files before retrying.' "${label}"
 }
 
 test_installer_signal_supervision() {
@@ -2484,8 +2874,8 @@ test_installer_signal_supervision() {
     local -a signal_names=(HUP INT TERM)
     local -a signal_statuses=(129 130 143)
 
-    # A stopped job reports a status and PID to a plain wait under job
-    # control. Require the resumed helper's own success and collection.
+    # Even wait -f can retain the stop status if Bash launched a monitored
+    # job. Check how it starts as well as the resumed helper's real status.
     python3 -I -B - "${COPIED_PROJECT}/install-gui.sh" "${TEST_ROOT}" <<'PY_STOPPED_HELPER'
 from contextlib import suppress
 from pathlib import Path
@@ -2496,6 +2886,51 @@ import subprocess
 import sys
 import tempfile
 import time
+
+# A helper exit code alone says nothing about a signal to the wrapper.
+with tempfile.TemporaryDirectory(dir=sys.argv[2]) as work:
+    root = Path(work).resolve(strict=True)
+    (root / "install-gui.sh").write_bytes(Path(sys.argv[1]).read_bytes())
+    (root / "download-video-gui.sh").touch(mode=0o700)
+    (root / "private-launcher-manager.py").write_text(
+        "import os, signal, sys\n"
+        "if sys.argv[1] != os.environ['ACTION']: sys.exit(80)\n"
+        "if os.environ['STATUS'] == 'kill': signal.raise_signal(signal.SIGKILL)\n"
+        "if os.environ['NOTE']: print('helper note', file=sys.stderr)\n"
+        "sys.exit(int(os.environ['STATUS']))\n",
+        encoding="utf-8",
+    )
+    for action in ("install", "uninstall"):
+        for code in (0, 65, 70, 75, 129, 130, 137, 143):
+            summary = b""
+            if code in (129, 130, 137, 143):
+                summary = (f"Error: launcher helper returned status {code}. "
+                           "Check the launcher files before retrying.\n").encode()
+            for mode in ("quiet", "note", "closed"):
+                command = ["bash", "./install-gui.sh", action]
+                expected = summary
+                if mode == "note":
+                    expected = b"helper note\n" + summary
+                if mode == "closed":
+                    command = ["bash", "-c", 'exec 2>&-; exec "$@"', "closed", *command]
+                    expected = b""
+                result = subprocess.run(
+                    command, cwd=work, capture_output=True, timeout=10, check=False,
+                    env=dict(os.environ, XDG_DATA_HOME=work, ACTION=action, STATUS=str(code),
+                             NOTE="yes" if mode == "note" else ""),
+                )
+                if (result.returncode, result.stdout, result.stderr) != (int(code != 0), b"", expected):
+                    raise RuntimeError(("helper status", action, code, mode, result))
+
+    # Bash can add its own termination notice. Require the wrapper's
+    # advice exactly once even when the helper could not run cleanup.
+    result = subprocess.run(
+        ["bash", "./install-gui.sh", "uninstall"], cwd=work, capture_output=True, timeout=10,
+        env=dict(os.environ, XDG_DATA_HOME=work, ACTION="uninstall", STATUS="kill", NOTE=""),
+    )
+    advice = b"Error: launcher helper returned status 137. Check the launcher files before retrying."
+    if result.returncode != 1 or result.stdout or result.stderr.splitlines().count(advice) != 1:
+        raise RuntimeError(("terminated helper", result))
 
 # The helper cannot exit successfully until the controller resumes it.
 helper = """
@@ -2516,13 +2951,17 @@ wait() {
     builtin wait "$@" || rc=$?
     printf 'wait %s %s\n' "${completed_pid:-missing}" "$rc"
     # The fixture still owns a stopped job if the wrapper returns early.
-    if ((rc != 0)); then builtin wait -f "$INSTALLER_HELPER_PID" || :; fi
-    # If the controller resumes us before Bash handles STOP, also check
-    # the termination-only mode required with inherited job control.
-    if [[ $- == *m* && $1 != -f ]]; then exit 83; fi
+    if ((rc != 0)); then
+        local cleanup_rc=0
+        builtin wait -f "$INSTALLER_HELPER_PID" || cleanup_rc=$?
+        printf 'cleanup wait %s\n' "$cleanup_rc"
+    fi
+    if [[ $- == *m* || $1 != -f ]]; then exit 83; fi
     return "$rc"
 }
 source ./install-gui.sh uninstall
+[[ $- == *m* ]] || exit 84
+printf 'restored\n'
 '''
 with tempfile.TemporaryDirectory(dir=sys.argv[2]) as work:
     root = Path(work).resolve(strict=True)
@@ -2546,6 +2985,10 @@ with tempfile.TemporaryDirectory(dir=sys.argv[2]) as work:
             try:
                 if int(stat.read_bytes().rsplit(b") ", 1)[1].split()[1]) != wrapper.pid:
                     raise RuntimeError("unexpected launcher parent")
+                # The wrapper leads a new session. A monitored job would
+                # lead its own group even if monitor were disabled later.
+                if os.getpgid(pid) != wrapper.pid:
+                    raise RuntimeError("launcher started with job control enabled")
                 signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
                 try:
                     deadline = time.monotonic() + 3
@@ -2565,8 +3008,9 @@ with tempfile.TemporaryDirectory(dir=sys.argv[2]) as work:
             finally:
                 os.close(descriptor)
             output, errors = wrapper.communicate(timeout=5)
-            if early or wrapper.returncode or output != f"resumed\nwait {pid} 0\n".encode("ascii") or stat.exists():
-                raise RuntimeError(("launcher did not collect the resumed helper", early, output, errors, wrapper.returncode))
+            expected = f"resumed\nwait {pid} 0\nrestored\n".encode("ascii")
+            if early or wrapper.returncode or output != expected or stat.exists():
+                raise RuntimeError(("unexpected launcher wait or return", early, output, errors, wrapper.returncode))
         finally:
             if wrapper.poll() is None:
                 # Let the wrapper retire its own helper even if observation
@@ -2604,6 +3048,8 @@ PY_STOPPED_HELPER
     bash -c '
         set -euo pipefail
         source "$1"
+        set_installer_shutdown_traps
+        handlers=$(trap -p HUP INT TERM)
         probes=0
         mapfile() {
             ((++probes))
@@ -2613,6 +3059,7 @@ PY_STOPPED_HELPER
         INSTALLER_HELPER_PID=$2
         INSTALLER_HELPER_PHASE=waiting
         request_installer_shutdown TERM 143
+        [[ $(trap -p HUP INT TERM) == "$handlers" ]] || exit 92
         request_installer_shutdown INT 130
         [[ ${probes} == 2 && ${INSTALLER_REQUESTED_EXIT_STATUS} == 143 ]]
     ' bash "${installer_source_copy}" "${decoy_pid}" || waiting_status=$?
@@ -2754,6 +3201,20 @@ EOF_SIGNAL_VALIDATOR
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ ${1-} == -I && ${2-} == -B && ${3-} == - ]]; then
+    # HUP, INT and TERM must already be ignored in the wrapper before
+    # it forks the sender. Setting traps in the child leaves a gap.
+    ignored=''
+    while read -r field value; do
+        if [[ ${field} == SigIgn: ]]; then
+            ignored=${value}
+            break
+        fi
+    done <"/proc/${PPID}/status"
+    [[ ${ignored} =~ ^[[:xdigit:]]+$ ]] || exit 71
+    (((16#${ignored} & 0x4003) == 0x4003)) || exit 72
+    # Replay the second interrupt on the signal sender alone. It must
+    # survive to cancel the helper that still inherits INT ignored.
+    kill -INT -- "$$"
     exec "${REAL_PYTHON:?}" "$@"
 fi
 exec "${0%/*}/"$'delay) \nshim' "${0%/*}/delay.sh" "$@"
@@ -3117,8 +3578,11 @@ test_installer_allocation_failure_cleanup() {
         "${COPIED_PROJECT}/private-launcher-manager.py" \
         "${TEST_ROOT}/installer-allocation-failures" \
         "${COPIED_PROJECT}/download-video-gui.sh" <<'PYTHON_ALLOCATION_FAILURES'
+import contextlib
 import errno
 import importlib.util
+import io
+import os
 import pathlib
 import sys
 from unittest import mock
@@ -3284,6 +3748,94 @@ else:
 finally:
     module.os.write = original_write
 assert_no_staging(data_home)
+
+
+def check_io_diagnostic(action, failure, operation, number):
+    data = test_root / f"diagnostic-{action}-{failure}-{number}"
+    data.mkdir(mode=0o700)
+    if failure == "inspect":
+        (data / "applications").mkdir(mode=0o700)
+    argv = [helper_path, action, "--data-home", str(data)]
+    if action == "install":
+        argv += ["--launcher-target", launcher_target, "--icon-source", str(test_root / "missing-icon.svg")]
+    injected = OSError(number, "injected message", "unrelated name")
+    injected.add_note("unrelated note")
+    original_stat, original_write, original_replace = os.stat, os.write, os.replace
+    original_mkdir, original_symlink = os.mkdir, os.symlink
+    staging_name = ""
+    calls = 0
+
+    def mkdir(name, *args, **kwargs):
+        if failure == "stage-mkdir" and kwargs.get("dir_fd") is not None and name.startswith(".install."):
+            raise injected
+        return original_mkdir(name, *args, **kwargs)
+
+    def symlink(source, target, **kwargs):
+        if failure == "stage-link" and target == "launch" and kwargs.get("dir_fd") is not None:
+            raise injected
+        return original_symlink(source, target, **kwargs)
+
+    def inspect(name, *args, **kwargs):
+        nonlocal staging_name
+        # The cleanup path inspects the same name again before rmdir.
+        if (failure == "stage-inspect" and not staging_name and kwargs.get("dir_fd") is not None
+                and isinstance(name, str) and name.startswith(".install.")):
+            staging_name = name
+            raise injected
+        if failure == "inspect" and name == "applications" and kwargs.get("dir_fd") is not None:
+            raise injected
+        return original_stat(name, *args, **kwargs)
+
+    def write(fd, payload):
+        nonlocal calls
+        if failure in ("desktop", "icon") and fd > 2:
+            suffix = ".desktop" if failure == "desktop" else ".tmp"
+            if os.readlink(f"/proc/self/fd/{fd}").endswith(suffix):
+                calls += 1
+                if calls == 1:
+                    return original_write(fd, payload[:7])
+                raise injected
+        return original_write(fd, payload)
+
+    def publish(source, target, **kwargs):
+        if failure == "publish" and source == target == "launch":
+            raise injected
+        if failure == "publish-icon" and target == module.ICON_NAME and source.endswith(".tmp"):
+            raise injected
+        if failure == "publish-desktop" and target == module.DESKTOP_NAME and source.endswith(".desktop"):
+            raise injected
+        return original_replace(source, target, **kwargs)
+
+    out, err = io.StringIO(), io.StringIO()
+    with (mock.patch.object(sys, "argv", argv), mock.patch.object(module.os, "stat", inspect),
+          mock.patch.object(module.os, "mkdir", mkdir), mock.patch.object(module.os, "symlink", symlink),
+          mock.patch.object(module.os, "write", write), mock.patch.object(module.os, "replace", publish),
+          mock.patch.object(module, "install_shutdown_signal_handlers"),
+          mock.patch.object(module, "enable_immediate_shutdown_delivery"),
+          contextlib.redirect_stdout(out), contextlib.redirect_stderr(err)):
+        status = module.main()
+    code = f"(errno={number}, code={errno.errorcode[number]})"
+    message = f"Error: unable to {operation.format(data=data, stage=staging_name)} {code}.\n"
+    if (status, out.getvalue(), err.getvalue()) != (70, "", message):
+        raise AssertionError((action, failure, status, out.getvalue(), err.getvalue(), message))
+    if failure in ("desktop", "icon") and calls != 2:
+        raise AssertionError("partial write not reached")
+    assert_no_staging(data)
+    if any(path.is_symlink() or path.is_file() for path in data.rglob("*")):
+        raise AssertionError("unexpected launcher publication")
+
+
+for action in ("install", "uninstall"):
+    check_io_diagnostic(action, "inspect", "inspect installation directory: {data}/applications", errno.EACCES)
+check_io_diagnostic("install", "desktop", "prepare the desktop entry", errno.ENOSPC)
+check_io_diagnostic("install", "icon", "prepare the application icon", errno.ENOSPC)
+check_io_diagnostic("install", "stage-mkdir", "prepare the launcher staging directory", errno.ENOSPC)
+check_io_diagnostic("install", "stage-inspect", "inspect installation directory: {data}/" + module.APP_ID + "/{stage}", errno.EIO)
+check_io_diagnostic("install", "stage-link", "prepare the launcher link", errno.EACCES)
+check_io_diagnostic("install", "publish", "publish the launcher link: {data}/" + module.APP_ID + "/launch", errno.EIO)
+for number in (errno.EACCES, errno.ENOSPC):
+    check_io_diagnostic("install", "publish-icon", "publish the application icon", number)
+    check_io_diagnostic("install", "publish-desktop", "publish the desktop entry", number)
 PYTHON_ALLOCATION_FAILURES
 }
 

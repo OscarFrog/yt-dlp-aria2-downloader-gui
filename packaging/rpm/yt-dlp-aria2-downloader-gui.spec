@@ -18,6 +18,7 @@ Requires:       coreutils
 Requires:       diffutils
 Requires:       findutils
 Requires:       grep
+Requires:       rpm
 Requires:       sed
 Requires:       util-linux
 Requires:       aria2 >= 1.37.0
@@ -31,9 +32,11 @@ Requires:       hicolor-icon-theme
 Requires(post): bash
 Requires(post): coreutils
 Requires(post): diffutils
+Requires(post): python3
 Requires(post): util-linux
 Requires(preun): bash
 Requires(preun): coreutils
+Requires(preun): python3
 Requires(preun): util-linux
 Suggests:       firefox
 
@@ -49,7 +52,8 @@ bash packaging/install-tree.sh "%{buildroot}" "%{version}" "%{_libexecdir}/yt-dl
 install -D -m 0644 LICENSE "%{buildroot}%{_licensedir}/%{name}/LICENSE"
 %check
 desktop-file-validate --no-hints "%{buildroot}%{_datadir}/applications/yt-dlp-aria2-downloader.desktop"
-test "$("%{buildroot}%{_bindir}/yt-dlp-aria2-downloader" --version)" = "yt-dlp-aria2-downloader version %{version}"
+packaged_version=$("%{buildroot}%{_bindir}/yt-dlp-aria2-downloader" --version) || exit $?
+test "$packaged_version" = "yt-dlp-aria2-downloader version %{version}"
 
 %post
 helper="%{_libexecdir}/yt-dlp-aria2-downloader/package-user-cleanup.sh"

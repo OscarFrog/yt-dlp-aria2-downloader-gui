@@ -64,10 +64,24 @@ packages=(./*-1.fc45.x86_64.rpm)
 (( ${#packages[@]} == 1 )) && [[ -f ${packages[0]} ]] && bash ./install-fedora.sh "${packages[0]}"
 ```
 
+Si la dernière commande ne lance rien, vérifiez qu’un seul fichier du
+répertoire courant correspond à `*-1.fc45.x86_64.rpm`. L’installateur
+accepte un lien vers un fichier ordinaire dont le nom se termine par
+`.rpm`. Il refuse un dossier portant ce suffixe avant d’examiner le
+paquet (code 64).
+
 Lancez l’installateur depuis votre compte, sans le préfixer par `sudo`.
 Il appelle `sudo` pour les opérations système. Il refuse de démarrer sous
 root (code 77), y compris pour un RPM de développement. Les runtimes sont
 ainsi installés et vérifiés sous le compte qui utilisera l’application.
+
+L’installateur a besoin de la commande `awk`, fournie par le paquet
+`gawk` de Fedora. Après avoir contrôlé la plateforme, il vérifie la
+présence des commandes requises, dont `awk` et `sudo`, avant d’ouvrir
+le RPM. Il indique la première commande manquante de cette liste et se
+termine alors avec le code 127. Si `grep`, `uname` ou `rpm` manque dès
+la détection de la plateforme, il ne peut pas la confirmer et se termine
+avec le code 69.
 
 Utilisez le bootstrap plutôt qu'une installation directe du RPM sur une Fedora
 fraîche. Il vérifie les signatures, active RPM Fusion Free si nécessaire,
@@ -75,16 +89,54 @@ remplace `ffmpeg-free` par le `ffmpeg` complet, installe les dépendances et
 prépare les runtimes yt-dlp et Deno vérifiés propres à l'utilisateur.
 
 L’installateur vérifie le RPM de l’application dans un trousseau isolé avant
-d’activer RPM Fusion. Il importe la clé de l’application dans la base système
-une fois les dépendances multimédias installées. En cas d’interruption,
-consultez les avertissements et l’historique DNF. Les changements apportés
-aux clés, dépôts et paquets partagés ne sont pas annulés automatiquement.
+d’activer RPM Fusion. Si `ffmpeg-free` est installé, DNF le remplace d’abord
+par `ffmpeg`. Sinon, DNF demande `ffmpeg` et six autres dépendances ensemble.
+L’installateur importe la clé de l’application seulement après la réussite
+de cette transaction. L’installation du RPM de l’application résout ensuite
+les dépendances restantes.
+
+En cas d’interruption, consultez les avertissements et l’historique DNF.
+Les changements apportés aux clés, dépôts et paquets partagés ne sont pas
+annulés automatiquement.
+Gardez le flux de sortie ouvert jusqu’à la fin de l’installation. Si le
+programme qui lit la sortie ferme le tube trop tôt, l’installateur peut
+s’arrêter avant d’afficher les derniers avertissements.
+Si le nettoyage échoue, un dossier de préparation peut rester dans
+`/tmp`. Le code 70 peut aussi survenir après l’installation du paquet.
+Consultez le diagnostic et l’historique DNF avant de réessayer.
+
 La révision du paquet de configuration RPM Fusion Free peut évoluer sous
 Fedora 45. L’installateur vérifie le nom, l’époque RPM, la version de Fedora
 et l’architecture. La signature du paquet téléchargé doit aussi être validée
 avec le certificat attendu.
 Si la base RPM locale ne permet pas de déterminer si RPM Fusion Free ou
 `ffmpeg-free` est installé, l’installateur s’arrête et indique le contrôle en échec.
+
+Si RPM ne peut pas confirmer l’installation de l’application ou de
+`ffmpeg`, ou identifier le fournisseur de `ffmpeg`, l’installateur
+indique le contrôle en échec et conserve le code de sortie de RPM.
+Le rapport donne le fournisseur du paquet FFmpeg installé et la version
+de la commande `ffmpeg` exécutée. Si vous avez plusieurs copies, vérifiez
+laquelle votre `PATH` sélectionne.
+
+Si l’installateur ne trouve pas une commande requise, vérifiez votre
+`PATH`. Si le gestionnaire des programmes ne démarre pas, vérifiez que le
+fichier indiqué existe et qu’il est exécutable.
+
+L’installateur prépare yt-dlp et Deno après avoir vérifié les paquets
+installés. Si cette mise à jour échoue, il indique l’étape concernée,
+conserve le code de sortie du gestionnaire et s’arrête avant de chercher
+les chemins des deux programmes.
+
+Si la recherche du chemin ou la lecture de la version échoue pour yt-dlp
+ou Deno, l’installateur nomme le programme concerné et conserve le code
+de sortie de la commande en échec. Si la commande de version réussit mais
+que la première ligne est vide, l’installateur renvoie le code 65.
+
+Avant d’annoncer la réussite de l’installation, l’installateur vérifie
+que l’application, FFmpeg et aria2 renvoient chacun une version. Si un
+contrôle échoue ou si la première ligne est vide, il nomme le programme
+concerné et se termine avec le code 65.
 
 Avec le RPM, le lanceur et son icône sont installés automatiquement dans le menu des applications.
 **Ne lancez pas `install-gui.sh` après l’installation d’un paquet.**
@@ -132,13 +184,19 @@ chmod +x test-static.sh tests/*.sh
 Pour ZIP/Git, conservez le dossier source : le lanceur pointe vers celui-ci.
 Après un déplacement, relancez `./install-gui.sh install`.
 
+Si `install-gui.sh` signale que son programme auxiliaire a renvoyé le code
+129, 130, 137 ou 143 pendant l’installation ou le retrait, vérifiez les fichiers
+du lanceur avant de réessayer. La commande renvoie 1 même si les fichiers
+ont déjà changé.
+
 ### Prérequis
 
 Fedora 45 x86_64 pour les runtimes gérés, avec :
 
 - Bash **5.3 ou plus récent**, Python **3.15 ou plus récent**, aria2 **1.37.0 ou plus récent** ;
 - FFmpeg et `ffprobe`, Zenity, certificats CA, curl, GnuPG et unzip ;
-- GNU coreutils/grep, diffutils (`cmp`), findutils et util-linux (`setsid`, `flock`) ;
+- La commande `rpm` pour vérifier l’architecture, GNU coreutils/grep,
+  diffutils (`cmp`), findutils et util-linux (`setsid`, `flock`) ;
 - pidfds Linux et WNOWAIT utilisables, informations procfs des processus/threads lisibles.
 
 L’interface graphique a besoin de l’utilitaire `locale` et d’une locale UTF-8
@@ -204,8 +262,10 @@ Depuis un dossier ZIP ou Git, utilisez plutôt :
    Le fichier peut déjà s’y trouver.
    Après un succès, utilisez
    **Open folder** (ouvrir le dossier), **New download** (nouveau téléchargement) ou **Close** (fermer).
-   Si le nettoyage échoue ou si l’application n’est plus disponible pour un
-   nouveau téléchargement, le fichier reste dans le dossier de destination.
+   L’ouverture du dossier nécessite `xdg-open` du paquet `xdg-utils` et un
+   gestionnaire de fichiers configuré. Si le dossier ne s’ouvre pas, si le
+   nettoyage échoue ou si l’application n’est plus disponible pour un nouveau
+   téléchargement, le fichier reste dans le dossier de destination.
 
 Si la fenêtre de fin ou le terminal signale que le son atteint la fin
 prévue mais que les dernières images n’ont pas pu être vérifiées, le
@@ -606,8 +666,13 @@ sudo dnf remove yt-dlp-aria2-downloader-gui
 
 La désinstallation finale du RPM tente de nettoyer les runtimes gérés vérifiés
 et les anciens fichiers utilisateur reconnus. Les mises à niveau les préservent.
-Le nettoyage automatique ignore sans avertissement les répertoires personnels
-absents ou appartenant à un autre compte. Les échecs de nettoyage restent signalés.
+Le nettoyage automatique concerne uniquement les comptes énumérés par le
+système. Si la recherche échoue ou dépasse le délai, il émet un avertissement
+et traite les comptes locaux disponibles. Il ignore sans avertissement les
+répertoires personnels absents ou appartenant à un autre compte. Les échecs
+de nettoyage restent signalés.
+Si un chemin personnalisé et le chemin par défaut désignent le même
+répertoire de données, le nettoyage du répertoire par défaut s’applique.
 Le nettoyage des paquets conserve les liens des lanceurs portables.
 
 Pour un lanceur installé depuis une archive ZIP portable ou un checkout Git, exécutez depuis son dossier source :
@@ -616,10 +681,43 @@ Pour un lanceur installé depuis une archive ZIP portable ou un checkout Git, ex
 ./install-gui.sh uninstall
 ```
 
-Si une modification du lanceur est interrompue ou si sa restauration échoue,
-recherchez les fichiers cachés `.*.recovery.*.backup` à côté de l’entrée de
+L’installateur portable doit pouvoir lire et traverser chaque dossier parent.
+En cas de refus `EACCES`, vérifiez l’accès au chemin indiqué. L’installateur
+précise quel dossier il n’a pas pu inspecter ou quel lien il n’a pas pu
+publier. Pour l’entrée de bureau et l’icône, il indique si l’échec a eu
+lieu lors de la préparation du fichier ou de sa publication. Le code
+`ENOSPC` signale un manque de place sur le système de fichiers. Si l’installateur
+ne peut pas confirmer un chemin lors d’une seconde vérification, consultez
+la cause indiquée avant de réessayer.
+
+Si un fichier ordinaire ou un dossier occupe la place du lien `launch`,
+l’installation et la désinstallation s’arrêtent avant de modifier les droits
+du dossier du lanceur ou de nettoyer les anciens fichiers temporaires.
+Vérifiez cet élément avant de réessayer.
+
+Si un signal interrompt `desktop-file-validate`, l’installateur indique
+le numéro du signal et conserve le lanceur précédent. Réessayez lorsque
+le validateur peut terminer son travail.
+
+L’installateur exige un chemin de données absolu. Vérifiez `XDG_DATA_HOME`
+si cette variable est définie et non vide. Sinon, vérifiez `HOME`, qui
+détermine le chemin par défaut.
+
+Conservez une copie de toute entrée `yt-dlp-aria2-downloader.desktop`
+personnalisée dans `$XDG_DATA_HOME/applications` (par défaut
+`~/.local/share/applications`). L’installateur portable remplace cette
+entrée à l’installation et la retire à la désinstallation.
+Si le lanceur est incomplet, la désinstallation ne retire que les éléments
+qu’elle a pu sauvegarder. Une erreur de sauvegarde arrête le retrait.
+
+Après une interruption ou un avertissement sur la restauration, vérifiez
+les fichiers installés. La modification ou son annulation peut déjà être
+terminée. Recherchez les fichiers cachés `.*.recovery.*.backup` à côté de l’entrée de
 bureau, de l’icône ou du lien de lancement. Les exécutions suivantes de
 l’installateur conservent ces copies pour une récupération manuelle.
+Un avertissement de nettoyage de la sauvegarde signifie qu’un second nom
+peut subsister même si le fichier d’origine est en place. Vérifiez le fichier
+installé avant de restaurer une copie.
 
 ## Documentation complémentaire
 
