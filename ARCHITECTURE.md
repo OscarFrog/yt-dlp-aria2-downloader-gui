@@ -925,11 +925,13 @@ No signal or new session lookup follows a collection failure.
 Monotonic TERM/KILL deadlines govern timed commands. A failed polling sleep
 falls back to a delay without descriptors. If both delays fail, the helper
 continues observing the session with the same deadlines and wait ownership.
-Duplicate ordinary graceful
-signals retain the first requested status and do not shorten the initial grace
-period. Outer KILL escalation instead sends CONT to a non-leaf supervisor: the
-helper treats CONT as a force request only after a graceful signal has already
-been recorded, then KILLs its own pinned private session. Before that first
+The supervisor preserves the first shutdown signal and the original grace
+deadline. Requests pending at a poll share one delivery attempt. A request
+received during that attempt schedules another pass even if the first
+delivery failed. Failure alone does not schedule a retry.
+An outer supervisor requests escalation with CONT. The helper treats CONT
+as a force request only after a graceful signal has already been recorded,
+then sends KILL to its own pinned private session. Before that first
 signal, CONT has no force effect. An outer supervisor does not KILL this helper
 while it still has children, including the pinned zombie leader; it must reap
 them first. After the deadline or force request, KILL delivery repeats while

@@ -345,14 +345,14 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
     if status := capability_status():
         return status
     requested = 0
-    count = 0
+    pending = False
     force_requested = False
 
     def remember(number, _frame):
-        nonlocal requested, count
+        nonlocal requested, pending
         if not requested:
             requested = number
-        count += 1
+        pending = True
 
     def force(_number, _frame):
         nonlocal force_requested
@@ -396,7 +396,6 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
     starting = True
     escalation = None
     timed_out = False
-    sent_count = 0
     queued = None
     kill_sent = False
     while True:
@@ -436,9 +435,10 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
         now = time.monotonic()
         delivery = None
         skip_leader = False
-        if requested and sent_count != count:
+        if pending:
             delivery = requested
-            sent_count = count
+            # A request received during delivery needs another pass.
+            pending = False
             if escalation is None:
                 escalation = now + grace
         elif escalation is None and now >= deadline:

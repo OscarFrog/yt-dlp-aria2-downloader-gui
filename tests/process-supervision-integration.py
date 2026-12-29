@@ -4767,6 +4767,51 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
             self.assertFalse(state['replacement_signaled'], 'signaled an unrelated recycled PID')
             close.assert_called_once_with(900001)
 
+    def test_shutdown_pending_at_fork_and_during_delivery(self):
+        module = self.supervisor_module()
+        pid = 42000
+        handlers = {}
+        attempts = []
+
+        def mask(how, signals):
+            if how == signal.SIG_BLOCK:
+                self.assertIn(signal.SIGHUP, signals)
+                return set()
+            self.assertEqual((how, signals), (signal.SIG_SETMASK, set()))
+            fork.assert_called_once_with()
+            # A HUP queued during a successful fork runs upon unblocking.
+            handlers[signal.SIGHUP](signal.SIGHUP, None)
+
+        def deliver(session, number, *, skip_leader):
+            attempts.append((pause.call_count, session, number, skip_leader))
+            if len(attempts) == 1:
+                handlers[signal.SIGTERM](signal.SIGTERM, None)
+                return accepted
+            return False
+
+        # The leader has exited but its private session is still active.
+        # The second attempt is refused. It must not be retried on every
+        # poll or move the original grace deadline from 2 to 2.5.
+        for accepted in (True, False):
+            attempts.clear()
+            handlers.clear()
+            with (self.subTest(accepted=accepted),
+                  mock.patch.object(module, 'check_capabilities'),
+                  mock.patch.object(signal, 'signal', side_effect=handlers.__setitem__),
+                  mock.patch.object(signal, 'pthread_sigmask', side_effect=mask),
+                  mock.patch.object(os, 'fork', return_value=pid) as fork,
+                  mock.patch.object(os, 'waitid', return_value=object()),
+                  mock.patch.object(os, 'waitpid', return_value=(pid, 0)) as reap,
+                  mock.patch.object(time, 'monotonic', side_effect=[0, 1, 1.5, 1.75, 2]),
+                  mock.patch.object(time, 'sleep') as pause,
+                  mock.patch.object(module, 'session_alive', side_effect=[True] * 4 + [False]),
+                  mock.patch.object(module, 'signal_session', side_effect=deliver)):
+                self.assertEqual(module.supervise(['unused-command'], 10, 1), 129)
+                self.assertEqual(attempts, [(0, pid, signal.SIGHUP, False),
+                                            (1, pid, signal.SIGHUP, False),
+                                            (3, pid, signal.SIGKILL, False)])
+                reap.assert_called_once_with(pid, 0)
+
     def test_timeout_handoff_skips_the_leader_only_after_an_accepted_term(self):
         module = self.supervisor_module()
         leader, member = 42000, 42001
