@@ -24,6 +24,7 @@ readonly PROFILE_LABEL_VIDEO='Complete video (MKV)'
 readonly PROFILE_LABEL_YOUTUBE_HLS='YouTube video - Firefox cookies (HLS/MKV)'
 readonly PROFILE_LABEL_AUDIO='Audio track (native format)'
 readonly PROGRESS_DIALOG_WIDTH=700
+readonly DESTINATION_RETRY_ADVICE='Check the destination folder before retrying. The file may already be there.'
 readonly LOG_RETENTION_DAYS=15
 readonly LOG_MAX_BYTES=8388608
 # Both redactors need a fixed pattern even when output fails during EXIT.
@@ -3743,7 +3744,6 @@ run_progress_dialog() {
     local shutdown_confirmed=true
     local cancellation_text='The download was canceled.'
     local dialog_failure=''
-    local retry_advice='Check the destination folder before retrying. The file may already be there.'
 
     begin_signal_registration
     # On Linux an O_RDWR guard lets each child open its own direction
@@ -3874,7 +3874,7 @@ run_progress_dialog() {
             append_session_diagnostic \
                 "${PROGRESS_DIALOG_ERROR_FILE}" \
                 'Progress dialog diagnostic:'
-            show_error_with_log 'Download failed' "${dialog_failure} ${retry_advice}"
+            show_error_with_log 'Download failed' "${dialog_failure} ${DESTINATION_RETRY_ADVICE}"
             exit 1
         fi
     fi
@@ -3887,7 +3887,7 @@ run_progress_dialog() {
         append_session_diagnostic \
             "${PROGRESS_MONITOR_ERROR_FILE}" \
             'Progress monitor diagnostic:'
-        show_error_with_log 'Download failed' "${monitor_failure} ${retry_advice}"
+        show_error_with_log 'Download failed' "${monitor_failure} ${DESTINATION_RETRY_ADVICE}"
         exit 1
     fi
 
@@ -3902,13 +3902,13 @@ run_progress_dialog() {
             fi
             show_error_with_log \
                 'Download failed' \
-                "Worker shutdown could not be confirmed within the time limit. ${retry_advice}"
+                "Worker shutdown could not be confirmed within the time limit. ${DESTINATION_RETRY_ADVICE}"
             exit 1
         fi
     fi
 
     if [[ -z ${worker_status} ]]; then
-        show_error_with_log 'Download failed' "The download worker exit status is unavailable. ${retry_advice}"
+        show_error_with_log 'Download failed' "The download worker exit status is unavailable. ${DESTINATION_RETRY_ADVICE}"
         exit 1
     fi
     WORKER_STATUS=${worker_status}
@@ -4075,7 +4075,7 @@ handle_worker_result() {
         if ! resolve_confirmed_final_path confirmed_path; then
             show_error_with_log \
                 'Download failed' \
-                'The downloader completed, but the final media file could not be confirmed inside the selected destination folder.'
+                "The downloader completed, but the final media file could not be confirmed inside the selected destination folder. ${DESTINATION_RETRY_ADVICE}"
             exit 1
         fi
         show_success_dialog "${confirmed_path}"

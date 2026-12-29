@@ -198,10 +198,10 @@ Depuis un dossier ZIP ou Git, utilisez plutôt :
    l’outil fournit une valeur reconnue pour chacun. **Cancel** demande l’arrêt.
    Si le fichier est déjà enregistré et le résultat confirmé, l’interface peut
    encore indiquer la fin du téléchargement. Dans ce cas, toute erreur de
-   publication signalée reste prioritaire. En cas d’erreur technique pendant
-   le suivi de la progression ou juste après la fermeture de la fenêtre,
-   vérifiez le dossier de destination avant de réessayer. Le fichier peut
-   déjà s’y trouver.
+   publication signalée reste prioritaire. Si le suivi de la progression
+   échoue ou si l’application ne peut pas confirmer le résultat du
+   téléchargement, vérifiez le dossier de destination avant de réessayer.
+   Le fichier peut déjà s’y trouver.
    Après un succès, utilisez
    **Open folder** (ouvrir le dossier), **New download** (nouveau téléchargement) ou **Close** (fermer).
 

@@ -193,9 +193,9 @@ From a ZIP or Git directory instead:
    reports a recognized value for each. **Cancel** requests a stop. If the file
    has already been saved and the result is confirmed, the GUI can still show
    completion. In that case, any reported publication error takes precedence.
-   If a technical error occurs during progress tracking or just after the
-   dialog closes, check the destination folder before retrying. The file
-   may already be there.
+   If progress tracking fails or the app cannot confirm the download
+   result, check the destination folder before retrying. The file may
+   already be there.
    After success, use **Open folder**, **New download** or **Close**.
 
 If the completion dialog or terminal warns that the audio reached the

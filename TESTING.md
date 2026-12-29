@@ -5278,8 +5278,9 @@ without entering wait. After a terminal state, exercise the independent
 group veto, collection of status 23 and preservation of an earlier 143.
 For GUI completion before group confirmation, check a valid result and a
 NUL-bearing record after collecting status zero. With no result record,
-require the final file diagnostic for an exact PID marker and the startup
-diagnostic if the marker is also missing. Check the media bytes in both cases.
+require the final file diagnostic and destination advice for an exact PID
+marker and the startup diagnostic alone if the marker is also missing.
+Check the media bytes in both cases.
 Refuse missing, mismatched or extended PGID records, an unconfirmed stop,
 an absent status, an engine error, a technical startup failure or a pending
 track selection.

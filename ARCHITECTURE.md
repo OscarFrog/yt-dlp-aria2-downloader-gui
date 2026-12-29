@@ -355,7 +355,10 @@ claiming post-return immutability.
    missing-catalogue diagnostic. The GUI returns 1 for either failure.
    A late Cancel may also accept a collected status of 143 after confirmed
    shutdown and path resolution. A readable record never turns a missing
-   status or a technical failure into success. Completion actions require
+   status or a technical failure into success. If the worker returns zero
+   but the final path cannot be confirmed, advise checking the destination
+   before retrying, even when the worker finished before the progress dialog.
+   Completion actions require
    exact button labels even under inherited case-insensitive matching. Open
    folder requires status zero and an empty response.
    Once the final path is confirmed, a timeout or technical failure of the

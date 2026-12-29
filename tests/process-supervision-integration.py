@@ -8462,7 +8462,8 @@ exit 93
         startup = b'error The download process exited during startup with status 0.\n'
         unknown = b'error The download process group could not be confirmed during startup.\n'
         unconfirmed = (b'error The downloader completed, but the final media file could not be '
-                       b'confirmed inside the selected destination folder.\n')
+                       b'confirmed inside the selected destination folder. '
+                       b'Check the destination folder before retrying. The file may already be there.\n')
         for case, pgid, status, message in (
             ('valid', 1, 0, f'ok {self.root}/media\n'.encode()),
             ('no-receipt', 1, 1, unconfirmed), ('absent-both', 1, 1, startup),
