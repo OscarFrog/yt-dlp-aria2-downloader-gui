@@ -839,43 +839,7 @@ worker_group_is_current() {
 
 # Direct delivery also needs the SID from this same stat record.
 process_is_direct_child_of() {
-    (($# == 4 || $# == 5)) || return 2
-    local pid=$1
-    local expected_parent=$2
-    local output_variable=$3
-    local allow_zombie=$4
-    local process_parent=''
-    local -a stat_record=()
-    local process_state=''
-    local process_start_time=''
-    local -a process_fields=()
-
-    [[ ${pid} =~ ^[1-9][0-9]*$ && ${expected_parent} =~ ^[1-9][0-9]*$ ]] \
-        || return 1
-    [[ -r /proc/${pid}/stat ]] || return 1
-    if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
-        || [[ ${stat_record[0]-} != *$'\n' ]]; then
-        return 1
-    fi
-    IFS=' ' read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
-    ((${#process_fields[@]} > 19)) || return 1
-    process_state=${process_fields[0]}
-    process_parent=${process_fields[1]}
-    process_start_time=${process_fields[19]}
-
-    [[ ${process_parent} == "${expected_parent}" &&
-        ${process_state} != X ]] || return 1
-    if [[ ${allow_zombie} != true && ${process_state} == Z ]]; then
-        return 1
-    fi
-    [[ ${process_start_time} =~ ^[1-9][0-9]*$ ]] || return 1
-    kill -0 -- "${pid}" 2>/dev/null || return 1
-    if (($# == 5)); then
-        [[ ${process_fields[3]} =~ ^[1-9][0-9]*$ ]] || return 1
-        printf -v "$5" '%s' "${process_fields[3]}" || return 1
-    fi
-    printf -v "${output_variable}" '%s' "${process_start_time}" || return 1
-    return 0
+    read_direct_child_start probe "$@"
 }
 
 worker_pid_is_current() {
@@ -2849,7 +2813,8 @@ initialize_gui_environment() {
     # shellcheck source=src/private-process-signals.sh
     source "${SCRIPT_DIR}/private-process-signals.sh" || exit 66
     # An older library can load successfully but lack the shutdown checks.
-    if ! declare -F process_group_is_absent process_threads_are_quiescent read_session_leader_start >/dev/null; then
+    if ! declare -F process_group_is_absent process_threads_are_quiescent \
+        read_session_leader_start read_direct_child_start >/dev/null; then
         gui_stderr 'Error: process signal library is incomplete.'
         exit 66
     fi

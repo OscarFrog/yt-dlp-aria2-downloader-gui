@@ -77,6 +77,40 @@ read_session_leader_start() {
     return 0
 }
 
+# Read one child generation. Only the GUI requires a successful probe
+# before publishing the start time and, optionally, the session ID.
+read_direct_child_start() {
+    (($# == 5 || $# == 6)) || return 2
+    [[ $1 == stat || $1 == probe ]] || return 2
+    local pid=$2 expected_parent=$3 output_variable=$4 allow_zombie=$5
+    local -a stat_record=() process_fields=()
+
+    [[ ${pid} =~ ^[1-9][0-9]*$ && ${expected_parent} =~ ^[1-9][0-9]*$ ]] \
+        || return 1
+    [[ -r /proc/${pid}/stat ]] || return 1
+    if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
+        || [[ ${stat_record[0]-} != *$'\n' ]]; then
+        return 1
+    fi
+    IFS=' ' read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
+    ((${#process_fields[@]} > 19)) || return 1
+    local process_state=${process_fields[0]} process_parent=${process_fields[1]}
+    local process_start_time=${process_fields[19]}
+
+    [[ ${process_parent} == "${expected_parent}" && ${process_state} != X ]] || return 1
+    [[ ${allow_zombie} == true || ${process_state} != Z ]] || return 1
+    [[ ${process_start_time} =~ ^[1-9][0-9]*$ ]] || return 1
+    if [[ $1 == probe ]]; then
+        kill -0 -- "${pid}" 2>/dev/null || return 1
+    fi
+    if (($# == 6)); then
+        [[ ${process_fields[3]} =~ ^[1-9][0-9]*$ ]] || return 1
+        printf -v "$6" '%s' "${process_fields[3]}" || return 1
+    fi
+    printf -v "${output_variable}" '%s' "${process_start_time}" || return 1
+    return 0
+}
+
 # Requests return 75 only before delivery or on a refused send.
 # Other failures (including close after delivery) must not trigger a retry.
 signal_owned_process() {

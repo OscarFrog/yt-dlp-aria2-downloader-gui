@@ -5241,7 +5241,7 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
         # A modeled leader can use a multiline name without changing the host's
         # process inventory. Never send a real signal to a synthetic PID.
         direct = ('process_is_running', 'process_is_session_group_leader',
-                  'read_session_leader_start', 'process_is_direct_child_of')
+                  'read_session_leader_start', 'read_direct_child_start', 'process_is_direct_child_of')
         # A failed split may still assign a plausible prefix of the ticks.
         failed_split = r'''
 read() {
@@ -5395,7 +5395,8 @@ printf '%s\n' "${child%12345}23456" >900006/stat
 mapfile() {
     builtin mapfile "$@" || exit 116
     if [[ $route == direct* && $case == swapped && $fired == false &&
-        ${*: -1} == stat_record && ${FUNCNAME[1]} == process_is_direct_child_of ]]; then
+        ${*: -1} == stat_record && ${FUNCNAME[1]} == read_direct_child_start &&
+        ${FUNCNAME[2]-} == process_is_direct_child_of ]]; then
         [[ ${stat_record[0]} == "$wrapper"$'\n' ]] || exit 117
         printf '%s\n' "$replacement" >900005/stat
         fired=true
@@ -6301,7 +6302,8 @@ test_runner_pid_has_group_identity 900001 900001 '' 123 && exit 91
         ):
             with self.subTest(source=filename), tempfile.TemporaryDirectory(dir=self.root) as root:
                 source = (PROJECT / filename).read_text(encoding='utf-8')
-                if set(names) & {'process_directory_is_absent', 'process_threads_are_quiescent', 'read_session_leader_start'}:
+                if set(names) & {'process_directory_is_absent', 'process_threads_are_quiescent',
+                                 'read_session_leader_start', 'read_direct_child_start'}:
                     source += (SOURCE_DIR / 'private-process-signals.sh').read_text(encoding='utf-8')
                 program = r'''set -euo pipefail
 leader=''
@@ -7449,6 +7451,7 @@ printf '%s %s\n' "$status" "$observed"
         # Import only the read-only dependencies. All delivery helpers remain doubles.
         library = (SOURCE_DIR / 'private-process-signals.sh').read_text(encoding='utf-8')
         identity += self.shell_function(library, 'read_session_leader_start')
+        identity += self.shell_function(library, 'read_direct_child_start')
         identity += self.shell_function(library, 'process_threads_are_quiescent')
         identity += self.shell_function(library, 'process_directory_is_absent')
         program = (identity + signals).replace('/proc/', './') + r'''set -euo pipefail
@@ -7944,7 +7947,8 @@ printf '%s\n' "$status"
             entry = bundle / filename
             shutil.copy2(SOURCE_DIR / filename, entry)
             functions = ('process_is_session_group_leader signal_owned_process escalate_owned_process '
-                         'process_group_is_absent process_threads_are_quiescent read_session_leader_start')
+                         'process_group_is_absent process_threads_are_quiescent '
+                         'read_session_leader_start read_direct_child_start')
             probe = '' if missing else f'\n    declare -f {functions} || exit 43\n    exit 42'
             source, count = re.subn(r'^    source "[^"]+/private-process-signals[.]sh" [|][|] exit 66$',
                                     lambda match: ('' if omit else match[0]) + probe,
@@ -7996,7 +8000,8 @@ printf '%s\n' "$status"
             with self.subTest(target=filename):
                 self.assertIn("<<'PY_ESCALATE_OWNED'", self.loaded_signal_functions(filename))
                 self.loaded_signal_functions(filename, omit=True)
-                for name in ('process_group_is_absent', 'process_threads_are_quiescent', 'read_session_leader_start'):
+                for name in ('process_group_is_absent', 'process_threads_are_quiescent',
+                             'read_session_leader_start', 'read_direct_child_start'):
                     with self.subTest(missing=name):
                         self.loaded_signal_functions(filename, missing=name)
 
