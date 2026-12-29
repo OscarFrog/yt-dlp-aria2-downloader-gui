@@ -857,12 +857,17 @@ A zombie thread leader remains active while
 any sibling thread can still use resources.
 
 The engine and GUI load `src/private-process-signals.sh` beside the physical
-entry point. The library checks session leaders, absent process directories,
-absent groups and quiescent threads. It also provides identity-bound signaling
-and escalation. Both entry points require the leader, group and thread checks
-before launching work. The leader check reads a single record and returns
-the start time only after verifying the process group, session and any
-expected parent.
+entry point. Both launchers require the direct-child, session-leader, group
+and thread checks before starting work. The library also checks for absent
+process directories and provides identity-bound signaling and escalation.
+
+Both launchers read the parent and start time of a direct child from one
+procfs record. The engine records the start time without a signal probe.
+The GUI also requires a successful signal-zero probe before storing either
+the start time or the optional session ID. A refused probe leaves both
+outputs untouched. The separate session-leader check verifies the process
+group, session and any expected parent before returning the start time.
+
 Each caller validates its own group ID and owns its traps, grace periods and
 cleanup decisions. The CLI sentinel runs in a separate shell and keeps its
 own thread check.
