@@ -2816,7 +2816,11 @@ The automated suite checks, among other things:
   trace while registration is active and requires exit in under five seconds
   from the second request. The mock never receives permission to publish
   the PGID. Its polling loop fails closed if the worker survives. The separate
-  seven-second polling budget does not bound an individual observer call;
+  seven-second polling budget does not bound an individual observer call.
+  In a separate handler fixture, defer HUP, provide the worker PID and
+  request TERM without another poll. Require an immediate KILL request
+  before registration finishes, then replay of HUP and status 129.
+  The fixture records requests without sending signals.
 - independent progress-monitor and Zenity statuses across the private
   owner-only FIFO, plus 64 KiB accepted-stdout and in-memory stderr bounds for
   captured dialogs. For the oversized entry, record the 65,537-byte

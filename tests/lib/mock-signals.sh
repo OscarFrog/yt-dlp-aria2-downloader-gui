@@ -4199,6 +4199,24 @@ test_mock_signal_registration_handoff() {
                 ${REGISTRATION_ESCALATION_REQUESTED} == true ]]
         ' bash "${source_copy}"
 
+    # After the last readiness poll, only the handler can escalate before
+    # registration finishes. The first status alone cannot prove delivery.
+    # shellcheck disable=SC2016 # Variables belong to the intentionally nested shell.
+    assert_status 0 'a repeated request sees the newly registered worker' \
+        bash -c '
+            set -euo pipefail
+            source "$1"
+            sent=()
+            signal_download_worker() { sent+=("$1"); }
+            begin_signal_registration
+            request_shutdown HUP 129
+            DOWNLOAD_WORKER_PID=$BASHPID
+            request_shutdown TERM 143
+            [[ ${sent[*]} == KILL ]]
+            finish_signal_registration
+            [[ ${sent[*]} == "KILL HUP" && ${REQUESTED_EXIT_STATUS} == 129 ]]
+        ' bash "${source_copy}"
+
     # A second trap may run between the two assignments that publish the first
     # deferred signal. The status is the ownership sentinel and must become
     # visible before the descriptive signal name.
