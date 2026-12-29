@@ -2844,7 +2844,10 @@ The automated suite checks, among other things:
   and read/parse/permission errors cannot authorize cleanup;
 - Zenity timeout and unexpected-error handling, including after publication.
   Require status 1, the dialog diagnostic and the advice to check the destination
-  even with worker status 0 or 143. Keep both the file and its receipt intact;
+  even with worker status 0 or 143. Keep both the file and its receipt intact.
+  After normal dialog and monitor closure, distinguish an unavailable worker
+  status from a timeout followed by a successful stop. Require the original
+  failure and destination advice in both cases;
 - folder-chooser fallback behavior on Zenity 4;
 - distinguish a missing `setsid --wait` option from a failed search after
   matching it. Keep status 1 in the engine and 127 in the GUI, including

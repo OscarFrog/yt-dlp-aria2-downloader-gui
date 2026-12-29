@@ -2323,9 +2323,14 @@ sleep() {
     fi
     command sleep "$@"
 }
-stop_worker() { printf 'stop\n'; }
+stop_worker() {
+    printf 'stop\n'
+    # A successful fallback collection cannot erase a failed initial wait.
+    if [[ $outcome == late ]]; then WAITED_WORKER_STATUS=0; fi
+}
 wait_for_worker_exit() {
     [[ $1 == 100 ]] || exit 85
+    if [[ $outcome == late ]]; then printf 'timeout\n'; return 1; fi
     if [[ $outcome != missing ]]; then WAITED_WORKER_STATUS=0; fi
 }
 append_session_diagnostic() {
@@ -2343,13 +2348,14 @@ printf '100\n'
 exec 1>&-
 if ! IFS= read -r -t 7 code <&4; then printf 'fallback\n' >receipt; exit 47; fi
 printf '%s\n' "$code" >receipt
-if [[ $code == missing ]]; then exit 0; fi
+if [[ $code == missing || $code == late ]]; then exit 0; fi
 exit "$code"
 '''
         advice = 'Check the destination folder before retrying. The file may already be there.\n'
         for outcome, receipt, status, stdout in (
             ('0', '0', 0, 'result 0\n'),
-            ('missing', 'missing', 1, 'The download worker exit status is unavailable.\n'),
+            ('missing', 'missing', 1, 'The download worker exit status is unavailable. ' + advice),
+            ('late', 'late', 1, 'timeout\nstop\nWorker shutdown could not be confirmed within the time limit. ' + advice),
             ('42', '42', 1, 'stop\nThe progress monitor failed with status 42. ' + advice),
             ('stalled', 'term', 1, 'stop\nCould not confirm progress monitor exit after the dialog closed. ' + advice),
         ):
@@ -2358,9 +2364,11 @@ exit "$code"
                 os.mkfifo(root / 'progress')
                 os.mkfifo(root / 'gate')
                 media = root / 'saved.mkv'
-                if outcome == '42':
+                published = outcome in ('42', 'late')
+                record = root / 'result'
+                if published:
                     media.write_bytes(b'complete')
-                    (root / 'result').write_bytes(os.fsencode(media) + b'\n')
+                    record.write_bytes(os.fsencode(media) + b'\n')
                 (root / 'monitor').write_text(monitor, encoding='utf-8')
                 completed = subprocess.run(
                     ['bash', '-s', '--', str(PROJECT / 'private-process-signals.sh'), outcome],
@@ -2369,10 +2377,12 @@ exit "$code"
                 self.assertEqual((root / 'dialog').read_bytes(), b'dialog\n')
                 self.assertEqual((root / 'receipt').read_bytes(), (receipt + '\n').encode())
                 self.assertEqual((root / 'released').exists(), outcome != 'stalled')
-                if outcome == '42':
+                if published:
                     self.assertEqual(media.read_bytes(), b'complete')
+                    self.assertEqual(record.read_bytes(), os.fsencode(media) + b'\n')
                 else:
                     self.assertFalse(media.exists())
+                    self.assertFalse(record.exists())
                 self.assertEqual((completed.returncode, completed.stdout, completed.stderr), (status, stdout.encode(), b''))
                 self.assertEqual((root / 'monitor.err').read_bytes(), b'')
                 self.assertEqual((root / 'dialog.err').read_bytes(), b'')

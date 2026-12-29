@@ -3902,13 +3902,13 @@ run_progress_dialog() {
             fi
             show_error_with_log \
                 'Download failed' \
-                'Worker shutdown could not be confirmed within the time limit.'
+                "Worker shutdown could not be confirmed within the time limit. ${retry_advice}"
             exit 1
         fi
     fi
 
     if [[ -z ${worker_status} ]]; then
-        show_error_with_log 'Download failed' 'The download worker exit status is unavailable.'
+        show_error_with_log 'Download failed' "The download worker exit status is unavailable. ${retry_advice}"
         exit 1
     fi
     WORKER_STATUS=${worker_status}
