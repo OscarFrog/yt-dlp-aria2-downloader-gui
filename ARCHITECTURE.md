@@ -2193,14 +2193,33 @@ installs. Only system operations go through sudo. The runtime manager,
 yt-dlp, Deno and all version probes run as the invoking user. A different
 HOME cannot substitute for a different process identity.
 
+After the account check, the installer expects a package path optionally
+preceded by `--allow-unsigned-dev`. The option alone or repeated in
+place of the path gives usage status 2 before platform detection. Other
+leading dashes in the path are preserved. After platform detection,
+check sudo last among the required commands, before resolving the RPM
+path. A missing sudo at this stage returns 127. Keep the check at the
+point of use in case command availability changes. A path that cannot
+be resolved returns 66. Require the resolved target to be a regular file
+with a `.rpm` suffix before querying RPM. A directory with that suffix
+is a path error (64). A link to a regular RPM file remains valid.
+
 The standalone installer authenticates the staged signed application RPM
 against its isolated keyring before configuring RPM Fusion. The persistent
 application key import runs immediately before the signed DNF transaction,
 after media dependencies. An installation failure reports possible persistent
-changes according to the stages attempted, preserving the original status.
+changes according to the stages attempted. Warnings and cleanup preserve
+the status selected by the failing stage. For example, a child returning
+130 during staging can lead to status 70 for a failed copy or 65 for a
+failed RPM query. This differs from an interrupt received by the installer
+itself, which requests exit status 130.
 Shared keys, repositories and packages have no exclusive installer ownership.
-Only private staging belongs to the cleanup path. A signature state change
-always fails with 65 before the development warning. An explicitly allowed
+Only private staging belongs to the cleanup path. If the explicit release
+of application staging fails after the package transaction, exit with 70
+before the final checks. The exit handler retries the recorded path once,
+reports it if the retry fails and preserves 70 even if the retry succeeds.
+A signature state change always fails with 65 before the development
+warning. An explicitly allowed
 unsigned application still requires that warning to succeed. Lost output
 stops installation with 74 and retains the normal staging cleanup.
 The root staging name
@@ -2215,6 +2234,32 @@ together. Only a successful query with complete records and one `rpm`
 record can establish absence. Recheck `ffmpeg-free` after the transaction.
 Reject a query failure with 69 and an ambiguous reply with 65. This observes
 the local database at each decision, without assuming that it remains unchanged.
+
+The post-install queries for the application, ffmpeg and its vendor
+preserve the failing RPM command's status and stderr. The installer names
+the failed check. A query failure alone cannot establish that the package
+is absent. A successful vendor query with an unexpected vendor still
+fails validation with 65. The report names the vendor of the installed
+FFmpeg package. The version comes from the command found in the calling
+environment, which may be a different copy. Failure to find a required
+command does not establish that its package is missing.
+
+The managed runtime update runs after the package checks. On failure,
+retain the manager's diagnostic, identify the failed stage and return
+the original status without requesting either path.
+
+After updating the managed runtimes, request the yt-dlp path and then
+the Deno path before starting either version probe. If a request fails,
+name the runtime and return the manager's status even if it printed a
+path. Do not issue any remaining requests or run either probe.
+
+Before announcing installation success, require a successful version
+probe and a nonempty first line from the application, FFmpeg and aria2.
+A failed or empty result from these final checks stops the report with
+status 65. Reuse the two managed runtime versions already obtained.
+The earlier yt-dlp and Deno probes name the runtime on failure and
+preserve the command's status. A successful command with an empty first
+line produces the same diagnostic with status 65.
 
 The Fedora 45 RPM Fusion Free URL follows packaging revisions. Both the
 installed query and the staged file must identify exactly one

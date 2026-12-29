@@ -3094,7 +3094,18 @@ The automated suite checks, among other things:
 - invoke the Fedora bootstrap without arguments in both static jobs. A real
   or effective UID of zero must produce the account refusal (77) before
   parsing arguments. An ordinary account must receive package usage (2).
-  Both diagnostics go to stderr with empty stdout;
+  Both diagnostics go to stderr with empty stdout. In the parser fixture,
+  require usage status 2 for the development option alone and repeated
+  without a package. Preserve paths beginning with a dash and paths
+  prefixed with `./` with or without the development option. Verify that
+  platform refusal takes precedence over missing commands. With realpath
+  and sudo both unavailable, require the diagnostic naming realpath.
+  After a successful platform check, omit only sudo from the command path.
+  Expect 127 and the missing command diagnostic before path resolution
+  for both a present and an absent RPM fixture. After path resolution,
+  reject a link to a directory named `directory.rpm` with 64 and name
+  the target. Accept a link to a regular file ending in `.rpm` in the
+  same parent directory, whose name ends in a newline.
 - fail-closed rejection of an unsigned PR RPM by the production Fedora bootstrap,
   with unsigned installation permitted only through the explicit
   `--allow-unsigned-dev` development path;
@@ -3116,9 +3127,22 @@ The automated suite checks, among other things:
 - the installer probes each managed runtime once after updating. The fixture
   checks the channel passed to the mock update, the order of path requests
   and probes, the arguments, the neutral announcement and both displays of
-  the first lines for stable and nightly yt-dlp. A nonzero probe keeps
+  the first lines for stable and nightly yt-dlp. If the update fails,
+  require its original status and diagnostic followed by the installer
+  context. No path request, version or success report may follow.
+  Fail each path request
+  both silently and after printing a path and a diagnostic. Check the
+  original status and diagnostic, the name of the affected runtime and
+  the exact requests up to the failure. Neither probe may run and no
+  version or success report may appear. A nonzero probe keeps
   its status even after printing a version. An empty first line fails with 65.
-  Neither case may print a success report.
+  In both cases require a diagnostic naming the failed runtime and no
+  success report. After both managed probes
+  succeed, simulate an empty version from the application and aria2 and
+  an empty first line followed by details from FFmpeg. Also make each
+  of the three commands fail after printing a version. Verify the exact
+  call order and stop at the first failed check with status 65 and a
+  diagnostic naming the program. No success message may be printed.
 - root-owned Fedora staging mutation tests that replace the original
   application and RPM Fusion key/package inputs immediately after copying, then
   prove that isolated verification, system key import, and DNF all consume only
@@ -3126,7 +3150,18 @@ The automated suite checks, among other things:
 - exercise both orders of the installed-package query. Reject a failed query
   even after a plausible record, as well as truncated, empty, missing or
   duplicate records. Verify the exact pre- and post-transaction queries for
-  `ffmpeg-free`, the swap request and refusal if that package remains;
+  `ffmpeg-free`, the swap request and refusal if that package remains.
+  If it is absent, check the exact DNF install options and all seven
+  package arguments without invoking DNF.
+  For the application, ffmpeg and its vendor, fail each direct post-install
+  query separately. Exercise both package failures with and without a
+  diagnostic from RPM. Verify that the installer names the failed check,
+  preserves the command's status and stderr, and stops before the next
+  query even when the vendor output appears valid. Also check the
+  diagnostic for a successful query returning another vendor, a missing
+  command on an empty search path and a non-executable runtime manager.
+  Expect 65 in each case. In the successful report, distinguish the
+  FFmpeg command version from the vendor of the installed package.
 - simulate failed RPM Fusion, dependency and application transactions (73)
   and a failed system application key import (74). Check the isolated signature
   verification, exact operation order, failure marker, stage-specific warnings,
@@ -3138,6 +3173,9 @@ The automated suite checks, among other things:
   failure or return success without a name. Require the exact injection,
   diagnostic and status 70, no acquisition and an intact unrelated file.
   Keep the HUP, INT and TERM checks for successful allocation separate;
+- simulate a failed explicit removal of the application staging directory.
+  Require exactly one retry on exit with the same path and status 70 on
+  both outcomes. Only a failed retry adds a warning naming the directory.
 - combine an RPM Fusion download failure with a failed local removal and
   require the original status 69. After successful mock DNF, fail the
   privileged removal and check the ordered arguments, successful local

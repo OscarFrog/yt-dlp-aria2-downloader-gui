@@ -13,6 +13,13 @@
 
 ### Application fixes
 
+- Report a missing sudo command before resolving the Fedora RPM path.
+- Show Fedora installer usage when the development option is given
+  alone or repeated in place of the package path.
+- Identify failed RPM queries for the application, FFmpeg and its vendor
+  after installation while keeping the original command status.
+- Stop the Fedora installer from reporting success when the version
+  returned by the application, FFmpeg or aria2 has an empty first line.
 - Give FFprobe an explicit interval end. FFprobe 9.0 can otherwise return no
   packet, which rejected complete media with `tail-inconsistent`.
 - Allow slow runtime downloads up to 30 minutes per file and stop a stalled

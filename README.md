@@ -64,10 +64,22 @@ packages=(./*-1.fc45.x86_64.rpm)
 (( ${#packages[@]} == 1 )) && [[ -f ${packages[0]} ]] && bash ./install-fedora.sh "${packages[0]}"
 ```
 
+If the last command does nothing, check that exactly one file matches
+`*-1.fc45.x86_64.rpm` in the current directory. The installer accepts a
+link to a regular file ending in `.rpm`. It rejects a directory with
+that suffix before inspecting the package (exit 64).
+
 Run the installer from your own account, without prefixing it with `sudo`.
 It calls `sudo` for system operations. It refuses to start as root (exit 77),
 including for development RPMs. This keeps runtime installation and version
 checks under the account that will use the application.
+
+The installer needs `awk`, provided by Fedora’s `gawk` package. After
+checking the platform, it checks for the required commands, including
+`awk` and `sudo`, before opening your RPM. If a command in this list is
+missing, it names the first one it cannot find and exits with status 127.
+If `grep`, `uname` or `rpm` is missing during the earlier platform check,
+the installer cannot confirm the platform and exits with status 69.
 
 Use the bootstrap rather than installing the RPM directly on a fresh Fedora
 system. It verifies the signatures, enables RPM Fusion Free when needed,
@@ -75,15 +87,49 @@ replaces `ffmpeg-free` with the full `ffmpeg`, installs dependencies and prepare
 the verified per-user yt-dlp and Deno runtimes.
 
 The installer verifies the application RPM in isolation before enabling RPM
-Fusion. It imports the application signing key into the system database only
-after the media dependencies are ready. If installation stops, review the
-warnings and DNF history. Shared keys, repositories and package changes are
-not automatically undone.
+Fusion. If `ffmpeg-free` is installed, DNF first swaps it for `ffmpeg`.
+Otherwise DNF requests `ffmpeg` and six other dependencies together.
+The installer imports the application signing key only after that transaction
+succeeds. Installing the application RPM then resolves any remaining
+dependencies.
+
+If installation stops, review the warnings and DNF history. Shared keys,
+repositories and package changes are not automatically undone.
+Keep the output stream open until the installer
+exits. If a reader closes the pipe early, the installer can stop before
+printing its final warnings.
+If cleanup fails, a staging directory may remain in `/tmp`. Status 70 can
+also occur after package installation. Check the diagnostic and DNF
+history before retrying.
+
 The RPM Fusion Free release package may change revision within Fedora 45.
 The installer checks its name, epoch, Fedora version and architecture. A
 downloaded package must also verify against the pinned signing certificate.
 If the local RPM database cannot establish whether RPM Fusion Free or
 `ffmpeg-free` is installed, the installer stops and reports the failed check.
+
+If RPM cannot confirm that the application and `ffmpeg` are installed or
+cannot query the `ffmpeg` vendor, the installer identifies the failed
+check and keeps RPM's exit status. The report shows the vendor of the
+installed FFmpeg package and the version of the `ffmpeg` command it ran.
+If you have more than one copy, check which one your `PATH` selects.
+
+If the installer cannot find a required command, check your `PATH`. If
+it cannot run the runtime manager, check that the reported file exists
+and is executable.
+
+The installer prepares yt-dlp and Deno after checking the installed
+packages. If that update fails, it reports the stage, keeps the runtime
+manager's exit status and stops before looking up either program.
+
+If a path lookup or version check fails for yt-dlp or Deno, the installer
+names the affected runtime and keeps the failed command's exit status.
+If a version command succeeds but its first line is empty, the installer
+exits with status 65.
+
+Before reporting success, the installer checks that the application,
+FFmpeg and aria2 each return a version. If a check fails or the first
+line is empty, the installer names the affected program and exits with 65.
 
 With the RPM, the launcher and icon are installed automatically in the desktop application menu.
 **Do not run `install-gui.sh` after installing a package.**
