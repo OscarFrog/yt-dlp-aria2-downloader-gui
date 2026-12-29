@@ -5766,8 +5766,9 @@ printf '%s\n' "${child/#900006/900004}" >900004/stat
 WORKER_PGID=900006 WORKER_PGID_START_TIME=12345
 worker_group_is_current() { return 0; }
 worker_group_has_live_member() { return 0; }
+marked_leader=''
 process_has_worker_group_identity() {
-    [[ $1 == 900004 ]] || return 1
+    [[ $1 == 900004 || $1 == "$marked_leader" ]] || return 1
     if [[ $# == 3 ]]; then
         printf -v "$3" '%s' 12345
     else
@@ -5775,9 +5776,15 @@ process_has_worker_group_identity() {
     fi
 }
 signal_owned_process() {
-    [[ $2 == 12345 && $3 == 900006 && $4 == TERM ]] || exit 104
+    local sid=900006
+    if [[ $marked_leader == 900005 ]]; then
+        sid=900005
+    elif [[ $1 == 900005 ]]; then
+        sid=700000
+    fi
+    [[ $2 == 12345 && $3 == "$sid" && $4 == TERM ]] || exit 104
     if [[ $# == 5 ]]; then
-        [[ $1 == 900006 && $5 == group ]] || exit 105
+        [[ $1 == "$sid" && $5 == group ]] || exit 105
         printf 'session %s\n' "$outcome"
         return "$outcome"
     fi
@@ -5794,13 +5801,21 @@ printf '%s\n' "${subgroup/900005 900006/900005 900004}" >900004/stat
 for outcome in 0 1 75; do
     signal_worker_tree TERM || exit 116
 done
+# A listed child reached via its token still leaves the wrapper eligible.
+marked_leader=900006
+outcome=75
+signal_worker_tree TERM
+rm -r 900004
+: >"$list"
+entered=${wrapper//700000/900005}
+# A marked launcher, however, must never receive the same request twice.
+WORKER_PGID=900005 marked_leader=900005
+printf '%s\n' "$entered" >900005/stat
+signal_worker_tree TERM
 # A direct refusal can mean that the launch child has just called setsid.
 # Only that transition permits one more pass, bounded by the new group.
 # A close failure after delivery (1) must never cause a second request.
-rm -r 900004
-: >"$list"
 process_has_worker_group_identity() { return 1; }
-entered=${wrapper//700000/900005}
 signal_owned_process() {
     [[ $1 == 900005 && $2 == 12345 && $4 == TERM ]] || exit 127
     printf '%s %s %s\n' "$transition" "$3" "${5-direct}"
@@ -5832,6 +5847,8 @@ done
                  'session 0\nsession 75\nfallback 900004\nfallback 900006\nsession 1\n'
                  'session 0\nfallback 900004\nsession 1\nfallback 900004\n'
                  'session 75\nfallback 900004\nfallback 900006\n'
+                 'session 75\nfallback 900004\nfallback 900006\nfallback 900005\n'
+                 'session 75\nfallback 900005\n'
                  'entered 700000 direct\nentered 900005 group\nentered registered 900005\n'
                  'refused 700000 direct\nrefused 900005 group\nrefused 900005 direct\n'
                  'refused registered 900005\ndelivered 700000 direct\ndelivered registered -\n'
@@ -7517,22 +7534,35 @@ WORKER_PGID=31
 WORKER_PGID_START_TIME=14
 WORKER_IDENTITY_TOKEN=fixture
 worker_group_has_live_member() { return 1; }
-process_is_session_group_leader() { return 1; }
-worker_group_has_identity_token() { [[ $scenario == late ]]; }
+process_is_session_group_leader() {
+    case $scenario in
+        current) printf -v "$3" '%s' 14 ;;
+        replaced) printf -v "$3" '%s' 15 ;;
+        *) return 1 ;;
+    esac
+}
+worker_group_has_identity_token() {
+    ((++reads))
+    [[ $scenario == late || $scenario == replaced ]]
+}
 worker_group_is_absent() { [[ $scenario == gone ]]; }
-for scenario in late gone uncertain; do
+for scenario in late gone uncertain current replaced; do
+    reads=0
     current=0
     worker_group_is_current || current=$?
     present=0
     worker_group_may_be_alive || present=$?
-    printf '%s %s %s\n' "$scenario" "$current" "$present"
+    printf '%s %s %s %s\n' "$scenario" "$current" "$present" "$reads"
 done
 '''
         result = subprocess.run(
             ['bash', '-c', script, 'bash', str(source)],
             cwd=self.root, capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, 'late 0 0\ngone 1 1\nuncertain 1 0\n')
+        self.assertEqual(result.stderr, '')
+        # A visible replacement bars group delivery. A token can still veto cleanup.
+        self.assertEqual(result.stdout, 'late 0 0 2\ngone 1 1 2\nuncertain 1 0 2\n'
+                                        'current 0 1 0\nreplaced 1 0 1\n')
 
     def test_gui_publishes_worker_pgid_with_start_time(self):
         """Observe the first command boundary after publication on all discovery routes."""

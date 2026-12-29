@@ -5505,7 +5505,12 @@ generation, PGID or SID, unexpected scope and group KILL. Simulate group
 refusal and a close failure after sending. Check exact transcripts for the
 CLI primary group and subgroup, GUI member, known and newly discovered
 leaders and wrapper. Only a definite refusal permits individual fallback
-to a group member. Never retry by numeric PID or PGID. Check the SID
+to a group member. After refusal, a child reached via its token and
+also listed by the launcher must not receive the request twice. Check
+the distinct launcher fallback and the single request when the launcher
+itself is marked. A different leader start tick must veto group delivery
+without consulting the token. A later token check can still veto cleanup.
+Never retry by numeric PID or PGID. Check the SID
 independently of the PID and group. For the engine's direct TERM and KILL
 fallbacks, require the exact PID, start ticks and SID. Include a multiline
 wrapper for KILL. With engine supervision active and the launch PID equal

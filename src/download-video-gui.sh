@@ -827,12 +827,11 @@ worker_group_is_current() {
     # shellcheck disable=SC2310 # Both branches are identity predicates.
     if process_is_session_group_leader \
         "${WORKER_PGID}" "${expected_parent}" current_start_time true; then
-        [[ ${current_start_time} == "${WORKER_PGID_START_TIME}" ]] \
-            || return 1
-        return 0
+        [[ ${current_start_time} == "${WORKER_PGID_START_TIME}" ]]
+    else
+        [[ ${1:-} != leader-only ]] || return 1
+        worker_group_has_identity_token
     fi
-    [[ ${1:-} != leader-only ]] || return 1
-    worker_group_has_identity_token
 }
 
 # Direct delivery also needs the SID from this same stat record.
@@ -1281,8 +1280,9 @@ signal_worker_tree() {
         fi
     done
 
-    # Avoid a redundant direct graceful signal after a group member was reached.
-    # KILL always uses frozen inspection above, including before PGID discovery.
+    # Skip the launcher after a successful child fallback or an attempt on
+    # the launcher itself. A token attempt on another PID proves neither.
+    # KILL has already passed control to the engine or checked consumers above.
     # shellcheck disable=SC2310 # The launch identity gates direct-PID fallback delivery.
     if [[ ${signaled_target} == false && -n ${WORKER_PID} ]] \
         && [[ ${attempted[${WORKER_PID}]-} != "${WORKER_PID_START_TIME}" ]] \
