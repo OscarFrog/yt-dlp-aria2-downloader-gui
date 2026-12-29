@@ -1345,7 +1345,8 @@ signal_worker_consumers_kill() {
         && [[ ${leader_start} == "${member_start}" ]]; then
         escalate_owned_process "${WORKER_PGID}" "${leader_start}" "${WORKER_PGID}" || true
     fi
-    # shellcheck disable=SC2310 # Covers the older forked setsid wrapper too.
+    # The direct child may be a separate setsid wrapper or the leader itself.
+    # shellcheck disable=SC2310 # Parentage is independent of the leader token.
     if [[ -n ${WORKER_PID} ]] && worker_pid_is_current false; then
         if { mapfile -d '' -n 1 process_stat <"/proc/${WORKER_PID}/stat"; } 2>/dev/null \
             && [[ ${process_stat[0]-} == *$'\n' ]]; then

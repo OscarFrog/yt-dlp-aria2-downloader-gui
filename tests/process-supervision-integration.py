@@ -7577,7 +7577,7 @@ printf '%s %s\n' "$status" "$observed"
                     expected = f'{refusal} false\n'.encode() if kind == 'stale' else b'0 true\n'
                     self.assertEqual((result.returncode, result.stdout, result.stderr), (0, expected, b''))
 
-    def test_gui_signals_keep_authenticated_generation(self):
+    def gui_signal_model(self):
         # Change only the modeled /proc entry. Even a bad selection can reach
         # only the recording functions below, never a kernel signal.
         gui = (SOURCE_DIR / 'download-video-gui.sh').read_text(encoding='utf-8')
@@ -7592,10 +7592,10 @@ printf '%s %s\n' "$status" "$observed"
         identity += self.shell_function(library, 'read_direct_child_start')
         identity += self.shell_function(library, 'process_threads_are_quiescent')
         identity += self.shell_function(library, 'process_directory_is_absent')
-        program = (identity + signals).replace('/proc/', './') + r'''set -euo pipefail
+        return (identity + signals).replace('/proc/', './') + r'''set -euo pipefail
 WORKER_PGID=515151
 group=515152
-if [[ $3 == leader ]]; then
+if [[ $3 == leader || $3 == supervised ]]; then
     WORKER_PGID=900001
     group=900001
 fi
@@ -7604,10 +7604,14 @@ WORKER_ENGINE_SUPERVISION=false
 WORKER_IDENTITY_TOKEN=fixture
 worker_group_is_current() { return 1; }
 probe=-900001
-if [[ $3 == wrapper ]]; then
+if [[ $3 == wrapper || $3 == supervised ]]; then
     WORKER_PID=900001
-    WORKER_PID_START_TIME=12345
+    WORKER_PID_START_TIME=${4-12345}
     probe=900001
+fi
+if [[ $3 == supervised ]]; then
+    WORKER_ENGINE_SUPERVISION=true
+    WORKER_PGID_START_TIME=12345
 fi
 kill() { [[ $# == 3 && $1 == -0 && $2 == -- && $3 == "$probe" ]] || exit 81; }
 signal_owned_process() { (($# == 4)) || exit 82; printf 'signal|%s|%s|%s|%s\n' "$@"; }
@@ -7739,6 +7743,25 @@ esac
 printf 'completed\n'
 exit 143
 '''
+
+    def test_gui_supervised_leader_keeps_direct_child_proof(self):
+        # A registered leader needs no further token read. A multiline name
+        # vetoes the leader check but still allows an independent parent check.
+        program = self.gui_signal_model()
+        resume = 'signal|900001|12345|900001|CONT\n'
+        observed = 'observed multiline\n'
+        for scenario, start, trace in (
+                ('stable', '12345', resume),
+                ('unmarked', '12345', resume),
+                ('multiline', '12345', observed + 'escalate|900001|12345|900001\n'),
+                ('multiline', '12344', observed)):
+            with self.subTest(scenario=scenario, start=start), tempfile.TemporaryDirectory(dir=self.root) as root:
+                result = subprocess.run(['bash', '-s', '--', 'KILL', scenario, 'supervised', start],
+                                        input=program, cwd=root, encoding='utf-8', capture_output=True, timeout=5)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (143, trace + 'completed\n', ''))
+
+    def test_gui_signals_keep_authenticated_generation(self):
+        program = self.gui_signal_model()
         cases = (('TERM', 'member', 'signal|900001|12345|515151|TERM\n'),
                  ('KILL', 'member', 'escalate|900001|12345|515151\n'),
                  ('KILL', 'leader', 'escalate|900001|12345|900001\n'),
@@ -8268,11 +8291,12 @@ printf '%s\n' "$status"
 
     def test_signal_helpers_reject_partial_process_identities(self):
         source = self.loaded_signal_functions('download-video.sh')
-        for scenario in ('complete', 'short-stat', 'short-child', 'short-last-child', 'foreign-parent',
-                         'changed-parent', 'bad-start', 'bad-task-start', 'bad-child-start', 'bad-session',
-                         'bad-child-parent', 'bad-census-session'):
+        initial_refusals = ('short-stat', 'bad-start', 'bad-session', 'changed-session')
+        for scenario in ('complete', *initial_refusals, 'short-child', 'short-last-child', 'foreign-parent',
+                         'changed-parent', 'bad-task-start', 'bad-child-start', 'bad-child-parent',
+                         'bad-census-session'):
             for direct in (True, False):
-                if direct and scenario not in ('complete', 'short-stat', 'bad-start', 'bad-session'):
+                if direct and scenario != 'complete' and scenario not in initial_refusals:
                     continue
                 marker = 'PY_SIGNAL_OWNED' if direct else 'PY_ESCALATE_OWNED'
                 opening = f"<<'{marker}'\n"
@@ -8311,6 +8335,11 @@ printf '%s\n' "$status"
                     if scenario == 'bad-census-session' and pid == 90000:
                         injected.append(scenario)
                         return row.replace('700001 900001', '700001 7_00001') + '\n'
+                    if scenario == 'changed-session' and pid == 900001 and 'task' not in path.parts:
+                        # The same generation entered a new session before the pidfd check.
+                        self.assertEqual(bound, [pid])
+                        injected.append(scenario)
+                        return row.replace('700001 700001', '900001 900001') + '\n'
                     if scenario == 'bad-session' and pid == 900001 and 'task' not in path.parts:
                         injected.append(scenario)
                         return row.replace('700001 700001', '700001 7_00001') + '\n'
@@ -8356,7 +8385,7 @@ printf '%s\n' "$status"
                         except SystemExit as refused:
                             status = refused.code
                         self.assertIn(scenario, injected)
-                        expected = [] if scenario in ('short-stat', 'bad-start', 'bad-session') else [
+                        expected = [] if scenario in initial_refusals else [
                             (900001, signal.SIGSTOP), (900001, signal.SIGCONT)]
                     self.assertEqual(events, expected)
                     if scenario != 'complete':

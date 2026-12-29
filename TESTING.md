@@ -5487,7 +5487,9 @@ member to the recording helpers with the expected PID, ticks and SID.
 Change the ticks after discovery and require that revalidation vetoes delivery.
 At escalation, reject a nondecimal parent or session even when integer
 conversion would recover the expected ID. Resume an already stopped parent
-on refusal and close every acquired pidfd.
+on refusal and close every acquired pidfd. For a well-formed SID change
+with unchanged start ticks, require both direct and escalation helpers
+to close the pidfd without sending even the first signal.
 In both PGID recovery paths and the GUI's TERM fallback, model a procfs
 children file with a trailing space and no newline. Remove just the final
 space so the truncated PID still names an otherwise eligible child. Reject
@@ -5506,8 +5508,10 @@ leaders and wrapper. Only a definite refusal permits individual fallback
 to a group member. Never retry by numeric PID or PGID. Check the SID
 independently of the PID and group. For the engine's direct TERM and KILL
 fallbacks, require the exact PID, start ticks and SID. Include a multiline
-wrapper for KILL. A failed SID
-split or a generation change on the final read must prevent escalation
+wrapper for KILL. With engine supervision active and the launch PID equal
+to the PGID, check CONT by registered generation even without a token.
+For a multiline name, only the current direct child may be escalated.
+A failed SID split or a generation change on the final read must prevent escalation
 without changing the supervisor's status.
 Fail the 10 ms startup pause in both engine registration modes. Require
 two isolated timer recoveries before the fixture announces readiness.
