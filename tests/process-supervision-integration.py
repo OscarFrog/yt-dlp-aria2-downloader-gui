@@ -23,16 +23,26 @@ import subprocess
 import sys
 import tempfile
 import time
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 import unittest
 import weakref
 from unittest import mock
 
 PROJECT = Path(__file__).resolve().parent.parent
 SOURCE_DIR = PROJECT / 'src'
-spec = importlib.util.spec_from_file_location('observer', PROJECT / 'tests/process-observer.py')
-observer = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(observer)
+
+
+def load_module(name: str, path: Path) -> ModuleType:
+    """Create a fresh module without registering it in sys.modules."""
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f'Missing module loader for {name}')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+observer = load_module('observer', PROJECT / 'tests/process-observer.py')
 
 
 @contextmanager
@@ -56,11 +66,7 @@ def denied_procfs_enumeration(error):
 class DisplayReadinessTests(unittest.TestCase):
     @staticmethod
     def helper():
-        module_spec = importlib.util.spec_from_file_location(
-            'zenity_events', PROJECT / 'tests/zenity-x11-events.py')
-        module = importlib.util.module_from_spec(module_spec)
-        module_spec.loader.exec_module(module)
-        return module
+        return load_module('zenity_events', PROJECT / 'tests/zenity-x11-events.py')
 
     def check_fragmented_frame(self, read_number):
         import threading
@@ -853,14 +859,7 @@ class ObservationFailureTests(unittest.TestCase):
     @staticmethod
     def _observer_build_module():
         """Load a fresh instance so one case cannot reuse another's cached binary."""
-        module_spec = importlib.util.spec_from_file_location(
-            'observer_build_case', PROJECT / 'tests/observer_build.py'
-        )
-        if module_spec is None or module_spec.loader is None:
-            raise ImportError('Missing observer build module loader')
-        module = importlib.util.module_from_spec(module_spec)
-        module_spec.loader.exec_module(module)
-        return module
+        return load_module('observer_build_case', PROJECT / 'tests/observer_build.py')
 
     def test_observer_cargo_requests_private_outputs(self):
         """Check the child mask and offline Cargo launch arguments."""
@@ -3896,11 +3895,7 @@ while True:
 
     @staticmethod
     def supervisor_module():
-        spec = importlib.util.spec_from_file_location(
-            'process_supervisor', SOURCE_DIR / 'private-process-supervisor.py')
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module
+        return load_module('process_supervisor', SOURCE_DIR / 'private-process-supervisor.py')
 
     def thread_fixture(self):
         script = self.root / 'thread-consumer.py'
@@ -8712,11 +8707,7 @@ exit 124
 
     @staticmethod
     def hls_witness_module():
-        module_spec = importlib.util.spec_from_file_location(
-            'hls_witness', PROJECT / 'tests/hls-cancellation-witness.py')
-        module = importlib.util.module_from_spec(module_spec)
-        module_spec.loader.exec_module(module)
-        return module
+        return load_module('hls_witness', PROJECT / 'tests/hls-cancellation-witness.py')
 
     def exercise_hls_witness(self, mode, *, late_inventory=False, corruption=None,
                              restore_mutation=False):
