@@ -1232,7 +1232,45 @@ def check_terminal_clocks(before: dict, after: dict, allowance: Decimal) -> None
         raise MediaError("The terminal packet decode timestamps changed")
 
 
+def check_stream_boundaries(previous: dict, stream: dict, before: dict, after: dict, allowance: Decimal) -> None:
+    """Compare stream endpoints, allowing only verified final-packet rounding or padding."""
+    kind = stream.get("codec_type")
+    if kind not in ("video", "audio"):
+        kind = "media"
+    for key, boundary in (("first_pts_time", "beginning"), ("end", "end")):
+        left, right = decimal_value(before.get(key)), decimal_value(after.get(key))
+        if left is None or right is None:
+            raise MediaError(f"Output {kind} {boundary} timestamp is unavailable")
+        drift = abs(left - right)
+        if drift > allowance:
+            if key == "end" and rounded_video_end(previous, stream, before, after):
+                continue
+            if key == "end" and aac_partial_terminal_frame(previous, stream, before, after, allowance):
+                continue
+            delta_ms = drift * 1000
+            difference = f"{delta_ms:.3f}" if delta_ms <= 1000000 else "more than 1000000"
+            raise MediaError(f"Output {kind} timestamps changed at the {boundary} ({difference} ms difference from the source clock)")
+
+
+def check_initial_clocks(before: dict, after: dict, allowance: Decimal) -> None:
+    """Compare known decode times and check that the initial window is complete."""
+    old = initial_packet_clocks(before)
+    new = initial_packet_clocks(after)
+    compared_dts = False
+    for (_, left), (_, right) in pair_initial_packet_clocks(old, new, allowance):
+        # Matroska may omit DTS for reordered B-frames.
+        if left is not None and right is not None:
+            compared_dts = True
+            if abs(left - right) > allowance:
+                raise MediaError("Packet decode timestamps changed for corresponding packets")
+    if (not compared_dts and any(dts is not None for _, dts in old)
+            and any(dts is not None for _, dts in new)):
+        raise MediaError("Known decode timestamps could not be compared")
+    check_initial_window_end(before, after, old, new, allowance)
+
+
 def compare_clocks(streams: list[dict], evidence: dict, originals: list[dict], source_evidence: dict) -> None:
+    """Check each track in order, preserving the first failed timing check."""
     for stream, previous in zip(streams, originals):
         codec = previous.get("codec_name")
         if (not isinstance(codec, str) or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", codec)
@@ -1246,35 +1284,8 @@ def compare_clocks(streams: list[dict], evidence: dict, originals: list[dict], s
             raise MediaError("Source or output has no complete end-of-stream packet evidence")
         allowance = clock_tolerance(stream, previous)
         check_terminal_clocks(before, after, allowance)
-        kind = stream.get("codec_type")
-        if kind not in ("video", "audio"):
-            kind = "media"
-        for key, boundary in (("first_pts_time", "beginning"), ("end", "end")):
-            left, right = decimal_value(before.get(key)), decimal_value(after.get(key))
-            if left is None or right is None:
-                raise MediaError(f"Output {kind} {boundary} timestamp is unavailable")
-            drift = abs(left - right)
-            if drift > allowance:
-                if key == "end" and rounded_video_end(previous, stream, before, after):
-                    continue
-                if key == "end" and aac_partial_terminal_frame(previous, stream, before, after, allowance):
-                    continue
-                delta_ms = drift * 1000
-                difference = f"{delta_ms:.3f}" if delta_ms <= 1000000 else "more than 1000000"
-                raise MediaError(f"Output {kind} timestamps changed at the {boundary} ({difference} ms difference from the source clock)")
-        old = initial_packet_clocks(before)
-        new = initial_packet_clocks(after)
-        compared_dts = False
-        for (_, left), (_, right) in pair_initial_packet_clocks(old, new, allowance):
-            # Matroska may omit DTS for reordered B-frames.
-            if left is not None and right is not None:
-                compared_dts = True
-                if abs(left - right) > allowance:
-                    raise MediaError("Packet decode timestamps changed for corresponding packets")
-        if (not compared_dts and any(dts is not None for _, dts in old)
-                and any(dts is not None for _, dts in new)):
-            raise MediaError("Known decode timestamps could not be compared")
-        check_initial_window_end(before, after, old, new, allowance)
+        check_stream_boundaries(previous, stream, before, after, allowance)
+        check_initial_clocks(before, after, allowance)
 
 
 def same_terminal_payload(old: dict, new: dict) -> bool:
