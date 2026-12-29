@@ -1594,27 +1594,24 @@ signal_download_worker() {
         # observed group so wait/cleanup can still veto resource removal.
     fi
 
-    if [[ -n ${DOWNLOAD_WORKER_PID} ]]; then
-        # shellcheck disable=SC2310 # Direct fallback requires the original child.
-        if ! download_worker_is_current false; then
-            return 0
-        fi
-        # A wrapper may still be in the launching session before setsid.
-        # Bind delivery to the observed child and SID, even for TERM.
-        local -a worker_stat=() fields=()
-        if { mapfile -d '' -n 1 worker_stat <"/proc/${DOWNLOAD_WORKER_PID}/stat"; } 2>/dev/null \
-            && [[ ${worker_stat[0]-} == "${DOWNLOAD_WORKER_PID} ("*$'\n' ]]; then
-            IFS=' ' read -r -a fields <<<"${worker_stat[0]##*) }" || return 0
-            [[ ${fields[19]-} == "${DOWNLOAD_WORKER_START_TIME}" &&
-                ${fields[1]-} == "${BASHPID}" && ${fields[3]-} =~ ^[1-9][0-9]*$ ]] || return 0
-            if [[ ${signal_name} == KILL ]]; then
-                # shellcheck disable=SC2310 # Failed force delivery retains the quiescence veto.
-                escalate_owned_process "${DOWNLOAD_WORKER_PID}" "${DOWNLOAD_WORKER_START_TIME}" "${fields[3]}" || true
-            else
-                # shellcheck disable=SC2310 # One Python command. Failure never lifts the shutdown veto.
-                signal_owned_process "${DOWNLOAD_WORKER_PID}" "${DOWNLOAD_WORKER_START_TIME}" "${fields[3]}" "${signal_name}" || true
-            fi
-        fi
+    [[ -n ${DOWNLOAD_WORKER_PID} ]] || return 0
+    # shellcheck disable=SC2310 # Direct fallback requires the original child.
+    download_worker_is_current false || return 0
+
+    # A wrapper may still be in the launching session before setsid.
+    # Bind delivery to the observed child and SID, even for TERM.
+    local -a worker_stat=() fields=()
+    { mapfile -d '' -n 1 worker_stat <"/proc/${DOWNLOAD_WORKER_PID}/stat"; } 2>/dev/null || return 0
+    [[ ${worker_stat[0]-} == "${DOWNLOAD_WORKER_PID} ("*$'\n' ]] || return 0
+    IFS=' ' read -r -a fields <<<"${worker_stat[0]##*) }" || return 0
+    [[ ${fields[19]-} == "${DOWNLOAD_WORKER_START_TIME}" &&
+        ${fields[1]-} == "${BASHPID}" && ${fields[3]-} =~ ^[1-9][0-9]*$ ]] || return 0
+    if [[ ${signal_name} == KILL ]]; then
+        # shellcheck disable=SC2310 # Failed force delivery retains the quiescence veto.
+        escalate_owned_process "${DOWNLOAD_WORKER_PID}" "${DOWNLOAD_WORKER_START_TIME}" "${fields[3]}" || true
+    else
+        # shellcheck disable=SC2310 # One Python command. Failure never lifts the shutdown veto.
+        signal_owned_process "${DOWNLOAD_WORKER_PID}" "${DOWNLOAD_WORKER_START_TIME}" "${fields[3]}" "${signal_name}" || true
     fi
 
     return 0
