@@ -5475,6 +5475,13 @@ with matching window/keycode within a bounded readiness wait; accepted XTest
 requests alone do not prove delivery. Readiness records carry their own `title`
 so the New download reader can consume the shared event stream.
 
+Both adapters compare completion replies after removing only trailing LF
+bytes. New download requires its exact label and status 0 or 1. Open folder
+requires empty text and status 0. Forward the original bytes on acceptance.
+In the multi-instance path, record the returned status and label match
+before refusing a selection. Check the dialog events before the restart
+marker. The marker alone cannot prove that a new entry window appeared.
+
 The adapter injects window-close and activates the real Cancel button in
 entry/progress windows, including transfer and real remux cancellation while
 other instances continue. It selects New download in a real completion dialog

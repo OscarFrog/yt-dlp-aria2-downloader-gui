@@ -482,7 +482,7 @@ class Display:
             self.x.XDestroyWindow(self.display, window)
             self.synchronize()
 
-    def action(self, title, action, record, *, extra_buttons=2, invocation=None, expected_window=None):
+    def action(self, title, action, record, *, extra_buttons=1, invocation=None, expected_window=None):
         # Only the multi-instance adapter owns the complete request and response.
         # Its mutable phase survives an exception even before any window is found.
         tracking = invocation if invocation is not None else {}
@@ -768,11 +768,12 @@ def dialog(args):
         invocation['phase'] = 'response-wait'
         output, _ = process.communicate(timeout=10)
         invocation['phase'] = 'response-record'
+        selected_new = output.rstrip(b'\n') == b'New download'
         record_event(record, event='dialog-result', status=process.returncode,
-                     selected_new_download=output.strip() == b'New download', **common)
+                     selected_new_download=selected_new, **common)
         if action == 'new-download':
             invocation['phase'] = 'selection-check'
-            if output.strip() != b'New download':
+            if process.returncode not in (0, 1) or not selected_new:
                 raise AssertionError('Injected completion action did not select New download')
             invocation['phase'] = 'selection-marker'
             new_marker.write_text('real New download button selected\n')
@@ -995,12 +996,13 @@ def drive_autonomous_dialog(args, cleanup):
             display.action(title, selected, record, expected_window=window,
                            extra_buttons=sum(arg.startswith('--extra-button=') for arg in args))
             output, _ = process.communicate(timeout=10)
+            response = output.rstrip(b'\n')
             if selected == 'new-download':
-                if process.returncode not in (0, 1) or output.strip() != b'New download':
+                if process.returncode not in (0, 1) or response != b'New download':
                     raise AssertionError('Real completion New download mismatch: '
-                                         f'status={process.returncode}, selected={output.strip() == b"New download"}')
+                                         f'status={process.returncode}, selected={response == b"New download"}')
                 marker.write_text('real New download button selected\n')
-            if selected == 'open-folder' and (process.returncode != 0 or output.strip()):
+            if selected == 'open-folder' and (process.returncode != 0 or response):
                 raise AssertionError('Real completion did not select Open folder')
         record_event(record, event='dialog-result', status=process.returncode,
                      selected_action=selected, **common)

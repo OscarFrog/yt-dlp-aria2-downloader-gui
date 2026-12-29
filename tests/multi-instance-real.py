@@ -1014,10 +1014,10 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
             wait_active(restarted)
             gates[restarted[0]].set()
             finish(restarted)
-            require((root / 'new-download.new-download').is_file(),
-                    'real completion dialog did not restart the GUI')
             dialog_events = [json.loads(line) for line in (root / 'dialog-events.jsonl').read_text().splitlines()]
             validate_native_dialogs(dialog_events, set(NATIVE_DIALOG_ACTIONS) - {'stopping-owner'})
+            require((root / 'new-download.new-download').is_file(),
+                    'real completion dialog did not restart the GUI')
 
         # Distinct URLs with identical reserved filenames conflict in two CLIs;
         # a path alias and a different XDG_RUNTIME_DIR still use the same inode.

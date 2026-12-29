@@ -2482,6 +2482,44 @@ class AdapterFailureTests(unittest.TestCase):
                     child.kill()
                 child.communicate(timeout=5)
 
+    def test_completion_replies_match_the_gui(self):
+        new = b'New download'
+        replies = ((0, new, True), (1, new + b'\n\n', True), (5, new, False), (42, new, False),
+                   (0, new + b' \n', False), (1, b'\t' + new, False),
+                   (0, new + b'\r\n', False), (1, b'\n' + new, False))
+        folders = ((0, b'\n\n', True), (1, b'', False), (0, b' \n', False),
+                   (0, b'\t\n', False), (0, b'\r\n', False))
+        for autonomous, action, cases in (('0', 'new-download', replies), ('1', 'new-download', replies),
+                                          ('1', 'open-folder', folders)):
+            env = dict(FIXTURE_AUTONOMOUS=autonomous, FIXTURE_LABEL=action, FIXTURE_SCENARIO=action)
+            marker = self.root / (action + '.new-download')
+            for status, reply, valid in cases:
+                self.record.unlink(missing_ok=True)
+                marker.unlink(missing_ok=True)
+                child = mock.Mock(returncode=status, stdout=io.BytesIO(), stdin=None)
+                child.poll.return_value = status
+                child.communicate.return_value = (reply, None)
+                display = mock.Mock()
+                display.action.return_value = 102
+                display.capture.return_value = {'window': 102, 'real_window': True}
+                output = io.BytesIO()
+                with (self.subTest(autonomous=autonomous, action=action, status=status, reply=reply),
+                      mock.patch.dict(os.environ, env), mock.patch.object(ADAPTER, 'Display', return_value=display),
+                      mock.patch.object(ADAPTER.subprocess, 'Popen', return_value=child),
+                      redirect_stdout(SimpleNamespace(buffer=output))):
+                    if valid:
+                        self.assertEqual(ADAPTER.dialog(self.success_args()), status)
+                    else:
+                        with self.assertRaisesRegex(AssertionError, 'New download|Open folder'):
+                            ADAPTER.dialog(self.success_args())
+                        self.assertEqual(self.events()[-1]['event'], 'adapter-failed-before-rescue')
+                    self.assertEqual(output.getvalue(), reply if valid else b'')
+                    self.assertEqual(marker.exists(), valid and action == 'new-download')
+                    if autonomous == '0':
+                        result, = (row for row in self.events() if row['event'] == 'dialog-result')
+                        self.assertEqual(result['status'], status)
+                        self.assertEqual(result['selected_new_download'], valid or status in (5, 42))
+
     def test_zero_exit_without_selected_new_download_is_failure(self):
         # A real successful process exit cannot manufacture the selected
         # completion button's output, even if the input adapter accepted keys.
