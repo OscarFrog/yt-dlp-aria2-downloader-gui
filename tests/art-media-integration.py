@@ -2130,6 +2130,7 @@ class MediaValidationTests(unittest.TestCase):
         # A partial frame must be uniquely identifiable. An earlier tie
         # disappears when a later maximum arrives, even in decode order.
         earlier = observe(original, [old[0], old[0], old[2], old[1]], "5.005")
+        self.assertNotIn("tied_pts", earlier["terminal_packet"])
         self.assertTrue(MEDIA.aac_partial_terminal_frame(original, current, earlier, remux, tick))
         for side, stream, packets, duration in (("source", original, old, "5.005"),
                                                 ("output", current, tail, "5.020")):
@@ -2139,6 +2140,9 @@ class MediaValidationTests(unittest.TestCase):
                     with self.subTest(side=side, identical=other_hash == digest, first=first):
                         sample = [extra, *packets] if first else [*packets, extra]
                         tied = observe(stream, sample, duration)
+                        peak = tied["terminal_packet"]
+                        self.assertEqual((peak["pts"], peak["data_hash"]),
+                                         ("5.000", other_hash) if first else ("5", digest))
                         before = tied if side == "source" else reference
                         after = tied if side == "output" else remux
                         self.assertFalse(MEDIA.aac_partial_terminal_frame(original, current, before, after, tick))
@@ -2164,6 +2168,17 @@ class MediaValidationTests(unittest.TestCase):
                     for after in (reference, remux):
                         with self.assertRaisesRegex(MEDIA.MediaError, "presentation timestamps"):
                             MEDIA.compare_clocks([current], {"0": after}, [original], {"0": ambiguous})
+        # A missing PTS prevents ranking. Later packets still contribute to
+        # the end time, and an invalid DTS must still stop the observation.
+        mixed = [tail[0], dict(tail[1], pts_time="N/A"), tail[2],
+                 dict(tail[2], pts_time="N/A", dts_time="5.02")]
+        observed = observe(original, mixed, "5.04")
+        self.assertIsNone(observed["terminal_packet"])
+        self.assertEqual(observed["unranked_packet"]["dts"], "5.02")
+        self.assertEqual((observed["count"], observed["end"]), (4, "5.040"))
+        with self.assertRaisesRegex(MEDIA.MediaError, r"^Invalid packet decode timestamp\Z"):
+            observe(original, [*mixed[:2], dict(tail[2], dts_time="invalid"), mixed[3]], "5.04")
+
         video = dict(index=0, codec_type="video", codec_name="h264", time_base="1/1000")
         reordering = copy.deepcopy(tail)
         del reordering[0]["pts_time"]
