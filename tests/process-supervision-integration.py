@@ -5770,7 +5770,7 @@ signal_download_worker TERM
                  'session reread no-lf\nreturned\nforce 900005 12345 700000\n'
                  'changed generation\nchanged generation\nchanged parent\n'),
             ('src/download-video-gui.sh', direct + ('recover_worker_pgid', 'worker_pid_is_current', 'signal_worker_tree',
-                                                'process_directory_is_absent'),
+                                                'signal_worker_gracefully', 'process_directory_is_absent'),
              children + r'''
     WORKER_PID=900005 WORKER_PID_START_TIME=12345 WORKER_PGID=- WORKER_PGID_START_TIME=-
     recover_worker_pgid "$WORKER_PID" || status=$?
@@ -5919,6 +5919,63 @@ for transition in entered refused delivered unchanged replaced leader; do
     signal_worker_tree TERM
     printf '%s registered %s\n' "$transition" "${WORKER_PGID:--}"
 done
+# The launcher can expose a separate child only after the first discovery.
+# Once its own request is refused, rediscovery must retain the child's
+# generation without repeating a request that may already have arrived.
+mkdir 900004
+mapfile() {
+    builtin mapfile "$@" || exit 113
+    if [[ ${*: -1} == child_pids && ! -s $list ]]; then
+        printf '900006 ' >"$list"
+    fi
+}
+process_has_worker_group_identity() {
+    [[ $WORKER_PGID == 900006 ]] || return 1
+    [[ $1 == 900004 || $1 == 900006 || ($mode == group && $1 == 900003) ]] || return 1
+    if [[ $# == 3 ]]; then
+        printf -v "$3" '%s' 12345
+    else
+        [[ $2 == 12345 ]] || exit 103
+    fi
+}
+signal_owned_process() {
+    [[ $4 == TERM ]] || exit 108
+    printf '%s %s %s %s\n' "$1" "$2" "$3" "${5-direct}"
+    case $1:${5-direct} in
+        900005:direct)
+            if [[ $mode == replaced ]]; then
+                printf '%s\n' "${child%12345}12346" >900006/stat
+            else
+                printf '%s\n' "$child" >900006/stat
+            fi
+            return 75 ;;
+        900006:group)
+            [[ -z $WORKER_PGID ]] || return 0
+            [[ $mode != group && $mode != replaced ]] || return 1
+            return 75 ;;
+        900006:direct)
+            [[ $mode == refused ]] || return 1
+            return 75 ;;
+        900004:direct) return 0 ;;
+        *) exit 110 ;;
+    esac
+}
+printf '%s\n' "${child/#900006/900003}" >900003/stat
+printf '%s\n' "$wrapper" >900005/stat
+for mode in group direct entered refused replaced; do
+    : >"$list"
+    WORKER_PGID='' WORKER_PGID_START_TIME=''
+    printf '%s\n' "$mode"
+    printf '%s\n' "$child" >900006/stat
+    printf '%s\n' "$subgroup" >900004/stat
+    if [[ $mode == entered ]]; then
+        printf '%s\n' "${child/900006 900006/700000 700000}" >900006/stat
+    elif [[ $mode == group ]]; then
+        printf '%s\n' "${subgroup/900005 900006/900005 900004}" >900004/stat
+    fi
+    signal_worker_tree TERM
+    printf 'registered %s %s\n' "$WORKER_PGID" "$WORKER_PGID_START_TIME"
+done
 ''', '1 - -\nwrapper refused\n0 900006 12345\nchild group\n0 900006 12345\nchild group\n'
                  '1 - -\nwrapper refused\nfailed\n1 - -\nfailed\nwrapper refused\n'
                  'wrapper changed\nwrapper changed\nchild sent\nchild refused\nwrapper refused\n'
@@ -5933,7 +5990,17 @@ done
                  'refused registered 900005\ndelivered 700000 direct\ndelivered registered -\n'
                  'unchanged 700000 direct\nunchanged registered -\n'
                  'replaced 700000 direct\nreplaced registered -\n'
-                 'leader 900005 direct\nleader registered -\n'),
+                 'leader 900005 direct\nleader registered -\n'
+                 'group\n900006 12345 900006 group\n900005 12345 700000 direct\n'
+                 '900004 12345 900006 direct\nregistered 900006 12345\n'
+                 'direct\n900006 12345 900006 group\n900006 12345 900006 direct\n'
+                 '900005 12345 700000 direct\n900004 12345 900006 direct\nregistered 900006 12345\n'
+                 'entered\n900006 12345 700000 direct\n900005 12345 700000 direct\n'
+                 '900004 12345 900006 direct\nregistered 900006 12345\n'
+                 'refused\n900006 12345 900006 group\n900006 12345 900006 direct\n'
+                 '900005 12345 700000 direct\n900006 12345 900006 group\nregistered 900006 12345\n'
+                 'replaced\n900006 12345 900006 group\n900005 12345 700000 direct\n'
+                 '900006 12346 900006 group\nregistered 900006 12346\n'),
             ('src/download-video.sh', direct + ('download_worker_is_current', 'wait_for_download_exit',
                                             'private_paths_are_absent', 'process_directory_is_absent'), r'''
 DOWNLOAD_FORCE_STOP=false REUSE_CURRENT_SESSION=false DOWNLOAD_SESSION_ID=''

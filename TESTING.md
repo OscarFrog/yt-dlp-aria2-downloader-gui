@@ -5531,7 +5531,12 @@ leaders and wrapper. Only a definite refusal permits individual fallback
 to a group member. After refusal, a child reached via its token and
 also listed by the launcher must not receive the request twice. Check
 the distinct launcher fallback and the single request when the launcher
-itself is marked. A different leader start tick must veto group delivery
+itself is marked. Expose a separate child after the first discovery and
+refuse the launcher request. After a late close failure on the group or
+child, require registration without repeating delivery, even if only
+the SID changed. Check another marked member and a subgroup. Two definite
+refusals or a different child generation must allow group delivery.
+A different leader start tick must veto group delivery
 without consulting the token. A later token check can still veto cleanup.
 Never retry by numeric PID or PGID. Check the SID
 independently of the PID and group. For the engine's direct TERM and KILL

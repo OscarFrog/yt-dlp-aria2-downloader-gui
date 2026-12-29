@@ -1030,6 +1030,11 @@ Status 75 means that a group or individual request was refused before
 delivery or by the kernel. After a group refusal it permits individual
 delivery only with separate authority.
 A close failure after delivery does not permit a second signal.
+If a separate launcher exposes its child only during cancellation, the
+GUI records the recovered group and start ticks even after such a failure.
+It avoids resending to that child generation, including through its group.
+Other marked members remain eligible for their first request. A group
+request also covers the primary group, but not its subgroups.
 The CLI checks its standalone anchor after observing each candidate.
 The GUI rechecks marked survivors, including the primary group after refusal,
 and binds direct children to their launcher. Neither retries by numeric PGID.

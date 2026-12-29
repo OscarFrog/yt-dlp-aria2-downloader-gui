@@ -1162,13 +1162,6 @@ worker_tree_alive() {
 
 signal_worker_tree() {
     local signal_name=$1
-    local children_file
-    local candidate
-    local signaled_target=false
-    local group_status=75 child_status wrapper_status
-    local -A attempted=()
-    local candidate_start_time='' candidate_sid='' wrapper_sid=''
-    local -a child_pids=()
 
     if [[ -z ${WORKER_PGID} && -n ${WORKER_PID} ]]; then
         # A missing PGID is expected while the setsid child is not yet visible.
@@ -1192,6 +1185,29 @@ signal_worker_tree() {
         return 0
     fi
 
+    # shellcheck disable=SC2034 # Both passes share this request through a nameref.
+    local -A uncertain=()
+    signal_worker_gracefully "${signal_name}" uncertain
+}
+
+# One request may span two passes. Keep uncertain deliveries by PID and
+# start ticks even when the child changes sessions between those passes.
+signal_worker_gracefully() {
+    local signal_name=$1
+    local -n prior=$2
+    local prior_scope=''
+    local children_file
+    local candidate
+    local signaled_target=false
+    local group_status=75 child_status wrapper_status
+    local -A attempted=()
+    local candidate_start_time='' candidate_sid='' wrapper_sid=''
+    local -a child_pids=()
+
+    if [[ -n ${WORKER_PGID} && -n ${WORKER_PGID_START_TIME:-} ]]; then
+        prior_scope=${prior["${WORKER_PGID}:${WORKER_PGID_START_TIME}"]-}
+    fi
+
     # Snapshot direct children before signaling anything. If the session leader
     # exits during shutdown, its /proc children entry disappears.
     # shellcheck disable=SC2310 # A current direct-child identity gates the snapshot.
@@ -1200,9 +1216,13 @@ signal_worker_tree() {
         { mapfile -d ' ' child_pids <"${children_file}"; } 2>/dev/null || child_pids=()
     fi
 
-    # A successful existence probe cannot establish delivery.
+    # A prior individual request bars a group send to the same leader but
+    # leaves other members eligible. A group request already covered them.
     # shellcheck disable=SC2310 # Only an authenticated leader can receive a group request.
-    if [[ -n ${WORKER_PGID} ]] && worker_group_is_current && worker_group_has_live_member; then
+    if [[ ${prior_scope} == group ]]; then
+        group_status=1
+    elif [[ -z ${prior_scope} && -n ${WORKER_PGID} ]] \
+        && worker_group_is_current && worker_group_has_live_member; then
         group_status=0
         # shellcheck disable=SC2310 # A refusal allows only independently authenticated fallback.
         signal_owned_process "${WORKER_PGID}" "${WORKER_PGID_START_TIME}" \
@@ -1226,6 +1246,7 @@ signal_worker_tree() {
         # A second stat may be short or describe a replacement without the token.
         [[ ${process_fields[19]:-} == "${member_start}" ]] || continue
         [[ ${group_status} == 75 || ${process_fields[2]} != "${WORKER_PGID}" ]] || continue
+        [[ -z ${prior["${process_pid}:${member_start}"]-} ]] || continue
         # shellcheck disable=SC2310 # Recheck immediately before individual delivery.
         if process_has_worker_group_identity "${process_pid}" "${member_start}"; then
             attempted[${process_pid}]=${member_start}
@@ -1235,7 +1256,7 @@ signal_worker_tree() {
 
     # Only refusal or an unavailable group permits fallback. A late close
     # failure after delivery must never cause a duplicate request.
-    [[ ${group_status} == 75 ]] || return 0
+    [[ ${group_status} == 75 && -z ${prior_scope} ]] || return 0
 
     # Revalidate each recorded child immediately before delivery.
     for candidate in "${child_pids[@]}"; do
@@ -1251,14 +1272,18 @@ signal_worker_tree() {
             # A second group send could hit members already handled
             # by token. Only a previously unknown leader is eligible.
             if [[ ${candidate} != "${WORKER_PGID}" ]]; then
+                [[ -z ${prior["${candidate}:${candidate_start_time}"]-} ]] || continue
                 # shellcheck disable=SC2310 # Revalidate the launcher after the child probe.
                 worker_pid_is_current false || continue
                 child_status=0
                 # shellcheck disable=SC2310 # Refusal permits direct delivery to this child.
                 signal_owned_process "${candidate}" "${candidate_start_time}" \
                     "${candidate_sid}" "${signal_name}" group || child_status=$?
-                if [[ ${child_status} != 75 ]]; then
-                    [[ ${child_status} != 0 ]] || signaled_target=true
+                if [[ ${child_status} == 0 ]]; then
+                    signaled_target=true
+                    continue
+                elif [[ ${child_status} != 75 ]]; then
+                    prior["${candidate}:${candidate_start_time}"]=group
                     continue
                 fi
             fi
@@ -1268,9 +1293,17 @@ signal_worker_tree() {
         fi
         # shellcheck disable=SC2310 # Recheck the launcher before direct fallback.
         if [[ ${attempted[${candidate}]-} != "${candidate_start_time}" ]] \
-            && worker_pid_is_current false \
-            && signal_owned_process "${candidate}" "${candidate_start_time}" "${candidate_sid}" "${signal_name}"; then
-            signaled_target=true
+            && [[ -z ${prior["${candidate}:${candidate_start_time}"]-} ]] \
+            && worker_pid_is_current false; then
+            child_status=0
+            # shellcheck disable=SC2310 # Only refusal rules out a previous delivery.
+            signal_owned_process "${candidate}" "${candidate_start_time}" \
+                "${candidate_sid}" "${signal_name}" || child_status=$?
+            if [[ ${child_status} == 0 ]]; then
+                signaled_target=true
+            elif [[ ${child_status} != 75 ]]; then
+                prior["${candidate}:${candidate_start_time}"]=direct
+            fi
         fi
     done
 
@@ -1292,7 +1325,7 @@ signal_worker_tree() {
             # refusal must not lose the only graceful request. Authenticate
             # the new session and repeat once, now with a registered group.
             # A refusal in an unchanged session never permits a second send.
-            signal_worker_tree "${signal_name}"
+            signal_worker_gracefully "$@"
         fi
     fi
 }
