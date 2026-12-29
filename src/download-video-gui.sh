@@ -1175,9 +1175,7 @@ signal_worker_tree() {
     if [[ -z ${WORKER_PGID} && -n ${WORKER_PID} ]]; then
         # A missing PGID is expected while the setsid child is not yet visible.
         # shellcheck disable=SC2310 # Failed recovery leaves only authenticated direct-child fallback authority.
-        if ! recover_worker_pgid "${WORKER_PID}"; then
-            :
-        fi
+        recover_worker_pgid "${WORKER_PID}" || true
     fi
 
     if [[ ${signal_name} == KILL ]]; then

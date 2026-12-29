@@ -5493,6 +5493,10 @@ children file with a trailing space and no newline. Remove just the final
 space so the truncated PID still names an otherwise eligible child. Reject
 that token and an injected failed read that left an array populated.
 Require direct TERM fallback to the authenticated wrapper in both refusals.
+With a valid child followed by a truncated PID, keep the complete candidate
+for group discovery and send just one simulated group request. Frozen-tree
+inspection needs the entire list. If the last PID is incomplete, resume the
+parent without opening even the first child's pidfd.
 Require pidfd delivery to the verified leader's group. Check the order of
 open, identity read, signal with the group flag and close. Reject a changed
 generation, PGID or SID, unexpected scope and group KILL. Simulate group

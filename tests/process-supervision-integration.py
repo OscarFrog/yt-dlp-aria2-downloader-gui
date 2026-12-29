@@ -5424,12 +5424,14 @@ mapfile() {
     fi
     builtin mapfile "$@"
 }
-for mode in valid prefix error; do
+for mode in valid mixed prefix error; do
     printf '900002 900006' >"$list"
     [[ $mode == prefix ]] || printf ' ' >>"$list"
+    # A short last PID can also spell the name of the preceding valid child.
+    [[ $mode != mixed ]] || printf '900006' >>"$list"
     status=0
 '''
-        recovered = '0 900006 12345\n1 - -\nfailed\n1 - -\n'
+        recovered = '0 900006 12345\n0 900006 12345\n1 - -\nfailed\n1 - -\n'
         # An old setsid parent and its child need independent generations.
         # Keep the child valid while replacing the wrapper during discovery.
         generation = launch + r'''
@@ -5819,10 +5821,12 @@ mapfile() {
 for transition in entered refused delivered unchanged replaced leader; do
     WORKER_PGID='' WORKER_PGID_START_TIME=''
     printf '%s\n' "$wrapper" >900005/stat
-    signal_worker_tree TERM || exit 112
+    # A conditional call here would suppress errexit inside the function.
+    signal_worker_tree TERM
     printf '%s registered %s\n' "$transition" "${WORKER_PGID:--}"
 done
-''', '0 900006 12345\nchild group\n1 - -\nwrapper refused\nfailed\n1 - -\nfailed\nwrapper refused\n'
+''', '0 900006 12345\nchild group\n0 900006 12345\nchild group\n'
+                 '1 - -\nwrapper refused\nfailed\n1 - -\nfailed\nwrapper refused\n'
                  'wrapper changed\nwrapper changed\nchild sent\nchild refused\nwrapper refused\n'
                  'new 75\ndirect 900006\nnew 1\ndirect 900005\n'
                  'session 0\nsession 75\nfallback 900004\nfallback 900006\nsession 1\n'
@@ -8264,9 +8268,9 @@ printf '%s\n' "$status"
 
     def test_signal_helpers_reject_partial_process_identities(self):
         source = self.loaded_signal_functions('download-video.sh')
-        for scenario in ('complete', 'short-stat', 'short-child', 'foreign-parent', 'changed-parent',
-                         'bad-start', 'bad-task-start', 'bad-child-start', 'bad-session', 'bad-child-parent',
-                         'bad-census-session'):
+        for scenario in ('complete', 'short-stat', 'short-child', 'short-last-child', 'foreign-parent',
+                         'changed-parent', 'bad-start', 'bad-task-start', 'bad-child-start', 'bad-session',
+                         'bad-child-parent', 'bad-census-session'):
             for direct in (True, False):
                 if direct and scenario not in ('complete', 'short-stat', 'bad-start', 'bad-session'):
                     continue
@@ -8291,9 +8295,10 @@ printf '%s\n' "$status"
                             return ''
                         if pid != 900001 or (90000, signal.SIGKILL) in events:
                             return ''
-                        if scenario == 'short-child':
+                        if scenario in ('short-child', 'short-last-child'):
                             injected.append(scenario)
-                            return '90000'  # Prefix of 900006 matches a different live PID.
+                            # Escalation needs the complete list before visiting any child.
+                            return '90000' if scenario == 'short-child' else '90000 900006'
                         return '90000 '
                     self.assertEqual(path.name, 'stat')
                     parent = 1 if pid == 900001 else 900001
