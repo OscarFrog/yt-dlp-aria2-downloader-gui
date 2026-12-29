@@ -969,29 +969,20 @@ def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
         finally:
             if process is not None:
                 if not timed_out and not operation_interrupted:
-                    while True:
-                        try:
-                            if validator_child_has_exited(process):
+                    try:
+                        while not validator_child_has_exited(process):
+                            if shutdown_requested():
                                 break
-                        except BaseException as exc:
-                            operation_interrupted = True
-                            wait_error = exc
-                            break
-                        if shutdown_requested():
-                            operation_interrupted = True
-                            break
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            timed_out = True
-                            break
-                        try:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                timed_out = True
+                                break
                             time.sleep(min(0.1, remaining))
-                        except BaseException as exc:
-                            operation_interrupted = True
-                            wait_error = exc
-                            break
-                if shutdown_requested():
-                    operation_interrupted = True
+                        operation_interrupted = shutdown_requested()
+                    except BaseException as exc:
+                        # Even a failed deadline check must allow cleanup.
+                        operation_interrupted = True
+                        wait_error = exc
                 if process.returncode is None:
                     try:
                         stop_validator_session(process)

@@ -3109,9 +3109,11 @@ The automated suite checks, among other things:
   error on the inspected inode only. Icon, executable and directory refusals
   and an interrupted target inspection must survive it even with closed stderr.
   A close error after successful inspection must still fail the operation.
-  The bounded validator fixture combines capture, group inspection and wait
-  faults with a real child. It checks the first exception by identity, the
-  injection order, reaping and pipe closure before fixture cleanup.
+  The bounded validator fixture combines capture, post-EOF clock, group
+  inspection and wait faults with a real child. It checks the first exception
+  by identity, the injection order, reaping and pipe closure before fixture
+  cleanup. Fail the clock once after a pending observation and require two
+  idle scans before the final wait.
   For each descendant case, wait for the real child marker and match the
   inherited directory before injecting TERM or advancing the validator
   clock. Only the timeout case advances that clock, after a real poll on

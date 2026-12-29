@@ -4158,7 +4158,9 @@ if ("validator output truncated at 64 KiB" not in diagnostic or len(diagnostic) 
 # wait error. Inspect its pipe before closing anything on the fixture's behalf.
 real_wait = original_popen.wait
 real_members = module.retire_validator_members
-for failure in ("capture", "group", "wait", "timeout-group", "timeout-wait"):
+real_observe = module.validator_child_has_exited
+for failure in ("capture", "clock", "group", "wait", "timeout-group", "timeout-wait"):
+    clock_fault = OSError(errno.EIO, "injected post-EOF clock failure")
     capture_fault = OSError(errno.EMFILE, "injected capture failure")
     group_fault = module.LauncherError("injected group observation failure")
     wait_fault = OSError(errno.EIO, "injected late wait failure")
@@ -4173,6 +4175,20 @@ for failure in ("capture", "group", "wait", "timeout-group", "timeout-wait"):
     def fail_capture(*args):
         events.append("capture")
         raise capture_fault
+
+    def observe(child):
+        # Keep the first post-EOF poll pending. Ownership must still be
+        # checked by the real observer before the group can be signalled.
+        if not events:
+            events.append("pending")
+            return False
+        return real_observe(child)
+
+    def clock():
+        if events == ["pending"]:
+            events.append("clock")
+            raise clock_fault
+        return time.monotonic()
 
     def inspect_group(pid):
         if pid != children[0].pid:
@@ -4195,12 +4211,16 @@ for failure in ("capture", "group", "wait", "timeout-group", "timeout-wait"):
         raise wait_fault
 
     deadline = failure.startswith("timeout-")
-    expected = {"capture": capture_fault, "group": group_fault, "wait": wait_fault}.get(failure)
+    expected = {"capture": capture_fault, "clock": clock_fault,
+                "group": group_fault, "wait": wait_fault}.get(failure)
     try:
         with contextlib.ExitStack() as patches:
             patches.enter_context(contextlib.redirect_stderr(io.StringIO()))
             if failure == "capture":
                 patches.enter_context(mock.patch.object(module.PollSelector, "select", fail_capture))
+            if failure == "clock":
+                patches.enter_context(mock.patch.object(module, "validator_child_has_exited", observe))
+                patches.enter_context(mock.patch.object(module, "time", monotonic=clock, sleep=time.sleep))
             if deadline:
                 patches.enter_context(mock.patch.object(module, "VALIDATOR_TIMEOUT_SECONDS", 0))
             patches.enter_context(mock.patch.object(module.subprocess, "Popen", launch))
@@ -4219,7 +4239,8 @@ for failure in ("capture", "group", "wait", "timeout-group", "timeout-wait"):
         scans = 1 if failure in ("capture", "group", "timeout-group") else 2
         if failure == "wait":
             scans = 4
-        if events != (["capture"] if failure == "capture" else []) + ["group"] * scans + ["wait"]:
+        prefix = {"capture": ["capture"], "clock": ["pending", "clock"]}.get(failure, [])
+        if events != prefix + ["group"] * scans + ["wait"]:
             raise AssertionError(f"validator injections not reached in order: {events}")
         child, = children
         if child.returncode is None or not child.stdout.closed:
