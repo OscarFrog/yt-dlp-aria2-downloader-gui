@@ -182,8 +182,9 @@ a new ZIP, run `./src/install-gui.sh install` from the new copy. Otherwise the
 shortcut may disappear from the menu or launch the old version.
 Keep the source directory that the shortcut uses.
 
-Run commands from the project root. If your ZIP has the scripts at the top
-level, replace `./src/` with `./`, including when updating the shortcut.
+For ZIP and Git copies, run commands from the project root. If the scripts
+are at the top level, replace `./src/` with `./` throughout this guide,
+including when updating the shortcut.
 
 If `install-gui.sh` reports helper status 129, 130, 137 or 143 during
 installation or removal, check the launcher files before retrying. The

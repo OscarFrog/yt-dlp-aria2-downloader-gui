@@ -189,8 +189,9 @@ d’un nouveau ZIP, lancez `./src/install-gui.sh install` depuis la nouvelle cop
 Sinon, le raccourci peut disparaître du menu ou ouvrir l’ancienne version.
 Conservez le dossier source utilisé par le raccourci.
 
-Lancez les commandes depuis la racine du projet. Si les scripts de votre ZIP
-sont à la racine, remplacez `./src/` par `./`, y compris pour le raccourci.
+Pour une copie ZIP ou Git, lancez les commandes depuis la racine du projet.
+Si les scripts se trouvent à la racine, remplacez `./src/` par `./` dans
+tout le guide, y compris pour la mise à jour du raccourci.
 
 Si `install-gui.sh` signale que son programme auxiliaire a renvoyé le code
 129, 130, 137 ou 143 pendant l’installation ou le retrait, vérifiez les fichiers
