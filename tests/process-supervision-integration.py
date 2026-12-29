@@ -5328,6 +5328,16 @@ status=0
 read_session_leader_start 900001 "$BASHPID" unchanged false invalid || status=$?
 [[ $status == 2 && ! -v unchanged ]] || exit 123
 process_is_direct_child_of 900002 "$BASHPID" child false && exit 81
+# A valid suffix alone cannot establish identity for another or missing PID.
+valid=$(<900001/stat)
+for record in "${valid/#900001/900005}" "${valid##*) }"; do
+    printf '%s\n' "$record" >900001/stat
+    leader_status=0 child_status=0
+    process_is_session_group_leader 900001 "$BASHPID" unchanged false || leader_status=$?
+    process_is_direct_child_of 900001 "$BASHPID" partial false || child_status=$?
+    [[ $leader_status == 1 && $child_status == 1 && ! -v unchanged && ! -v partial ]] || exit 124
+done
+printf '%s\n' "$valid" >900001/stat
 # A different start time alone cannot release a mismatched PID record.
 original=$(<900002/stat)
 printf '%s\n' "${original/#900002/900005}" >900002/stat

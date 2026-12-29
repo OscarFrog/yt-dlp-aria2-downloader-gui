@@ -51,7 +51,7 @@ read_session_leader_start() {
     [[ ${pid} =~ ^[1-9][0-9]*$ ]] || return 1
     [[ -r /proc/${pid}/stat ]] || return 1
     if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
-        || [[ ${stat_record[0]-} != *$'\n' ]]; then
+        || [[ ${stat_record[0]-} != "${pid} ("*") "*$'\n' ]]; then
         return 1
     fi
     [[ $5 == any || -n ${expected_parent} || ${stat_record[0]%$'\n'} != *$'\n'* ]] || return 1
@@ -89,7 +89,7 @@ read_direct_child_start() {
         || return 1
     [[ -r /proc/${pid}/stat ]] || return 1
     if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
-        || [[ ${stat_record[0]-} != *$'\n' ]]; then
+        || [[ ${stat_record[0]-} != "${pid} ("*") "*$'\n' ]]; then
         return 1
     fi
     IFS=' ' read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
