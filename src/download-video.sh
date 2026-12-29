@@ -1449,28 +1449,26 @@ recover_download_pgid() {
         fi
     fi
 
-    if [[ -n ${DOWNLOAD_WORKER_PID} ]]; then
-        children_file="/proc/${DOWNLOAD_WORKER_PID}/task/${DOWNLOAD_WORKER_PID}/children"
-        # procfs terminates each child PID with a space, including the last.
-        if [[ -r ${children_file} ]] \
-            && { mapfile -d ' ' child_pids <"${children_file}"; } 2>/dev/null; then
-            for candidate in "${child_pids[@]}"; do
-                [[ ${candidate} == *' ' ]] || continue
-                candidate=${candidate% }
-                [[ ${candidate} =~ ^[1-9][0-9]*$ ]] || continue
-                candidate_start_time=''
-                # shellcheck disable=SC2310 # Failure rejects an unrelated child.
-                if process_is_session_group_leader \
-                    "${candidate}" "${DOWNLOAD_WORKER_PID}" \
-                    candidate_start_time false \
-                    && download_worker_is_current false; then
-                    DOWNLOAD_WORKER_PGID=${candidate}
-                    DOWNLOAD_WORKER_PGID_START_TIME=${candidate_start_time}
-                    return 0
-                fi
-            done
+    children_file="/proc/${DOWNLOAD_WORKER_PID}/task/${DOWNLOAD_WORKER_PID}/children"
+    [[ -r ${children_file} ]] || return 1
+    # procfs terminates each child PID with a space, including the last.
+    { mapfile -d ' ' child_pids <"${children_file}"; } 2>/dev/null || return 1
+
+    for candidate in "${child_pids[@]}"; do
+        [[ ${candidate} == *' ' ]] || continue
+        candidate=${candidate% }
+        [[ ${candidate} =~ ^[1-9][0-9]*$ ]] || continue
+        candidate_start_time=''
+        # shellcheck disable=SC2310 # Failure rejects an unrelated child.
+        if process_is_session_group_leader \
+            "${candidate}" "${DOWNLOAD_WORKER_PID}" \
+            candidate_start_time false \
+            && download_worker_is_current false; then
+            DOWNLOAD_WORKER_PGID=${candidate}
+            DOWNLOAD_WORKER_PGID_START_TIME=${candidate_start_time}
+            return 0
         fi
-    fi
+    done
 
     return 1
 }

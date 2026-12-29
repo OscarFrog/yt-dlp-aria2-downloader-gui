@@ -785,9 +785,7 @@ recover_worker_pgid() {
 
     [[ -r ${children_file} ]] || return 1
     # Keep the trailing space on every procfs PID so a truncated prefix cannot match.
-    if ! { mapfile -d ' ' child_pids <"${children_file}"; } 2>/dev/null; then
-        return 1
-    fi
+    { mapfile -d ' ' child_pids <"${children_file}"; } 2>/dev/null || return 1
 
     for candidate in "${child_pids[@]}"; do
         [[ ${candidate} == *' ' ]] || continue

@@ -5402,7 +5402,7 @@ mapfile() {
         fired=true
     fi
 }
-for route in children marker direct ${extra-}; do
+for route in children empty marker direct ${extra-}; do
     expected=900006
     expected_ticks=23456
     record=missing
@@ -5412,7 +5412,9 @@ for route in children marker direct ${extra-}; do
         expected_ticks=12345
         wrapper=${wrapper//700000/900005}
     fi
-    if [[ $route == children ]]; then
+    if [[ $route == children || $route == empty ]]; then
+        # The marker exists before the worker publishes its process group.
+        if [[ $route == empty ]]; then record=empty; : >"$record"; fi
         printf '900006 ' >"$list"
     elif [[ $route != direct_unpublished ]]; then
         record=marker
@@ -5445,7 +5447,7 @@ route=direct case=swapped fired=false ticks='' sid=''
 
 '''
         cases = ('original', 'stale', 'missing', 'swapped')
-        admissions = ''.join(f'{route} {case}\n' for route in ('children', 'marker', 'direct') for case in cases)
+        admissions = ''.join(f'{route} {case}\n' for route in ('children', 'empty', 'marker', 'direct') for case in cases)
         # The same zombie can release its session only with a complete task inventory.
         terminal_member = r'''
 mkdir -p 900003/task/900003
