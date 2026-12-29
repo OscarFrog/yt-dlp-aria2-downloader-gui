@@ -289,7 +289,7 @@ def launch_gui(env, log, admission):
                            'ready=$1; member=$2; shift 2; printf 0 >&"$member" || exit 125; '
                            'exec {member}>&-; printf R >&"$ready" || exit 125; exec {ready}>&-; exec "$@"',
                            'qualification', str(writer), str(admission.fileno()),
-                           'bash', str(PROJECT / 'download-video-gui.sh')]
+                           'bash', str(PROJECT / 'src/download-video-gui.sh')]
                 process = subprocess.Popen(command, pass_fds=(writer, admission.fileno()),
                                            env=env, stdout=log, stderr=subprocess.STDOUT)
             require(select.select([reader], [], [], 5)[0] and os.read(reader, 1) == b'R',
@@ -754,7 +754,7 @@ class ResultWitness:
                 current.st_uid == os.getuid() and stat.S_IMODE(current.st_mode) == 0o700, 'GUI replaced its result parent')
 
     def observe(self, state):
-        engine = os.fsencode(PROJECT / 'download-video.sh')
+        engine = os.fsencode(PROJECT / 'src/download-video.sh')
         for pid, start, same_operand in state['result_candidates']:
             # A fresh complete argv from the bound generation names the same
             # operand. Publication still needs a validated record at our held fd.
@@ -1298,7 +1298,7 @@ class Watch:
                     raise captured
                 try:
                     operation = 'observer-sample'
-                    read = partial(self.observer.sample, result_engine=PROJECT / 'download-video.sh',
+                    read = partial(self.observer.sample, result_engine=PROJECT / 'src/download-video.sh',
                                    admitted_result=self.result.result_path if self.result.parent_fd is not None else None)
                     state = read() if self.channel is None else synchronized_sample(self.channel, self.label, read)
                     if self.channel is not None:

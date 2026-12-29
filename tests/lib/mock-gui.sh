@@ -174,15 +174,15 @@ test_mock_gui_profiles() {
     # every host case. Only the engine entrypoint stops after real validation;
     # the adjacent E2E cases retain transport, publication and success coverage.
     mkdir -m 700 -- "${profile_bundle}"
-    install -m 0755 -- "${PROJECT_DIR}/download-video-gui.sh" \
+    install -m 0755 -- "${PROJECT_DIR}/src/download-video-gui.sh" \
         "${profile_bundle}/download-video-gui.sh"
-    install -m 0644 -- "${PROJECT_DIR}/progress-monitor.sh" \
+    install -m 0644 -- "${PROJECT_DIR}/src/progress-monitor.sh" \
         "${profile_bundle}/progress-monitor.sh"
-    install -m 0644 -- "${PROJECT_DIR}/private-aria2-plan.py" \
+    install -m 0644 -- "${PROJECT_DIR}/src/private-aria2-plan.py" \
         "${profile_bundle}/private-aria2-plan.py"
-    install -m 0644 -- "${PROJECT_DIR}/private-process-signals.sh" \
-        "${PROJECT_DIR}/private-process-supervisor.py" "${profile_bundle}/"
-    sed '$d' "${PROJECT_DIR}/download-video.sh" >"${profile_bundle}/engine-source.sh"
+    install -m 0644 -- "${PROJECT_DIR}/src/private-process-signals.sh" \
+        "${PROJECT_DIR}/src/private-process-supervisor.py" "${profile_bundle}/"
+    sed '$d' "${PROJECT_DIR}/src/download-video.sh" >"${profile_bundle}/engine-source.sh"
     cat >"${profile_bundle}/download-video.sh" <<'EOF_PROFILE_ENGINE'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -496,15 +496,15 @@ test_mock_gui_progress_completion() {
         "${new_download_state}" \
         "${new_download_tmp}"
     install -m 0755 -- \
-        "${PROJECT_DIR}/download-video-gui.sh" "${renamed_gui}"
+        "${PROJECT_DIR}/src/download-video-gui.sh" "${renamed_gui}"
     install -m 0755 -- \
-        "${PROJECT_DIR}/download-video.sh" \
-        "${PROJECT_DIR}/progress-monitor.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
+        "${PROJECT_DIR}/src/progress-monitor.sh" \
         "${new_download_bundle}/"
-    install -m 0644 -- "${PROJECT_DIR}/private-aria2-plan.py" \
+    install -m 0644 -- "${PROJECT_DIR}/src/private-aria2-plan.py" \
         "${new_download_bundle}/private-aria2-plan.py"
-    install -m 0644 -- "${PROJECT_DIR}/private-process-signals.sh" \
-        "${PROJECT_DIR}/private-process-supervisor.py" "${new_download_bundle}/"
+    install -m 0644 -- "${PROJECT_DIR}/src/private-process-signals.sh" \
+        "${PROJECT_DIR}/src/private-process-supervisor.py" "${new_download_bundle}/"
     prepare_argument_log 'gui-renamed-new-download'
     assert_status 0 'New download re-execs the resolved renamed GUI path' \
         env MOCK_GUI_REAL="${renamed_gui}" \
@@ -855,7 +855,7 @@ test_mock_gui_prune_metadata() {
         inode-replaced mode-changed refreshed state-replaced ancestor-writable rm-failed \
         staging-c staging-utf8 padded-clock oversized-clock; do
         assert_status 0 "GUI pruning preserves its metadata contract: ${scenario}" \
-            bash -s -- "${PROJECT_DIR}/download-video-gui.sh" \
+            bash -s -- "${PROJECT_DIR}/src/download-video-gui.sh" \
             "${TEST_ROOT}/gui-prune-${scenario}" "${scenario}" <<'EOF_PRUNE_METADATA'
 set -euo pipefail
 umask 077
@@ -1349,12 +1349,12 @@ test_mock_gui_diagnostic_logs() {
 
     single_line_bundle="${TEST_ROOT}/single-line-diagnostic-bundle"
     mkdir -p -- "${single_line_bundle}"
-    install -m 0755 -- "${PROJECT_DIR}/download-video-gui.sh" \
-        "${PROJECT_DIR}/progress-monitor.sh" "${single_line_bundle}/"
-    install -m 0644 -- "${PROJECT_DIR}/private-aria2-plan.py" \
+    install -m 0755 -- "${PROJECT_DIR}/src/download-video-gui.sh" \
+        "${PROJECT_DIR}/src/progress-monitor.sh" "${single_line_bundle}/"
+    install -m 0644 -- "${PROJECT_DIR}/src/private-aria2-plan.py" \
         "${single_line_bundle}/private-aria2-plan.py"
-    install -m 0644 -- "${PROJECT_DIR}/private-process-signals.sh" \
-        "${PROJECT_DIR}/private-process-supervisor.py" "${single_line_bundle}/"
+    install -m 0644 -- "${PROJECT_DIR}/src/private-process-signals.sh" \
+        "${PROJECT_DIR}/src/private-process-supervisor.py" "${single_line_bundle}/"
     cat >"${single_line_bundle}/download-video.sh" <<'EOF_SINGLE_LINE_ENGINE'
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
@@ -1439,12 +1439,12 @@ EOF_SINGLE_LINE_MONITOR
 
     final_result_bundle="${TEST_ROOT}/missing-final-result-bundle"
     mkdir -p -- "${final_result_bundle}"
-    install -m 0755 -- "${PROJECT_DIR}/download-video-gui.sh" \
-        "${PROJECT_DIR}/progress-monitor.sh" "${final_result_bundle}/"
-    install -m 0644 -- "${PROJECT_DIR}/private-aria2-plan.py" \
+    install -m 0755 -- "${PROJECT_DIR}/src/download-video-gui.sh" \
+        "${PROJECT_DIR}/src/progress-monitor.sh" "${final_result_bundle}/"
+    install -m 0644 -- "${PROJECT_DIR}/src/private-aria2-plan.py" \
         "${final_result_bundle}/private-aria2-plan.py"
-    install -m 0644 -- "${PROJECT_DIR}/private-process-signals.sh" \
-        "${PROJECT_DIR}/private-process-supervisor.py" "${final_result_bundle}/"
+    install -m 0644 -- "${PROJECT_DIR}/src/private-process-signals.sh" \
+        "${PROJECT_DIR}/src/private-process-supervisor.py" "${final_result_bundle}/"
     cat >"${final_result_bundle}/download-video.sh" <<'EOF_MISSING_FINAL_ENGINE'
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
@@ -1625,7 +1625,7 @@ EOF_MISSING_FINAL_ENGINE
 }
 
 test_mock_gui_url_redaction_cases() {
-    python3 -I -B - "${PROJECT_DIR}/download-video-gui.sh" "${TEST_ROOT}" <<'PY_GUI_URL_CASES'
+    python3 -I -B - "${PROJECT_DIR}/src/download-video-gui.sh" "${TEST_ROOT}" <<'PY_GUI_URL_CASES'
 from pathlib import Path
 import subprocess
 import sys
@@ -1742,11 +1742,11 @@ test_mock_gui_state_initialization() {
         fi
         bundle=$(mktemp -d --tmpdir="${TEST_ROOT}" 'gui-admission.XXXXXXXX') \
             || test_error 'Cannot isolate GUI startup files.'
-        install -m 0755 -- "${PROJECT_DIR}/download-video-gui.sh" \
-            "${PROJECT_DIR}/${peer}" "${bundle}/"
-        install -m 0644 -- "${PROJECT_DIR}/private-aria2-plan.py" \
-            "${PROJECT_DIR}/private-process-signals.sh" \
-            "${PROJECT_DIR}/private-process-supervisor.py" "${bundle}/"
+        install -m 0755 -- "${PROJECT_DIR}/src/download-video-gui.sh" \
+            "${PROJECT_DIR}/src/${peer}" "${bundle}/"
+        install -m 0644 -- "${PROJECT_DIR}/src/private-aria2-plan.py" \
+            "${PROJECT_DIR}/src/private-process-signals.sh" \
+            "${PROJECT_DIR}/src/private-process-supervisor.py" "${bundle}/"
         mkdir -m 0700 -- "${bundle}/runtime" "${bundle}/config" \
             "${bundle}/state" "${bundle}/dialogs"
         mkdir -m 0755 -- "${bundle}/${script_name}"
@@ -2063,7 +2063,7 @@ test_mock_gui_input_validation() {
 }
 
 test_mock_gui_arte_selection() {
-    python3 -I -B - "${PROJECT_DIR}" "${TEST_ROOT}" <<'PY_ARTE_SELECTION'
+    python3 -I -B - "${PROJECT_DIR}/src" "${TEST_ROOT}" <<'PY_ARTE_SELECTION'
 import copy
 import hashlib
 import json
@@ -2839,7 +2839,7 @@ run_mock_gui_progress_group() {
 }
 
 test_mock_gui_settings_signal_cleanup() {
-    python3 -I -B - "${PROJECT_DIR}/download-video-gui.sh" <<'PY_SETTINGS_SIGNAL'
+    python3 -I -B - "${PROJECT_DIR}/src/download-video-gui.sh" <<'PY_SETTINGS_SIGNAL'
 import os
 import pathlib
 import subprocess
@@ -2922,7 +2922,7 @@ PY_SETTINGS_SIGNAL
 }
 
 test_mock_gui_live_log_retention_unconfirmed_shutdown() {
-    python3 -I -B - "${PROJECT_DIR}/download-video-gui.sh" "${TEST_ROOT}" <<'PY_LIVE_LOG_RETENTION'
+    python3 -I -B - "${PROJECT_DIR}/src/download-video-gui.sh" "${TEST_ROOT}" <<'PY_LIVE_LOG_RETENTION'
 import os
 import pathlib
 import select
@@ -3143,7 +3143,7 @@ test_mock_gui_cleanup_unconfirmed_shutdown() {
     local fixture="${TEST_ROOT}/gui-cleanup-fixture.sh"
     local case_name session events events_fd sentinel_fd reason
 
-    sed '$ { /^main "\$@"$/d; q 70; }' "${PROJECT_DIR}/download-video-gui.sh" >"${source_copy}" \
+    sed '$ { /^main "\$@"$/d; q 70; }' "${PROJECT_DIR}/src/download-video-gui.sh" >"${source_copy}" \
         || test_error 'Cannot isolate the GUI cleanup functions.'
     cat >"${fixture}" <<'EOF_GUI_CLEANUP_QUIESCENCE'
 #!/usr/bin/env bash

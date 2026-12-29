@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # ==============================================================================
 # Project     : yt-dlp-aria2-downloader-gui
-# File        : download-video-gui.sh
+# File        : src/download-video-gui.sh
 # Purpose     : Provide the Zenity interface and supervise one download session.
 # ==============================================================================
 
@@ -2898,7 +2898,7 @@ initialize_gui_environment() {
         gui_stderr 'Error: process signal library is missing or unsafe.'
         exit 66
     fi
-    # shellcheck source=private-process-signals.sh
+    # shellcheck source=src/private-process-signals.sh
     source "${SCRIPT_DIR}/private-process-signals.sh" || exit 66
     # An older library can load successfully but lack the shutdown checks.
     if ! declare -F process_group_is_absent process_threads_are_quiescent >/dev/null; then

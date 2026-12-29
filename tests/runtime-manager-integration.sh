@@ -11,7 +11,7 @@ umask 077
 
 PROJECT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly PROJECT_DIR
-RUNTIME_MANAGER=${RUNTIME_MANAGER_UNDER_TEST:-${PROJECT_DIR}/runtime-manager.sh}
+RUNTIME_MANAGER=${RUNTIME_MANAGER_UNDER_TEST:-${PROJECT_DIR}/src/runtime-manager.sh}
 readonly RUNTIME_MANAGER
 # shellcheck disable=SC1090 # Resolve the shared library from the repository root.
 source "${PROJECT_DIR}/tests/lib/assert.sh"

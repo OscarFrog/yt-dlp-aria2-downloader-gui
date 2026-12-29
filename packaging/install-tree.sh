@@ -113,16 +113,16 @@ validate_packaging_inputs() {
     local required_file=''
 
     for required_file in \
-        download-video.sh \
-        download-video-gui.sh \
-        progress-monitor.sh \
-        runtime-manager.sh \
-        private-aria2-plan.py \
-        private-art-tracks.py \
-        private-art-media.py \
-        private-art-subtitle.py \
-        private-process-signals.sh \
-        private-process-supervisor.py \
+        src/download-video.sh \
+        src/download-video-gui.sh \
+        src/progress-monitor.sh \
+        src/runtime-manager.sh \
+        src/private-aria2-plan.py \
+        src/private-art-tracks.py \
+        src/private-art-media.py \
+        src/private-art-subtitle.py \
+        src/private-process-signals.sh \
+        src/private-process-supervisor.py \
         packaging/package-user-cleanup.sh \
         README.md \
         README.fr.md \
@@ -140,19 +140,19 @@ validate_packaging_inputs() {
 install_private_payload() {
     install -d -m 0755 -- "${PRIVATE_TARGET}" "${PRIVATE_TARGET}/keys"
     install -m 0755 -- \
-        "${PROJECT_DIR}/download-video.sh" \
-        "${PROJECT_DIR}/download-video-gui.sh" \
-        "${PROJECT_DIR}/progress-monitor.sh" \
-        "${PROJECT_DIR}/runtime-manager.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video-gui.sh" \
+        "${PROJECT_DIR}/src/progress-monitor.sh" \
+        "${PROJECT_DIR}/src/runtime-manager.sh" \
         "${PROJECT_DIR}/packaging/package-user-cleanup.sh" \
         "${PRIVATE_TARGET}/"
-    install -m 0644 -- "${PROJECT_DIR}/private-aria2-plan.py" \
+    install -m 0644 -- "${PROJECT_DIR}/src/private-aria2-plan.py" \
         "${PRIVATE_TARGET}/private-aria2-plan.py"
-    install -m 0644 -- "${PROJECT_DIR}/private-art-tracks.py" \
-        "${PROJECT_DIR}/private-art-media.py" \
-        "${PROJECT_DIR}/private-art-subtitle.py" "${PRIVATE_TARGET}/"
-    install -m 0644 -- "${PROJECT_DIR}/private-process-signals.sh" \
-        "${PROJECT_DIR}/private-process-supervisor.py" "${PRIVATE_TARGET}/"
+    install -m 0644 -- "${PROJECT_DIR}/src/private-art-tracks.py" \
+        "${PROJECT_DIR}/src/private-art-media.py" \
+        "${PROJECT_DIR}/src/private-art-subtitle.py" "${PRIVATE_TARGET}/"
+    install -m 0644 -- "${PROJECT_DIR}/src/private-process-signals.sh" \
+        "${PROJECT_DIR}/src/private-process-supervisor.py" "${PRIVATE_TARGET}/"
     install -m 0644 -- "${PROJECT_DIR}/packaging/keys/yt-dlp-public.key" \
         "${PRIVATE_TARGET}/keys/yt-dlp-public.key"
 }

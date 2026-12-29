@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""yt-dlp-aria2-downloader-gui: private-art-media.py.
+"""yt-dlp-aria2-downloader-gui: src/private-art-media.py.
 
 Validate the selected ARTE streams before and after a lossless local remux.
 Probe children inherit the engine's supervised process group. Private JSON

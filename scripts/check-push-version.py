@@ -37,12 +37,14 @@ DEVELOPMENT_MARKERS = {
     "README.fr.md": "développement actuelle est la **{version}**.",
 }
 RELEASE_ARGUMENTS = ("--ref v", "-f tag=v")
+ENGINE_PATH = "src/download-video.sh"
+BOOTSTRAP_PATH = "src/install-fedora.sh"
 RPM_PATH = "packaging/rpm/yt-dlp-aria2-downloader-gui.spec"
 
 # Reuse the maintained published-reference contract from this trusted checkout.
 # Candidate trees are read as blobs below; their Python or Bash is never loaded.
 PUBLISHED_SPEC = importlib.util.spec_from_file_location(
-    "published_version", Path(__file__).with_name("update-published-version.py")
+    "published_version", Path(__file__).resolve().parent / "release/update-published-version.py"
 )
 PUBLISHED = importlib.util.module_from_spec(PUBLISHED_SPEC)
 PUBLISHED_SPEC.loader.exec_module(PUBLISHED)
@@ -126,11 +128,21 @@ def extract_version(data):
 
 
 def object_version(oid):
-    return extract_version(object_source(oid, "download-video.sh"))
+    # A release plan can still refer to main before the source move.
+    # Only this historical read may use the former path, never a candidate.
+    if not OID.fullmatch(oid):
+        raise CheckError("Invalid Git object identity in version metadata.")
+    layout = git("ls-tree", "--name-only", oid, "--", "src", "download-video.sh").splitlines()
+    if len(layout) > 1:
+        raise CheckError("Ambiguous engine layout on main: both src/ and download-video.sh exist.")
+    engine = "download-video.sh" if layout == [b"download-video.sh"] else ENGINE_PATH
+    return extract_version(object_source(oid, engine))
 
 
 def worktree_source(root, relative_path):
     path = root / relative_path
+    if path.parent != root and not stat.S_ISDIR(path.parent.lstat().st_mode):
+        raise CheckError(f"{relative_path} must be in a regular directory.")
     if not stat.S_ISREG(path.lstat().st_mode):
         raise CheckError(f"{relative_path} must be a regular file, not a symbolic link.")
     with path.open("rb") as source:
@@ -157,7 +169,7 @@ def object_source(oid, relative_path):
 
 def coherent_version(read_source):
     """Check linked source and published metadata without running candidate code."""
-    candidate = extract_version(read_source("download-video.sh"))
+    candidate = extract_version(read_source(ENGINE_PATH))
     version = version_text(candidate)
     static_text = read_source("test-static.sh").decode("utf-8")
     try:
@@ -174,10 +186,10 @@ def coherent_version(read_source):
     if version_tuple(published) > candidate:
         raise CheckError("The published version cannot exceed the development version.")
 
-    bootstrap = read_source("install-fedora.sh").decode("utf-8")
+    bootstrap = read_source(BOOTSTRAP_PATH).decode("utf-8")
     declarations = re.findall(r"^readonly APP_VERSION='([^']*)'$", bootstrap, re.M)
     if declarations != [version]:
-        raise CheckError(f"install-fedora.sh APP_VERSION must match engine {version}.")
+        raise CheckError(f"{BOOTSTRAP_PATH} APP_VERSION must match engine {version}.")
 
     for relative_path, marker in DEVELOPMENT_MARKERS.items():
         text = read_source(relative_path).decode("utf-8")

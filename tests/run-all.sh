@@ -730,7 +730,7 @@ doctor_probe_private_temp() {
     # The bounded capture handles command/pipeline failures explicitly.
     # shellcheck disable=SC2310
     if ! doctor_capture_bounded_output path_result python3 -I -B - \
-        "${PROJECT_DIR}/private-aria2-plan.py" "${probe_dir}" <<'PY_DOCTOR_PRIVATE_TEMP'
+        "${PROJECT_DIR}/src/private-aria2-plan.py" "${probe_dir}" <<'PY_DOCTOR_PRIVATE_TEMP'
 import importlib.util
 from pathlib import Path
 import sys

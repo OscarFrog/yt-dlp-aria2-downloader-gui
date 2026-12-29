@@ -36,14 +36,14 @@ baseline:
 - all canonical Bash files, including sourced libraries, use
   `#!/usr/bin/env bash`;
 - shell source filenames use lowercase `kebab-case`, for example
-  `runtime-manager.sh` and `project-files.sh`; this intentionally overrides
+  `src/runtime-manager.sh` and `project-files.sh`; this intentionally overrides
   Google's underscore-based source filename recommendation;
 - the canonical shell inventory currently contains Bash files only; any future
   POSIX `sh` exception must be explicit in both the inventory and validation;
 - sourced libraries are listed explicitly in `SOURCED_SHELL_FILES` and must not
   change their caller's shell-option state;
 - executable no-errexit exceptions are listed explicitly in
-  `NO_ERREXIT_SHELL_FILES`; `runtime-manager.sh` and
+  `NO_ERREXIT_SHELL_FILES`; `src/runtime-manager.sh` and
   `packaging/package-user-cleanup.sh` are the current exceptions;
 - the Google 80-column limit is a readability target, not a CI-enforced maximum;
 - line length is advisory when exact URLs, regular expressions, protocol
@@ -89,7 +89,7 @@ they improve correctness and clarity.
 
 - Executable scripts use `set -euo pipefail` or `set -Eeuo pipefail` unless they
   are listed in `NO_ERREXIT_SHELL_FILES`.
-- `runtime-manager.sh` deliberately avoids errexit because its predicates are
+- `src/runtime-manager.sh` deliberately avoids errexit because its predicates are
   called from conditional contexts and every fallible operation is handled
   explicitly.
 - `packaging/package-user-cleanup.sh` deliberately avoids errexit because its

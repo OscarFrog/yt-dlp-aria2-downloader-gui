@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # ==============================================================================
 # Project     : yt-dlp-aria2-downloader-gui
-# File        : private-process-signals.sh
+# File        : src/private-process-signals.sh
 # Purpose     : Observe process groups and signal verified process identities.
 # ==============================================================================
 

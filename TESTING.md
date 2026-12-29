@@ -86,12 +86,12 @@ and imports when the change crosses a boundary.
 
 | Task | Start with | Focused validation |
 | --- | --- | --- |
-| Engine, formats or transports | `ARCHITECTURE.md` engine/transport sections; `download-video.sh`, `private-aria2-plan.py` | `./tests/mock-integration.sh --group engine`; private aria2 plan and auth-header suites |
+| Engine, formats or transports | `ARCHITECTURE.md` engine/transport sections; `src/download-video.sh`, `src/private-aria2-plan.py` | `./tests/mock-integration.sh --group engine`; private aria2 plan and auth-header suites |
 | Network destination or private state | Same engine/helper boundary; network section below | `./tests/mock-integration.sh --group engine-network`; `./tests/private-aria2-plan-integration.sh`; opt-in real-tools/network qualification |
-| GUI, progress or cancellation | GUI/progress sections; `download-video-gui.sh`, `progress-monitor.sh` | `./tests/mock-integration.sh --group gui`; progress-monitor suite; `--group signals` when supervision changes |
+| GUI, progress or cancellation | GUI/progress sections; `src/download-video-gui.sh`, `src/progress-monitor.sh` | `./tests/mock-integration.sh --group gui`; progress-monitor suite; `--group signals` when supervision changes |
 | Autonomous real Zenity protocol | Controlled real Zenity section below; `tests/zenity-autonomous-qualification.py`, `tests/zenity-x11-events.py` | `python3 -B tests/zenity-autonomous-integration.py`; complete graphical qualification separately |
-| Managed runtimes | Managed-runtimes section; `runtime-manager.sh` | Runtime-manager and runtime-manager-hardening suites; mocks `--group runtime` |
-| Launcher/install/cleanup | Entrypoints/packaging sections; `install-gui.sh`, `private-launcher-manager.py`, `packaging/` | Installer and package-user-cleanup suites; lifecycle/upgrade qualification as applicable |
+| Managed runtimes | Managed-runtimes section; `src/runtime-manager.sh` | Runtime-manager and runtime-manager-hardening suites; mocks `--group runtime` |
+| Launcher/install/cleanup | Entrypoints/packaging sections; `src/install-gui.sh`, `src/private-launcher-manager.py`, `packaging/` | Installer and package-user-cleanup suites; lifecycle/upgrade qualification as applicable |
 | Versioning/contributor guards | Version section below; `scripts/check-push-version.py`, `.githooks/pre-push` | `python3 -B scripts/check-push-version.py coherence`; `python3 -B tests/push-version-integration.py` |
 | Workflows, packages or release | CI/release trust zones; matching skill and full affected workflow | `./scripts/check-workflows.sh` for workflows; `./test-static.sh`; applicable packaging or release qualification below |
 | Documentation or inventories | Both READMEs, relevant source of truth, `REPOSITORY_FILES.md` | `./test-static.sh`; inspect links in installed documentation as well as GitHub |
@@ -453,7 +453,7 @@ change. Reuse verified results for the rest. Adding a decision under an
 unchanged method requires only the normal review of that decision and its
 dependencies.
 
-For repeated comparisons, load `scripts/review-index.py` from the same
+For repeated comparisons, load `scripts/review/review-index.py` from the same
 [trusted checkout](#one-verification-pass-per-evidence-set) with
 `runpy.run_path`. Call its `record_delta(before, after)` on complete lists
 of normalized JSON rows. Keep original receipts. Resolve the returned
@@ -514,7 +514,7 @@ helper for the clean candidate. From a separate reviewed checkout you can
 also query a register for another branch using that branch's verified IDs.
 
 ```bash
-python3 -IB scripts/review-contracts.py query --register "$register" --sha256 "$digest" \
+python3 -IB scripts/review/review-contracts.py query --register "$register" --sha256 "$digest" \
     --commit "$commit" --tree "$tree" -- \
     tests/fixture-safety-integration.py tests/hls-cancellation-witness.py
 ```
@@ -535,7 +535,7 @@ Keep registers and detailed local evidence outside Git.
 On any branch, collect fresh Python syntax directly from the changed files:
 
 ```bash
-python3 -IB scripts/review-contracts.py scan-python --details -- tests/fixture-safety-integration.py
+python3 -IB scripts/review/review-contracts.py scan-python --details -- tests/fixture-safety-integration.py
 ```
 
 This mode uses the native Python AST and records the digest of each input.
@@ -561,7 +561,7 @@ importers and declaration impact. Keep the two kinds of importer lists
 separate. A failed dependency check invalidates the combined report.
 
 ```bash
-python3 -IB scripts/review-index.py changes \
+python3 -IB scripts/review/review-index.py changes \
     --before "$previous_scan" "$previous_digest" --after "$scan" "$scan_digest"
 ```
 
@@ -570,7 +570,7 @@ reloading the two scans. For example, when only the engine changed among
 selected sources, append
 
 ```bash
-    --expect-changed=download-video.sh --pair-sources "$old_root" "$new_root"
+    --expect-changed=src/download-video.sh --pair-sources "$old_root" "$new_root"
 ```
 
 Repeat `--expect-changed=PATH` once per expected path, including additions,
@@ -580,7 +580,7 @@ option when discovering an unknown delta. Include the same dependency notes
 as below. Save the complete result privately and project only the affected
 paths, counts and unresolved ordinals into the review.
 
-`--pair-sources` loads the reviewed adjacent `scripts/review-evidence.py`.
+`--pair-sources` loads the reviewed adjacent `scripts/review/review-evidence.py`.
 Use stable physical directories for the old and new snapshots. Only changed
 Bash paths with the same collector on both sides need source bytes. Their
 relative paths and digests must match the corresponding scan. Without those
@@ -639,7 +639,7 @@ Supply only those declaration notes to the comparison. Use the independently
 recorded digests and Git identities of the previous review.
 
 ```bash
-python3 -IB scripts/review-index.py changes \
+python3 -IB scripts/review/review-index.py changes \
     --before "$before" "$before_sha256" --after "$after" "$after_sha256" \
     --dependencies "$notes" "$notes_digest" \
     --base-commit "$previous_commit" --base-tree "$previous_tree"
@@ -685,7 +685,7 @@ so the file creation settings apply only to the review.
     set -euo pipefail
     set -C
     umask 077
-    reader=scripts/review-index.py
+    reader=scripts/review/review-index.py
     index="$evidence/review.sqlite"
     context=(--commit "$commit" --tree "$tree" --baseline-sha256 "$scan_digest")
     # Optional, repeat in the same order on both commands:
@@ -711,7 +711,7 @@ trusting a new hash of the file just before reading it. Keep the same source
 selection and verified tool. The reader checks the image digest, context,
 reader and driver bytes, every selected source digest and every supplied
 ledger digest before returning results. Use a pre-reviewed, stable pair of
-scripts. The reader loads the adjacent `scripts/review-contracts.py` as
+scripts. The reader loads the adjacent `scripts/review/review-contracts.py` as
 trusted code before checking the index. It does not import from the inspected
 directory. A driver load error stops startup. A stale input rejects the
 lookup with code 65 and no result. Changing only the reader requires a fresh
@@ -811,7 +811,7 @@ to rank ordinary sites by language and textual spelling. Choose 1 to 256
 groups. For example, with a register covering both selected files, run
 
 ```bash
-python3 -IB scripts/review-contracts.py query --register "$register" --sha256 "$digest" \
+python3 -IB scripts/review/review-contracts.py query --register "$register" --sha256 "$digest" \
     --commit "$commit" --tree "$tree" --queue 10 -- \
     tests/fixture-safety-integration.py tests/hls-cancellation-witness.py
 ```
@@ -850,7 +850,7 @@ invocations in their respective authorized contexts. Use private, new files.
 Before a full direct-source scan, prepare the argument list once:
 
 ```bash
-python3 -IB scripts/review-index.py selection \
+python3 -IB scripts/review/review-index.py selection \
     --inventory "$inventory" --inventory-sha256 "$inventory_digest" > "$selection"
 ```
 
@@ -903,9 +903,9 @@ For example, with a private evidence directory and a stable checkout:
 set -euo pipefail
 umask 077
 evidence=$(mktemp -d -- "${TMPDIR:-/tmp}/contract-review.XXXXXXXX")
-review_tool="$PWD/scripts/review-contracts.py"
+review_tool="$PWD/scripts/review/review-contracts.py"
 python3 -IB "$review_tool" scan --details -- \
-    scripts/review-contracts.py tests/ci-validation-integration.py > "$evidence/first.json"
+    scripts/review/review-contracts.py tests/ci-validation-integration.py > "$evidence/first.json"
 first_digest=$(sha256sum < "$evidence/first.json")
 first_digest=${first_digest%% *}
 printf 'Evidence directory: %s\nBaseline SHA-256: %s\n' "$evidence" "$first_digest"
@@ -919,7 +919,7 @@ Check the exit status before admitting or hashing any output.
 ```bash
 python3 -IB "$review_tool" scan --baseline "$evidence/first.json" \
     --baseline-sha256 "$first_digest" --details -- \
-    scripts/review-contracts.py tests/ci-validation-integration.py > "$evidence/second.json"
+    scripts/review/review-contracts.py tests/ci-validation-integration.py > "$evidence/second.json"
 ```
 
 Omit `--details` for compact counts. Only a complete detailed result can
@@ -952,7 +952,7 @@ rust_digest=$(sha256sum < "$rust_parser")
 rust_digest=${rust_digest%% *}
 python3 -IB "$review_tool" scan --shfmt "$shfmt_path" \
     --rust-parser "$rust_parser" --rust-parser-sha256 "$rust_digest" -- \
-    tests/run-all.sh scripts/review-contracts.py tests/process-observer-rs/src/main.rs
+    tests/run-all.sh scripts/review/review-contracts.py tests/process-observer-rs/src/main.rs
 ```
 
 Record the executable digest from that successful build alongside the crate
@@ -1051,9 +1051,9 @@ separate lint check described below.
 The Fedora non-root CI job installs `ty-0.0.84-1.fc45.x86_64` from the Fedora
 45 base repository and runs `./test-static.sh --python-types`. To reproduce
 it locally, make that RPM's `ty` available on PATH and run the same entry point.
-It checks `private-aria2-plan.py`, `private-art-media.py`,
-`private-art-subtitle.py`, `private-art-tracks.py`, `private-launcher-manager.py`,
-`private-process-supervisor.py`, `scripts/ci-validation-diagnostics.py` and
+It checks `src/private-aria2-plan.py`, `src/private-art-media.py`,
+`src/private-art-subtitle.py`, `src/private-art-tracks.py`, `src/private-launcher-manager.py`,
+`src/private-process-supervisor.py`, `scripts/ci-validation-diagnostics.py` and
 `tests/observer_build.py` against Python 3.15. Methods accessed through the
 subtitle helper's dynamic module loader still need review at both ends.
 The evidence verifier requires success for the step named
@@ -1170,8 +1170,8 @@ same filtered context as the checks. It is independent of the application
 doctor and adds no dependency to FULL, packaging or CI.
 
 ```bash
-python3 -IB scripts/review-index.py tools
-python3 -IB scripts/review-index.py tools --expect "$verified_tool_digest"
+python3 -IB scripts/review/review-index.py tools
+python3 -IB scripts/review/review-index.py tools --expect "$verified_tool_digest"
 ```
 
 Use the first form for discovery. Use the second on subsequent sessions
@@ -1275,7 +1275,7 @@ require Radon. With the private directory and baseline procedure from
 [incremental source review](#incremental-source-review), run
 
 ```bash
-"$radon_python" -IB scripts/review-contracts.py scan --python-complexity --details -- \
+"$radon_python" -IB scripts/review/review-contracts.py scan --python-complexity --details -- \
     tests/process-supervision-integration.py tests/coordination-integration.py > "$evidence/scored.json"
 ```
 
@@ -1416,8 +1416,8 @@ new validation. Never reuse a published tag/version/assets for different bytes.
 
 | Version surface | Contract |
 | --- | --- |
-| `download-video.sh` → `VERSION` | Coherent source version; ordinary development may retain a published number |
-| `install-fedora.sh` → `APP_VERSION`; `test-static.sh` → `EXPECTED_VERSION` | Must equal the source version |
+| `src/download-video.sh` → `VERSION` | Coherent source version; ordinary development may retain a published number |
+| `src/install-fedora.sh` → `APP_VERSION`; `test-static.sh` → `EXPECTED_VERSION` | Must equal the source version |
 | Development paragraph and manual release commands in both READMEs; leading versioned CHANGELOG and RPM `%changelog` entries | Must identify the same source version |
 | RPM `%{project_version}`, source ZIP builder | Derive/validate the requested package version against the engine |
 | `EXPECTED_PUBLISHED_VERSION` and README asset references | Describe the latest immutable published version; advance them only after that release exists and has passed the post-publication verification |
@@ -1465,7 +1465,7 @@ not a mandatory increment. This recommendation does not determine the change
 scope or authorize publication. The maintainer chooses PATCH/MINOR/MAJOR for
 the accumulated changes and verifies the relevant release baseline.
 
-The offline `scripts/prepare-source-version.py` helper prepares the seven
+The offline `scripts/release/prepare-source-version.py` helper prepares the seven
 source carriers from an explicitly verified published-version floor, date and
 reason, with `--target-version` for an explicit choice. Repeating preparation
 of the same unpublished target is a no-op. A leading `## Unreleased` changelog
@@ -1476,7 +1476,7 @@ or a crash-atomic multi-file transaction. It deliberately preserves
 `EXPECTED_PUBLISHED_VERSION` and the README asset references: until immutable
 publication completes, they continue to describe the previous published
 release. After the complete release workflow succeeds,
-`scripts/update-published-version.py` performs the separately reviewed
+`scripts/release/update-published-version.py` performs the separately reviewed
 post-publication alignment. The signed-tag release preflight remains mandatory.
 
 Enable the additional Git guard once per checkout. First inspect the existing
@@ -1660,7 +1660,7 @@ A tool can itself emit text beginning with the same prefix.
 
 Readiness covers those probes, not every qualification prerequisite. The
 `private-temp` probe checks creation and cleanup below `${TMPDIR:-/tmp}` and
-uses the actual `private-aria2-plan.py` descriptor validators in a bounded,
+uses the actual `src/private-aria2-plan.py` descriptor validators in a bounded,
 isolated Python process: the leaf must belong to the effective user with mode
 0700, and each traversed ancestor must belong to root or the effective user.
 Group/world-writable ancestors require sticky protection; symbolic links are
@@ -1686,8 +1686,8 @@ establish that these paths are usable. Require status zero from each command
 separately before proceeding.
 
 ```bash
-python3 -IB private-aria2-plan.py media-local-safe --output-dir /tmp
-python3 -IB private-aria2-plan.py media-local-safe --output-dir /var/tmp
+python3 -IB src/private-aria2-plan.py media-local-safe --output-dir /tmp
+python3 -IB src/private-aria2-plan.py media-local-safe --output-dir /var/tmp
 ```
 
 These read-only probes check the parent chains and local filesystems. They
@@ -1722,7 +1722,7 @@ documented below. Real Zenity permits a complete manual or autonomous route;
 
 ### One verification pass per evidence set
 
-Load `scripts/review-evidence.py` from the reviewed tools checkout in a
+Load `scripts/review/review-evidence.py` from the reviewed tools checkout in a
 trusted, isolated Python verifier. It uses only the standard library. The
 module refuses direct invocation with status 64. Never import code from
 untrusted evidence or pass credentials to the verifier.
@@ -1730,7 +1730,7 @@ untrusted evidence or pass credentials to the verifier.
 ```python
 import runpy
 
-helpers = runpy.run_path(str(trusted_root / "scripts/review-evidence.py"))
+helpers = runpy.run_path(str(trusted_root / "scripts/review/review-evidence.py"))
 report = helpers["full_report"](
     commit=head, tree=tree, lines=full_lines, tasks=expected_phases,
     groups=expected_scenarios, validate=check_terminal,
@@ -2213,7 +2213,7 @@ The empty truncated line needs no search, whitespace returns 1, and
 the payload with a leading nonblank byte returns 0 then 1. A read
 failure or skipped second search cannot substitute for a no-match.
 
-In `engine-core`, check the version banner of the invoked `download-video.sh`
+In `engine-core`, check the version banner of the invoked `src/download-video.sh`
 on both channels, regardless of an inherited `SCRIPT_NAME`. Machine progress
 belongs on stdout and the human banners belong on stderr.
 In the coordination suite, run the engine directly for help and version.
@@ -4660,7 +4660,7 @@ Manual diagnostic dispatch runs do not replace PR evidence.
 | D | Tag/signer/main/version, final ZIP identity, release build/sign/install/upgrade, newly resolved distribution runtime, provenance, immutable assets and public download | At release, on final objects and current external inputs |
 
 The full source archive is qualified once on PR without `.git`. At release,
-`scripts/verify-source-archive.py` compares the ZIP commit identity and complete
+`scripts/release/verify-source-archive.py` compares the ZIP commit identity and complete
 paths, extraction modes and bytes with the immutable Git blobs, reading members
 without extracting or executing them. Its strict Git ZIP format rejects altered
 inventory, unsupported metadata and content; a new intentional archive/export
@@ -4880,7 +4880,7 @@ verification to this repository, `release.yml`, and the exact tag commit.
 
 After the complete release workflow succeeds, `.github/workflows/release-docs.yml`
 revalidates that exact successful run, semantic tag, source SHA, and immutable
-release. A read-only job invokes `scripts/update-published-version.py` to update
+release. A read-only job invokes `scripts/release/update-published-version.py` to update
 only the known English/French release references and
 `EXPECTED_PUBLISHED_VERSION`; exact reference counts make documentation drift
 fail closed. The [English](README.md) and [French](README.fr.md) READMEs
@@ -4921,7 +4921,7 @@ intentionally leaves GitHub Actions pull-request creation disabled. The
 updater's local non-mutating consistency check is:
 
 ```bash
-python3 scripts/update-published-version.py --check X.Y.Z
+python3 scripts/release/update-published-version.py --check X.Y.Z
 ```
 
 GitHub only delivers this `workflow_run` trigger when the documentation
@@ -5982,7 +5982,7 @@ particular working tree or mutant has already passed.
 The preferred preflight is the repository helper:
 
 ```bash
-bash ./scripts/release-preflight.sh \
+bash ./scripts/release/release-preflight.sh \
   --confirm-single-maintainer-self-review \
   vX.Y.Z
 ```
@@ -6081,7 +6081,7 @@ particular release actually passed those checks.
 
 ## Post-release evidence qualification
 
-After publication, `scripts/release-evidence-qualification.sh` independently
+After publication, `scripts/release/release-evidence-qualification.sh` independently
 binds the immutable public release, its assets, checksums and attestations to an
 expected tag commit. It also requires the exact-SHA successful release run, the complete PR tree
 qualification proof described above, and recent successful runs of
@@ -6100,7 +6100,7 @@ Then run the read-only verification in the repository checkout.
 
 ```bash
 release_sha=$(git rev-parse 'vX.Y.Z^{}')
-bash ./scripts/release-evidence-qualification.sh vX.Y.Z "${release_sha}"
+bash ./scripts/release/release-evidence-qualification.sh vX.Y.Z "${release_sha}"
 ```
 
 All five source workflows, including `qualification.yml`, are mandatory; the
@@ -6739,7 +6739,7 @@ source after a failed/ambiguous publication. These outage/quota/mount behaviors
 remain **NOT EXECUTED** unless recorded in a separate operator qualification.
 
 For an authorized manual check, start the selected checkout's absolute
-`download-video-gui.sh` and select the intended test destination normally.
+`src/download-video-gui.sh` and select the intended test destination normally.
 No production-share mutation is performed by the development tests. Identify
 the code using the checkout path, its actual development version and source
 SHA-256. A successful simulated qualification does not close the real

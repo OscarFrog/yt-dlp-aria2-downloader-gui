@@ -35,7 +35,7 @@ import urllib.response
 from pathlib import Path
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[1] / "src"
 SPEC = importlib.util.spec_from_file_location("art_tracks", ROOT / "private-art-tracks.py")
 ARTE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ARTE)

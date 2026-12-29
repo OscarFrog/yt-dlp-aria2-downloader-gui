@@ -17,7 +17,7 @@ readonly SCRIPT_DIR PROJECT_DIR
 # shellcheck source=lib/assert.sh
 source "${SCRIPT_DIR}/lib/assert.sh"
 
-readonly HELPER="${PROJECT_DIR}/private-aria2-plan.py"
+readonly HELPER="${PROJECT_DIR}/src/private-aria2-plan.py"
 
 TEST_ROOT=''
 CASE_ROOT=''
@@ -1346,7 +1346,7 @@ test_network_media_permissions() {
 
 test_space_admission_before_transfer() {
     new_case 'space-admission-before-transfer'
-    python3 -I -B - "${PROJECT_DIR}" "${CASE_ROOT}" <<'PY_SPACE_ADMISSION'
+    python3 -I -B - "${PROJECT_DIR}/src" "${CASE_ROOT}" <<'PY_SPACE_ADMISSION'
 import json
 import os
 from pathlib import Path
@@ -4589,7 +4589,7 @@ PY_DIRECTORY_INCARNATION
 
 test_frozen_replay_contract() {
     new_case 'frozen-replay'
-    python3 -I -B - "${PROJECT_DIR}" "${CASE_ROOT}" <<'PY_FROZEN_REPLAY'
+    python3 -I -B - "${PROJECT_DIR}/src" "${CASE_ROOT}" <<'PY_FROZEN_REPLAY'
 import argparse
 import contextlib
 import copy
@@ -4736,7 +4736,7 @@ PY_FROZEN_REPLAY
 
 test_resource_activation_signal_handoff() {
     new_case 'resource-activation-signal'
-    python3 -I -B - "${PROJECT_DIR}" "${CASE_ROOT}" <<'PY_RESOURCE_SIGNAL'
+    python3 -I -B - "${PROJECT_DIR}/src" "${CASE_ROOT}" <<'PY_RESOURCE_SIGNAL'
 import json
 import os
 from pathlib import Path

@@ -864,7 +864,7 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                     'YTDLP_ARIA2_SKIP_RUNTIME_UPDATE'):
             shared.pop(key, None)
         lock_roots = [Path(line) for line in subprocess.check_output(
-            ['python3', str(PROJECT / 'private-aria2-plan.py'), 'coordination-roots'],
+            ['python3', str(PROJECT / 'src/private-aria2-plan.py'), 'coordination-roots'],
             env=shared, text=True).splitlines()]
         require(lock_roots, 'no historical coordination roots were qualified')
         info = output.stat()
@@ -912,7 +912,7 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                 alternate.mkdir(mode=0o700, exist_ok=True)
                 env['XDG_RUNTIME_DIR'] = str(alternate)
             result = root / f'{label}.result'
-            args = ['bash', str(engine or PROJECT / ('download-video-gui.sh' if gui else 'download-video.sh'))]
+            args = ['bash', str(engine or PROJECT / 'src' / ('download-video-gui.sh' if gui else 'download-video.sh'))]
             if not gui:
                 url_file = root / f'{label}.url'
                 url_file.write_text(env['FIXTURE_URL'] + '\n')

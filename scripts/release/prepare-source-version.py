@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""yt-dlp-aria2-downloader-gui: scripts/prepare-source-version.py.
+"""yt-dlp-aria2-downloader-gui: scripts/release/prepare-source-version.py.
 
 Prepare an explicitly selected release version in an unprivileged source tree.
 The caller supplies its verified release-tag floor, date and change reason;
@@ -20,13 +20,13 @@ import sys
 
 
 SPEC = importlib.util.spec_from_file_location(
-    "push_version", Path(__file__).with_name("check-push-version.py")
+    "push_version", Path(__file__).resolve().parents[1] / "check-push-version.py"
 )
 CHECK = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CHECK)
 RPM_PATH = CHECK.RPM_PATH
 SOURCE_PATHS = (
-    "download-video.sh", "install-fedora.sh", "test-static.sh",
+    CHECK.ENGINE_PATH, CHECK.BOOTSTRAP_PATH, "test-static.sh",
     "README.md", "README.fr.md", "CHANGELOG.md", RPM_PATH,
 )
 REASON = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .,:()/_-]{0,119}")
@@ -64,12 +64,12 @@ def prepare_texts(originals, floor_version, reason, date, target_version=None):
     updated = dict(originals)
     if new == old:
         return updated, {"old_version": old_text, "new_version": new_text, "date": date, "reason": reason}
-    updated["download-video.sh"] = CHECK.VERSION.sub(
+    updated[CHECK.ENGINE_PATH] = CHECK.VERSION.sub(
         lambda match: b"readonly VERSION=" + match[1] + new_text.encode("ascii") + match[1],
-        originals["download-video.sh"].encode("utf-8"),
+        originals[CHECK.ENGINE_PATH].encode("utf-8"),
     ).decode("utf-8")
     for path, declaration in (
-        ("install-fedora.sh", "readonly APP_VERSION"),
+        (CHECK.BOOTSTRAP_PATH, "readonly APP_VERSION"),
         ("test-static.sh", "readonly EXPECTED_VERSION"),
     ):
         updated[path] = replace_once(

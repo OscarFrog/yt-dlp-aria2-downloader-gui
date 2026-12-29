@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""yt-dlp-aria2-downloader-gui: scripts/review-evidence.py.
+"""yt-dlp-aria2-downloader-gui: scripts/review/review-evidence.py.
 
 Import-only helpers for private, already authenticated audit inputs. The host
 owns source admission, session checks, expected selections and publication.

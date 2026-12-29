@@ -141,7 +141,7 @@ concerné et se termine avec le code 65.
 Avec le RPM, le lanceur et son icône sont installés automatiquement dans le menu des applications.
 **Ne lancez pas `install-gui.sh` après l’installation d’un paquet.**
 Pour remplacer une installation ZIP/Git, retirez d'abord son ancien lanceur
-depuis le dossier source avec `./install-gui.sh uninstall`.
+avec `./src/install-gui.sh uninstall` ou `./install-gui.sh uninstall` si le script est à la racine.
 
 ### Archive ZIP portable ou clone Git
 
@@ -159,9 +159,12 @@ SHA256SUMS
 sha256sum --ignore-missing --check SHA256SUMS
 unzip yt-dlp-aria2-downloader-gui-2.4.8.zip
 cd yt-dlp-aria2-downloader-gui-2.4.8
-chmod +x download-video.sh download-video-gui.sh runtime-manager.sh install-gui.sh
 chmod +x test-static.sh tests/*.sh
-./install-gui.sh install
+(
+  if [[ -d src ]]; then cd src || exit 1; fi
+  chmod +x download-video.sh download-video-gui.sh runtime-manager.sh install-gui.sh
+  ./install-gui.sh install
+)
 ```
 
 </details>
@@ -174,15 +177,19 @@ Installez d'abord les [prérequis système](#prérequis), puis exécutez :
 ```bash
 git clone https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui.git
 cd yt-dlp-aria2-downloader-gui
-chmod +x download-video.sh download-video-gui.sh runtime-manager.sh install-gui.sh
+chmod +x src/download-video.sh src/download-video-gui.sh src/runtime-manager.sh src/install-gui.sh
 chmod +x test-static.sh tests/*.sh
-./install-gui.sh install
+./src/install-gui.sh install
 ```
 
 </details>
 
-Pour ZIP/Git, conservez le dossier source : le lanceur pointe vers celui-ci.
-Après un déplacement, relancez `./install-gui.sh install`.
+Conservez le dossier source. Le lanceur pointe vers les scripts de ce dossier.
+Après une mise à jour qui les déplace dans `src/`, relancez `./src/install-gui.sh install`
+pour actualiser le raccourci du bureau.
+
+Les commandes ci-dessous partent de la racine du projet. Si votre ZIP contient
+les scripts à la racine, remplacez `./src/` par `./` dans ces commandes.
 
 Si `install-gui.sh` signale que son programme auxiliaire a renvoyé le code
 129, 130, 137 ou 143 pendant l’installation ou le retrait, vérifiez les fichiers
@@ -245,7 +252,7 @@ yt-dlp-aria2-downloader-gui
 Depuis un dossier ZIP ou Git, utilisez plutôt :
 
 ```bash
-./download-video-gui.sh
+./src/download-video-gui.sh
 ```
 
 1. Collez une URL vidéo. Les listes de lecture sont désactivées.
@@ -385,7 +392,7 @@ Le transfert audio et vidéo n’a pas encore commencé.
 ## Utilisation en ligne de commande
 
 Les exemples suivants s'exécutent depuis un dossier ZIP/Git. Pour un RPM,
-remplacez `./download-video.sh` par `yt-dlp-aria2-downloader`.
+remplacez `./src/download-video.sh` par `yt-dlp-aria2-downloader`.
 Remplacez l'adresse d'exemple par votre URL et conservez les guillemets.
 Choisissez une destination sans saut de ligne. L’interface graphique et la
 ligne de commande vérifient le chemin fourni et la cible des liens symboliques.
@@ -395,7 +402,7 @@ chemin résolu de son dossier parent.
 Vidéo complète :
 
 ```bash
-./download-video.sh \
+./src/download-video.sh \
   --mode video \
   --output-dir "${HOME}/Videos" \
   'https://example.com/video'
@@ -404,7 +411,7 @@ Vidéo complète :
 Audio natif :
 
 ```bash
-./download-video.sh \
+./src/download-video.sh \
   --mode audio \
   --output-dir "${HOME}/Music" \
   'https://example.com/video'
@@ -418,7 +425,7 @@ des deux premières. Les exclusions décrites plus haut s'appliquent.
 YouTube HLS avec les cookies Firefox :
 
 ```bash
-./download-video.sh \
+./src/download-video.sh \
   --mode video \
   --youtube-hls-firefox \
   --output-dir "${HOME}/Videos" \
@@ -428,8 +435,8 @@ YouTube HLS avec les cookies Firefox :
 Aide et version :
 
 ```bash
-./download-video.sh --help
-./download-video.sh --version
+./src/download-video.sh --help
+./src/download-video.sh --version
 ```
 
 Aide de la commande installée par paquet :
@@ -594,7 +601,7 @@ six secondes après le délai de validation.
 Depuis un dossier ZIP/Git, téléchargez et préparez explicitement les runtimes manquants avec :
 
 ```bash
-./runtime-manager.sh ensure
+./src/runtime-manager.sh ensure
 ```
 
 Si le gestionnaire obtient le verrou de mise à jour sans pouvoir le vérifier,
@@ -604,7 +611,7 @@ réessayer. Laissez le fichier de verrouillage en place.
 Si la récupération automatique ne parvient pas à lire un lien de version,
 elle fait un second essai tant que le lien existe. Si la lecture échoue
 encore, vérifiez l’accès au répertoire des programmes et lancez
-`./runtime-manager.sh versions` avant de réessayer. Une nouvelle version
+`./src/runtime-manager.sh versions` avant de réessayer. Une nouvelle version
 peut déjà être active.
 
 Après un redémarrage du système, `ensure` ou `update` peut supprimer d’anciennes
@@ -617,14 +624,14 @@ fixe d’espace disque.
 Si une version précédente vérifiée est disponible, réactivez celle du composant concerné :
 
 ```bash
-./runtime-manager.sh rollback yt-dlp
-./runtime-manager.sh rollback deno
+./src/runtime-manager.sh rollback yt-dlp
+./src/runtime-manager.sh rollback deno
 ```
 
 Si le gestionnaire ne peut pas utiliser le lien `previous`, consultez le message
 qui précède. Un fichier ordinaire à cet emplacement empêche le retour à la
 version précédente. Laissez ce fichier en place et vérifiez la version active
-avec `./runtime-manager.sh versions`.
+avec `./src/runtime-manager.sh versions`.
 
 Après un retour réussi, les mises à jour du canal quitté ignorent les versions
 antérieures ou égales à celle que vous avez quittée. Vous pouvez changer de
@@ -641,7 +648,7 @@ d’interruption. Si le lecteur de sortie reçoit le même code, le gestionnaire
 n’affiche pas d’erreur de capture supplémentaire.
 Relancer la commande sélectionne la version précédente vérifiée,
 qui peut avoir changé depuis une mise à jour. En cas d’erreur, vérifiez la
-version active avec `./runtime-manager.sh versions` avant de réessayer.
+version active avec `./src/runtime-manager.sh versions` avant de réessayer.
 La bascule a peut-être déjà eu lieu.
 
 Si le gestionnaire ne peut pas déterminer si une version précédente existe,
@@ -651,7 +658,7 @@ poursuivre avec une nouvelle installation. Attendez le résultat final avant
 de réessayer.
 Si l’activation d’une version vérifiée échoue, le gestionnaire peut réessayer
 avec le fichier local. Il ne téléchargera plus cette même version au cours
-de la commande. Si la récupération échoue, relancez `./runtime-manager.sh ensure`.
+de la commande. Si la récupération échoue, relancez `./src/runtime-manager.sh ensure`.
 Une nouvelle commande peut télécharger un runtime absent ou invalide.
 
 </details>
@@ -678,7 +685,7 @@ Le nettoyage des paquets conserve les liens des lanceurs portables.
 Pour un lanceur installé depuis une archive ZIP portable ou un checkout Git, exécutez depuis son dossier source :
 
 ```bash
-./install-gui.sh uninstall
+./src/install-gui.sh uninstall
 ```
 
 L’installateur portable doit pouvoir lire et traverser chaque dossier parent.
@@ -722,6 +729,8 @@ installé avant de restaurer une copie.
 ## Documentation complémentaire
 
 - [Architecture et frontières de sécurité](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/ARCHITECTURE.md)
+- [Inventaire des fichiers](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/REPOSITORY_FILES.md) · [Style Bash](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/SHELL_STYLE.md) · [Style Rust](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/RUST_STYLE.md)
+- [Application](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/tree/main/src) · [Tests](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/tree/main/tests) · [Outils de revue](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/tree/main/scripts/review) · [Préparation des versions](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/tree/main/scripts/release)
 - [Tests et qualification](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/TESTING.md)
 - [Cohérence des versions et préparation des releases](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/TESTING.md#version-coherence-and-release-preparation)
 - [Démarrage de Codex et routage des tâches](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/TESTING.md#codex-session-setup-and-task-routing)

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # ==============================================================================
 # Project     : yt-dlp-aria2-downloader-gui
-# File        : download-video.sh
+# File        : src/download-video.sh
 # Purpose     : Download one complete MKV video or the best native audio track.
 # ==============================================================================
 
@@ -3506,7 +3506,7 @@ initialize_runtime_dependencies() {
         error 'process signal library is missing or unsafe.'
         exit 66
     fi
-    # shellcheck source=private-process-signals.sh
+    # shellcheck source=src/private-process-signals.sh
     source "${script_dir}/private-process-signals.sh" || exit 66
     # An older library can load successfully but lack the shutdown checks.
     if ! declare -F process_group_is_absent process_threads_are_quiescent >/dev/null; then

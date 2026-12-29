@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # ==============================================================================
 # Project     : yt-dlp-aria2-downloader-gui
-# File        : scripts/release-preflight.sh
+# File        : scripts/release/release-preflight.sh
 # Purpose     : Validate maintainer-side release and signing controls before publication.
 # ==============================================================================
 
@@ -28,7 +28,7 @@ fail() {
 usage() {
     cat >&2 <<'USAGE'
 Usage:
-  scripts/release-preflight.sh \
+  scripts/release/release-preflight.sh \
     --confirm-single-maintainer-self-review \
     vX.Y.Z
 
@@ -171,7 +171,7 @@ verify_release_tree_and_version() {
     [[ -z ${git_status} ]] \
         || fail 'working tree is not clean.'
 
-    if ! version_output=$(./download-video.sh --version); then
+    if ! version_output=$(./src/download-video.sh --version); then
         fail 'unable to query the project version.'
     fi
     if [[ ${version_output} =~ ^download-video\.sh[[:space:]]version[[:space:]]([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then

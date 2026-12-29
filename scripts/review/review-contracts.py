@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""yt-dlp-aria2-downloader-gui: scripts/review-contracts.py.
+"""yt-dlp-aria2-downloader-gui: scripts/review/review-contracts.py.
 
 Query a frozen audit register or index the syntax of a bounded source selection.
 Incremental reuse requires matching source and collector identities.
@@ -483,7 +483,7 @@ def collectors(args, languages, stack):
             code = read_regular(backend, 1024 * 1024)
             build_inputs = []
             if language == "bash":
-                pin = read_regular(SCRIPTS / "dev-tools/shfmt-pin.env", 4096)
+                pin = read_regular(SCRIPTS.parent / "dev-tools/shfmt-pin.env", 4096)
                 pins = re.findall(rb"^SHFMT_LINUX_AMD64_SHA256=([a-f0-9]{64})$", pin, re.M)
                 if len(pins) != 1:
                     raise RegisterError("invalid repository shfmt pin")
@@ -492,7 +492,7 @@ def collectors(args, languages, stack):
             else:
                 digest = args.rust_parser_sha256
                 executable = args.rust_parser
-                crate = SCRIPTS / "dev-tools/review-rust"
+                crate = SCRIPTS.parent / "dev-tools/review-rust"
                 for filename in ("Cargo.toml", "Cargo.lock", "src/main.rs"):
                     data = read_regular(crate / filename, 1024 * 1024)
                     build_inputs.append(data)

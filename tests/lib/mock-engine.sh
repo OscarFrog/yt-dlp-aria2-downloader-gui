@@ -217,7 +217,7 @@ test_mock_engine_audio_downloads() {
         MOCK_FFPROBE_ARG_LOG="${ffprobe_argument_log}" \
         MOCK_FFPROBE_SUMMARY_IDENTITY_LOG="${ffprobe_media_identity_log}" \
         MOCK_URL_SEEN_LOG="${url_seen_log}" \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" \
         --mode audio \
         --machine-progress \
@@ -331,7 +331,7 @@ test_mock_engine_audio_downloads() {
 
     prepare_argument_log 'machine-output-channel-contract'
     assert_status_split 0 'machine output keeps human banners on stderr' \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio --machine-progress \
         -- 'https://example.com/watch?v=machine-output-channel-contract'
     assert_text_not_contains "${ASSERT_STDOUT}" \
@@ -355,7 +355,7 @@ test_mock_engine_audio_downloads() {
     rm -f -- "${content_video_result}"
     assert_status 65 'audio mode rejects a retained content-video stream' \
         run_mock_engine_with_private_umask env MOCK_FFPROBE_CONTENT_VIDEO=1 \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         --result-file "${content_video_result}" \
         -- 'https://example.com/watch?v=audio-content-video'
@@ -378,7 +378,7 @@ test_mock_engine_audio_downloads() {
     prepare_argument_log 'aria2-without-netrc-capability'
     assert_status 0 'aria2 build without optional netrc support remains usable' \
         env MOCK_ARIA2_NO_NETRC_UNAVAILABLE=1 \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio --machine-progress \
         -- 'https://example.com/watch?v=aria2-without-netrc'
     # shellcheck disable=SC2034 # Read indirectly through nameref assertion helpers.
@@ -430,7 +430,7 @@ test_mock_engine_audio_downloads() {
     : >"${MOCK_POST_CALL_LOG}.comparison"
     assert_status 0 'result path record is normalized to one valid line' \
         env MOCK_PREPEND_STALE_RESULT=1 \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         --result-file "${normalized_result_file}" \
         -- 'https://example.com/watch?v=result-normalization'
@@ -443,7 +443,7 @@ test_mock_engine_audio_downloads() {
     prepare_argument_log 'missing-result-target'
     assert_status 1 'a result path whose target is absent is rejected' \
         env MOCK_RESULT_TARGET_MISSING=1 \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         --result-file "${missing_target_result}" \
         -- 'https://example.com/watch?v=missing-result-target'
@@ -457,11 +457,11 @@ test_mock_engine_audio_downloads() {
     prepare_argument_log 'terminal-separator'
     assert_audio_input_reaches_ytdlp 'terminal -- is accepted' \
         'https://example.com/watch?v=terminal-separator' \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         'https://example.com/watch?v=terminal-separator' --
     assert_status 2 'two URLs split by -- are rejected' \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         'https://example.com/a' -- 'https://example.com/b'
     assert_text_contains "${ASSERT_OUTPUT}" 'exactly one video URL is required.' \
         'duplicate URL after -- diagnostic'
@@ -471,7 +471,7 @@ test_mock_engine_audio_downloads() {
     printf '%s\n' 'https://example.com/watch?v=private-url-mode' >"${url_file}"
     chmod 0644 -- "${url_file}"
     assert_status 2 'URL file rejects group/other access' \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio --url-file "${url_file}"
     assert_text_contains "${ASSERT_OUTPUT}" \
         'URL file must not be accessible by group or other users.' \
@@ -481,12 +481,12 @@ test_mock_engine_audio_downloads() {
     prepare_argument_log 'private-url-file-mode'
     assert_audio_input_reaches_ytdlp 'private owner-only URL file is accepted' \
         'https://example.com/watch?v=private-url-mode' \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio --url-file "${url_file}"
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 
     assert_status 2 'a positional URL rejects a raw BEL control byte' \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         -- $'https://example.com/\007private-control-token'
     assert_text_contains "${ASSERT_OUTPUT}" \
@@ -495,7 +495,7 @@ test_mock_engine_audio_downloads() {
     assert_text_not_contains "${ASSERT_OUTPUT}" 'private-control-token' \
         'URL rejection does not echo private input'
     assert_status 2 'a positional URL rejects a raw DEL control byte' \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         -- $'https://example.com/\177private-control-token'
     assert_text_contains "${ASSERT_OUTPUT}" 'the URL must not contain control characters.' \
@@ -505,7 +505,7 @@ test_mock_engine_audio_downloads() {
 
     printf '%s\n' $'https://example.com/\033private-control-token' >"${url_file}"
     assert_status 2 'a private URL file rejects a raw ESC control byte' \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio --url-file "${url_file}"
     assert_text_contains "${ASSERT_OUTPUT}" \
         'the URL must not contain control characters.' \
@@ -515,7 +515,7 @@ test_mock_engine_audio_downloads() {
 
     printf 'https://example.com/\0private-control-token\n' >"${url_file}"
     assert_status 2 'a private URL file rejects a raw NUL control byte' \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio --url-file "${url_file}"
     assert_text_contains "${ASSERT_OUTPUT}" \
         'the URL must not contain control characters.' \
@@ -528,7 +528,7 @@ test_mock_engine_audio_downloads() {
     prepare_argument_log 'unicode-private-url-file'
     assert_audio_input_reaches_ytdlp 'Unicode and percent-encoded URL bytes remain accepted' \
         'https://exemple.fr/été?q=東京&encoded=%07' \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio --url-file "${url_file}"
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 }
@@ -563,7 +563,7 @@ test_mock_engine_video_downloads() {
 
     prepare_argument_log 'video-engine'
     assert_status 0 'video engine invocation' \
-        run_mock_engine_with_private_umask "${PROJECT_DIR}/download-video.sh" \
+        run_mock_engine_with_private_umask "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode video \
         -- 'https://example.com/watch?v=video'
     assert_path_mode "${OUTPUT_DIR}/Mock media [abc123].webm" 644 'validated video permissions'
@@ -598,7 +598,7 @@ test_mock_engine_video_downloads() {
     prepare_argument_log 'video-missing-audio-validation'
     assert_status 65 'complete-video mode rejects a result without audio' \
         env MOCK_FFPROBE_MISSING_AUDIO=1 \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode video \
         -- 'https://example.com/watch?v=video-without-audio'
     assert_text_contains "${ASSERT_OUTPUT}" \
@@ -615,7 +615,7 @@ test_mock_engine_video_downloads() {
     prepare_argument_log 'video-cover-art-only-validation'
     assert_status 65 'complete-video mode rejects audio plus attached cover art' \
         env MOCK_FFPROBE_COVER_ART_ONLY=1 \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode video \
         -- 'https://example.com/watch?v=video-cover-art-only'
     assert_text_contains "${ASSERT_OUTPUT}" \
@@ -633,7 +633,7 @@ test_mock_engine_video_downloads() {
     activity_logs=$(capture_empty_mock_logs "${MOCK_ARIA2_ARG_LOG}") || exit "$?"
     assert_status 1 'engine refuses to overwrite an existing final media file' \
         env MOCK_ENFORCE_NO_OVERWRITE=1 \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         -- 'https://example.com/watch?v=existing-media' {existing_audio_fd}<&-
     assert_mock_preserved_media "${existing_audio_path}" "${existing_audio_fd}" 'preserve existing audio result' \
@@ -850,7 +850,7 @@ test_mock_engine_youtube_hls() {
     activity_logs=$(capture_empty_mock_logs "${youtube_hls_ffmpeg_args}") || exit "$?"
     assert_status 65 'YouTube HLS live refuses private external downloading' \
         env MOCK_PLAN_IS_LIVE=true MOCK_FFMPEG_ARG_LOG="${youtube_hls_ffmpeg_args}" \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode video \
         --youtube-hls-firefox --machine-progress \
         --result-file "${youtube_hls_result}" \
@@ -871,7 +871,7 @@ test_mock_engine_youtube_hls() {
     activity_logs=$(capture_empty_mock_logs "${youtube_hls_ffmpeg_args}") || exit "$?"
     assert_status 1 'YouTube HLS refuses a stream that only FFmpeg can open' \
         env MOCK_ISOLATED_EXIT_STATUS=1 MOCK_FFMPEG_ARG_LOG="${youtube_hls_ffmpeg_args}" \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode video \
         --youtube-hls-firefox --machine-progress \
         --result-file "${youtube_hls_result}" \
@@ -890,7 +890,7 @@ test_mock_engine_youtube_hls() {
     youtube_hls_ffmpeg_args="${TEST_ROOT}/youtube-hls-ffmpeg-args.bin"
     assert_status 0 'authenticated YouTube HLS engine invocation' \
         run_mock_engine_with_private_umask env MOCK_FFMPEG_ARG_LOG="${youtube_hls_ffmpeg_args}" \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode video \
         --youtube-hls-firefox --machine-progress \
         --result-file "${youtube_hls_result}" \
@@ -944,7 +944,7 @@ test_mock_engine_youtube_hls() {
     assert_status 0 'YouTube HLS supports filesystems without hard links' \
         env MOCK_HARDLINK_UNAVAILABLE_AT="${OUTPUT_DIR}/Mock media [abc123].mkv" \
         MOCK_HARDLINK_FAILURE_RECEIPT="${hardlink_failure_receipt}" \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode video \
         --youtube-hls-firefox \
         --result-file "${hls_hardlink_fallback_result}" \
@@ -968,7 +968,7 @@ test_mock_engine_youtube_hls() {
     prepare_argument_log 'youtube-hls-existing-target'
     activity_logs=$(capture_empty_mock_logs "${MOCK_POST_CALL_LOG}") || exit "$?"
     assert_status 1 'YouTube HLS refuses an existing MKV before transfer' \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode video \
         --youtube-hls-firefox \
         --result-file "${hls_collision_result}" \
@@ -996,7 +996,7 @@ test_mock_engine_youtube_hls() {
     assert_status 0 'YouTube HLS remux accepts a transaction-owned MKV source' \
         env MOCK_YOUTUBE_HLS_SOURCE_EXT=mkv \
         MOCK_FFMPEG_ARG_LOG="${hls_mkv_source_ffmpeg_args}" \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode video \
         --youtube-hls-firefox \
         --result-file "${hls_mkv_source_result}" \
@@ -1027,7 +1027,7 @@ test_mock_engine_youtube_hls() {
     hls_publish_collision_result="${TEST_ROOT}/youtube-hls-publication-race-result.txt"
     assert_status 13 'YouTube HLS publication race preserves the verified remux' \
         env MOCK_HLS_PUBLISH_COLLISION=1 \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode video \
         --youtube-hls-firefox \
         --result-file "${hls_publish_collision_result}" \
@@ -1058,7 +1058,7 @@ test_mock_engine_youtube_hls() {
     prepare_argument_log 'retained-hls-remux-survives-next-session'
     assert_status 0 'explicitly retained HLS remux survives the next session' \
         env MOCK_MEDIA_BASENAME='Independent media [def456]' \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         -- 'https://example.com/watch?v=retained-hls-remux' {hls_output_fd}<&-
     assert_retained_mock_hls_remux "${hls_publish_collision_temps[0]}" "${retained_reference}" \
@@ -1080,7 +1080,7 @@ test_mock_engine_youtube_hls() {
     hls_temp_replacement_result="${TEST_ROOT}/youtube-hls-temp-replacement-result.txt"
     assert_status 13 'YouTube HLS rejects a replaced temporary remux inode' \
         env MOCK_REPLACE_HLS_REMUX_AFTER_WRITE=1 \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode video \
         --youtube-hls-firefox \
         --result-file "${hls_temp_replacement_result}" \
@@ -1111,7 +1111,7 @@ test_mock_engine_youtube_hls() {
     hls_publish_replacement_result="${TEST_ROOT}/youtube-hls-publish-replacement-result.txt"
     assert_status 0 'YouTube HLS publishes the descriptor-bound remux inode' \
         env MOCK_REPLACE_HLS_REMUX_DURING_PUBLISH=1 \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode video \
         --youtube-hls-firefox \
         --result-file "${hls_publish_replacement_result}" \
@@ -1158,7 +1158,7 @@ test_mock_engine_youtube_hls() {
             MOCK_YTDLP_RETAINED_SOURCE="${retained_reference}" \
             MOCK_FFPROBE_DURATION_CAPTURE="${duration_capture}" \
             MOCK_FFPROBE_DURATION_SOURCE="${OUTPUT_DIR}/Mock media [abc123].mp4" \
-            "${PROJECT_DIR}/download-video.sh" \
+            "${PROJECT_DIR}/src/download-video.sh" \
             --output-dir "${OUTPUT_DIR}" --mode video \
             --youtube-hls-firefox --machine-progress \
             --result-file "${oversized_duration_result}" \
@@ -1184,7 +1184,7 @@ test_mock_engine_youtube_hls() {
     assert_status 65 'YouTube HLS refuses a remux with an unknown source duration' \
         env MOCK_FFPROBE_DURATION_EMPTY=1 MOCK_FFPROBE_DURATION_CAPTURE="${duration_capture}" \
         MOCK_FFPROBE_DURATION_SOURCE="${OUTPUT_DIR}/Mock media [abc123].mp4" \
-        "${PROJECT_DIR}/download-video.sh" --output-dir "${OUTPUT_DIR}" --mode video \
+        "${PROJECT_DIR}/src/download-video.sh" --output-dir "${OUTPUT_DIR}" --mode video \
         --youtube-hls-firefox --machine-progress --result-file "${youtube_hls_source_duration_result}" \
         -- 'https://www.youtube.com/watch?v=youtube-hls-source-duration' {hls_output_fd}<&-
     assert_hls_duration_reply "${duration_capture}" source
@@ -1207,7 +1207,7 @@ test_mock_engine_youtube_hls() {
     assert_status 65 'YouTube HLS refuses an MKV with an unknown remuxed duration' \
         env MOCK_FFPROBE_MKV_DURATION_EMPTY=1 MOCK_FFPROBE_DURATION_CAPTURE="${duration_capture}" \
         MOCK_FFMPEG_ARG_LOG="${youtube_hls_ffmpeg_args}" \
-        "${PROJECT_DIR}/download-video.sh" --output-dir "${OUTPUT_DIR}" --mode video \
+        "${PROJECT_DIR}/src/download-video.sh" --output-dir "${OUTPUT_DIR}" --mode video \
         --youtube-hls-firefox --machine-progress --result-file "${youtube_hls_final_duration_result}" \
         -- 'https://www.youtube.com/watch?v=youtube-hls-final-duration' {hls_output_fd}<&-
     assert_hls_duration_reply "${duration_capture}" final
@@ -1224,7 +1224,7 @@ test_mock_engine_youtube_hls() {
     youtube_hls_failed_result="${TEST_ROOT}/youtube-hls-failed-result.txt"
     assert_status 9 'YouTube HLS remux failure is propagated' \
         env MOCK_FFMPEG_EXIT_STATUS=9 \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode video \
         --youtube-hls-firefox --machine-progress \
         --result-file "${youtube_hls_failed_result}" \
@@ -1242,7 +1242,7 @@ test_mock_engine_youtube_hls() {
     local cli_final cli_root cli_root_fd cli_metadata cli_logs
     local -a cli_transactions=()
     cli_final="${OUTPUT_DIR}/Mock media [abc123].mkv"
-    cli_root=$(python3 -IB "${PROJECT_DIR}/private-aria2-plan.py" private-root {hls_output_fd}<&-) \
+    cli_root=$(python3 -IB "${PROJECT_DIR}/src/private-aria2-plan.py" private-root {hls_output_fd}<&-) \
         || test_error 'Cannot locate the private HLS fixture root.'
     exec {cli_root_fd}<"${cli_root}" || test_error 'Cannot open the private HLS fixture root.'
     assert_mock_result_absent "${cli_final}" 'The HLS CLI fixture already contains its final MKV.' "${hls_output_fd}"
@@ -1250,7 +1250,7 @@ test_mock_engine_youtube_hls() {
     mkdir -m 700 -- "${cli_logs}" || test_error 'Cannot prepare the private HLS POST log directory.'
     (umask 077 && : >"${cli_logs}/transactions.nul") || test_error 'Cannot prepare the private HLS transaction receipt.'
     assert_status 0 'YouTube HLS CLI invocation without a result file' \
-        env MOCK_ARG_LOG="${cli_logs}/arguments.nul" "${PROJECT_DIR}/download-video.sh" \
+        env MOCK_ARG_LOG="${cli_logs}/arguments.nul" "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode video \
         --youtube-hls-firefox \
         -- 'https://www.youtube.com/watch?v=youtube-hls-no-result' {cli_root_fd}<&- {hls_output_fd}<&-
@@ -1283,7 +1283,7 @@ test_mock_engine_youtube_hls() {
     exec {cli_root_fd}<&- || test_error 'Cannot close the private HLS fixture root.'
 
     assert_status 2 'YouTube HLS profile rejects audio mode' \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --mode audio --youtube-hls-firefox \
         -- 'https://www.youtube.com/watch?v=youtube-audio'
     assert_text_contains "${ASSERT_OUTPUT}" \
@@ -1291,7 +1291,7 @@ test_mock_engine_youtube_hls() {
         'YouTube HLS audio-mode diagnostic'
 
     assert_status 2 'YouTube HLS profile rejects non-YouTube URLs' \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --mode video --youtube-hls-firefox \
         -- 'https://example.com/video'
     assert_text_contains "${ASSERT_OUTPUT}" \
@@ -1299,7 +1299,7 @@ test_mock_engine_youtube_hls() {
         'YouTube HLS URL diagnostic'
 
     assert_status 2 'YouTube HLS rejects an incompatible provider before track defaults' \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --mode video --youtube-hls-firefox \
         -- 'https://www.arte.tv/fr/videos/000000-000-A/fixture/'
     assert_equals 'Error: --youtube-hls-firefox requires a YouTube URL.' "${ASSERT_OUTPUT}" \
@@ -1327,7 +1327,7 @@ assert_mock_record_exchange() {
         env MOCK_REPLACE_RESULT_RECORD_AFTER_WRITE=1 \
         MOCK_RECORD_ROOT_ID="${TEST_ROOT_IDENTITY}" \
         MOCK_RECORD_SOURCE="${replacement##*/}" MOCK_RECORD_SOURCE_ID="${identity}" \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio "$@" {held}<&-
     [[ -d ${TEST_ROOT} && ! -L ${TEST_ROOT} && ${TEST_ROOT} -ef /proc/self/fd/${TEST_ROOT_FD} ]] \
         || test_error 'The record exchange root changed.'
@@ -1360,7 +1360,7 @@ assert_mock_plan_filter_failure() {
         || test_error 'Cannot prepare POST activity observations.'
     env MOCK_PLAN_EXIT_STATUS="${expected}" MOCK_PIPELINE_REDACTOR_FAILURE=1 \
         MOCK_PLAN_OUTCOMES="${proof}" \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio -- "${url}" \
         >"${proof}/stdout" 2>"${proof}/stderr" || status=$?
     assert_equals 75 "${status}" "${label}"
@@ -1396,7 +1396,7 @@ test_mock_engine_failure_paths() {
     # Scenario group: engine failures before yt-dlp invocation.
     prepare_argument_log 'invalid-output'
     assert_status 1 'nonexistent output directory is rejected' \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${TEST_ROOT}/does-not-exist" \
         -- 'https://example.com/watch?v=bad-output'
     assert_text_contains "${ASSERT_OUTPUT}" 'destination directory does not exist' \
@@ -1409,7 +1409,7 @@ test_mock_engine_failure_paths() {
     chmod 0700 -- "${unsafe_output_dir}"
     prepare_argument_log 'shared-output-local-staging'
     assert_status 0 'shared non-sticky output ancestor uses local media staging' \
-        run_mock_engine_with_private_umask "${PROJECT_DIR}/download-video.sh" \
+        run_mock_engine_with_private_umask "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${unsafe_output_dir}" \
         -- 'https://example.com/watch?v=unsafe-output-parent'
     assert_text_contains "${ASSERT_OUTPUT}" \
@@ -1430,7 +1430,7 @@ test_mock_engine_failure_paths() {
     prepare_argument_log 'unsafe-runtime-fallback'
     assert_status 0 'unsafe XDG runtime ancestor uses the private /tmp fallback' \
         env XDG_RUNTIME_DIR="${unsafe_runtime_dir}" \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" \
         --mode audio \
         -- 'https://example.com/watch?v=unsafe-runtime-parent'
@@ -1440,7 +1440,7 @@ test_mock_engine_failure_paths() {
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 
     assert_status 13 'missing result-file parent is rejected' \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" \
         --result-file "${TEST_ROOT}/missing-parent/result.txt" \
         -- 'https://example.com/watch?v=bad-result-parent'
@@ -1451,7 +1451,7 @@ test_mock_engine_failure_paths() {
     mkdir -p -- "${unsafe_result_parent}"
     chmod 0777 -- "${unsafe_result_parent}"
     assert_status 13 'shared non-sticky result-file ancestor is rejected' \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" \
         --result-file "${unsafe_result_parent}/result.txt" \
         -- 'https://example.com/watch?v=unsafe-result-parent'
@@ -1464,7 +1464,7 @@ test_mock_engine_failure_paths() {
     rmdir -- "${unsafe_result_parent}"
 
     assert_status 2 'result-file line breaks are rejected' \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" \
         --result-file "${TEST_ROOT}/bad"$'\n'"result.txt" \
         -- 'https://example.com/watch?v=bad-result-linebreak'
@@ -1477,7 +1477,7 @@ test_mock_engine_failure_paths() {
     exec {existing_result_fd}<"${existing_result_file}"
     prepare_argument_log 'existing-result-refusal'
     assert_status 13 'an existing result file is never overwritten' \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" \
         --result-file "${existing_result_file}" \
         -- 'https://example.com/watch?v=existing-result' {existing_result_fd}<&-
@@ -1504,7 +1504,7 @@ test_mock_engine_failure_paths() {
         env MOCK_PLAN_PROTOCOL='m3u8_native' \
         MOCK_YTDLP_EXIT_STATUS=7 \
         MOCK_WRITE_RESULT_BEFORE_FAILURE=1 \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" \
         --result-file "${atomic_result_file}" \
         -- 'https://example.com/watch?v=atomic-result'
@@ -1520,7 +1520,7 @@ test_mock_engine_failure_paths() {
     assert_status 0 'result publication supports filesystems without hard links' \
         env MOCK_HARDLINK_UNAVAILABLE_AT="${result_hardlink_fallback_file}" \
         MOCK_HARDLINK_FAILURE_RECEIPT="${hardlink_failure_receipt}" \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         --result-file "${result_hardlink_fallback_file}" \
         -- 'https://example.com/watch?v=result-hardlink-fallback'
@@ -1555,7 +1555,7 @@ test_mock_engine_failure_paths() {
     assert_status 29 'aria2 pipeline preserves the transport status' \
         env LC_ALL=C.utf8 MOCK_ARIA2_EXIT_STATUS=29 \
         MOCK_ARIA2_INVALID_UTF8_DIAGNOSTIC=1 \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         -- 'https://example.com/watch?v=aria2-producer-status'
     assert_text_contains "${ASSERT_OUTPUT}" \
@@ -1598,7 +1598,7 @@ test_mock_engine_failure_paths() {
     flock --exclusive --nonblock "${held_lock_fd}"
     prepare_argument_log 'concurrent-output-lock'
     assert_status 75 'a concurrent writer to the same output directory is rejected' \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" \
         --mode audio \
         -- 'https://example.com/watch?v=concurrent-output-lock'
@@ -1607,7 +1607,7 @@ test_mock_engine_failure_paths() {
         'concurrent output lock diagnostic'
     assert_status 75 'the destination lock also excludes launches without XDG' \
         env -u XDG_RUNTIME_DIR \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         -- 'https://example.com/watch?v=concurrent-output-lock-no-xdg'
     assert_text_contains "${ASSERT_OUTPUT}"$'\n' \
@@ -1616,7 +1616,7 @@ test_mock_engine_failure_paths() {
     mkdir -m 700 -- "${TEST_ROOT}/alternate-runtime"
     assert_status 75 'the destination lock excludes another valid XDG root' \
         env XDG_RUNTIME_DIR="${TEST_ROOT}/alternate-runtime" \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         -- 'https://example.com/watch?v=concurrent-output-lock-other-xdg'
     assert_text_contains "${ASSERT_OUTPUT}"$'\n' \
@@ -1791,7 +1791,7 @@ test_mock_engine_private_staging() {
     prepare_argument_log 'private-staging-sticky-output-parent'
     assert_status 0 'sticky shared output ancestor permits private staging' \
         env MOCK_OUTPUT_DIR="${sticky_output_dir}" \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${sticky_output_dir}" \
         --mode audio \
         -- 'https://example.com/watch?v=sticky-output-parent'
@@ -1822,7 +1822,7 @@ test_mock_engine_private_staging() {
         fi
         assert_status 0 "setgid destination permits ${setgid_protocol} staging" \
             env MOCK_OUTPUT_DIR="${setgid_output_dir}" MOCK_PLAN_PROTOCOL="${setgid_protocol}" \
-            "${PROJECT_DIR}/download-video.sh" \
+            "${PROJECT_DIR}/src/download-video.sh" \
             --output-dir "${setgid_output_dir}" --mode audio \
             -- 'https://example.com/watch?v=setgid-output'
         # Both routes must exercise the local directory with the setgid bit.
@@ -1878,7 +1878,7 @@ test_mock_engine_private_staging() {
         MOCK_LONG_DOWNLOAD=1 \
         MOCK_STARTED_MARKER="${replacement_started}" \
         MOCK_TERMINATION_MARKER="${replacement_termination_marker}" \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" \
         --mode audio \
         --result-file "${replacement_result}" \
@@ -1978,7 +1978,7 @@ test_mock_engine_private_staging() {
     env MOCK_LONG_DOWNLOAD=1 \
         MOCK_STARTED_MARKER="${active_file_started}" \
         MOCK_TERMINATION_MARKER="${active_file_termination_marker}" \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" \
         --mode audio \
         --result-file "${active_file_result}" \
@@ -2062,7 +2062,7 @@ test_mock_engine_private_staging() {
             "successful transfer preserves replaced aria2 ${successful_mutation_name}" \
             env "${successful_mutation_variable}=1" \
             MOCK_ARIA2_REPLACEMENT_IDENTITIES="${replacement_identities}" \
-            "${PROJECT_DIR}/download-video.sh" \
+            "${PROJECT_DIR}/src/download-video.sh" \
             --output-dir "${OUTPUT_DIR}" \
             --mode audio \
             -- "https://example.com/watch?v=successful-${successful_mutation_name}-replacement"
@@ -2149,7 +2149,7 @@ PY_REPLACEMENT_IDENTITY
     for successful_mode in audio video; do
         prepare_argument_log "private-staging-normal-cleanup-${successful_mode}"
         assert_status 0 "owned active ${successful_mode} staging is cleaned normally" \
-            "${PROJECT_DIR}/download-video.sh" \
+            "${PROJECT_DIR}/src/download-video.sh" \
             --output-dir "${OUTPUT_DIR}" \
             --mode "${successful_mode}" \
             -- 'https://example.com/watch?v=private-staging-normal-cleanup'
@@ -2188,7 +2188,7 @@ PY_REPLACEMENT_IDENTITY
         YTDLP_ARIA2_SUPERVISED_SESSION=true \
         MOCK_LONG_DOWNLOAD=1 \
         MOCK_STARTED_MARKER="${crash_started}" \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${crash_output}" \
         --mode audio \
         --result-file "${crash_result}" \
@@ -2346,7 +2346,7 @@ PY_OWNED_STAGING_CRASH
         || exit "$?"
     assert_status_split 75 'uncertain crash keeps conflicting media reserved' \
         env MOCK_OUTPUT_DIR="${crash_output}" \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${crash_output}" --mode audio \
         -- 'https://example.com/watch?v=private-staging-crash'
     assert_mock_receipt "${MOCK_PLAN_CALL_LOG}" call 'conflicting retry reached planning'
@@ -2361,7 +2361,7 @@ PY_OWNED_STAGING_CRASH
     assert_status 0 'abandoned private staging preservation' \
         env MOCK_OUTPUT_DIR="${crash_output}" \
         MOCK_MEDIA_BASENAME='Independent media [def456]' \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${crash_output}" \
         --mode audio \
         -- 'https://example.com/watch?v=private-staging-preservation'
@@ -2484,7 +2484,7 @@ test_mock_engine_network_destination() {
             MOCK_OUTPUT_DIR="${network_output}" \
             MOCK_NETWORK_DESTINATION="${network_output}" \
             MOCK_PLAN_PROTOCOL="${protocol}" \
-            "${PROJECT_DIR}/download-video.sh" \
+            "${PROJECT_DIR}/src/download-video.sh" \
             --output-dir "${network_output}" --mode "${mode}" \
             --result-file "${result_file}" "${profile_arguments[@]}" \
             -- "${scenario_url}"
@@ -2669,7 +2669,7 @@ test_mock_engine_network_failures() {
             MOCK_NETWORK_DESTINATION="${output}" MOCK_OUTPUT_DIR="${output}" \
             MOCK_PLAN_PROTOCOL="${protocol}" "${variable}=${failure_value}" \
             MOCK_NETWORK_MUTATION_MARKER="${phases}.mutation" \
-            "${PROJECT_DIR}/download-video.sh" \
+            "${PROJECT_DIR}/src/download-video.sh" \
             --output-dir "${output}" --mode video --result-file "${result}" \
             "${profile[@]}" -- 'https://www.youtube.com/watch?v=network-failure'
         assert_mock_result_absent "${result}" \
@@ -2711,7 +2711,7 @@ test_mock_engine_network_failures() {
     # Exercise retention at the actual native-transfer, validation and cleanup
     # boundaries. Media tools are controlled; workspace cleanup is the real
     # inode-bound helper, so assertions observe files rather than warning text.
-    python3 -I -B - "${PROJECT_DIR}" "${TEST_ROOT}" <<'PY_ARTE_RECOVERY'
+    python3 -I -B - "${PROJECT_DIR}/src" "${TEST_ROOT}" <<'PY_ARTE_RECOVERY'
 from pathlib import Path
 import hashlib
 import os
@@ -3018,7 +3018,7 @@ test_mock_engine_network_publication_failures() {
             MOCK_NETWORK_PHASE_LOG="${phases}" \
             MOCK_NETWORK_DESTINATION="${output}" MOCK_OUTPUT_DIR="${output}" \
             MOCK_NETWORK_PUBLICATION_FAULT="${scenario}" \
-            "${PROJECT_DIR}/download-video.sh" \
+            "${PROJECT_DIR}/src/download-video.sh" \
             --output-dir "${output}" --mode video --result-file "${result}" \
             -- 'https://example.com/watch?v=publication-fixture'
         assert_mock_result_absent "${result}" \
@@ -3133,7 +3133,7 @@ test_mock_engine_network_signals() {
         else
             assert_status 0 "network ${scenario} signal supervision" \
                 "${invocation[@]}" python3 "${MOCK_BIN}/network-signal.py" \
-                "${scenario}" "${PROJECT_DIR}/download-video.sh" \
+                "${scenario}" "${PROJECT_DIR}/src/download-video.sh" \
                 "${output}" "${result}" "${TEST_ROOT}/network-cancel-${scenario}.log"
             [[ ! -e ${result} && ! -L ${result} ]] || fail "Network ${scenario} cancellation published a result."
         fi
@@ -3313,7 +3313,7 @@ test_mock_engine_network_cleanup_boundaries() {
 
     mock_engine_internal_record_cleanup
 
-    sed '$d' "${PROJECT_DIR}/download-video.sh" >"${source_copy}"
+    sed '$d' "${PROJECT_DIR}/src/download-video.sh" >"${source_copy}"
     cat >"${harness}" <<'EOF_NETWORK_CLEANUP_BOUNDARIES'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -3371,7 +3371,7 @@ EOF_NETWORK_CLEANUP_BOUNDARIES
         prepare_argument_log "network-cleanup-boundary-${case_name}"
         assert_status 7 "parent workspace preserves refused ${case_name} replacement" \
             env XDG_CACHE_HOME="${workspace_record}.cache" bash "${harness}" "${source_copy}" \
-            "${PROJECT_DIR}/private-aria2-plan.py" "${case_name}" "${workspace_record}"
+            "${PROJECT_DIR}/src/private-aria2-plan.py" "${case_name}" "${workspace_record}"
         read_retained_mock_workspace workspace_path "${workspace_record}.cache" .fixture-media
         assert_mock_receipt "${workspace_record}" "${workspace_path}" \
             'cleanup harness retained its own workspace'
@@ -3397,7 +3397,7 @@ EOF_NETWORK_CLEANUP_BOUNDARIES
 }
 
 test_mock_active_staging_inventory() {
-    python3 -I -B - "${PROJECT_DIR}" "${TEST_ROOT}" <<'PY_STAGING_INVENTORY'
+    python3 -I -B - "${PROJECT_DIR}/src" "${TEST_ROOT}" <<'PY_STAGING_INVENTORY'
 import hashlib
 from pathlib import Path
 import subprocess
@@ -3570,7 +3570,7 @@ PY_STAGING_INVENTORY
 }
 
 test_mock_locale_contracts() {
-    python3 -B - "${PROJECT_DIR}" "${TEST_ROOT}" "${BASH}" <<'PY_LOCALE_PROTOCOLS'
+    python3 -B - "${PROJECT_DIR}/src" "${TEST_ROOT}" "${BASH}" <<'PY_LOCALE_PROTOCOLS'
 import locale
 import os
 from pathlib import Path

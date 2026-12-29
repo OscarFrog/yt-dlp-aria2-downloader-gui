@@ -29,6 +29,7 @@ import weakref
 from unittest import mock
 
 PROJECT = Path(__file__).resolve().parent.parent
+SOURCE_DIR = PROJECT / 'src'
 spec = importlib.util.spec_from_file_location('observer', PROJECT / 'tests/process-observer.py')
 observer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(observer)
@@ -3896,7 +3897,7 @@ while True:
     @staticmethod
     def supervisor_module():
         spec = importlib.util.spec_from_file_location(
-            'process_supervisor', PROJECT / 'private-process-supervisor.py')
+            'process_supervisor', SOURCE_DIR / 'private-process-supervisor.py')
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         return module
@@ -4010,7 +4011,7 @@ runpy.run_path(script, run_name='__main__')
     def test_timed_supervisor_retains_zombie_leader_live_thread(self):
         module = self.supervisor_module()
         script = self.thread_fixture()
-        supervisor = PROJECT / 'private-process-supervisor.py'
+        supervisor = SOURCE_DIR / 'private-process-supervisor.py'
         premature = self.root / 'premature-supervisor.py'
         source = supervisor.read_text()
         self.assertEqual(source.count('            delivery = signal.SIGKILL\n'), 1)
@@ -4529,8 +4530,8 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                             return live[0] / 'stat'
 
                         sibling_stat = live_pipe()
-                        source = (PROJECT / filename).read_text(encoding='utf-8')
-                        library = (PROJECT / 'private-process-signals.sh').read_text(encoding='utf-8')
+                        source = (SOURCE_DIR / filename).read_text(encoding='utf-8')
+                        library = (SOURCE_DIR / 'private-process-signals.sh').read_text(encoding='utf-8')
                         name = ('download_group_has_live_member' if filename == 'download-video.sh'
                                 else 'worker_group_has_live_member')
                         setup = (f'DOWNLOAD_SESSION_ID={consumer}; DOWNLOAD_WORKER_PGID={consumer}\n'
@@ -5402,7 +5403,7 @@ ln 900003/stat 900003/task/900003/stat
 escalate_owned_process() { exit 94; }
 '''
         for filename, names, checks, expected_output in (
-            ('download-video.sh', direct + ('recover_download_pgid', 'download_worker_is_current'), r'''
+            ('src/download-video.sh', direct + ('recover_download_pgid', 'download_worker_is_current'), r'''
 discover() {
     DOWNLOAD_WORKER_PID=900005 DOWNLOAD_WORKER_START_TIME=$ticks DOWNLOAD_PGID_FILE=$record
     DOWNLOAD_WORKER_PGID=- DOWNLOAD_WORKER_PGID_START_TIME=- refusal=1
@@ -5410,7 +5411,7 @@ discover() {
     actual="$DOWNLOAD_WORKER_PGID $DOWNLOAD_WORKER_PGID_START_TIME"
 }
 ''' + generation, admissions),
-            ('download-video-gui.sh', direct + ('recover_worker_pgid', 'worker_pid_is_current',
+            ('src/download-video-gui.sh', direct + ('recover_worker_pgid', 'worker_pid_is_current',
                                                 'wait_for_worker_pgid', 'process_directory_is_absent'), r'''
 extra=direct_unpublished
 discover() {
@@ -5421,7 +5422,7 @@ discover() {
     actual="$WORKER_PGID $WORKER_PGID_START_TIME"
 }
 ''' + generation, admissions + ''.join(f'direct_unpublished {case}\n' for case in cases)),
-            ('download-video-gui.sh', direct + ('recover_worker_pgid', 'worker_pid_is_current',
+            ('src/download-video-gui.sh', direct + ('recover_worker_pgid', 'worker_pid_is_current',
                                                 'wait_for_worker_pgid', 'process_directory_is_absent'), launch + r'''
 # A failed first delay must end polling while the wrapper is still live.
 : >"$list"
@@ -5441,7 +5442,7 @@ status=0
 wait_for_worker_pgid missing "$WORKER_PID" || status=$?
 printf '%s|%s|%s\n' "$status" "$WORKER_PGID" "$WORKER_PGID_START_TIME"
 ''', 'delay failed\n4||\n3||\n'),
-            ('download-video.sh', direct + ('recover_download_pgid', 'download_worker_is_current',
+            ('src/download-video.sh', direct + ('recover_download_pgid', 'download_worker_is_current',
                                             'wait_for_download_registration',
                                             'run_supervised_command', 'process_directory_is_absent'), launch + r'''
 # Registration polls the launch it recorded. A replacement at the same PID
@@ -5490,7 +5491,7 @@ run_supervised_command bash -c 'exit 23'
 printf 'status %s\n' "$DOWNLOAD_STATUS"
 ''', 'delay\npgid launched\npgid replaced\n'
                  'delay\nready launched\nready replaced\nstatus 23\n'),
-            ('download-video.sh', direct + ('recover_download_pgid', 'download_worker_is_current',
+            ('src/download-video.sh', direct + ('recover_download_pgid', 'download_worker_is_current',
                                             'signal_download_worker'), children + r'''
     DOWNLOAD_WORKER_START_TIME=12345
     DOWNLOAD_WORKER_PID=900005 DOWNLOAD_PGID_FILE='' DOWNLOAD_WORKER_PGID=- DOWNLOAD_WORKER_PGID_START_TIME=-
@@ -5555,7 +5556,7 @@ signal_download_worker TERM
 ''', recovered + 'wrapper refused\nforce 900005 12345 700000\nsession split failed\n'
                  'session split failed\nreturned\nforce 900005 12345 700000\n'
                  'changed generation\nchanged generation\nchanged parent\n'),
-            ('download-video-gui.sh', direct + ('recover_worker_pgid', 'worker_pid_is_current', 'signal_worker_tree',
+            ('src/download-video-gui.sh', direct + ('recover_worker_pgid', 'worker_pid_is_current', 'signal_worker_tree',
                                                 'process_directory_is_absent'),
              children + r'''
     WORKER_PID=900005 WORKER_PID_START_TIME=12345 WORKER_PGID=- WORKER_PGID_START_TIME=-
@@ -5692,7 +5693,7 @@ done
                  'unchanged 700000 direct\nunchanged registered -\n'
                  'replaced 700000 direct\nreplaced registered -\n'
                  'leader 900005 direct\nleader registered -\n'),
-            ('download-video.sh', direct + ('download_worker_is_current', 'wait_for_download_exit',
+            ('src/download-video.sh', direct + ('download_worker_is_current', 'wait_for_download_exit',
                                             'private_paths_are_absent', 'process_directory_is_absent'), r'''
 DOWNLOAD_FORCE_STOP=false REUSE_CURRENT_SESSION=false DOWNLOAD_SESSION_ID=''
 mkdir 900004
@@ -5776,12 +5777,12 @@ wait_for_download_exit 1
 ''', 'held\nwait interrupted\nheld\nwait foreign\nheld\n'
                  'wait 23\nwait 143\nwait 127\nwait 0\nwait interrupted\nheld\nwait 23\n'
                  'wait unavailable\nheld\nwait unavailable\nheld\nwait unavailable\n'),
-            ('progress-monitor.sh', ('process_is_running', 'monitor_worker_progress', 'monitor_stderr'),
+            ('src/progress-monitor.sh', ('process_is_running', 'monitor_worker_progress', 'monitor_stderr'),
              monitor_retry, 'alive\nrender\ndrained\nrender\nrender\n'
                             'read data\nrender\ndrained\nrender\nread data\nrender\n'),
             ('tests/progress-monitor-integration.sh', ('process_is_running', 'process_directory_is_absent'),
              refused_monitor, 'alive\n'),
-            ('download-video.sh', ('process_threads_are_quiescent', 'signal_download_session_members'),
+            ('src/download-video.sh', ('process_threads_are_quiescent', 'signal_download_session_members'),
              terminal_member + r'''
 REUSE_CURRENT_SESSION=true
 signal_owned_process() { printf 'send %s %s %s %s\n' "$@"; }
@@ -5790,7 +5791,7 @@ mv 900003/task hidden
 printf 'unknown\n'
 signal_download_session_members TERM 700000
 ''', 'unknown\nsend 900003 67890 700000 TERM\n'),
-            ('download-video-gui.sh', ('process_threads_are_quiescent', 'process_has_worker_group_identity',
+            ('src/download-video-gui.sh', ('process_threads_are_quiescent', 'process_has_worker_group_identity',
                                        'signal_worker_consumers_kill'), terminal_member + r'''
 WORKER_PGID=700000 WORKER_PID=''
 for state in terminal unknown; do
@@ -5808,7 +5809,7 @@ for state in terminal unknown; do
     )
 done
 ''', 'terminal 1\nleader\nunknown 0\n'),
-            ('download-video.sh', direct + ('signal_download_session_members', 'signal_download_worker'), common + r'''
+            ('src/download-video.sh', direct + ('signal_download_session_members', 'signal_download_worker'), common + r'''
 REUSE_CURRENT_SESSION=false
 DOWNLOAD_WORKER_PGID=900010 DOWNLOAD_WORKER_PGID_START_TIME=12345
 download_group_is_current() { [[ ${anchor:-current} == current ]]; }
@@ -5872,7 +5873,7 @@ signal_download_session_members KILL 900010
 ''', 'alive\ndirect\nfault\nfault\nsend 900004 12345 900010 TERM\nforce 900004 12345 900010\n'
                  'invalid ticks TERM\ninvalid ticks KILL\nchanged\n'
                  'group 0\nmember 900004\ngroup 75\nmember 900004\nmember 900005\ngroup 1\nmember 900004\n'),
-            ('download-video-gui.sh', direct + ('worker_pid_is_current', 'wait_for_worker_exit',
+            ('src/download-video-gui.sh', direct + ('worker_pid_is_current', 'wait_for_worker_exit',
                                                 'gui_child_is_confirmed_running', 'signal_gui_children',
                                                 'process_threads_are_quiescent', 'process_directory_is_absent',
                                                 'gui_children_are_running', 'reap_gui_children', 'stop_gui_children'),
@@ -6151,7 +6152,7 @@ done
                  'retained ZENITY_PID\nretained PROGRESS_MONITOR_PID\n'
                  'retained worker unknown\nretained worker 12345\nearly veto\ngroup veto\ncollected\ncollected\n'
                  'worker generation\n'),
-            ('install-gui.sh', ('installer_helper_is_direct_child',), r'''
+            ('src/install-gui.sh', ('installer_helper_is_direct_child',), r'''
 installer_helper_is_direct_child 900001 child
 [[ $child == 12345 ]]
 status=0
@@ -6182,7 +6183,7 @@ test_runner_pid_has_group_identity 900001 900001 '' 123 && exit 91
             with self.subTest(source=filename), tempfile.TemporaryDirectory(dir=self.root) as root:
                 source = (PROJECT / filename).read_text(encoding='utf-8')
                 if 'process_directory_is_absent' in names or 'process_threads_are_quiescent' in names:
-                    source += (PROJECT / 'private-process-signals.sh').read_text(encoding='utf-8')
+                    source += (SOURCE_DIR / 'private-process-signals.sh').read_text(encoding='utf-8')
                 program = r'''set -euo pipefail
 leader=''
 child=''
@@ -6221,7 +6222,7 @@ done
             start = int(Path('/proc/self/stat').read_bytes().rsplit(b') ', 1)[1].split()[19])
             self.assertGreater(start, 1)
             drained = subprocess.run(
-                ['bash', str(PROJECT / 'progress-monitor.sh'), str(log), str(os.getpid()),
+                ['bash', str(SOURCE_DIR / 'progress-monitor.sh'), str(log), str(os.getpid()),
                  str(Path(work) / 'absent'), 'video', work, str(start - 1)],
                 capture_output=True, timeout=4, check=False,
             )
@@ -6368,7 +6369,7 @@ sys.exit(module.supervise(['unused-command'], 1, .1))
                     reader, stderr = open_pipe()
                     close_fd(reader)
                 result = subprocess.run(
-                    [sys.executable, '-IB', '-c', program, str(PROJECT / 'private-process-supervisor.py'), sink],
+                    [sys.executable, '-IB', '-c', program, str(SOURCE_DIR / 'private-process-supervisor.py'), sink],
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr, timeout=4, check=False)
                 self.assertEqual(result.stdout, b'entered\n')
                 self.assertEqual(result.returncode, 69)
@@ -6409,7 +6410,7 @@ if first:
 sys.exit(status)
 ''')
         process = self.launch([sys.executable, '-I', '-B', str(wrapper),
-                               str(PROJECT / 'private-process-supervisor.py'), str(child)])
+                               str(SOURCE_DIR / 'private-process-supervisor.py'), str(child)])
         consumer = int(self.wait_file('ready', process))
         process.send_signal(signal.SIGTERM)
         self.wait_file('term', process)
@@ -6495,7 +6496,7 @@ sys.exit(status)
                 self.assertEqual(result.exception.code, 0 if success else 1)
 
     def embedded_signal_probe(self, marker):
-        source = (PROJECT / 'private-process-signals.sh').read_text(encoding='utf-8')
+        source = (SOURCE_DIR / 'private-process-signals.sh').read_text(encoding='utf-8')
         opening = f"<<'{marker}'\n"
         self.assertEqual(source.count(opening), 1)
         return source.split(opening, 1)[1].split(f'\n{marker}\n', 1)[0]
@@ -6733,7 +6734,7 @@ os._exit(0)
                 assert_refuses_late_fork(mutant, filename, 1)
 
         filename = 'private-process-supervisor.py'
-        code = (PROJECT / filename).read_text()
+        code = (SOURCE_DIR / filename).read_text()
         guard = 'for observation in range(2):'
         self.assertEqual(code.count(guard), 1)
         mutant = code.replace(guard, 'for observation in range(1):', 1)
@@ -6746,7 +6747,7 @@ os._exit(0)
     def test_session_presence_refuses_unreadable_foreign_stat(self):
         import errno
 
-        code = (PROJECT / 'private-process-supervisor.py').read_text()
+        code = (SOURCE_DIR / 'private-process-supervisor.py').read_text()
         guard = '                except FileNotFoundError:\n                    continue'
         self.assertEqual(code.count(guard), 1)
         mutant = code.replace(
@@ -7300,14 +7301,14 @@ printf '%s %s\n' "$status" "$observed"
     def test_gui_signals_keep_authenticated_generation(self):
         # Change only the modeled /proc entry. Even a bad selection can reach
         # only the recording functions below, never a kernel signal.
-        gui = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        gui = (SOURCE_DIR / 'download-video-gui.sh').read_text(encoding='utf-8')
         identity = gui[gui.index('process_is_session_group_leader() {'):
                        gui.index('worker_group_is_current() {')]
         identity += gui[gui.index('process_is_direct_child_of() {'):
                        gui.index('worker_group_has_identity_token() {')]
         signals = gui[gui.index('signal_worker_tree() {'):gui.index('wait_for_worker_exit() {')]
         # Import only the read-only dependencies. All delivery helpers remain doubles.
-        library = (PROJECT / 'private-process-signals.sh').read_text(encoding='utf-8')
+        library = (SOURCE_DIR / 'private-process-signals.sh').read_text(encoding='utf-8')
         identity += self.shell_function(library, 'process_threads_are_quiescent')
         identity += self.shell_function(library, 'process_directory_is_absent')
         program = (identity + signals).replace('/proc/', './') + r'''set -euo pipefail
@@ -7533,9 +7534,9 @@ exit 143
     def test_shell_quiescence_rechecks_complete_inventory(self):
         # Exercise the actual Bash predicates against a private procfs model.
         # No live process is created or signaled by the modeled state change.
-        engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
-        gui = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
-        library = (PROJECT / 'private-process-signals.sh').read_text(encoding='utf-8')
+        engine = (SOURCE_DIR / 'download-video.sh').read_text(encoding='utf-8')
+        gui = (SOURCE_DIR / 'download-video-gui.sh').read_text(encoding='utf-8')
+        library = (SOURCE_DIR / 'private-process-signals.sh').read_text(encoding='utf-8')
         threads = self.shell_function(library, 'process_threads_are_quiescent')
         engine_probe = threads + self.shell_function(engine, 'download_group_has_live_member')
         engine_wait = engine[engine.index('wait_for_download_exit() {'):
@@ -7764,7 +7765,7 @@ printf '%s\n' "$status"
                     code = code.replace('/proc/', './')
                     completed = subprocess.run(
                         ['bash', '-c', setup + code + suffix, 'bash', str(directory), label, scenario,
-                         str(PROJECT / 'private-process-signals.sh')],
+                         str(SOURCE_DIR / 'private-process-signals.sh')],
                         capture_output=True, text=True, timeout=5)
                     self.assertEqual(completed.stderr, '')
                     self.assertEqual((directory / 'changed').read_bytes(), scenario.encode('ascii'))
@@ -7786,8 +7787,8 @@ printf '%s\n' "$status"
                                      'unexpected quiescence observation for this inventory')
 
     def source_without_main(self, name):
-        source = (PROJECT / name).read_text(encoding='utf-8').removesuffix('main "$@"\n')
-        return source + (PROJECT / 'private-process-signals.sh').read_text(encoding='utf-8')
+        source = (SOURCE_DIR / name).read_text(encoding='utf-8').removesuffix('main "$@"\n')
+        return source + (SOURCE_DIR / 'private-process-signals.sh').read_text(encoding='utf-8')
 
     def loaded_signal_functions(self, filename, *, omit=False, missing=None):
         # Observe the shell definitions in the real entry point before it can
@@ -7797,7 +7798,7 @@ printf '%s\n' "$status"
             bundle = root / 'payload'
             bundle.mkdir()
             entry = bundle / filename
-            shutil.copy2(PROJECT / filename, entry)
+            shutil.copy2(SOURCE_DIR / filename, entry)
             functions = ('signal_owned_process escalate_owned_process process_group_is_absent '
                          'process_threads_are_quiescent')
             probe = '' if missing else f'\n    declare -f {functions} || exit 43\n    exit 42'
@@ -7808,7 +7809,7 @@ printf '%s\n' "$status"
             entry.write_text(source, encoding='utf-8')
             launcher = root / 'launcher'
             launcher.symlink_to(entry)
-            library = PROJECT / 'private-process-signals.sh'
+            library = SOURCE_DIR / 'private-process-signals.sh'
             shutil.copy2(library, bundle / library.name)
             if missing:
                 # The file still loads. Only the selected definition is unavailable.
@@ -9334,7 +9335,7 @@ if os.read(int(sys.argv[2]), 1) != b'R': raise SystemExit(70)
         with os.fdopen(release, 'wb', buffering=0) as acknowledgement:
             try:
                 p = subprocess.Popen(
-                    [sys.executable, str(PROJECT / 'private-process-supervisor.py'),
+                    [sys.executable, str(SOURCE_DIR / 'private-process-supervisor.py'),
                      '--timeout', '.3', '--grace', '.2', '--', sys.executable,
                      str(launcher), str(child), str(admission)], pass_fds=(admission,),
                     env=dict(os.environ, YTDLP_QUALIFICATION_TOKEN=self.token),
@@ -9469,7 +9470,7 @@ sys.exit(module.supervise([sys.executable, '-c', 'raise SystemExit(83)'],
                                        ('before', 130), ('after', 137), ('live-fault', 69), ('cancel-fault', 130)):
             with self.subTest(startup=phase):
                 pending = self.launch([sys.executable, '-I', '-B', str(startup),
-                                       str(PROJECT / 'private-process-supervisor.py'), str(self.root / phase)])
+                                       str(SOURCE_DIR / 'private-process-supervisor.py'), str(self.root / phase)])
                 if phase in ('refused', 'cancelled', 'double-fault'):
                     out, err = pending.communicate(timeout=4)
                     expected = b'fork\nrestore\n' if phase == 'double-fault' else b'fork\n'
@@ -9507,7 +9508,7 @@ sys.exit(module.supervise([sys.executable, '-c', 'raise SystemExit(83)'],
 
     def test_runtime_removal_has_no_allocation_alarm(self):
         manager = self.root / 'manager.sh'
-        source = (PROJECT / 'runtime-manager.sh').read_text(encoding='utf-8')
+        source = (SOURCE_DIR / 'runtime-manager.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))
         manager.write_text(source.removesuffix('main "$@"\n') + r'''
 export PATH="$1:$PATH"
@@ -9546,7 +9547,7 @@ os.execv("/usr/bin/rm", ["rm", *sys.argv[1:]])
 
     def test_runtime_temporary_group_retirement(self):
         manager = self.root / 'manager.sh'
-        source = (PROJECT / 'runtime-manager.sh').read_text(encoding='utf-8')
+        source = (SOURCE_DIR / 'runtime-manager.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))
         manager.write_text(source.removesuffix('main "$@"\n') + r'''
 export HOME=$1 TARGET=$2 PATH="${1%/*}:$PATH"
@@ -9618,7 +9619,7 @@ exec "/usr/bin/$tool" "$@"
 
     def test_runtime_marker_interruption(self):
         manager = self.root / 'manager.sh'
-        source = (PROJECT / 'runtime-manager.sh').read_text(encoding='utf-8')
+        source = (SOURCE_DIR / 'runtime-manager.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))
         manager.write_text(source.removesuffix('main "$@"\n') + r'''
 export HOME=$1 TARGET=$2 STEP=$3 PATH="${1%/*}:$PATH"
@@ -9675,7 +9676,7 @@ exec "/usr/bin/$tool" "$@"
 
     def test_runtime_group_term_during_temporary_allocation(self):
         manager = self.root / 'manager.sh'
-        source = (PROJECT / 'runtime-manager.sh').read_text(encoding='utf-8')
+        source = (SOURCE_DIR / 'runtime-manager.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))
         manager.write_text(source.removesuffix('main "$@"\n') + r'''
 export RUNTIME_ROOT=$1 TARGET=$2 PATH="${1%/*}:$PATH"
@@ -9788,7 +9789,7 @@ signal.pause()
         self.assertEqual(sorted(x.name for x in root.iterdir()), ['calls', 'ready', 'update.lock'])
 
     def test_runtime_capture_distinguishes_reader_failure_from_shutdown(self):
-        source = (PROJECT / 'runtime-manager.sh').read_text(encoding='utf-8')
+        source = (SOURCE_DIR / 'runtime-manager.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))
         manager = self.root / 'reader.sh'
         manager.write_text(source.removesuffix('main "$@"\n') + r'''
@@ -9824,7 +9825,7 @@ capture_bounded_timed_output result fixture 1 true
         import fcntl
 
         manager = self.root / 'manager.sh'
-        source = (PROJECT / 'runtime-manager.sh').read_text(encoding='utf-8')
+        source = (SOURCE_DIR / 'runtime-manager.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))
         manager.write_text(source.removesuffix('main "$@"\n') + r'''
 initialize_runtime_layout() { return 0; }
@@ -9859,7 +9860,7 @@ kill -TERM "$RUNTIME_CLEANUP_OWNER_BASHPID" || exit 82
 : >"$RUNTIME_ROOT/injected"
 ''', encoding='utf-8')
         allocator.chmod(0o700)
-        p = self.launch(['bash', str(manager), str(PROJECT), str(early), 'allocation'])
+        p = self.launch(['bash', str(manager), str(SOURCE_DIR), str(early), 'allocation'])
         p.communicate(timeout=5)
         self.assertEqual(p.returncode, 143)
         self.assertTrue((early / 'injected').is_file())
@@ -9899,7 +9900,7 @@ while True:
     signal.pause()
 ''', encoding='utf-8')
                 probe.chmod(0o700)
-                p = self.launch(['bash', '-O', 'lastpipe', str(manager), str(PROJECT), str(root)])
+                p = self.launch(['bash', '-O', 'lastpipe', str(manager), str(SOURCE_DIR), str(root)])
                 pid = int(self.wait_file(f'{label}/ready', p))
                 self.observer.claim(pid)
                 descriptor = os.pidfd_open(pid)
@@ -9939,7 +9940,7 @@ while True:
         import fcntl
 
         source = self.root / 'runtime-functions.sh'
-        original = (PROJECT / 'runtime-manager.sh').read_text(encoding='utf-8')
+        original = (SOURCE_DIR / 'runtime-manager.sh').read_text(encoding='utf-8')
         self.assertTrue(original.endswith('main "$@"\n'))
         source.write_text(original.removesuffix('main "$@"\n'), encoding='utf-8')
         probe = self.root / 'probe.py'
@@ -9969,7 +9970,7 @@ exit "$?"
 '''
         self.consumer_reports_pid = True
         p = self.launch(['env', '--ignore-signal=ALRM', '--block-signal=ALRM',
-                         'bash', '-c', script, 'test', str(source), str(PROJECT), str(self.root)])
+                         'bash', '-c', script, 'test', str(source), str(SOURCE_DIR), str(self.root)])
         try:
             writer = int(self.wait_file('ready', p, remember_ready=True))
             self.assertEqual(os.getsid(writer), writer)
@@ -9986,7 +9987,7 @@ exit "$?"
         child = self.child(slow=True, new_group=True)
         child.write_text(child.read_text().replace("root / 'resource'", "root / 'work' / 'resource'"))
         source = self.root / 'runtime-functions.sh'
-        source.write_text((PROJECT / 'runtime-manager.sh').read_text().rsplit('\nmain "$@"', 1)[0])
+        source.write_text((SOURCE_DIR / 'runtime-manager.sh').read_text().rsplit('\nmain "$@"', 1)[0])
         launcher = self.root / 'launcher.py'
         launcher.write_text('''import subprocess, sys, time
 from pathlib import Path
@@ -10008,7 +10009,7 @@ flock -x "$LOCK_FD"
 capture_bounded_timed_output captured fixture .3 python3 "$2/launcher.py" "$2/consumer.py"
 exit "$?"
 ''')
-        p = self.launch(['bash', str(wrapper), str(source), str(self.root), str(PROJECT)])
+        p = self.launch(['bash', str(wrapper), str(source), str(self.root), str(SOURCE_DIR)])
         self.wait_file('ready', p)
         self.wait_file('term', p)
         self.assertTrue((self.root / 'work/resource').exists())
@@ -10208,7 +10209,7 @@ printf 'checks %s\n' "$attempts"
 
     def test_engine_registration_limits(self):
         """The last poll can succeed. A marker published during its delay is too late."""
-        engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+        engine = (SOURCE_DIR / 'download-video.sh').read_text(encoding='utf-8')
         script = self.shell_function(engine, 'wait_for_download_registration') + r'''
 set -eu
 DOWNLOAD_WORKER_PID=900005 DOWNLOAD_WORKER_START_TIME=12345 DOWNLOAD_READY_FILE=marker
@@ -10480,7 +10481,7 @@ capture_media_probe -v error -of json unused-media
 exit "$?"
 '''.replace('@CONT_TRAP@', cont_trap))
         arguments = ['bash', str(engine), str(engine_source), str(self.root),
-                     str(PROJECT), str(gui).lower()]
+                     str(SOURCE_DIR), str(gui).lower()]
         if gui:
             source = self.root / 'gui-functions.sh'
             # Rename only the definitions. The original callers must reach the
@@ -10784,7 +10785,7 @@ finally:
     os.close(sentinel_fd)
 ''')
         p = self.launch(['bash', str(wrapper), str(source), str(self.root),
-                         str(PROJECT / 'private-process-supervisor.py')])
+                         str(SOURCE_DIR / 'private-process-supervisor.py')])
         consumer = int(self.wait_file('ready', p))
         supervisor = observer.current_process(consumer)['parent']
         sentinel = os.getsid(supervisor)
@@ -10920,7 +10921,7 @@ class YtdlpDiagnosticFixture(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix='ytdlp-diagnostics-')
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        source = Path(os.environ.get('YTDLP_PRIVACY_TEST_SOURCE', PROJECT / 'download-video.sh')).read_text()
+        source = Path(os.environ.get('YTDLP_PRIVACY_TEST_SOURCE', SOURCE_DIR / 'download-video.sh')).read_text()
         self.source = source[source.index('run_supervised_ytdlp() {'):source.index('\nremove_recorded_private_aria2_sensitive_file()')]
         self.wrapper = self.root / 'pipeline.sh'
         self.wrapper.write_text('''set -uo pipefail
@@ -11123,7 +11124,7 @@ while True:
     time.sleep(.01)
 ''')
         engine_source = self.root / 'engine-functions.sh'
-        engine_source.write_text((PROJECT / 'download-video.sh').read_text().rsplit('\nmain "$@"', 1)[0])
+        engine_source.write_text((SOURCE_DIR / 'download-video.sh').read_text().rsplit('\nmain "$@"', 1)[0])
         supervised = self.root / 'supervised.sh'
         supervised.write_text('''source "$1"
 TEMP_DIR=$2
@@ -11143,7 +11144,7 @@ exit "$DOWNLOAD_STATUS"
                 for name in ('ready', 'handled'):
                     (self.root / name).unlink(missing_ok=True)
                 p = subprocess.Popen(['bash', str(supervised), str(engine_source), str(self.root),
-                                      str(PROJECT), sys.executable, str(producer)], stdout=subprocess.PIPE,
+                                      str(SOURCE_DIR), sys.executable, str(producer)], stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, start_new_session=True)
                 try:
                     deadline = time.monotonic() + 5
@@ -11175,7 +11176,7 @@ class YtdlpRealDiagnosticTests(YtdlpDiagnosticFixture):
         executable, ffmpeg = shutil.which('yt-dlp'), shutil.which('ffmpeg')
         self.assertIsNotNone(executable, 'real qualification requires yt-dlp')
         self.assertIsNotNone(ffmpeg, 'real qualification requires FFmpeg')
-        source = Path(os.environ.get('YTDLP_PRIVACY_TEST_SOURCE', PROJECT / 'download-video.sh')).read_text()
+        source = Path(os.environ.get('YTDLP_PRIVACY_TEST_SOURCE', SOURCE_DIR / 'download-video.sh')).read_text()
         reporting = source[source.index('configure_download_reporting() {'):
                            source.index('\n# Execute either the private aria2 direct path')]
         options = subprocess.check_output(['bash', '-c', '''set -euo pipefail

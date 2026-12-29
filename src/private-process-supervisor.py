@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""yt-dlp-aria2-downloader-gui private-process-supervisor.py.
+"""yt-dlp-aria2-downloader-gui src/private-process-supervisor.py.
 
 Bound a timed command's private session while retaining its leader identity.
 The caller supervises this process in its own session; no daemon or subreaper.

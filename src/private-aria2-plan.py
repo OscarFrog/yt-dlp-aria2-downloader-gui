@@ -3,7 +3,7 @@
 Manage local private state, direct-transfer plans and safe media publication.
 
 Project: yt-dlp-aria2-downloader-gui
-Repository path: private-aria2-plan.py
+Repository path: src/private-aria2-plan.py
 
 The helper selects and validates local private storage before secret writes,
 keeps media URLs and headers in owner-only plans, and publishes completed media

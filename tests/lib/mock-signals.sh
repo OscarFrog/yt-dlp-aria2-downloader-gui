@@ -8,8 +8,8 @@
 
 # Source-only signal fixtures skip the startup path that normally loads the library.
 write_mock_signal_functions() {
-    sed '$d' "${PROJECT_DIR}/$1" || return $?
-    cat -- "${PROJECT_DIR}/private-process-signals.sh"
+    sed '$d' "${PROJECT_DIR}/src/$1" || return $?
+    cat -- "${PROJECT_DIR}/src/private-process-signals.sh"
 }
 
 # Caller-owned globals: declare names without assigning values or changing
@@ -40,7 +40,7 @@ test_mock_signal_cli_download() {
         MOCK_LONG_DOWNLOAD=1 \
         MOCK_STARTED_MARKER="${cli_started_marker}" \
         MOCK_TERMINATION_MARKER="${cli_termination_marker}" \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         -- 'https://example.com/watch?v=cli-signal' \
         >"${cli_signal_log}" 2>&1 &
@@ -69,7 +69,7 @@ test_mock_signal_cli_aria2_diagnostic() {
     env MOCK_LONG_DOWNLOAD=1 MOCK_ARIA2_SIGNAL_DIAGNOSTIC=1 \
         MOCK_STARTED_MARKER="${started_marker}" \
         MOCK_TERMINATION_MARKER="${termination_marker}" \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         -- 'https://example.com/watch?v=aria2-signal-diagnostic' \
         >"${signal_log}" 2>&1 &
@@ -338,7 +338,7 @@ EOF_UNBOUND_DIRECTORY_HARNESS
         assert_status "${expected_status}" \
             "${resource} acquisition rejects mismatched descriptor and pathname" \
             timeout 10 bash "${harness_path}" "${source_copy}" "${case_root}" \
-            "${resource}" "${PROJECT_DIR}/private-aria2-plan.py"
+            "${resource}" "${PROJECT_DIR}/src/private-aria2-plan.py"
         assert_text_contains $'\n'"${ASSERT_OUTPUT}"$'\n' $'\n'"Error: ${expected_error}"$'\n' \
             "${resource} acquisition reported its identity mismatch"
         [[ -d ${case_root} && ! -L ${case_root} ]] || fail "Missing or redirected ${resource} case root."
@@ -584,7 +584,7 @@ EOF_MEDIA_REGISTRATION_HARNESS
                     "${resource} ${checkpoint} acquisition preserves ${signal_name} status" \
                     timeout 10 bash "${harness_path}" "${source_copy}" "${case_root}" \
                     "${resource}" "${checkpoint}" "${signal_name}" \
-                    "${PROJECT_DIR}/private-aria2-plan.py"
+                    "${PROJECT_DIR}/src/private-aria2-plan.py"
                 assert_file_has_line "${case_root}/injected" "${signal_name}" \
                     'the requested acquisition signal was actually delivered'
                 IFS= read -r created_path <"${case_root}/created-path"
@@ -721,7 +721,7 @@ EOF_RECORD_REGISTRATION_HARNESS
             assert_status "${expected_status}" \
                 "${record_kind} result-record ${checkpoint} registration signal" \
                 bash "${harness_path}" "${source_copy}" "${case_root}" \
-                "${record_kind}" "${checkpoint}" "${PROJECT_DIR}/private-aria2-plan.py"
+                "${record_kind}" "${checkpoint}" "${PROJECT_DIR}/src/private-aria2-plan.py"
             record_list="${case_root}/record-paths.bin"
             if ! find "${case_root}" -type f \
                 \( -name '.yt-dlp-result.*' -o -name '.yt-dlp-path.*' \) \
@@ -766,7 +766,7 @@ EOF_RECORD_REGISTRATION_HARNESS
 test_mock_signal_cli_lost_group_leader() {
     # A vanished leader revokes signaling authority, not evidence that a live
     # descendant still owns the private files and inherited destination lock.
-    python3 -I - "${PROJECT_DIR}" "${TEST_ROOT}" "${REAL_SETSID}" "${MOCK_GROUP}" <<'PY_LOST_GROUP_LEADER'
+    python3 -I - "${PROJECT_DIR}/src" "${TEST_ROOT}" "${REAL_SETSID}" "${MOCK_GROUP}" <<'PY_LOST_GROUP_LEADER'
 import ctypes
 import errno
 import fcntl
@@ -1103,7 +1103,7 @@ PY_LOST_GROUP_LEADER
 test_mock_signal_transport_preserves_active_input() {
     # The transport caller must not unlink authentication inputs while its
     # supervisor still reports an unresolved worker or process group.
-    python3 -I -B - "${PROJECT_DIR}" "${TEST_ROOT}" <<'PY_ACTIVE_TRANSPORT_INPUT'
+    python3 -I -B - "${PROJECT_DIR}/src" "${TEST_ROOT}" <<'PY_ACTIVE_TRANSPORT_INPUT'
 import json
 from pathlib import Path
 import subprocess
@@ -1242,7 +1242,7 @@ test_mock_signal_cli_leader_exit_descendant() {
         MOCK_EXIT_WITH_LIVE_DESCENDANT=1 \
         MOCK_DESCENDANT_STARTED_MARKER="${descendant_started_marker}" \
         MOCK_DESCENDANT_TERMINATION_MARKER="${descendant_termination_marker}" \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         -- 'https://example.com/watch?v=leader-exit-descendant' \
         >"${descendant_signal_log}" 2>&1 &
@@ -1284,7 +1284,7 @@ test_mock_signal_cli_leader_exit_descendant() {
         MOCK_DESCENDANT_STARTED_MARKER="${descendant_started_marker}" \
         MOCK_DESCENDANT_TERM_MARKER="${descendant_term_marker}" \
         MOCK_DESCENDANT_TERMINATION_MARKER="${descendant_termination_marker}" \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         -- 'https://example.com/watch?v=leader-exit-resistant-descendant' \
         >"${descendant_signal_log}" 2>&1 &
@@ -4372,7 +4372,7 @@ test_mock_signal_cli_pgid_discovery_race() {
     timeout --signal=TERM --kill-after=2s 8s \
         env MOCK_CLI_SOURCE_COPY="${cli_source_copy}" \
         MOCK_WORKER_IDENTITY="${race_identity}" \
-        MOCK_PRIVATE_ARIA2_HELPER="${PROJECT_DIR}/private-aria2-plan.py" \
+        MOCK_PRIVATE_ARIA2_HELPER="${PROJECT_DIR}/src/private-aria2-plan.py" \
         bash -c '
             set -euo pipefail
             source "${MOCK_CLI_SOURCE_COPY}"
@@ -4417,7 +4417,7 @@ test_mock_signal_cli_ffmpeg() {
     env MOCK_LONG_FFMPEG=1 \
         MOCK_FFMPEG_STARTED_MARKER="${ffmpeg_started_marker}" \
         MOCK_FFMPEG_TERMINATION_MARKER="${ffmpeg_termination_marker}" \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${TEST_ROOT}/cli-ffmpeg-output" --mode video \
         --youtube-hls-firefox \
         -- 'https://www.youtube.com/watch?v=cli-ffmpeg-signal' \
@@ -4665,7 +4665,7 @@ test_mock_signal_gui_group_identity_after_leader_exit() {
 }
 
 test_mock_signal_gui_untrusted_group_presence() {
-    python3 -I -B - "${PROJECT_DIR}/download-video-gui.sh" "${TEST_ROOT}" <<'PY_GUI_UNTRUSTED_GROUP'
+    python3 -I -B - "${PROJECT_DIR}/src/download-video-gui.sh" "${TEST_ROOT}" <<'PY_GUI_UNTRUSTED_GROUP'
 import ctypes
 import os
 from pathlib import Path
@@ -5054,13 +5054,13 @@ test_mock_signal_gui_cancellation() {
     cancel_monitor_bundle="${TEST_ROOT}/cancel-sigpipe-monitor-bundle"
     mkdir -p -- "${cancel_monitor_bundle}"
     install -m 0755 -- \
-        "${PROJECT_DIR}/download-video-gui.sh" \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video-gui.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         "${cancel_monitor_bundle}/"
-    install -m 0644 -- "${PROJECT_DIR}/private-aria2-plan.py" \
+    install -m 0644 -- "${PROJECT_DIR}/src/private-aria2-plan.py" \
         "${cancel_monitor_bundle}/private-aria2-plan.py"
-    install -m 0644 -- "${PROJECT_DIR}/private-process-signals.sh" \
-        "${PROJECT_DIR}/private-process-supervisor.py" "${cancel_monitor_bundle}/"
+    install -m 0644 -- "${PROJECT_DIR}/src/private-process-signals.sh" \
+        "${PROJECT_DIR}/src/private-process-supervisor.py" "${cancel_monitor_bundle}/"
     cat >"${cancel_monitor_bundle}/progress-monitor.sh" <<'EOF_CANCEL_SIGPIPE_MONITOR'
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT

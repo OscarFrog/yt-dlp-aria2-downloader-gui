@@ -218,7 +218,7 @@ run_engine() {
     check_behavior_directory "${scenario_dir}" record
     rm -f -- "${result_file}" "${stdout_file}"
     set +e
-    bash "${PROJECT_DIR}/download-video.sh" \
+    bash "${PROJECT_DIR}/src/download-video.sh" \
         --mode video \
         --output-dir "${scenario_dir}" \
         --result-file "${result_file}" \
@@ -428,7 +428,7 @@ run_engine_with_monitor() {
         server_start_line=$(server_log_cursor)
     fi
 
-    bash "${PROJECT_DIR}/download-video.sh" \
+    bash "${PROJECT_DIR}/src/download-video.sh" \
         --mode video \
         --machine-progress \
         --output-dir "${scenario_dir}" \
@@ -436,7 +436,7 @@ run_engine_with_monitor() {
         "${url}" >"${log_file}" 2>&1 &
     engine_pid=$!
 
-    bash "${PROJECT_DIR}/progress-monitor.sh" \
+    bash "${PROJECT_DIR}/src/progress-monitor.sh" \
         "${log_file}" "${engine_pid}" "${result_file}" video "${scenario_dir}" \
         >"${progress_file}" &
     monitor_pid=$!
@@ -1192,7 +1192,7 @@ test_aria2_cancel_clean_restart() {
         RUN_FINAL_FILE=''
         RUN_STATUS=0
         set +e
-        bash "${PROJECT_DIR}/download-video.sh" \
+        bash "${PROJECT_DIR}/src/download-video.sh" \
             --mode video \
             --output-dir "${scenario_dir}" \
             --result-file "${result_file}" \

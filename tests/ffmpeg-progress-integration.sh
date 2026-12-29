@@ -11,7 +11,7 @@ umask 077
 
 PROJECT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly PROJECT_DIR
-readonly MONITOR="${PROJECT_DIR}/progress-monitor.sh"
+readonly MONITOR="${PROJECT_DIR}/src/progress-monitor.sh"
 TEST_ROOT=$(mktemp -d)
 readonly TEST_ROOT
 WORKER_PID=''

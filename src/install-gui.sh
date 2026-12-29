@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # ==============================================================================
 # Project     : yt-dlp-aria2-downloader-gui
-# File        : install-gui.sh
+# File        : src/install-gui.sh
 # Purpose     : Install or remove the per-user desktop launcher and icon.
 # ==============================================================================
 
@@ -93,7 +93,7 @@ initialize_install_paths() {
     fi
     readonly SCRIPT_DIR
     readonly GUI_SCRIPT="${SCRIPT_DIR}/download-video-gui.sh"
-    readonly ICON_SOURCE="${SCRIPT_DIR}/packaging/icons/${APP_ID}.svg"
+    readonly ICON_SOURCE="${SCRIPT_DIR%/src}/packaging/icons/${APP_ID}.svg"
     readonly PRIVATE_LAUNCHER_HELPER="${SCRIPT_DIR}/private-launcher-manager.py"
 
     data_home=${XDG_DATA_HOME:-${HOME}/.local/share}

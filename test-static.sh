@@ -2195,7 +2195,7 @@ shfmt_candidate_job_policy() {
     [[ ${job_block} == *"if: steps.detect.outputs.update == 'true'"* ]] || return 65
     [[ ${job_block} != *'bash ./scripts/format-shell.sh'* ]] || return 65
     [[ ${job_block} != *'bash ./tests/run-all.sh'* ]] || return 65
-    [[ ${job_block} != *'scripts/prepare-source-version.py'* ]] || return 65
+    [[ ${job_block} != *'scripts/release/prepare-source-version.py'* ]] || return 65
     [[ ${job_block} != *'actions/cache@'* ]] || return 65
     return 0
 }
@@ -2230,7 +2230,7 @@ shfmt_verifier_job_policy() {
     [[ ${job_block} == *'scripts/check-push-version.py coherence'* ]] || return 65
     [[ ${job_block} == *'git diff --quiet'* ]] || return 65
     [[ ${job_block} == *'git diff --cached --quiet'* ]] || return 65
-    [[ ${job_block} != *'scripts/prepare-source-version.py'* ]] || return 65
+    [[ ${job_block} != *'scripts/release/prepare-source-version.py'* ]] || return 65
     [[ ${job_block} != *'version_documents'* ]] || return 65
     [[ ${job_block} == *'shfmt candidate contains paths outside the trusted allowlist'* ]] || return 65
     [[ ${job_block} == *'candidate shfmt pin file differs from the exact data-only schema'* ]] || return 65
@@ -2285,7 +2285,7 @@ shfmt_publish_job_policy() {
     [[ ${job_block} == *'${current_digest} != "${REF_CATALOG_SHA}"'* ]] || return 65
     # shellcheck disable=SC2016 # Literal catalogue guard and exact target lease.
     [[ ${job_block} == *'--force-with-lease="refs/heads/${branch}:${lease_sha}"'* ]] || return 65
-    [[ ${job_block} != *'scripts/prepare-source-version.py'* ]] || return 65
+    [[ ${job_block} != *'scripts/release/prepare-source-version.py'* ]] || return 65
     [[ ${job_block} != *'scripts/format-shell.sh'* ]] || return 65
     [[ ${job_block} != *'scripts/dev-tools/ensure-shfmt.sh'* ]] || return 65
     [[ ${job_block} != *'bash ./tests/run-all.sh'* ]] || return 65
@@ -2316,8 +2316,9 @@ assert_shfmt_update_workflow_policy() {
     local runner_user_line=$'              --user "$(id -u):$(id -g)" \\'
     local -a unsafe_publisher_commands=(
         './download-video.sh'
-        'bash ./runtime-manager.sh'
-        './install-gui.sh'
+        './src/download-video.sh'
+        'bash ./src/runtime-manager.sh'
+        './src/install-gui.sh'
         'timeout 10s bash ./tests/foo.sh'
         'command bash ./scripts/foo.sh'
         'python3 -I - < candidate.py'
@@ -2348,7 +2349,7 @@ assert_shfmt_update_workflow_policy() {
     shfmt_publish_job_policy "${publish_block}" \
         || fail 'shfmt updater publication job violates the privileged trust boundary.'
 
-    mutated=${candidate_block}$'\n          python3 -B scripts/prepare-source-version.py --root .'
+    mutated=${candidate_block}$'\n          python3 -B scripts/release/prepare-source-version.py --root .'
     mutation_must_change "${candidate_block}" "${mutated}" 'artificial automation version increment'
     # shellcheck disable=SC2310 # An ordinary formatter update must not prepare a release version.
     if shfmt_candidate_job_policy "${mutated}"; then
@@ -2543,7 +2544,7 @@ package_development_job_policy() {
         'found_current=false' \
         'sort -Vr -u' \
         'git merge-base --is-ancestor' \
-        'bash scripts/verify-previous-packages.sh "${PREVIOUS_TAG}" "${PREVIOUS_COMMIT}"'; do
+        'bash scripts/release/verify-previous-packages.sh "${PREVIOUS_TAG}" "${PREVIOUS_COMMIT}"'; do
         [[ ${job_block} == *"${required}"* ]] || return 65
     done
 }
@@ -2562,7 +2563,7 @@ assert_package_development_policy() {
     # shellcheck disable=SC2016 # Literal negative-control identity fragments.
     for required in \
         'git merge-base --is-ancestor' \
-        'bash scripts/verify-previous-packages.sh "${PREVIOUS_TAG}" "${PREVIOUS_COMMIT}"'; do
+        'bash scripts/release/verify-previous-packages.sh "${PREVIOUS_TAG}" "${PREVIOUS_COMMIT}"'; do
         mutated=${job_block/"${required}"/removed-evidence-guard}
         mutation_must_change "${job_block}" "${mutated}" 'package upgrade evidence guard removal'
         # shellcheck disable=SC2310
@@ -2595,7 +2596,7 @@ release_docs_prepare_job_policy() {
         '${tag_sha} != "${RELEASE_SHA}"' \
         'git merge-base --is-ancestor "${main_sha}" "${target_sha}"' \
         'scripts/check-push-version.py source-context' \
-        'python3 -B scripts/update-published-version.py "${version}"' \
+        'python3 -B scripts/release/update-published-version.py "${version}"' \
         'python3 -B scripts/check-push-version.py coherence' \
         'bash ./test-static.sh' \
         'paths=(README.fr.md README.md test-static.sh)' \
@@ -2605,7 +2606,7 @@ release_docs_prepare_job_policy() {
     # shellcheck disable=SC2016 # Literal Actions secrets context.
     [[ ${job_block} != *'${{ secrets.'* ]] || return 65
     [[ ${job_block} == *'update=false'*'update=true'* ]] || return 65
-    [[ ${job_block} != *'scripts/prepare-source-version.py'* ]] || return 65
+    [[ ${job_block} != *'scripts/release/prepare-source-version.py'* ]] || return 65
     return 0
 }
 
@@ -2628,7 +2629,7 @@ release_docs_verifier_job_policy() {
         'git merge-base --is-ancestor "${main_sha}" "${base_sha}"' \
         'current_context=$(python3 -B scripts/check-push-version.py source-context' \
         '{main_sha,target_sha,current_version,refs_sha256}' \
-        'python3 -B scripts/update-published-version.py "${RELEASE_VERSION}"' \
+        'python3 -B scripts/release/update-published-version.py "${RELEASE_VERSION}"' \
         'python3 -B scripts/check-push-version.py coherence' \
         'cmp -s -- "${expected_patch}" "${handoff_dir}/release-docs.patch"' \
         'bash ./tests/run-all.sh --full --jobs 4' \
@@ -2642,7 +2643,7 @@ release_docs_verifier_job_policy() {
     # shellcheck disable=SC2016 # Literal Actions secrets context.
     [[ ${job_block} != *'${{ secrets.'* ]] || return 65
     [[ ${job_block} != *'git apply '* ]] || return 65
-    [[ ${job_block} != *'scripts/prepare-source-version.py'* ]] || return 65
+    [[ ${job_block} != *'scripts/release/prepare-source-version.py'* ]] || return 65
     return 0
 }
 
@@ -2740,8 +2741,8 @@ release_docs_publisher_job_policy() {
     [[ ${job_block} != *'--method DELETE'* ]] || return 65
     [[ ${job_block} != *'--method PATCH'*'--method PATCH'* ]] || return 65
     [[ ${job_block} != *'force:true'* ]] || return 65
-    [[ ${job_block} != *'scripts/update-published-version.py'* ]] || return 65
-    [[ ${job_block} != *'scripts/prepare-source-version.py'* ]] || return 65
+    [[ ${job_block} != *'scripts/release/update-published-version.py'* ]] || return 65
+    [[ ${job_block} != *'scripts/release/prepare-source-version.py'* ]] || return 65
     [[ ${job_block} != *'bash ./test-static.sh'* ]] || return 65
     [[ ${job_block} != *'bash ./tests/run-all.sh'* ]] || return 65
     # Predicate success identifies forbidden repository-controlled execution.
@@ -2797,12 +2798,12 @@ assert_release_docs_workflow_policy() {
         || fail 'release-docs publisher job violates its privileged trust boundary.'
     assert_release_docs_blob_payload_streaming
 
-    mutated="${prepare_block}"$'\n''      python3 -B scripts/prepare-source-version.py --root .'
+    mutated="${prepare_block}"$'\n''      python3 -B scripts/release/prepare-source-version.py --root .'
     # shellcheck disable=SC2310 # Documentation automation must preserve the source version.
     if release_docs_prepare_job_policy "${mutated}"; then
         fail 'release-docs policy allowed an artificial source bump during preparation.'
     fi
-    mutated="${verifier_block}"$'\n''      python3 -B scripts/prepare-source-version.py --root .'
+    mutated="${verifier_block}"$'\n''      python3 -B scripts/release/prepare-source-version.py --root .'
     # shellcheck disable=SC2310 # Patch reproduction must preserve the source version.
     if release_docs_verifier_job_policy "${mutated}"; then
         fail 'release-docs policy allowed an artificial source bump during verification.'
@@ -2875,7 +2876,7 @@ assert_release_docs_workflow_policy() {
         fail 'release-docs policy allowed removal of the verifier tag binding.'
     fi
 
-    mutated="${publisher_block}"$'\n''      python3 scripts/update-published-version.py 9.9.9'
+    mutated="${publisher_block}"$'\n''      python3 scripts/release/update-published-version.py 9.9.9'
     # Predicate failure is expected for candidate-code execution in publication.
     # shellcheck disable=SC2310
     if release_docs_publisher_job_policy "${mutated}"; then
@@ -3337,7 +3338,7 @@ test_static_tooling_contracts() {
         "assert_equals '23' \"\${status}\"" \
         'wait-any qualification preserves failed child status'
 
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         '--max-concurrent-downloads' \
         'download-video keeps the aria2 concurrent-download capability contract'
     assert_file_contains "${SCRIPT_DIR}/tests/hls-remux-duration-integration.sh" \
@@ -3394,7 +3395,7 @@ test_static_python_interface_contracts() {
     done
 
     assert_status 2 'published-version helper requires a version' \
-        python3 -B "${SCRIPT_DIR}/scripts/update-published-version.py"
+        python3 -B "${SCRIPT_DIR}/scripts/release/update-published-version.py"
 
     # Real filesystem publication with one injected boundary failure must
     # preserve the preceding complete documentation generation.
@@ -3412,7 +3413,7 @@ import tempfile
 source = Path(sys.argv[1])
 version = sys.argv[2]
 spec = importlib.util.spec_from_file_location(
-    "published_update", source / "scripts/update-published-version.py"
+    "published_update", source / "scripts/release/update-published-version.py"
 )
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
@@ -3513,10 +3514,10 @@ PY_UPDATE_FAILURES
             >>"${published_update_fixture}/README.md"
 
         assert_status 0 'published-version helper updates an isolated fixture' \
-            python3 -B "${SCRIPT_DIR}/scripts/update-published-version.py" \
+            python3 -B "${SCRIPT_DIR}/scripts/release/update-published-version.py" \
             --root "${published_update_fixture}" "${synthetic_version}"
         assert_status 0 'updated published-version fixture passes check mode' \
-            python3 -B "${SCRIPT_DIR}/scripts/update-published-version.py" \
+            python3 -B "${SCRIPT_DIR}/scripts/release/update-published-version.py" \
             --root "${published_update_fixture}" \
             --check "${synthetic_version}"
         assert_file_contains \
@@ -3541,7 +3542,7 @@ PY_UPDATE_FAILURES
             "${published_update_fixture}/README.fr.md" \
             "${published_update_fixture}/test-static.sh")
         assert_status 0 'published-version helper is idempotent' \
-            python3 -B "${SCRIPT_DIR}/scripts/update-published-version.py" \
+            python3 -B "${SCRIPT_DIR}/scripts/release/update-published-version.py" \
             --root "${published_update_fixture}" "${synthetic_version}"
         after_checksums=$(sha256sum -- \
             "${published_update_fixture}/README.md" \
@@ -3571,37 +3572,37 @@ test_static_shell_interface_contracts() {
     done
 
     assert_status 0 'download engine help' \
-        "${SCRIPT_DIR}/download-video.sh" --help
+        "${SCRIPT_DIR}/src/download-video.sh" --help
     assert_status 0 'download engine version' \
-        "${SCRIPT_DIR}/download-video.sh" --version
+        "${SCRIPT_DIR}/src/download-video.sh" --version
 
     assert_status_split 0 'help stream separation' \
-        env -u HOME "${SCRIPT_DIR}/download-video.sh" --help
+        env -u HOME "${SCRIPT_DIR}/src/download-video.sh" --help
     assert_text_contains "${ASSERT_STDOUT}" 'Usage:' 'help is written to stdout'
     assert_text_contains "${ASSERT_STDOUT}" "\"\${HOME}/Videos\"" 'video example retains the variable'
     assert_text_contains "${ASSERT_STDOUT}" "\"\${HOME}/Music\"" 'audio example retains the variable'
     assert_equals '' "${ASSERT_STDERR}" 'help leaves stderr empty'
 
     assert_status_split 2 'error stream separation' \
-        env -u HOME "${SCRIPT_DIR}/download-video.sh"
+        env -u HOME "${SCRIPT_DIR}/src/download-video.sh"
     assert_equals '' "${ASSERT_STDOUT}" 'missing URL leaves stdout empty'
     assert_text_contains "${ASSERT_STDERR}" 'a video URL is required.' \
         'missing URL is written to stderr'
 
     assert_status 2 'invalid mode is rejected' \
-        "${SCRIPT_DIR}/download-video.sh" --mode invalid \
+        "${SCRIPT_DIR}/src/download-video.sh" --mode invalid \
         'https://example.com/video'
     assert_text_contains "${ASSERT_OUTPUT}" '--mode must be video or audio.' \
         'invalid mode diagnostic'
 
     assert_status 2 'removed audio-format option is rejected' \
-        "${SCRIPT_DIR}/download-video.sh" --audio-format mp3 \
+        "${SCRIPT_DIR}/src/download-video.sh" --audio-format mp3 \
         'https://example.com/video'
     assert_text_contains "${ASSERT_OUTPUT}" 'unknown option: --audio-format' \
         'audio-format rejection reason'
 
     assert_status 2 'removed audio-quality option is rejected' \
-        "${SCRIPT_DIR}/download-video.sh" --audio-quality 0 \
+        "${SCRIPT_DIR}/src/download-video.sh" --audio-quality 0 \
         'https://example.com/video'
     assert_text_contains "${ASSERT_OUTPUT}" 'unknown option: --audio-quality' \
         'audio-quality rejection reason'
@@ -3610,31 +3611,31 @@ test_static_shell_interface_contracts() {
     for invalid_option in '--url=https://fixture.invalid/synthetic' \
         '-https://fixture.invalid/synthetic' $'--bad\nsynthetic'; do
         assert_status_split 2 'malformed option is rejected' \
-            "${SCRIPT_DIR}/download-video.sh" "${invalid_option}"
+            "${SCRIPT_DIR}/src/download-video.sh" "${invalid_option}"
         assert_text_contains "${ASSERT_STDERR}" 'Error: unknown option' 'option refusal was reached'
         assert_text_not_contains "${ASSERT_STDERR}" 'synthetic' 'option value is private'
         [[ -z ${ASSERT_STDOUT} ]] || fail 'option refusal wrote to stdout'
     done
 
     assert_status 2 'URL line breaks are rejected' \
-        "${SCRIPT_DIR}/download-video.sh" $'https://example.com/a\nb'
+        "${SCRIPT_DIR}/src/download-video.sh" $'https://example.com/a\nb'
     assert_text_contains "${ASSERT_OUTPUT}" 'must not contain line breaks' \
         'URL line-break diagnostic'
 
     assert_status 2 'two positional URLs are rejected' \
-        "${SCRIPT_DIR}/download-video.sh" \
+        "${SCRIPT_DIR}/src/download-video.sh" \
         'https://example.com/a' 'https://example.com/b'
     assert_text_contains "${ASSERT_OUTPUT}" 'exactly one video URL is required.' \
         'multiple URL diagnostic'
 
     assert_status 2 'a second URL after -- is rejected' \
-        "${SCRIPT_DIR}/download-video.sh" \
+        "${SCRIPT_DIR}/src/download-video.sh" \
         'https://example.com/a' -- 'https://example.com/b'
     assert_text_contains "${ASSERT_OUTPUT}" 'exactly one video URL is required.' \
         'multiple URL after separator diagnostic'
 
     assert_status 2 'installer requires one command' \
-        "${SCRIPT_DIR}/install-gui.sh"
+        "${SCRIPT_DIR}/src/install-gui.sh"
     for installer_phase in \
         validate_install_environment \
         require_installer_commands \
@@ -3648,7 +3649,7 @@ test_static_shell_interface_contracts() {
         install_launcher \
         uninstall_launcher \
         dispatch_install_action; do
-        assert_file_contains "${SCRIPT_DIR}/install-gui.sh" \
+        assert_file_contains "${SCRIPT_DIR}/src/install-gui.sh" \
             "${installer_phase}() {" \
             "desktop installer phase ${installer_phase}"
     done
@@ -3675,7 +3676,7 @@ test_static_shell_interface_contracts() {
     done
 
     assert_file_contains \
-        "${SCRIPT_DIR}/download-video-gui.sh" \
+        "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'LC_ALL=C setsid --wait bash -c' \
         'GUI worker uses a no-fork session leader'
 
@@ -3690,46 +3691,46 @@ test_static_shell_interface_contracts() {
 
     for required_probe in "${engine_probe_contracts[@]}"; do
         assert_file_contains \
-            "${SCRIPT_DIR}/download-video.sh" \
+            "${SCRIPT_DIR}/src/download-video.sh" \
             "${required_probe}" \
             "engine probe contract ${required_probe}"
     done
     # shellcheck disable=SC2016 # Literal source probe.
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         'LC_ALL=C "${YTDLP_BIN}"' \
         'yt-dlp probes use a stable locale before parsing output'
 
     assert_file_contains \
-        "${SCRIPT_DIR}/download-video-gui.sh" \
+        "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'LC_ALL=C setsid --help' \
         'setsid capability probe locale stabilization'
 
     assert_file_contains \
-        "${SCRIPT_DIR}/download-video-gui.sh" \
+        "${SCRIPT_DIR}/src/download-video-gui.sh" \
         "pgid_temporary=\"\${pgid_file}.tmp\"" \
         'atomic PGID staging file'
     assert_file_contains \
-        "${SCRIPT_DIR}/download-video-gui.sh" \
+        "${SCRIPT_DIR}/src/download-video-gui.sh" \
         "mv -Tf -- \"\${pgid_temporary}\" \"\${pgid_file}\"" \
         'atomic PGID publication'
     assert_file_contains \
-        "${SCRIPT_DIR}/download-video-gui.sh" \
+        "${SCRIPT_DIR}/src/download-video-gui.sh" \
         "trap '' HUP INT TERM" \
         'cleanup signal protection'
     assert_file_contains \
-        "${SCRIPT_DIR}/progress-monitor.sh" \
+        "${SCRIPT_DIR}/src/progress-monitor.sh" \
         '^\[#([[:xdigit:]]+)[[:space:]]' \
         'aria2 progress without mandatory percentage'
     assert_file_contains \
-        "${SCRIPT_DIR}/progress-monitor.sh" \
+        "${SCRIPT_DIR}/src/progress-monitor.sh" \
         'parse_aria_size() {' \
         'aria2 human-readable byte counters are parsed for weighted progress'
     assert_file_contains \
-        "${SCRIPT_DIR}/install-gui.sh" \
+        "${SCRIPT_DIR}/src/install-gui.sh" \
         "readonly LAUNCHER_LINK=\"\${DATA_HOME}/\${APP_ID}/launch\"" \
         'stable desktop launcher link'
     assert_file_contains \
-        "${SCRIPT_DIR}/private-launcher-manager.py" \
+        "${SCRIPT_DIR}/src/private-launcher-manager.py" \
         'validator = shutil.which("desktop-file-validate")' \
         'desktop launcher validation'
     # shellcheck disable=SC2016 # Literal shell-source assertions.
@@ -3750,16 +3751,16 @@ test_static_release_contracts() {
     # Current-version coherence is intentionally checked only on authoritative
     # carriers. Historical versions used by regression/upgrade fixtures are valid
     # test data and must not be treated as stale release metadata.
-    engine_reported_version=$("${SCRIPT_DIR}/download-video.sh" --version)
+    engine_reported_version=$("${SCRIPT_DIR}/src/download-video.sh" --version)
     assert_equals \
         "download-video.sh version ${EXPECTED_VERSION}" \
         "${engine_reported_version}" \
         'engine reported version'
 
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         "readonly VERSION=\"${EXPECTED_VERSION}\"" \
         'engine version constant'
-    assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         "readonly APP_VERSION='${EXPECTED_VERSION}'" \
         'Fedora bootstrap application version'
     assert_file_contains "${SCRIPT_DIR}/README.md" \
@@ -3777,7 +3778,7 @@ test_static_release_contracts() {
     # The release reference checker validates all three exact RPM references per
     # language and the Fedora release that produced the immutable package.
     assert_status 0 'published RPM filenames and platforms match both READMEs' \
-        python3 -B "${SCRIPT_DIR}/scripts/update-published-version.py" \
+        python3 -B "${SCRIPT_DIR}/scripts/release/update-published-version.py" \
         --check "${EXPECTED_PUBLISHED_VERSION}"
     assert_file_contains "${SCRIPT_DIR}/README.md" \
         "cd yt-dlp-aria2-downloader-gui-${EXPECTED_PUBLISHED_VERSION}" \
@@ -3826,7 +3827,7 @@ test_static_release_contracts() {
     # it with executable/constants-based project version carriers, never comments.
     # shellcheck disable=SC2016
     assert_file_contains "${SCRIPT_DIR}/.github/workflows/release.yml" \
-        'reported_version=$(./download-video.sh --version)' \
+        'reported_version=$(./src/download-video.sh --version)' \
         'release validates executable-reported version'
     # shellcheck disable=SC2016
     assert_file_contains "${SCRIPT_DIR}/.github/workflows/release.yml" \
@@ -3834,11 +3835,11 @@ test_static_release_contracts() {
         'release binds the exact executable version output to the release tag'
     # shellcheck disable=SC2016
     assert_file_contains "${SCRIPT_DIR}/.github/workflows/release.yml" \
-        'grep -Fqx "readonly VERSION=\"${version}\"" download-video.sh' \
+        'grep -Fqx "readonly VERSION=\"${version}\"" src/download-video.sh' \
         'release validates engine version constant'
     # shellcheck disable=SC2016
     assert_file_contains "${SCRIPT_DIR}/.github/workflows/release.yml" \
-        'grep -Fqx "readonly APP_VERSION='\''${version}'\''" install-fedora.sh' \
+        'grep -Fqx "readonly APP_VERSION='\''${version}'\''" src/install-fedora.sh' \
         'release validates Fedora bootstrap version constant'
     # shellcheck disable=SC2016
     assert_file_contains "${SCRIPT_DIR}/.github/workflows/release.yml" \
@@ -3869,23 +3870,23 @@ test_static_release_contracts() {
     done
     # Header metadata is intentionally version-agnostic; release coherence is
     # verified through authoritative version carriers.
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'readonly LOG_RETENTION_DAYS=15' \
         'GUI retained-log lifetime'
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         '--width=620' \
         'profile dialog width'
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         '--height=305' \
         'profile dialog height'
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'readonly PROGRESS_DIALOG_WIDTH=700' \
         'progress dialog width'
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'readonly ZENITY_CAPTURE_MAX_BYTES=65536' \
         'captured Zenity output memory bound'
     # shellcheck disable=SC2016 # Ordered fragments are literal shell source.
-    assert_file_fragments_ordered "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_fragments_ordered "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'captured Zenity dialogs run as supervised children' \
         'exec_zenity() {' \
         'exec "${ZENITY_COMMAND[@]}" "$@"' \
@@ -3901,57 +3902,57 @@ test_static_release_contracts() {
         'finish_signal_registration' \
         $'    wait "${ZENITY_PID}" || status=$?\n' \
         'resolve_script_dir() {'
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         "mkfifo -m 600 -- \"\${PROGRESS_PIPE}\"" \
         'GUI progress uses a private owner-only pipe'
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         "trap 'handle_gui_signal 130' INT" \
         'GUI INT handling uses the supervised signal path'
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'process_is_running() {' \
         'zombie-aware worker liveness check'
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         "bash \"\${PROGRESS_MONITOR}\"" \
         'GUI delegates progress parsing to the unified monitor'
-    assert_file_contains "${SCRIPT_DIR}/progress-monitor.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/progress-monitor.sh" \
         'IFS= read -r -N 65536 chunk <&3' \
         'progress log is consumed incrementally without an asynchronous reader pipeline'
-    assert_file_contains "${SCRIPT_DIR}/progress-monitor.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/progress-monitor.sh" \
         "pending_data+=\${chunk}" \
         'partial progress records are retained across reads'
-    assert_file_contains "${SCRIPT_DIR}/progress-monitor.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/progress-monitor.sh" \
         "emit_progress 100 'Download complete.'" \
         '100 percent is emitted only by final result verification'
-    assert_file_contains "${SCRIPT_DIR}/progress-monitor.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/progress-monitor.sh" \
         "trap 'exit 0' PIPE" \
         'closed Zenity pipe ends the monitor normally'
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         'normalize_path_record() {' \
         'final result path record normalization'
     # shellcheck disable=SC2016 # Literal shell-source assertion.
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         'normalize_path_record "${PATH_RECORD_FD_PATH}" "${OUTPUT_DIR}"' \
         'final result path confinement to the destination directory'
     # shellcheck disable=SC2016 # Literal shell-source assertion.
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         'ln -LT -- "${PATH_RECORD_FD_PATH}" "${RESULT_FILE}"' \
         'descriptor-bound result-file no-clobber publication'
     # shellcheck disable=SC2016 # Literal shell-source assertion.
-    assert_file_contains "${SCRIPT_DIR}/progress-monitor.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/progress-monitor.sh" \
         'RESOLVED_KEY="native:$((seen_items + 1))"' \
         'progress uses opaque internal item keys'
-    assert_file_contains "${SCRIPT_DIR}/progress-monitor.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/progress-monitor.sh" \
         'MAX_PENDING_CHARS=1048576' \
         'progress pending-record memory bound'
     # shellcheck disable=SC2016 # Literal shell-source assertion.
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         'acquire_output_lock "${OUTPUT_DIR}"' \
         'engine destination-directory lock'
     # Both historical namespaces must be held before resource admission. The
     # first descriptor keeps its compatibility name; every additional one stays
     # registered for cleanup and uses the same shared nonblocking protocol.
     # shellcheck disable=SC2016 # Ordered fragments are literal shell source.
-    assert_file_fragments_ordered "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_fragments_ordered "${SCRIPT_DIR}/src/download-video.sh" \
         'shared legacy destination locks across all historical roots' \
         'resolve_coordination_roots() {' \
         'capture_aria2_reply candidates coordination-roots' \
@@ -3965,7 +3966,7 @@ test_static_release_contracts() {
         'flock --shared --nonblock --conflict-exit-code 75 "${lock_fd}"' \
         'if ((status == 75)); then' \
         'return 75'
-    assert_file_fragments_ordered "${SCRIPT_DIR}/private-aria2-plan.py" \
+    assert_file_fragments_ordered "${SCRIPT_DIR}/src/private-aria2-plan.py" \
         'coordination requires both authenticated historical roots' \
         'def private_root_candidates(' \
         'candidates.extend(((Path("/tmp"), False), (Path("/var/tmp"), False)))' \
@@ -3982,26 +3983,26 @@ test_static_release_contracts() {
         'roots.append(root)' \
         'if not roots:' \
         $'\n    write_path_records(roots)\n'
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'worker_group_has_identity_token() {' \
         'worker group remains authenticated after session-leader exit'
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'YTDLP_ARIA2_GUI_WORKER_TOKEN=' \
         'worker descendants inherit the private group identity token'
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         'the result-file already exists; refusing to overwrite it.' \
         'existing result files are protected'
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         'the final MKV already exists; refusing to overwrite it:' \
         'existing HLS MKV files are protected'
     # shellcheck disable=SC2016 # The static assertion searches literal source.
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'wait "${PROGRESS_MONITOR_PID}" || monitor_failure="The progress monitor failed with status $?."' \
         'the monitor wait preserves its exact nonzero status'
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         "monitor_failure='Could not confirm progress monitor exit after the dialog closed.'" \
         'unconfirmed monitor exit remains distinct from a collected status'
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'final media file could not be confirmed inside the selected destination folder' \
         'GUI result path is constrained to the selected destination'
     assert_file_contains "${SCRIPT_DIR}/.github/workflows/release.yml" \
@@ -4039,7 +4040,7 @@ test_static_release_contracts() {
             "${package_storage_workflow} prepares a discoverable installer account"
         # shellcheck disable=SC2016 # Literal variables from the workflow.
         assert_text_contains "${package_storage_block}" \
-            'runuser -u qualification -- env -i HOME="${INSTALLER_HOME}" PATH=/usr/bin:/usr/sbin TMPDIR=/var/tmp'$' \\\n''            bash ./install-fedora.sh' \
+            'runuser -u qualification -- env -i HOME="${INSTALLER_HOME}" PATH=/usr/bin:/usr/sbin TMPDIR=/var/tmp'$' \\\n''            bash ./src/install-fedora.sh' \
             "${package_storage_workflow} exercises the public installer as an ordinary user"
         # shellcheck disable=SC2016 # Literal variables from the workflow.
         assert_text_contains "${package_storage_block}" \
@@ -4162,9 +4163,9 @@ test_static_release_contracts() {
         'manual release recovery must run from a tag ref' \
         'manual release recovery is bound to an exact tag ref'
     assert_status 2 'release preflight requires confirmations and a tag' \
-        "${SCRIPT_DIR}/scripts/release-preflight.sh"
+        "${SCRIPT_DIR}/scripts/release/release-preflight.sh"
     assert_status 77 'release preflight rejects missing operator confirmations' \
-        "${SCRIPT_DIR}/scripts/release-preflight.sh" "v${EXPECTED_VERSION}"
+        "${SCRIPT_DIR}/scripts/release/release-preflight.sh" "v${EXPECTED_VERSION}"
     for preflight_phase in \
         parse_preflight_arguments \
         require_preflight_commands \
@@ -4179,17 +4180,17 @@ test_static_release_contracts() {
         validate_preflight_rpm_certificate \
         verify_rpm_signing_certificate \
         report_release_preflight; do
-        assert_file_contains "${SCRIPT_DIR}/scripts/release-preflight.sh" \
+        assert_file_contains "${SCRIPT_DIR}/scripts/release/release-preflight.sh" \
             "${preflight_phase}() {" \
             "release preflight phase ${preflight_phase}"
     done
-    assert_file_contains "${SCRIPT_DIR}/scripts/release-preflight.sh" \
+    assert_file_contains "${SCRIPT_DIR}/scripts/release/release-preflight.sh" \
         "local resolved_tag_commit=''" \
         'release preflight tag commit does not shadow its caller output variable'
     assert_status 0 'release evidence qualification exposes help' \
-        "${SCRIPT_DIR}/scripts/release-evidence-qualification.sh" --help
+        "${SCRIPT_DIR}/scripts/release/release-evidence-qualification.sh" --help
     assert_status 65 'release evidence qualification rejects an invalid tag' \
-        "${SCRIPT_DIR}/scripts/release-evidence-qualification.sh" \
+        "${SCRIPT_DIR}/scripts/release/release-evidence-qualification.sh" \
         invalid-tag 0000000000000000000000000000000000000000
     for evidence_phase in \
         retry_qualification_capture \
@@ -4206,17 +4207,17 @@ test_static_release_contracts() {
         write_exact_sha_run_line \
         write_tool_run_line \
         write_qualification_report; do
-        assert_file_contains "${SCRIPT_DIR}/scripts/release-evidence-qualification.sh" \
+        assert_file_contains "${SCRIPT_DIR}/scripts/release/release-evidence-qualification.sh" \
             "${evidence_phase}() {" \
             "release evidence phase ${evidence_phase}"
     done
     # shellcheck disable=SC2016 # Literal pagination source.
     assert_file_contains \
-        "${SCRIPT_DIR}/scripts/release-evidence-qualification.sh" \
+        "${SCRIPT_DIR}/scripts/release/release-evidence-qualification.sh" \
         'runs?per_page=100&page=${page}' \
         'release evidence paginates exact-SHA lookup until a match or final page'
     assert_file_not_contains \
-        "${SCRIPT_DIR}/scripts/release-evidence-qualification.sh" \
+        "${SCRIPT_DIR}/scripts/release/release-evidence-qualification.sh" \
         '--limit 100 ' \
         'release evidence no longer stops exact-SHA lookup at 100 runs'
     for evidence_output_local in \
@@ -4228,49 +4229,49 @@ test_static_release_contracts() {
         resolved_release_immutable \
         resolved_release_published_at; do
         assert_file_contains \
-            "${SCRIPT_DIR}/scripts/release-evidence-qualification.sh" \
+            "${SCRIPT_DIR}/scripts/release/release-evidence-qualification.sh" \
             "local ${evidence_output_local}=" \
             "release evidence output local ${evidence_output_local}"
     done
-    assert_file_contains "${SCRIPT_DIR}/scripts/release-preflight.sh" \
+    assert_file_contains "${SCRIPT_DIR}/scripts/release/release-preflight.sh" \
         '--confirm-single-maintainer-self-review' \
         'release preflight requires explicit single-maintainer self-review acknowledgement'
-    assert_file_not_contains "${SCRIPT_DIR}/scripts/release-preflight.sh" \
+    assert_file_not_contains "${SCRIPT_DIR}/scripts/release/release-preflight.sh" \
         '--confirm-admin-bypass-disabled' \
         'release preflight no longer substitutes an operator claim for API state'
-    assert_file_not_contains "${SCRIPT_DIR}/scripts/release-preflight.sh" \
+    assert_file_not_contains "${SCRIPT_DIR}/scripts/release/release-preflight.sh" \
         '--confirm-tag-policy' \
         'release preflight obtains deployment policy type from the API'
-    assert_file_contains "${SCRIPT_DIR}/scripts/release-preflight.sh" \
+    assert_file_contains "${SCRIPT_DIR}/scripts/release/release-preflight.sh" \
         'metadata["can_admins_bypass"]' \
         'release preflight reads administrator bypass state'
-    assert_file_contains "${SCRIPT_DIR}/scripts/release-preflight.sh" \
+    assert_file_contains "${SCRIPT_DIR}/scripts/release/release-preflight.sh" \
         'deployment_policy_type} == tag' \
         'release preflight requires an exact tag deployment policy'
-    assert_file_contains "${SCRIPT_DIR}/scripts/release-preflight.sh" \
+    assert_file_contains "${SCRIPT_DIR}/scripts/release/release-preflight.sh" \
         'single-maintainer rpm-signing must allow self-review.' \
         'release preflight verifies self-review remains enabled for the sole maintainer'
-    assert_file_contains "${SCRIPT_DIR}/scripts/release-preflight.sh" \
+    assert_file_contains "${SCRIPT_DIR}/scripts/release/release-preflight.sh" \
         'sole rpm-signing reviewer must match the authenticated maintainer' \
         'release preflight binds the sole reviewer to the authenticated maintainer'
-    assert_file_contains "${SCRIPT_DIR}/scripts/release-preflight.sh" \
+    assert_file_contains "${SCRIPT_DIR}/scripts/release/release-preflight.sh" \
         "readonly RELEASE_TAG_SIGNING_FINGERPRINT='43E5361414863738F0324F2B047B26057E612CDC'" \
         'release preflight pins the authorized Git tag signer'
     # shellcheck disable=SC2016 # Literal shell-source assertion.
-    assert_file_contains "${SCRIPT_DIR}/scripts/release-preflight.sh" \
+    assert_file_contains "${SCRIPT_DIR}/scripts/release/release-preflight.sh" \
         'git verify-tag --raw "${release_tag}"' \
         'release preflight obtains machine-readable tag verification status'
     # shellcheck disable=SC2016 # Literal shell-source assertion.
-    assert_file_contains "${SCRIPT_DIR}/scripts/release-preflight.sh" \
+    assert_file_contains "${SCRIPT_DIR}/scripts/release/release-preflight.sh" \
         '${tag_primary_fingerprint} == "${RELEASE_TAG_SIGNING_FINGERPRINT}"' \
         'release preflight authorizes the exact tag signer fingerprint'
-    assert_file_contains "${SCRIPT_DIR}/scripts/release-preflight.sh" \
+    assert_file_contains "${SCRIPT_DIR}/scripts/release/release-preflight.sh" \
         'git rev-parse --show-toplevel' \
         'release preflight resolves the actual repository root'
-    assert_file_contains "${SCRIPT_DIR}/scripts/release-preflight.sh" \
+    assert_file_contains "${SCRIPT_DIR}/scripts/release/release-preflight.sh" \
         'unable to query the project version.' \
         'release preflight diagnoses project-version lookup failure'
-    assert_file_contains "${SCRIPT_DIR}/scripts/release-preflight.sh" \
+    assert_file_contains "${SCRIPT_DIR}/scripts/release/release-preflight.sh" \
         'scripts/check-push-version.py coherence' \
         'release preflight validates source and published-release coherence'
 }
@@ -4336,7 +4337,7 @@ test_static_cleanup_and_qualification_contracts() {
             "package cleanup integration scenario ${cleanup_scenario}"
     done
 
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         'hls_duration_loss_us <= hls_duration_tolerance_us' \
         'HLS post-remux duration loss is bounded before publication'
     assert_file_contains "${SCRIPT_DIR}/tests/real-tools-integration.sh" \
@@ -4464,10 +4465,10 @@ test_static_packaging_signing_contracts() {
     assert_text_contains "${rpm_changelog}" ' - 2.1.25-1' \
         'RPM historical 2.1.25 version is stable'
 
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         'report_abandoned_private_aria2_staging' \
         'engine reports abandoned private aria2 staging without deleting it'
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         "readonly PRIVATE_ARIA2_STAGING_MARKER='.yt-dlp-aria2-owner-v1'" \
         'new private aria2 staging carries a durable owner marker'
     assert_file_contains "${SCRIPT_DIR}/tests/aria2-auth-headers-integration.sh" \
@@ -4508,17 +4509,17 @@ test_static_packaging_signing_contracts() {
         'packaging/package-user-cleanup.sh' \
         'package tree ships user cleanup helper'
 
-    assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         "readonly RPM_SIGNING_FINGERPRINT='7B54065FE061E78ED2C96252E3BE996196ABEA7F'" \
         'Fedora bootstrap pins the RPM signing fingerprint'
     if ((UID == 0 || EUID == 0)); then
         assert_status_split 77 'Fedora bootstrap rejects root before argument parsing' \
-            "${SCRIPT_DIR}/install-fedora.sh"
+            "${SCRIPT_DIR}/src/install-fedora.sh"
         assert_equals 'Error: Run install-fedora.sh as a regular user without sudo. The installer invokes sudo for system operations.' \
             "${ASSERT_STDERR}" 'Fedora bootstrap account refusal'
     else
         assert_status_split 2 'Fedora bootstrap requires one RPM argument' \
-            "${SCRIPT_DIR}/install-fedora.sh"
+            "${SCRIPT_DIR}/src/install-fedora.sh"
         assert_text_contains "${ASSERT_STDERR}" 'install-fedora.sh PACKAGE.rpm' \
             'Fedora bootstrap missing argument usage'
     fi
@@ -4554,7 +4555,7 @@ test_static_packaging_signing_contracts() {
         validate_installed_system \
         update_managed_runtimes \
         report_fedora_installation; do
-        assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
+        assert_file_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
             "${fedora_phase}() {" \
             "Fedora bootstrap phase ${fedora_phase}"
     done
@@ -4562,41 +4563,41 @@ test_static_packaging_signing_contracts() {
         parsed_allow_unsigned_dev \
         parsed_rpm_argument \
         detected_ffmpeg_vendor; do
-        assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
+        assert_file_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
             "local ${fedora_output_local}=" \
             "Fedora bootstrap output local ${fedora_output_local}"
     done
-    assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         "readonly RPM_SIGNING_SUBKEY_FINGERPRINT='1F5B769CE48A08AAC0A7D9DDECC9894B41830245'" \
         'Fedora bootstrap pins the dedicated RPM signing subkey'
-    assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         "readonly RPM_FUSION_SIGNING_FINGERPRINT='E9A491A3DE247814E7E067EAE06F8ECDD651FF2E'" \
         'Fedora bootstrap pins the RPM Fusion signing fingerprint'
-    assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         "readonly RPM_FUSION_RELEASE_ID='rpmfusion-free-release:0:45:noarch'" \
         'Fedora bootstrap binds the RPM Fusion name, epoch, version and architecture'
-    assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         '--proto '\''=https'\''' \
         'Fedora bootstrap constrains RPM Fusion transport to HTTPS'
-    assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         '--connect-timeout 15 --max-time 120' \
         'Fedora bootstrap downloads have bounded connection and transfer timeouts'
-    assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         '--define "_keyring fs"' \
         'Fedora bootstrap uses RPM 6 filesystem keyring isolation'
     # shellcheck disable=SC2016
-    assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         '--define "_keyringpath ${rpm_verify_keyring}"' \
         'Fedora bootstrap places trusted keys in its private verification keyring'
     # shellcheck disable=SC2016
-    assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         '--define "_rpmlock_path ${rpm_verify_keyring}/.rpm.lock"' \
         'Fedora bootstrap redirects the RPM transaction lock into its private verification root'
-    assert_file_not_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_not_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         'OPENPGP:pgpsig' \
         'Fedora bootstrap does not use the display-only RPM Key ID as a full fingerprint'
     # shellcheck disable=SC2016
-    assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         'signing_subkey_count=$(' \
         'Fedora bootstrap requires exactly one usable signing subkey in the pinned certificate'
     # shellcheck disable=SC2016
@@ -4622,7 +4623,7 @@ test_static_packaging_signing_contracts() {
     assert_file_contains "${SCRIPT_DIR}/.github/workflows/release.yml" \
         'Reject a different globally trusted RPM signer' \
         'release CI reproduces and rejects the 2.1.28 wrong-signer scenario'
-    assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/runtime-manager.sh" \
         "readonly RUNTIME_OWNER_SENTINEL='.package-runtime-owner-v1'" \
         'runtime manager records a custom-XDG ownership sentinel'
     assert_file_contains "${SCRIPT_DIR}/packaging/package-user-cleanup.sh" \
@@ -4637,13 +4638,13 @@ test_static_packaging_signing_contracts() {
     assert_file_contains "${SCRIPT_DIR}/TESTING.md" \
         '## Contents' \
         'testing documentation has a table of contents'
-    assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         '--setopt=localpkg_gpgcheck=True' \
         'Fedora bootstrap enables local-package OpenPGP verification'
-    assert_file_not_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_not_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         'dnf install --assumeyes "https://' \
         'Fedora bootstrap never gives an unauthenticated URL to privileged DNF'
-    assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         '--allow-unsigned-dev' \
         'unsigned RPM installation requires an explicit development opt-in'
     assert_file_contains "${SCRIPT_DIR}/.github/workflows/packages.yml" \
@@ -4699,33 +4700,33 @@ test_static_packaging_signing_contracts() {
     # shellcheck disable=SC2016
     # The Fedora bootstrap captures complete GPG output from the privileged,
     # protected staging area before parsing primary and subkey records.
-    assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         'certificate_output=$(LC_ALL=C run_root gpg' \
         'Fedora installer captures the complete public-key listing before parsing'
     # shellcheck disable=SC2016
-    assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         'signing_subkey_fingerprint=$(' \
         'Fedora installer separately validates the dedicated signing subkey'
 
-    assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         "--homedir \"\${gpg_home}\"" \
         'Fedora installer inspects the signing key in an ephemeral GnuPG home'
-    assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         '--no-options' \
         'Fedora installer ignores personal GnuPG configuration during key inspection'
     # shellcheck disable=SC2016
-    assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         'resolved_stage_path=$(run_root mktemp -d --tmpdir=/tmp' \
         'Fedora installer creates staging through the privileged boundary'
-    assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         'run_root install -m 0600' \
         'Fedora installer copies authorization inputs into root-owned staging'
     # shellcheck disable=SC2016
-    assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         'validate_rpm_identity "${STAGED_APPLICATION_RPM}"' \
         'Fedora installer revalidates application identity inside root staging'
     # shellcheck disable=SC2016
-    assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         'install_application_rpm "${STAGED_APPLICATION_RPM}"' \
         'Fedora installer gives DNF only the staged application RPM'
     assert_file_contains \
@@ -4875,7 +4876,7 @@ for name in ("packaging/rpm/yt-dlp-aria2-downloader-gui.spec",
              "packaging/yt-dlp-aria2-downloader.desktop"):
     text = (project / name).read_text(encoding="utf-8").split("%changelog", 1)[0]
     check_neutral_document(name, text)
-for name in ("download-video.sh", "download-video-gui.sh"):
+for name in ("src/download-video.sh", "src/download-video-gui.sh"):
     text = (project / name).read_text(encoding="utf-8")
     help_text = re.search(r"cat <<EOF_USAGE\n(.*?)\nEOF_USAGE", text, re.S)
     if help_text:
@@ -5102,33 +5103,33 @@ test_static_runtime_regression_contracts() {
     local hardening_phase runtime_manager_test_phase runtime_phase
 
     # Regression contracts for runtime, release, playlist, HLS, packaging, and supply-chain behavior.
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         '--url-file FILE' 'private URL-file input'
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         "--batch-file \"\${YTDLP_BATCH_FILE_TMP}\"" 'private yt-dlp batch file'
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         "--url-file \"\${URL_FILE}\"" 'GUI private URL transfer'
-    assert_file_not_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_not_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         "COMMAND+=(-- \"\${URL}\")" 'GUI URL is absent from process arguments'
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'LOG_MAX_BYTES=8388608' 'retained diagnostic log size bound'
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         '[REDACTED_URL]' 'retained diagnostic URL redaction'
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'live-download-log.' 'live log remains in the private runtime directory'
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         "if [[ \${video_present} != true ]]; then" 'complete-video content-video stream validation'
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         "if [[ \${audio_present} != true ]]; then" 'complete-video audio stream validation'
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         '-nostdin' 'FFmpeg standard-input isolation'
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         '-progress pipe:1' 'FFmpeg machine progress output'
-    assert_file_contains "${SCRIPT_DIR}/progress-monitor.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/progress-monitor.sh" \
         'FFMPEG_PROGRESS_DURATION' 'measured FFmpeg progress parsing'
-    assert_file_contains "${SCRIPT_DIR}/progress-monitor.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/progress-monitor.sh" \
         'MAX_SAFE_COUNTER=9000000000000000' 'bounded progress arithmetic'
-    assert_file_not_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_not_contains "${SCRIPT_DIR}/src/download-video.sh" \
         '--downloader-args' \
         'obsolete yt-dlp external-downloader capability is not required'
     assert_file_contains "${SCRIPT_DIR}/packaging/rpm/yt-dlp-aria2-downloader-gui.spec" \
@@ -5141,7 +5142,7 @@ test_static_runtime_regression_contracts() {
         'Requires:       aria2 >= 1.37.0' 'RPM minimum aria2 dependency'
     assert_file_has_line "${SCRIPT_DIR}/packaging/rpm/yt-dlp-aria2-downloader-gui.spec" \
         'Requires:       rpm' 'RPM declares the command used to check the platform'
-    assert_file_contains "${SCRIPT_DIR}/install-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/install-gui.sh" \
         'private-launcher-manager.py' 'portable installer uses anchored Python helper'
     for launcher_helper_phase in \
         open_data_home \
@@ -5154,7 +5155,7 @@ test_static_runtime_regression_contracts() {
         remove_stale_artifacts \
         install_launcher \
         uninstall_launcher; do
-        assert_file_contains "${SCRIPT_DIR}/private-launcher-manager.py" \
+        assert_file_contains "${SCRIPT_DIR}/src/private-launcher-manager.py" \
             "def ${launcher_helper_phase}(" \
             "private launcher helper phase ${launcher_helper_phase}"
     done
@@ -5173,7 +5174,7 @@ test_static_runtime_regression_contracts() {
         'tests/ffmpeg-progress-integration.sh' 'measured FFmpeg progress regression suite'
 
     assert_status 2 'URL user information is rejected' \
-        "${SCRIPT_DIR}/download-video.sh" \
+        "${SCRIPT_DIR}/src/download-video.sh" \
         'https://user:password@example.com/video'
     assert_text_contains "${ASSERT_OUTPUT}" 'user information' \
         'URL user-information rejection reason'
@@ -5181,20 +5182,20 @@ test_static_runtime_regression_contracts() {
         '%dir %{_licensedir}/%{name}' \
         'RPM owns its private license directory'
 
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         "--break-match-filters '!playlist_index'" \
         'collection entries are rejected before download'
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         '--concurrent-fragments 1' \
         'native HLS/DASH fragment downloads are serialized for reliability'
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         '--no-update' \
         'yt-dlp cannot self-update in the middle of a download'
     # shellcheck disable=SC2016 # Literal shell-source assertion.
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         '--js-runtimes "deno:${DENO_BIN}"' \
         'managed Deno path is passed explicitly to yt-dlp'
-    assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/runtime-manager.sh" \
         "readonly DEFAULT_YTDLP_CHANNEL='stable'" \
         'managed yt-dlp defaults to the stable channel'
     for runtime_phase in \
@@ -5205,7 +5206,7 @@ test_static_runtime_regression_contracts() {
         print_runtime_versions \
         print_engine_runtime_attestation \
         dispatch_runtime_command; do
-        assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
+        assert_file_contains "${SCRIPT_DIR}/src/runtime-manager.sh" \
             "${runtime_phase}() {" \
             "runtime manager phase ${runtime_phase}"
     done
@@ -5219,33 +5220,33 @@ test_static_runtime_regression_contracts() {
             "${runtime_manager_test_phase}() {" \
             "runtime manager integration phase ${runtime_manager_test_phase}"
     done
-    assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/runtime-manager.sh" \
         "YTDLP_RELEASE_REPOSITORY='yt-dlp/yt-dlp'" \
         'managed yt-dlp stable release repository'
     # shellcheck disable=SC2016 # Literal source contract: do not expand runtime-manager variables here.
-    assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/runtime-manager.sh" \
         'flock --exclusive --wait "${RUNTIME_LOCK_WAIT_SECONDS}"' \
         'runtime update lock wait is bounded'
     # shellcheck disable=SC2016 # Literal source contract: do not expand runtime-manager variables here.
-    assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/runtime-manager.sh" \
         '--retry-max-time "${CURL_RETRY_MAX_TIME_SECONDS}"' \
         'runtime network retry time is bounded'
-    assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/runtime-manager.sh" \
         'rollback)' \
         'runtime manager exposes verified rollback'
     # shellcheck disable=SC2016 # Literal shell-source assertion.
-    assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/runtime-manager.sh" \
         'latest_deno_version latest_version' \
         'managed Deno resolves the exact current stable release before download'
-    assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/runtime-manager.sh" \
         "releases/download/v\${version}" \
         'managed Deno downloads from an exact release tag'
     # shellcheck disable=SC2016 # Literal shell-source assertion.
-    assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/runtime-manager.sh" \
         'parse_deno_version "${candidate}" version' \
         'managed Deno strips --version metadata before version-directory naming'
     # shellcheck disable=SC2016 # Literal shell-source assertions.
-    assert_file_fragments_ordered "${SCRIPT_DIR}/runtime-manager.sh" \
+    assert_file_fragments_ordered "${SCRIPT_DIR}/src/runtime-manager.sh" \
         'yt-dlp verifies the signed manifest with bounded GnuPG diagnostics' \
         'capture_bounded_timed_output_impl() {' \
         'exec_timed "${seconds}" "$@" 2>&1' \
@@ -5258,17 +5259,17 @@ test_static_runtime_regression_contracts() {
         '--verify "${work}/SHA2-256SUMS.sig" "${work}/SHA2-256SUMS"; then' \
         'print_probe_diagnostic "${gpg_output}"' \
         'select_runtime_checksum "${work}/SHA2-256SUMS"'
-    assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         'dnf swap --assumeyes --allowerasing ffmpeg-free ffmpeg' \
         'Fedora bootstrap replaces ffmpeg-free'
-    assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         "ffmpeg_vendor" \
         'Fedora bootstrap validates the FFmpeg vendor'
-    assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         "rpm -qp --qf '%{NEVRA}\n'" \
         'Fedora bootstrap queries the complete application RPM identity'
     # shellcheck disable=SC2016 # Literal RPM admission expression.
-    assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         '${rpm_identity} != "${PACKAGE_NAME}-${APP_VERSION}-1.fc45.x86_64"' \
         'Fedora bootstrap rejects a different application NEVRA before installation'
     assert_file_contains "${SCRIPT_DIR}/packaging/rpm/yt-dlp-aria2-downloader-gui.spec" \
@@ -5282,20 +5283,20 @@ test_static_runtime_regression_contracts() {
         'Deno is managed explicitly instead of weakly recommended'
 
     # shellcheck disable=SC2016 # Literal shell-variable assertion.
-    assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         '"${runtime_manager}" update' \
         'Fedora installer delegates managed-runtime validation to runtime manager'
-    assert_file_not_contains "${SCRIPT_DIR}/install-fedora.sh" \
+    assert_file_not_contains "${SCRIPT_DIR}/src/install-fedora.sh" \
         '--list-impersonate-targets' \
         'Fedora installer does not duplicate yt-dlp impersonation parsing'
-    assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/runtime-manager.sh" \
         '--list-impersonate-targets' \
         'runtime manager owns yt-dlp impersonation validation'
     # shellcheck disable=SC2016 # Literal managed-runtime contract assertion.
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         '"${runtime_manager}" prepare "${runtime_action}"' \
         'engine consumes one attested managed-runtime preparation'
-    assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/runtime-manager.sh" \
         "readonly ENGINE_RUNTIME_CONTRACT_VERSION='1'" \
         'managed-runtime attestation contract is explicitly versioned'
 
@@ -5307,20 +5308,20 @@ test_static_runtime_regression_contracts() {
 
     # Executable staging must not depend on an executable /tmp, while the
     # separate GnuPG homedir stays short enough for Unix-domain socket paths.
-    assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/runtime-manager.sh" \
         "work=\$(create_runtime_temporary -d --tmpdir=\"\${RUNTIME_ROOT}\" '.yt-dlp-bootstrap.XXXXXXXX')" \
         'yt-dlp executable bootstrap staging stays below RUNTIME_ROOT'
-    assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/runtime-manager.sh" \
         "work=\$(create_runtime_temporary -d --tmpdir=\"\${RUNTIME_ROOT}\" '.deno-bootstrap.XXXXXXXX')" \
         'Deno executable bootstrap staging stays below RUNTIME_ROOT'
-    assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/runtime-manager.sh" \
         "gpg_home=\$(create_runtime_temporary -d --tmpdir=/tmp '.yt-dlp-gpg.XXXXXXXX')" \
         'yt-dlp bootstrap keeps the GnuPG socket path short'
-    assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/runtime-manager.sh" \
         'require)' 'runtime manager exposes strict no-network require mode'
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         "0) runtime_action='require'" 'managed update=0 never bootstraps runtimes'
-    assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/runtime-manager.sh" \
         '.activation-journal' 'runtime activation transaction journal'
     assert_file_contains "${SCRIPT_DIR}/.github/workflows/release.yml" \
         'gh release verify-asset' 'release assets are verified against immutable release attestation'
@@ -5440,7 +5441,7 @@ test_static_upgrade_and_supply_chain_contracts() {
 
     # shellcheck disable=SC2016 # Literal inputs of the read-only authentication step.
     assert_file_contains "${SCRIPT_DIR}/.github/workflows/release.yml" \
-        'bash scripts/verify-previous-packages.sh "${PREVIOUS_TAG}" "${PREVIOUS_COMMIT}"' \
+        'bash scripts/release/verify-previous-packages.sh "${PREVIOUS_TAG}" "${PREVIOUS_COMMIT}"' \
         'release upgrade evidence uses the selected tag and commit'
 
     assert_file_contains "${SCRIPT_DIR}/.github/workflows/release.yml" \
@@ -5569,9 +5570,9 @@ main() {
             ty_version=$(ty --version)
             [[ ${ty_version} == 'ty 0.0.84' ]] || fail 'Python type checks require ty 0.0.84.'
             exec ty check --config-file /dev/null --python /usr/bin/python3 --python-version 3.15 \
-                --error-on-warning "${SCRIPT_DIR}/private-aria2-plan.py" "${SCRIPT_DIR}/private-art-media.py" \
-                "${SCRIPT_DIR}/private-art-subtitle.py" "${SCRIPT_DIR}/private-art-tracks.py" \
-                "${SCRIPT_DIR}/private-launcher-manager.py" "${SCRIPT_DIR}/private-process-supervisor.py" \
+                --error-on-warning "${SCRIPT_DIR}/src/private-aria2-plan.py" "${SCRIPT_DIR}/src/private-art-media.py" \
+                "${SCRIPT_DIR}/src/private-art-subtitle.py" "${SCRIPT_DIR}/src/private-art-tracks.py" \
+                "${SCRIPT_DIR}/src/private-launcher-manager.py" "${SCRIPT_DIR}/src/private-process-supervisor.py" \
                 "${SCRIPT_DIR}/scripts/ci-validation-diagnostics.py" "${SCRIPT_DIR}/tests/observer_build.py"
             ;;
         *)

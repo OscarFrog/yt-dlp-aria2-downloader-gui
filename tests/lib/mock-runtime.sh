@@ -163,7 +163,7 @@ test_mock_runtime_version_formats() {
         prepare_argument_log "version-${compatible_ytdlp_version//[^[:alnum:]]/_}"
         assert_status 0 "compatible yt-dlp version ${compatible_ytdlp_version}" \
             env MOCK_YTDLP_VERSION="${compatible_ytdlp_version}" \
-            "${PROJECT_DIR}/download-video.sh" \
+            "${PROJECT_DIR}/src/download-video.sh" \
             --output-dir "${OUTPUT_DIR}" \
             -- 'https://example.com/watch?v=version-suffix'
     done
@@ -171,7 +171,7 @@ test_mock_runtime_version_formats() {
 
     assert_status 1 'unparseable yt-dlp version is rejected clearly' \
         env MOCK_YTDLP_VERSION=not-a-version \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" \
         -- 'https://example.com/watch?v=bad-version'
     assert_text_contains "${ASSERT_OUTPUT}" 'unable to parse the yt-dlp version: not-a-version.' \
@@ -183,7 +183,7 @@ test_mock_runtime_worker_failure() {
 
     prepare_argument_log 'forbidden-external-diagnostic-redaction'
     # Never include captured bytes in an assertion, even on a wrong exit status.
-    python3 -I -B - "${PROJECT_DIR}/download-video.sh" \
+    python3 -I -B - "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         -- 'https://example.com/watch?v=redacted-external-diagnostic' <<'PY_PLAN_REDACTION'
 import os
@@ -217,7 +217,7 @@ PY_PLAN_REDACTION
     assert_status 23 'an immediate yt-dlp failure preserves its real status' \
         env MOCK_PLAN_PROTOCOL='m3u8_native' \
         MOCK_YTDLP_EXIT_STATUS=23 \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         -- 'https://example.com/watch?v=immediate-worker-failure'
     assert_text_contains "${ASSERT_OUTPUT}" \
@@ -235,7 +235,7 @@ PY_PLAN_REDACTION
     invalid_probe_result="${TEST_ROOT}/invalid-probe-result.txt"
     assert_status 65 'a media file rejected by FFprobe is not published as success' \
         env MOCK_FFPROBE_EXIT_STATUS=1 \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         --result-file "${invalid_probe_result}" \
         -- 'https://example.com/watch?v=invalid-probe'
@@ -258,7 +258,7 @@ PY_PLAN_REDACTION
     timeout_probe_result="${TEST_ROOT}/timeout-probe-result.txt"
     assert_status 65 'FFprobe status 124 keeps the timeout reason' \
         env MOCK_FFPROBE_EXIT_STATUS=124 \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         --result-file "${timeout_probe_result}" \
         -- 'https://example.com/watch?v=timeout-probe'
@@ -279,7 +279,7 @@ PY_PLAN_REDACTION
     escalated_timeout_probe_result="${TEST_ROOT}/escalated-timeout-probe-result.txt"
     assert_status 65 'FFprobe status 137 keeps the timeout reason' \
         env MOCK_FFPROBE_EXIT_STATUS=137 \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         --result-file "${escalated_timeout_probe_result}" \
         -- 'https://example.com/watch?v=escalated-timeout-probe'
@@ -298,8 +298,8 @@ PY_PLAN_REDACTION
 
     # Exercise diagnostic boundaries without launching another media engine.
     # Existing scenarios above cover actual transport and FFprobe failures.
-    python3 -I -B - "${PROJECT_DIR}/download-video.sh" "${TEST_ROOT}" \
-        "${PROJECT_DIR}/private-aria2-plan.py" <<'PY_ENGINE_DIAGNOSTICS'
+    python3 -I -B - "${PROJECT_DIR}/src/download-video.sh" "${TEST_ROOT}" \
+        "${PROJECT_DIR}/src/private-aria2-plan.py" <<'PY_ENGINE_DIAGNOSTICS'
 import json
 from pathlib import Path
 import subprocess
@@ -970,7 +970,7 @@ test_mock_runtime_version_overflow() {
         prepare_argument_log "yt-version-overflow-${oversized_version_case//[^[:alnum:]]/_}"
         assert_status 0 "mathematically newer huge yt-dlp version ${oversized_version_case}" \
             env MOCK_YTDLP_VERSION="${oversized_version_case}" \
-            "${PROJECT_DIR}/download-video.sh" \
+            "${PROJECT_DIR}/src/download-video.sh" \
             --output-dir "${OUTPUT_DIR}" \
             -- 'https://example.com/watch?v=huge-version'
     done
@@ -979,7 +979,7 @@ test_mock_runtime_version_overflow() {
     prepare_argument_log 'aria2-version-overflow'
     assert_status 0 'mathematically newer huge aria2 version is accepted safely' \
         env MOCK_ARIA2_VERSION='18446744073709551617.0.0' \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" \
         -- 'https://example.com/watch?v=huge-aria2-version'
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
@@ -987,7 +987,7 @@ test_mock_runtime_version_overflow() {
     prepare_argument_log 'deno-version-overflow'
     assert_status 0 'mathematically newer huge Deno version is accepted safely' \
         env MOCK_DENO_VERSION='18446744073709551617.0.0' \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" \
         -- 'https://www.youtube.com/watch?v=huge-deno-version'
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
@@ -1008,7 +1008,7 @@ test_mock_runtime_media_validation() {
         MOCK_FFPROBE_VIDEO_TAIL_DURATION='0.000000' \
         MOCK_FFPROBE_AUDIO_TAIL_PTS='117.100000' \
         MOCK_FFPROBE_AUDIO_TAIL_DURATION='0.500000' \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode video \
         --result-file "${valid_tail_skew_result}" \
         -- 'https://example.com/watch?v=valid-av-tail-skew'
@@ -1034,7 +1034,7 @@ test_mock_runtime_media_validation() {
         'metadata-parseable media whose primary stream ends far before the declared duration is rejected' \
         env MOCK_FFPROBE_TAIL_PTS='90.000000' \
         MOCK_FFPROBE_TAIL_DURATION='0.000000' \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode video \
         --result-file "${truncated_tail_result}" \
         -- 'https://example.com/watch?v=truncated-tail'
@@ -1064,7 +1064,7 @@ test_mock_runtime_dependencies() {
     local -a generic_arguments=()
     local -a managed_deno_arguments tls_transport_arguments
 
-    python3 -I -B - "${PROJECT_DIR}/download-video.sh" <<'PY_ARIA2_VERSION_TEXT'
+    python3 -I -B - "${PROJECT_DIR}/src/download-video.sh" <<'PY_ARIA2_VERSION_TEXT'
 from pathlib import Path
 import subprocess
 import sys
@@ -1147,7 +1147,7 @@ PY_ARIA2_VERSION_TEXT
     transfer_logs=$(capture_empty_mock_logs "${MOCK_ARIA2_ARG_LOG}") || exit "$?"
     assert_status 0 'affected aria2 GnuTLS HTTPS uses native transport' \
         env MOCK_ARIA2_TLS_LIBRARY='GnuTLS/3.8.11' \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         -- 'https://example.com/watch?v=gnutls-native-fallback'
     assert_mock_logs_stayed_empty "${transfer_logs}" \
@@ -1165,7 +1165,7 @@ PY_ARIA2_VERSION_TEXT
     assert_status 0 'fixed-generation aria2 GnuTLS permits direct HTTPS' \
         env MOCK_ARIA2_VERSION='1.38.0' \
         MOCK_ARIA2_TLS_LIBRARY='GnuTLS/3.8.11' \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         -- 'https://example.com/watch?v=gnutls-direct-fixed'
     [[ -s ${MOCK_ARIA2_ARG_LOG} ]] \
@@ -1178,7 +1178,7 @@ PY_ARIA2_VERSION_TEXT
         env MOCK_ARIA2_VERSION=2.0.1-3.fc45 MOCK_ARIA2_TLS_LIBRARY=GnuTLS/3.9.0 \
         MOCK_DENO_VERSION=3.1.0 MOCK_YTDLP_VERSION=2027.01.01-1.fc45 \
         MOCK_FFPROBE_ARG_LOG="${updated_probe}" \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         -- 'https://example.com/watch?v=fedora-update'
     [[ -s ${MOCK_ARIA2_ARG_LOG} && -s ${OUTPUT_DIR}/'Mock media [abc123].webm' ]] \
@@ -1195,7 +1195,7 @@ PY_ARIA2_VERSION_TEXT
     transfer_logs=$(capture_empty_mock_logs "${activity_logs[@]}") || exit "$?"
     assert_status 1 'yt-dlp builds missing a consumed option fail early' \
         env MOCK_YTDLP_MISSING_AUDIO_QUALITY=1 \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         -- 'https://example.com/watch?v=missing-ytdlp-capability'
     assert_text_contains "${ASSERT_OUTPUT}" \
@@ -1210,7 +1210,7 @@ PY_ARIA2_VERSION_TEXT
     transfer_logs=$(capture_empty_mock_logs "${activity_logs[@]}") || exit "$?"
     assert_status 1 'yt-dlp without fragment abort fails before transfer' \
         env MOCK_YTDLP_MISSING_FRAGMENT_ABORT=1 \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         -- 'https://example.com/watch?v=missing-fragment-abort'
     assert_text_contains "${ASSERT_OUTPUT}" \
@@ -1225,7 +1225,7 @@ PY_ARIA2_VERSION_TEXT
     transfer_logs=$(capture_empty_mock_logs "${activity_logs[@]}") || exit "$?"
     assert_status 1 'old yt-dlp version is rejected' \
         env MOCK_YTDLP_VERSION=2026.06.08 \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" \
         -- 'https://example.com/watch?v=old-yt-dlp'
     assert_text_contains "${ASSERT_OUTPUT}" \
@@ -1242,7 +1242,7 @@ PY_ARIA2_VERSION_TEXT
         YTDLP_ARIA2_DENO_BIN="${MOCK_BIN}/deno" \
         MOCK_ARG_LOG="${managed_deno_args}" \
         MOCK_OUTPUT_DIR="${managed_deno_output}" \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${managed_deno_output}" \
         -- 'https://www.youtube.com/watch?v=managed-deno-outside-path'
     # shellcheck disable=SC2034 # Accessed indirectly by name through read/assert helper APIs.
@@ -1254,7 +1254,7 @@ PY_ARIA2_VERSION_TEXT
     : >"${deno_receipt}"
     assert_status 0 'generic extraction remains usable without Deno' \
         env MOCK_DENO_UNAVAILABLE=1 MOCK_DENO_PROBE_RECEIPT="${deno_receipt}" \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" \
         -- 'https://example.com/watch?v=no-deno-generic'
     assert_mock_receipt "${deno_receipt}" '127:' 'generic unavailable Deno probe receipt'
@@ -1277,7 +1277,7 @@ PY_ARIA2_VERSION_TEXT
     : >"${deno_receipt}"
     assert_status 1 'YouTube extraction requires Deno' \
         env MOCK_DENO_UNAVAILABLE=1 MOCK_DENO_PROBE_RECEIPT="${deno_receipt}" \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" \
         -- 'https://www.youtube.com/watch?v=no-deno-youtube'
     assert_mock_receipt "${deno_receipt}" '127:' 'YouTube unavailable Deno probe receipt'
@@ -1285,14 +1285,14 @@ PY_ARIA2_VERSION_TEXT
     : >"${deno_receipt}"
     assert_status 1 'old Deno version is rejected' \
         env MOCK_DENO_VERSION=2.2.9 MOCK_DENO_PROBE_RECEIPT="${deno_receipt}" \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" \
         -- 'https://www.youtube.com/watch?v=old-deno'
     assert_mock_receipt "${deno_receipt}" '0:2.2.9' 'old-deno probe receipt'
     assert_text_contains "${ASSERT_OUTPUT}" "${deno_error}" 'old Deno diagnostic'
     assert_status 1 'old aria2c version is rejected' \
         env MOCK_ARIA2_VERSION=1.36.0 \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" \
         -- 'https://example.com/watch?v=old-aria2'
     assert_text_contains "${ASSERT_OUTPUT}" \
@@ -1300,21 +1300,21 @@ PY_ARIA2_VERSION_TEXT
     : >"${deno_receipt}"
     assert_status 1 'minimum Deno prerelease is rejected' \
         env MOCK_DENO_VERSION=2.3.0-beta MOCK_DENO_PROBE_RECEIPT="${deno_receipt}" \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" \
         -- 'https://www.youtube.com/watch?v=prerelease-deno'
     assert_mock_receipt "${deno_receipt}" '0:2.3.0-beta' 'prerelease Deno probe receipt'
     assert_text_contains "${ASSERT_OUTPUT}" "${deno_error}" 'prerelease Deno diagnostic'
     assert_status 1 'minimum aria2 prerelease is rejected' \
         env MOCK_ARIA2_VERSION=1.37.0-beta \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" \
         -- 'https://example.com/watch?v=prerelease-aria2'
     assert_text_contains "${ASSERT_OUTPUT}" \
         'aria2c 1.37.0 or later is required; found 1.37.0-beta.' 'prerelease aria2c diagnostic'
     assert_status 1 'missing aria2c capability is rejected' \
         env MOCK_ARIA2_DESCRIPTION_ONLY=1 \
-        "${PROJECT_DIR}/download-video.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" \
         -- 'https://example.com/watch?v=missing-aria2-option'
     assert_text_contains "${ASSERT_OUTPUT}" \
@@ -1413,12 +1413,12 @@ test_mock_runtime_progress_errors() {
 
     monitor_bundle="${TEST_ROOT}/progress-monitor-failure-bundle"
     mkdir -p -- "${monitor_bundle}"
-    install -m 0755 -- "${PROJECT_DIR}/download-video-gui.sh" \
-        "${PROJECT_DIR}/download-video.sh" "${monitor_bundle}/"
-    install -m 0644 -- "${PROJECT_DIR}/private-aria2-plan.py" \
+    install -m 0755 -- "${PROJECT_DIR}/src/download-video-gui.sh" \
+        "${PROJECT_DIR}/src/download-video.sh" "${monitor_bundle}/"
+    install -m 0644 -- "${PROJECT_DIR}/src/private-aria2-plan.py" \
         "${monitor_bundle}/private-aria2-plan.py"
-    install -m 0644 -- "${PROJECT_DIR}/private-process-signals.sh" \
-        "${PROJECT_DIR}/private-process-supervisor.py" "${monitor_bundle}/"
+    install -m 0644 -- "${PROJECT_DIR}/src/private-process-signals.sh" \
+        "${PROJECT_DIR}/src/private-process-supervisor.py" "${monitor_bundle}/"
     cat >"${monitor_bundle}/progress-monitor.sh" <<'EOF_PROGRESS_MONITOR_FAILURE'
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT

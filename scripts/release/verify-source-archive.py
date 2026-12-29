@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""yt-dlp-aria2-downloader-gui: scripts/verify-source-archive.py.
+"""yt-dlp-aria2-downloader-gui: scripts/release/verify-source-archive.py.
 
 Verify source ZIP paths, modes and bytes against an immutable qualified Git tree.
 Read members without extracting or executing archive contents.

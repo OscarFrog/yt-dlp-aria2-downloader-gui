@@ -15,7 +15,7 @@ readonly PROJECT_DIR
 # shellcheck source=lib/assert.sh
 source "${PROJECT_DIR}/tests/lib/assert.sh"
 
-readonly HELPER="${PROJECT_DIR}/private-aria2-plan.py"
+readonly HELPER="${PROJECT_DIR}/src/private-aria2-plan.py"
 TEST_ROOT=''
 SERVER_PID=''
 ORIGIN_PORT=''

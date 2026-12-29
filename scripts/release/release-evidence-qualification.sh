@@ -2,14 +2,14 @@
 # SPDX-License-Identifier: MIT
 # ==============================================================================
 # Project     : yt-dlp-aria2-downloader-gui
-# File        : scripts/release-evidence-qualification.sh
+# File        : scripts/release/release-evidence-qualification.sh
 # Purpose     : Verify published release identity and recent tool runs on main.
 # ==============================================================================
 
 set -Eeuo pipefail
 umask 077
 
-PROJECT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+PROJECT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 readonly PROJECT_DIR
 readonly DEFAULT_MAX_SCHEDULE_AGE_DAYS=14
 
@@ -22,10 +22,10 @@ fail_qualification() {
 
 usage() {
     cat <<'EOF_USAGE'
-Usage: scripts/release-evidence-qualification.sh TAG EXPECTED_SHA [REPORT_FILE]
+Usage: scripts/release/release-evidence-qualification.sh TAG EXPECTED_SHA [REPORT_FILE]
 
 Example:
-  scripts/release-evidence-qualification.sh \
+  scripts/release/release-evidence-qualification.sh \
     v1.2.3 \
     0000000000000000000000000000000000000000 \
     qualification-evidence/release-v1.2.3.md

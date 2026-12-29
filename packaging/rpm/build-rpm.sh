@@ -96,7 +96,7 @@ validate_rpm_source_tree() {
         exit 65
     fi
 
-    if ! source_version_output=$("${PROJECT_DIR}/download-video.sh" --version); then
+    if ! source_version_output=$("${PROJECT_DIR}/src/download-video.sh" --version); then
         printf 'Error: unable to read the source-tree version.\n' >&2
         exit 65
     fi

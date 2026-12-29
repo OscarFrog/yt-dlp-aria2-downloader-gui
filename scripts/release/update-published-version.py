@@ -3,7 +3,7 @@
 Update the documented immutable release version after publication.
 
 Project: yt-dlp-aria2-downloader-gui
-Repository path: scripts/update-published-version.py
+Repository path: scripts/release/update-published-version.py
 
 The helper changes only the known English/French release references and the
 static published-version contract. Exact occurrence counts make documentation
@@ -198,7 +198,7 @@ def stage_text(path: Path, text: str) -> Path:
 def resolve_root(requested_root: Path | None) -> Path:
     """Resolve the repository root used by production or isolated tests."""
 
-    candidate = requested_root or Path(__file__).resolve().parents[1]
+    candidate = requested_root or Path(__file__).resolve().parents[2]
     try:
         root = candidate.resolve(strict=True)
     except OSError as exc:

@@ -27,7 +27,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 
-PROJECT = Path(__file__).resolve().parents[1]
+PROJECT = Path(__file__).resolve().parents[1] / 'src'
 HELPER = PROJECT / 'private-aria2-plan.py'
 
 # Relocate the two historical parents and inject named filesystem faults
@@ -3679,7 +3679,7 @@ require_install_tree_commands"""
              b'Error: staging requires Fedora 45 x86_64.\n'),
             ('packaging/install-tree.sh', staging_tool, 127, b'Error: required command is absent: install\n'),
             ('packaging/install-tree.sh', 'PROJECT_DIR=$PWD\nvalidate_packaging_inputs', 66,
-             b'Error: required packaging input is absent: download-video.sh\n'),
+             b'Error: required packaging input is absent: src/download-video.sh\n'),
             ('progress-monitor.sh', 'main foreign 1 result video missing', 2,
              b'Error: invalid output directory: missing\n'),
             ('progress-monitor.sh', 'main foreign 0 result video .', 2, b'Error: invalid worker PID: 0\n'),
@@ -3745,7 +3745,8 @@ require_install_tree_commands"""
             foreign.write_bytes(b'preserve')
             original = foreign.lstat()
             for filename, code, expected, message in cases:
-                source = (PROJECT / filename).read_text(encoding='utf-8')
+                base = PROJECT.parent if filename.startswith('packaging/') else PROJECT
+                source = (base / filename).read_text(encoding='utf-8')
                 self.assertTrue(source.endswith('main "$@"\n'))
                 (Path(root) / 'definitions').write_text(source.removesuffix('main "$@"\n'), encoding='utf-8')
                 for sink, target in sinks:

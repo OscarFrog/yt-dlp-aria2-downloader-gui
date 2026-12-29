@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Source layout
+
+- Run the application and its installers from `src/` in a Git checkout.
+  After updating an existing checkout, run `./src/install-gui.sh install`
+  to refresh its desktop launcher. The installed RPM commands and the
+  standalone Fedora installer keep their names and locations.
+
 ### Security
 
 - Transfer HLS and every protocol that yt-dlp can hand to another program

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # ==============================================================================
 # Project     : yt-dlp-aria2-downloader-gui
-# File        : scripts/verify-previous-packages.sh
+# File        : scripts/release/verify-previous-packages.sh
 # Purpose     : Authenticate the immutable RPM used for upgrade qualification.
 # ==============================================================================
 

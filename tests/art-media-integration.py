@@ -35,7 +35,7 @@ import unittest
 from unittest import mock
 
 
-PROJECT = Path(__file__).resolve().parents[1]
+PROJECT = Path(__file__).resolve().parents[1] / "src"
 spec = importlib.util.spec_from_file_location("art_media", PROJECT / "private-art-media.py")
 MEDIA = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(MEDIA)

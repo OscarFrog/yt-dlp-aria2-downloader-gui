@@ -17,75 +17,75 @@ test_static_application_contracts() {
     local hls_remux_test_phase private_plan_test_phase
 
     # shellcheck disable=SC2154 # The entrypoint sets readonly SCRIPT_DIR before sourcing this library.
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         'umask 077' \
         'engine restrictive umask'
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         'ARIA2_HTTPS_DIRECT_SAFE=false' \
         'affected aria2 GnuTLS HTTPS is forced to native transport'
-    assert_file_contains "${SCRIPT_DIR}/private-aria2-plan.py" \
+    assert_file_contains "${SCRIPT_DIR}/src/private-aria2-plan.py" \
         'if url_scheme == "https" and not args.allow_https_direct:' \
         'private plan helper fails closed without HTTPS direct opt-in'
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         'the URL file must not be accessible by group or other users.' \
         'private URL-file permissions are enforced'
     # shellcheck disable=SC2016 # Match the diagnostic operand in the engine source.
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         'engine_stderr "Media validation reason: ${FINAL_MEDIA_VALIDATION_REASON:-unknown}"' \
         'final media failure exposes a bounded diagnostic reason'
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         'run_supervised_ytdlp() {' \
         'yt-dlp diagnostics pass through the closed privacy boundary'
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         '[REDACTED_SOURCE]' \
         'retained GUI logs apply defense-in-depth source-label redaction'
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'url_is_youtube() {' \
         'GUI uses a dedicated YouTube URL classifier'
     # shellcheck disable=SC2016 # Literal GUI-source assertions.
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'url_host=${url_authority%%:*}' \
         'GUI YouTube classifier isolates the normalized host'
     # shellcheck disable=SC2016 # Literal GUI-source assertions.
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'url_host=${url_host,,}' \
         'GUI YouTube classifier lowercases the host'
     # shellcheck disable=SC2016 # Literal GUI-source assertions.
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'url_host=${url_host%.}' \
         'GUI YouTube classifier removes one DNS root dot'
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'youtube.com | *.youtube.com | youtu.be | *.youtu.be' \
         'GUI YouTube classifier uses exact primary and short host suffixes'
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'youtube-nocookie.com | *.youtube-nocookie.com)' \
         'GUI YouTube classifier uses the exact privacy host suffix'
     # shellcheck disable=SC2016 # Literal GUI-source assertion.
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'select_profile PROFILE "${is_youtube}"' \
         'GUI profile menu consumes the current URL classification'
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         '--youtube-hls-firefox requires a YouTube URL.' \
         'engine keeps independent YouTube HLS URL validation'
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'show_error_with_log() {' \
         'GUI centralizes errors with safe diagnostics'
     assert_file_fragments_ordered \
-        "${SCRIPT_DIR}/download-video-gui.sh" \
+        "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'simple GUI errors use a Close action' \
         'show_error() {' \
         "--ok-label='Close'" \
         '    return 0'
     # shellcheck disable=SC2016 # Literal GUI-source assertion.
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'python3 -I -S - "${expected_identity}"' \
         'retained-log identity comparison isolates Python startup'
     # shellcheck disable=SC2016 # Literal GUI-source assertion.
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'mv -Tn -- "${retained_file}" "${final_log_path}"' \
         'retained GUI logs use no-clobber atomic publication'
     assert_file_fragments_ordered \
-        "${SCRIPT_DIR}/download-video-gui.sh" \
+        "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'diagnostic dialogs require a sanitized retained log' \
         'show_error_with_log() {' \
         '    retain_sanitized_log' \
@@ -93,7 +93,7 @@ test_static_application_contracts() {
         '    show_diagnostic_dialog' \
         '    return 0'
     assert_file_fragments_ordered \
-        "${SCRIPT_DIR}/download-video-gui.sh" \
+        "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'all safe diagnostics use the shared View log and Close dialog' \
         'show_diagnostic_dialog() {' \
         'resolve_viewable_diagnostic' \
@@ -101,23 +101,23 @@ test_static_application_contracts() {
         "--cancel-label='Close'" \
         '            view_diagnostic_file'
     assert_file_fragments_ordered \
-        "${SCRIPT_DIR}/download-video-gui.sh" \
+        "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'Zenity technical failures expose a private bounded diagnostic' \
         'show_zenity_error() {' \
         'zenity-diagnostic.XXXXXXXX' \
         'show_diagnostic_dialog' \
         'temporary'
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         "--cancel-label='Close'" \
         'GUI diagnostic dialogs provide a Close action'
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         '--text-info' \
         'GUI opens sanitized diagnostics in a text viewer'
-    assert_file_not_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_not_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'Log:' \
         'GUI never leaves a diagnostic path behind an OK-only error'
     assert_file_fragments_ordered \
-        "${SCRIPT_DIR}/download-video-gui.sh" \
+        "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'completion actions keep the original reply through cleanup' \
         'show_success_dialog() {' \
         'run_zenity_capture success_action' \
@@ -129,7 +129,7 @@ test_static_application_contracts() {
         "'Cleanup warning'" \
         "if test \"\${success_action}\" = 'New download'; then" \
         "if [[ -z \${success_action} ]] && command -v xdg-open"
-    assert_file_not_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_not_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         "--extra-button='View log'" \
         'log viewing belongs to diagnostic dialogs'
     assert_file_contains "${SCRIPT_DIR}/tests/lib/test-runner.sh" \
@@ -151,54 +151,54 @@ test_static_application_contracts() {
             'timeout --preserve-status' \
             'GUI signal watchdog expiry remains distinguishable as status 124'
     done
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         'readonly YTDLP_NO_PLUGINS=1' \
         'yt-dlp plugins disabled by default'
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         '--no-overwrites' \
         'yt-dlp final-file overwrite protection'
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         '--no-post-overwrites' \
         'yt-dlp post-processing overwrite protection'
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         '            setsid --wait env' \
         'CLI worker uses a no-fork session leader'
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         '--ignore-signal=TERM' \
         'CLI registration leader ignores outer termination signals'
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         '--default-signal=INT' \
         'CLI workers restore the inherited SIGINT disposition'
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         'wait_for_download_registration ready' \
         'CLI reused-session worker has a post-env readiness barrier'
     # shellcheck disable=SC2016
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         'signal_download_worker "${signal_name}"' \
         'CLI signals relayed to worker group'
     # shellcheck disable=SC2016
-    assert_file_fragments_ordered "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_fragments_ordered "${SCRIPT_DIR}/src/download-video.sh" \
         'engine uses the isolated helper for bounded private storage replies' \
         'capture_aria2_reply candidate private-root "${root_options[@]}"' \
         'capture_aria2_reply() {' \
         'python3 -I -B "${PRIVATE_ARIA2_HELPER}" "$@" || exit $?' \
         'capture_aria2_reply media_root private-root --disk'
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         '%(title).160B [%(id).64B].%(ext)s' \
         'byte-bounded output filename'
 
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         'run_supervised_command() {' \
         'generic long-running command supervisor'
     # shellcheck disable=SC2016 # Literal shell-source assertion.
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         'run_supervised_ytdlp "${YTDLP_BIN}"' \
         'yt-dlp uses its redacting supervisor'
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         'ARIA2_SUPPORTS_NO_NETRC=false' \
         'aria2 netrc support is detected as an optional capability'
     # shellcheck disable=SC2016 # Literal shell-source assertion.
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         'if [[ ${ARIA2_SUPPORTS_NO_NETRC} == true ]]; then' \
         'aria2 receives no-netrc only when the build advertises it'
     for engine_phase in \
@@ -226,24 +226,24 @@ test_static_application_contracts() {
         remux_hls_result \
         validate_and_publish_result \
         finalize_download; do
-        assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+        assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
             "${engine_phase}() {" \
             "engine phase ${engine_phase}"
     done
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         'validate_final_media_file() {' \
         'final media FFprobe validation'
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         'probe_media_summary() {' \
         'combined FFprobe media summary'
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         'stream_disposition=attached_pic' \
         'combined FFprobe summary distinguishes attached cover art'
     # shellcheck disable=SC2016 # Literal shell-source assertion.
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video.sh" \
         'mv -nT -- "${HLS_REMUX_TMP}" "${final_path}"' \
         'HLS publication never treats the target as a directory'
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'YTDLP_ARIA2_SUPERVISED_SESSION=true' \
         'GUI requests reuse of its single process session without a public option'
     # A worker must be protected before it is forked and remain protected until
@@ -251,7 +251,7 @@ test_static_application_contracts() {
     # signal window even if the individual calls remain present.
     # shellcheck disable=SC2016 # Ordered fragments are literal shell source.
     assert_file_fragments_ordered \
-        "${SCRIPT_DIR}/download-video-gui.sh" \
+        "${SCRIPT_DIR}/src/download-video-gui.sh" \
         'GUI worker signal-registration boundaries' \
         'start_download_worker() {' \
         '    begin_signal_registration' \
@@ -270,7 +270,7 @@ test_static_application_contracts() {
         resolve_confirmed_final_path \
         show_success_dialog \
         handle_worker_result; do
-        assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
+        assert_file_contains "${SCRIPT_DIR}/src/download-video-gui.sh" \
             "${gui_phase}() {" \
             "GUI phase ${gui_phase}"
     done
@@ -281,7 +281,7 @@ test_static_application_contracts() {
         drain_progress_log \
         monitor_worker_progress \
         report_progress_completion; do
-        assert_file_contains "${SCRIPT_DIR}/progress-monitor.sh" \
+        assert_file_contains "${SCRIPT_DIR}/src/progress-monitor.sh" \
             "${monitor_phase}() {" \
             "progress monitor phase ${monitor_phase}"
     done
@@ -350,7 +350,7 @@ test_static_application_contracts() {
             "${hls_remux_test_phase}() {" \
             "HLS remux duration phase ${hls_remux_test_phase}"
     done
-    assert_file_contains "${SCRIPT_DIR}/progress-monitor.sh" \
+    assert_file_contains "${SCRIPT_DIR}/src/progress-monitor.sh" \
         'PROFILE OUTPUT_DIR' \
         'progress monitor receives the canonical destination'
 }

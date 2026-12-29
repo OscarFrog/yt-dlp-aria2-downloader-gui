@@ -549,7 +549,7 @@ class ProofTests(unittest.TestCase):
                 self.verifier.required(SOURCE, self.api.responses["pulls/23"], {})
 
     def test_release_evidence_caller_preserves_proof_refusal(self):
-        text = (PROJECT / "scripts/release-evidence-qualification.sh").read_text(encoding="utf-8")
+        text = (PROJECT / "scripts/release/release-evidence-qualification.sh").read_text(encoding="utf-8")
         functions = []
         for name in ("fail_qualification", "collect_content_qualification"):
             start = text.index(name + "() {\n")
@@ -863,7 +863,7 @@ class ScheduledProofTests(unittest.TestCase):
                 self.assertEqual(len(reads), 2)
 
     def test_release_asset_inventory_preserves_history_and_requires_exact_fedora_rpm(self):
-        code = (PROJECT / "scripts/release-evidence-qualification.sh").read_text(encoding="utf-8")
+        code = (PROJECT / "scripts/release/release-evidence-qualification.sh").read_text(encoding="utf-8")
         functions = []
         for name in ("fail_qualification", "assert_asset_inventory"):
             start = code.index(name + "() {")
@@ -892,7 +892,7 @@ class ScheduledProofTests(unittest.TestCase):
 
     def test_release_collector_propagates_refusal_and_binds_selected_event(self):
         """Check both freshness gates and the verifier receipt before accepting a result."""
-        text = (PROJECT / "scripts/release-evidence-qualification.sh").read_text(encoding="utf-8")
+        text = (PROJECT / "scripts/release/release-evidence-qualification.sh").read_text(encoding="utf-8")
         functions = []
         for name in ("fail_qualification", "select_latest_tool_run",
                      "verify_real_tools_run", "fetch_tool_run", "collect_tool_runs", "write_tool_run_line"):
@@ -995,7 +995,7 @@ class ScheduleDateTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        source = (PROJECT / "scripts/release-evidence-qualification.sh").read_text(encoding="utf-8")
+        source = (PROJECT / "scripts/release/release-evidence-qualification.sh").read_text(encoding="utf-8")
         functions = []
         for name in ("fail_qualification", "select_latest_tool_run", "assert_tool_run_fresh"):
             start = source.index(name + "() {\n")
@@ -1244,7 +1244,7 @@ class PreflightTests(unittest.TestCase):
     snapshot_error = b"Error: unable to obtain a bounded rpm-signing policy snapshot.\n"
 
     def check_environment(self, metadata, *, api_failure=False, policy="v*\ttag", repeats=1, second=None):
-        text = (PROJECT / "scripts/release-preflight.sh").read_text(encoding="utf-8")
+        text = (PROJECT / "scripts/release/release-preflight.sh").read_text(encoding="utf-8")
         functions = []
         for name in ("fail", "api_capture", "verify_signing_environment"):
             start = text.index(name + "() {\n")
@@ -3190,7 +3190,8 @@ timeout() {
         script = self.step("packages.yml", "Resolve previous semantic-version release")
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            engine = root / "download-video.sh"
+            engine = root / "src/download-video.sh"
+            engine.parent.mkdir()
             engine.write_text('#!/bin/bash\nprintf "download-video.sh version 2.3.26\\n"\n')
             engine.chmod(0o755)
             fixture = r'''
@@ -3233,14 +3234,14 @@ gh() {
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             # The actual candidate carriers retain their real source/published checks.
-            for path in ("download-video.sh", "install-fedora.sh", "README.md", "README.fr.md",
+            for path in ("src/download-video.sh", "src/install-fedora.sh", "README.md", "README.fr.md",
                          "test-static.sh", "CHANGELOG.md", "scripts/check-push-version.py",
-                         "scripts/update-published-version.py",
+                         "scripts/release/update-published-version.py",
                          "packaging/rpm/yt-dlp-aria2-downloader-gui.spec"):
                 destination = root / path
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(PROJECT / path, destination)
-            version = subprocess.check_output([str(root / "download-video.sh"), "--version"], text=True).split()[-1]
+            version = subprocess.check_output([str(root / "src/download-video.sh"), "--version"], text=True).split()[-1]
             fixture = 'git() { if [[ $1 == rev-parse ]]; then printf "%s\\n" "${GITHUB_SHA}"; fi; }\n'
             for tag, expected in (("v" + version, 0), ("v999.9.9", 65)):
                 with self.subTest(tag=tag):
@@ -3263,7 +3264,8 @@ gh() {
                 dist.mkdir()
                 (root / "packaging/keys").mkdir(parents=True)
                 (root / "packaging/keys/RPM-GPG-KEY-OscarFrog").write_bytes(b"public test key")
-                (root / "install-fedora.sh").write_bytes(b"test installer")
+                (root / "src").mkdir()
+                (root / "src/install-fedora.sh").write_bytes(b"test installer")
                 (dist / f"{name}.zip").write_bytes(b"test archive")
                 (dist / f"{name}-1.fc45.{arch}.rpm").write_bytes(b"test package")
                 if extra:
@@ -4458,7 +4460,7 @@ class ContractRegisterTests(unittest.TestCase):
         self.digest = hashlib.sha256(self.database.read_bytes()).hexdigest()
 
     def invoke(self, *files, digest=None, tree=TREE, details=False, options=()):
-        command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"), "query",
+        command = [sys.executable, "-IB", str(PROJECT / "scripts/review/review-contracts.py"), "query",
                    "--register", str(self.database), "--sha256", digest or self.digest,
                    "--commit", HEAD, "--tree", tree]
         if details:
@@ -4627,7 +4629,7 @@ class ContractRegisterTests(unittest.TestCase):
         root = self.database.parent
         path = root / "probe.py"
         path.write_text(source, encoding="utf-8")
-        command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"),
+        command = [sys.executable, "-IB", str(PROJECT / "scripts/review/review-contracts.py"),
                    "scan-python", "--details", "--"]
         result = subprocess.run([*command, "probe.py"], cwd=root, capture_output=True, timeout=10)
         self.assertEqual((result.returncode, result.stderr), (0, b""))
@@ -4657,7 +4659,7 @@ class ContractRegisterTests(unittest.TestCase):
 
 def load_review_evidence():
     spec = importlib.util.spec_from_file_location(
-        "review_evidence", PROJECT / "scripts/review-evidence.py")
+        "review_evidence", PROJECT / "scripts/review/review-evidence.py")
     if spec is None or spec.loader is None:
         raise ImportError("Cannot load the evidence verifier")
     reader = importlib.util.module_from_spec(spec)
@@ -4907,14 +4909,14 @@ class ReviewEvidenceTests(unittest.TestCase):
 class BashSyntaxTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        spec = importlib.util.spec_from_file_location("review_bash", PROJECT / "scripts/review-bash.py")
+        spec = importlib.util.spec_from_file_location("review_bash", PROJECT / "scripts/review/review-bash.py")
         if spec is None or spec.loader is None:
             self.fail("Cannot load the Bash source collector")
         self.backend = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.backend)
 
     def cli(self, *files, shfmt=None):
-        command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"), "scan", "--details"]
+        command = [sys.executable, "-IB", str(PROJECT / "scripts/review/review-contracts.py"), "scan", "--details"]
         if shfmt is not None:
             command.extend(["--shfmt", str(shfmt)])
         return subprocess.run([*command, "--", *files], cwd=self.root, capture_output=True, timeout=15)
@@ -4986,7 +4988,7 @@ class BashSyntaxTests(unittest.TestCase):
         old = self.root / "old"
         old.mkdir()
         (self.root / "fixed.sh").write_bytes(b"untouched\n")
-        command = [sys.executable, "-IB", str(PROJECT / "scripts/review-index.py"), "changes"]
+        command = [sys.executable, "-IB", str(PROJECT / "scripts/review/review-index.py"), "changes"]
         for side, condition in (("before", b"x"), ("after", b"y")):
             data = b'f() { test -f ' + condition + b' || fail "absent"; }\ng() { keep; }\n'
             (self.root / "case.sh").write_bytes(data)
@@ -5022,7 +5024,7 @@ class BashSyntaxTests(unittest.TestCase):
         """Exercise both real index operations, including refusal before any output."""
         snapshot = self.root / "scan"
         snapshot.write_bytes(receipt)
-        reader = [sys.executable, "-IB", str(PROJECT / "scripts/review-index.py")]
+        reader = [sys.executable, "-IB", str(PROJECT / "scripts/review/review-index.py")]
         context = ["--commit", HEAD, "--tree", TREE, "--baseline-sha256",
                    hashlib.sha256(receipt).hexdigest()]
         result = subprocess.run([*reader, "index", *context, "--baseline", str(snapshot)],
@@ -5292,7 +5294,7 @@ class BashSyntaxTests(unittest.TestCase):
         # Close only the fixture child's stream, before opening the pinned parser.
         close = "import os,sys; os.close(0); os.execv(sys.executable,[sys.executable,'-IB',*sys.argv[1:]])"
         result = subprocess.run([sys.executable, "-IB", "-c", close,
-                                 str(PROJECT / "scripts/review-contracts.py"), "scan", "--details",
+                                 str(PROJECT / "scripts/review/review-contracts.py"), "scan", "--details",
                                  "--shfmt", str(self.cached_parser()), "--", source.name],
                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=15, cwd=self.root)
         self.assertEqual((result.returncode, result.stderr), (0, b""))
@@ -5391,7 +5393,7 @@ class IncrementalSyntaxTests(unittest.TestCase):
         inventory.write_bytes(data)
         receipt = self.index_command("selection", "--inventory", str(inventory),
                                      "--inventory-sha256", hashlib.sha256(data).hexdigest())
-        command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"),
+        command = [sys.executable, "-IB", str(PROJECT / "scripts/review/review-contracts.py"),
                    "scan", "--details", *json.loads(receipt)["argv_tail"]]
         result = subprocess.run(command, cwd=self.root, capture_output=True, timeout=15)
         self.assertEqual((result.returncode, result.stderr), (0, b""))
@@ -5412,7 +5414,7 @@ class IncrementalSyntaxTests(unittest.TestCase):
             path.chmod(0o700)
 
         def probe(*args, expected=0, search=str(directory)):
-            reader = PROJECT / "scripts/review-index.py"
+            reader = PROJECT / "scripts/review/review-index.py"
             command = [sys.executable, "-IB", str(reader), "tools", *args]
             result = subprocess.run(command, cwd=self.root, env=dict(os.environ, PATH=search),
                                     capture_output=True, timeout=15, check=False)
@@ -5466,7 +5468,7 @@ class IncrementalSyntaxTests(unittest.TestCase):
         # even in the control where the isolated interpreter flag is absent.
         for flags, reason in (("-EPSB", b"isolated Python (-I)"), ("-ISB", b"a compatible Radon environment")):
             with self.subTest(flags=flags):
-                command = [sys.executable, flags, str(PROJECT / "scripts/review-contracts.py"), "scan",
+                command = [sys.executable, flags, str(PROJECT / "scripts/review/review-contracts.py"), "scan",
                            "--python-complexity", "--", source.name]
                 result = subprocess.run(command, cwd=self.root, capture_output=True, timeout=15)
                 self.assertEqual((result.returncode, result.stdout), (65, b""))
@@ -5475,7 +5477,7 @@ class IncrementalSyntaxTests(unittest.TestCase):
     def test_complexity_covers_nested_methods_and_invalidates_only_matching_scores(self):
         from types import SimpleNamespace
 
-        spec = importlib.util.spec_from_file_location("review_contracts", PROJECT / "scripts/review-contracts.py")
+        spec = importlib.util.spec_from_file_location("review_contracts", PROJECT / "scripts/review/review-contracts.py")
         reader = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(reader)
         source = self.root / "case.py"
@@ -5527,7 +5529,7 @@ class IncrementalSyntaxTests(unittest.TestCase):
                         reader.scan_selection(args)
 
     def scan(self, checkout, *files, baseline=False, details=True, expected_error=None):
-        command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"), "scan"]
+        command = [sys.executable, "-IB", str(PROJECT / "scripts/review/review-contracts.py"), "scan"]
         if baseline:
             command.extend(["--baseline", str(self.baseline), "--baseline-sha256",
                             hashlib.sha256(self.baseline.read_bytes()).hexdigest()])
@@ -5543,7 +5545,7 @@ class IncrementalSyntaxTests(unittest.TestCase):
 
     def index_command(self, action, *options, error=None):
         """Use the real CLI and require refusal before any bytes reach stdout."""
-        command = [sys.executable, "-IB", str(PROJECT / "scripts/review-index.py"), action]
+        command = [sys.executable, "-IB", str(PROJECT / "scripts/review/review-index.py"), action]
         if action in ("index", "lookup"):
             command.extend(["--commit", HEAD, "--tree", TREE, "--baseline-sha256",
                             hashlib.sha256(self.baseline.read_bytes()).hexdigest()])
@@ -5693,7 +5695,7 @@ class IncrementalSyntaxTests(unittest.TestCase):
     def load_reader(self):
         """Load the tracked reader for focused tests without modifying the search path."""
         spec = importlib.util.spec_from_file_location(
-            "reader", PROJECT / "scripts/review-index.py",
+            "reader", PROJECT / "scripts/review/review-index.py",
         )
         if spec is None or spec.loader is None:
             self.fail("Cannot load the review reader")
@@ -5821,7 +5823,7 @@ class IncrementalSyntaxTests(unittest.TestCase):
         reader = tools / "review-index.py"
         driver = tools / "review-contracts.py"
         for path in (reader, driver):
-            shutil.copyfile(PROJECT / "scripts" / path.name, path)
+            shutil.copyfile(PROJECT / "scripts/review" / path.name, path)
         (self.root / driver.name).write_bytes(b"raise RuntimeError('wrong driver')\n")
         command = [sys.executable, "-IB", str(reader), "lookup", "--index", str(index),
                    "--sha256", hashlib.sha256(image).hexdigest(), "--commit", HEAD, "--tree", TREE,
@@ -5847,7 +5849,7 @@ class IncrementalSyntaxTests(unittest.TestCase):
         reused = json.loads(resumed.stdout)
         self.assertEqual((reused["parsed"], reused["reused"]), (0, 1))
         self.assertEqual(reused["files"], scan["files"])
-        shutil.copyfile(PROJECT / "scripts" / reader.name, reader)
+        shutil.copyfile(PROJECT / "scripts/review" / reader.name, reader)
         with driver.open("ab") as stream:
             stream.write(b"\n# Collector revision\n")
         after = subprocess.run(command, cwd=self.root, capture_output=True, check=False, timeout=15)
@@ -5993,7 +5995,7 @@ class IncrementalSyntaxTests(unittest.TestCase):
         pairs = combined.pop("lexical")
         self.assertEqual(combined, plain)
         self.assertEqual(pairs["matcher_sha256"], hashlib.sha256(
-            (PROJECT / "scripts/review-evidence.py").read_bytes()).hexdigest())
+            (PROJECT / "scripts/review/review-evidence.py").read_bytes()).hexdigest())
         self.assertEqual(pairs["declarations"], {"a.py": {
             "pairs": [[0, 2], [1, 3]], "open_before": [], "open_after": [0, 1]}})
         self.assertEqual(pairs["bash_sites"], {})
@@ -6209,7 +6211,7 @@ class IncrementalSyntaxTests(unittest.TestCase):
                           f"sys.stdout.buffer.write(Path({str(receipt)!r}).read_bytes())\n"
                           f"sys.exit(int(Path({str(worker_code)!r}).read_text()))\n", encoding="utf-8")
         parser.chmod(0o700)
-        command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"), "scan",
+        command = [sys.executable, "-IB", str(PROJECT / "scripts/review/review-contracts.py"), "scan",
                    "--rust-parser", str(parser), "--rust-parser-sha256",
                    hashlib.sha256(parser.read_bytes()).hexdigest(), "--", path.name]
         for data, status, error in ((frame[:-1], 0, b"incomplete Rust parser build receipt"),
@@ -6228,7 +6230,7 @@ class IncrementalSyntaxTests(unittest.TestCase):
 
 class RustSyntaxTests(unittest.TestCase):
     def test_receipt_requires_fresh_source_complete_counts_and_worker_success(self):
-        spec = importlib.util.spec_from_file_location("review_rust", PROJECT / "scripts/review-rust.py")
+        spec = importlib.util.spec_from_file_location("review_rust", PROJECT / "scripts/review/review-rust.py")
         if spec is None or spec.loader is None:
             self.fail("Rust syntax collector is unavailable")
         backend = importlib.util.module_from_spec(spec)
@@ -6283,7 +6285,7 @@ class RustSyntaxTests(unittest.TestCase):
 
     def review_module(self, name):
         """Load the selected tracked reader for direct protocol checks."""
-        spec = importlib.util.spec_from_file_location(name, PROJECT / "scripts" / (name + ".py"))
+        spec = importlib.util.spec_from_file_location(name, PROJECT / "scripts/review" / (name + ".py"))
         if spec is None or spec.loader is None:
             self.fail("Cannot load the review tool")
         reader = importlib.util.module_from_spec(spec)
@@ -6372,7 +6374,7 @@ class RustSyntaxTests(unittest.TestCase):
             (Path(private) / "empty.rs").write_bytes(b"// No declarations.\n")
             # syn retains this incomplete declaration as opaque tokens.
             (Path(private) / "opaque.rs").write_bytes(b"impl A { fn absent(); }")
-            command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"), "scan",
+            command = [sys.executable, "-IB", str(PROJECT / "scripts/review/review-contracts.py"), "scan",
                        "--details", "--rust-parser", binary, "--rust-parser-sha256", digest,
                        "--", "probe.rs", "empty.rs", "opaque.rs"]
             result = subprocess.run(command, cwd=private, capture_output=True, timeout=30)

@@ -476,7 +476,7 @@ test_valid_custom_xdg_cleanup() {
     printf '%s\n' "${custom_data}" >"${marker}"
     chmod 600 -- "${marker}"
     write_valid_sentinel "${custom_data}" "${home}"
-    ln -s -- "${PROJECT_DIR}/download-video-gui.sh" "${app_root}/launch"
+    ln -s -- "${PROJECT_DIR}/src/download-video-gui.sh" "${app_root}/launch"
     write_portable_desktop \
         "${default_data}/applications/${APP_ID}.desktop" \
         "${default_data}" video-x-generic
