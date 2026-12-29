@@ -152,7 +152,7 @@ def probe_cleanup(phase, release):
 
 
 def check_capabilities() -> None:
-    """Probe APIs and kernel permissions using only our own unreaped child."""
+    """Check supervision prerequisites before starting work."""
     # SIG_IGN permits automatic collection. A competing handler could also
     # release the PID before this single-threaded supervisor retires it.
     if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
@@ -162,6 +162,12 @@ def check_capabilities() -> None:
                           (signal, ('pidfd_send_signal', 'pthread_sigmask'))):
         if any(not hasattr(module, name) for name in names):
             raise OSError('required process supervision API is unavailable')
+    check_admission_inventory()
+    probe_owned_child()
+
+
+def check_admission_inventory() -> None:
+    """Check visible process identities and our own task files."""
     # Session closure needs every visible process identity. Reject an already
     # unreadable inventory before starting work that we could never retire.
     for path in process_paths():
@@ -186,6 +192,10 @@ def check_capabilities() -> None:
     own = Path(f'/proc/{os.getpid()}/task/{os.getpid()}')
     process_stat(own / 'stat')
     (own / 'children').read_text()
+
+
+def probe_owned_child() -> None:
+    """Probe pidfds, signals and collection on our disposable child."""
     descriptor = None
     managed = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, managed)
@@ -264,8 +274,7 @@ def check_capabilities() -> None:
                 raise OSError('the stopped supervision probe unexpectedly exited')
             signal.pidfd_send_signal(descriptor, signal.SIGCONT)
             signal.pidfd_send_signal(descriptor, signal.SIGKILL)
-            exited = observe_child(os.WEXITED)
-            if exited is None:
+            if observe_child(os.WEXITED) is None:
                 raise OSError('unable to retain the supervision probe status')
 
 
