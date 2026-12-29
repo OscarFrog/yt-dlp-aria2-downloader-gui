@@ -148,6 +148,50 @@ engine_stderr() {
     (printf '%s\n' "$@" >&2) || :
 }
 
+# EXIT checks aria2 staging first. An ambiguous child also protects its parent.
+cleanup_media_workspace() {
+    local active_media_staging_safe=true
+    local current_staging_identity=''
+
+    if [[ -n ${PRIVATE_ARIA2_STAGING} &&
+        (-e ${PRIVATE_ARIA2_STAGING} || -L ${PRIVATE_ARIA2_STAGING}) ]]; then
+        # shellcheck disable=SC2310 # Changed or unknown staging is preserved.
+        if ! get_path_identity current_staging_identity "${PRIVATE_ARIA2_STAGING}" directory \
+            || [[ ${current_staging_identity} != "${PRIVATE_ARIA2_STAGING_IDENTITY}" ]] \
+            || ! remove_private_aria2_staging_candidate "${PRIVATE_ARIA2_STAGING}"; then
+            active_media_staging_safe=false
+            engine_stderr "Warning: preserving ambiguous active private aria2 staging directory: ${PRIVATE_ARIA2_STAGING##*/}"
+        fi
+    fi
+    [[ -n ${MEDIA_WORKSPACE} ]] || return 0
+
+    if [[ ${ARTE_MEDIA_VALIDATION_PENDING} == true || ${MEDIA_WORKSPACE_HANDOFF_PENDING} == true ]]; then
+        engine_stderr \
+            "Warning: preserving local media for inspection: ${MEDIA_WORKSPACE}" \
+            'Check the destination for a completed download. These working files will not be resumed or published automatically.'
+        return 0
+    fi
+    if [[ ${active_media_staging_safe} != true || ${MEDIA_WORKSPACE_CLEANUP_SAFE} != true ]]; then
+        return 0
+    fi
+
+    local -a retained_options=()
+    local keep_index
+    for keep_index in "${!MEDIA_RETAINED_PATHS[@]}"; do
+        retained_options+=(--keep "${MEDIA_RETAINED_PATHS[keep_index]}"
+            --keep-identity "${MEDIA_RETAINED_IDENTITIES[keep_index]}")
+    done
+    if [[ -n ${MEDIA_RETAINED_PATH} ]]; then
+        retained_options+=(--keep "${MEDIA_RETAINED_PATH}"
+            --keep-identity "${MEDIA_RETAINED_IDENTITY}")
+    fi
+    if ! python3 -I -B "${PRIVATE_ARIA2_HELPER}" cleanup-workspace \
+        --path "${MEDIA_WORKSPACE}" --identity "${MEDIA_WORKSPACE_IDENTITY}" \
+        "${retained_options[@]}"; then
+        engine_stderr "Warning: local media workspace cleanup was incomplete: ${MEDIA_WORKSPACE}"
+    fi
+}
+
 cleanup() {
     local status=$?
 
@@ -157,8 +201,6 @@ cleanup() {
     trap - EXIT
 
     local active_staging_metadata_safe=true
-    local active_media_staging_safe=true
-    local current_staging_identity=''
 
     if [[ -n ${DOWNLOAD_WORKER_PID} || -n ${DOWNLOAD_WORKER_PGID} ]]; then
         if declare -F stop_download_worker >/dev/null 2>&1; then
@@ -283,39 +325,7 @@ cleanup() {
             fi
         fi
     fi
-    if [[ -n ${PRIVATE_ARIA2_STAGING} &&
-        (-e ${PRIVATE_ARIA2_STAGING} || -L ${PRIVATE_ARIA2_STAGING}) ]]; then
-        # shellcheck disable=SC2310 # Changed or unknown staging is preserved.
-        if ! get_path_identity current_staging_identity "${PRIVATE_ARIA2_STAGING}" directory \
-            || [[ ${current_staging_identity} != "${PRIVATE_ARIA2_STAGING_IDENTITY}" ]] \
-            || ! remove_private_aria2_staging_candidate "${PRIVATE_ARIA2_STAGING}"; then
-            active_media_staging_safe=false
-            engine_stderr "Warning: preserving ambiguous active private aria2 staging directory: ${PRIVATE_ARIA2_STAGING##*/}"
-        fi
-    fi
-    if [[ -n ${MEDIA_WORKSPACE} && (${ARTE_MEDIA_VALIDATION_PENDING} == true ||
-        ${MEDIA_WORKSPACE_HANDOFF_PENDING} == true) ]]; then
-        engine_stderr \
-            "Warning: preserving local media for inspection: ${MEDIA_WORKSPACE}" \
-            'Check the destination for a completed download. These working files will not be resumed or published automatically.'
-    elif [[ -n ${MEDIA_WORKSPACE} && ${active_media_staging_safe} == true &&
-        ${MEDIA_WORKSPACE_CLEANUP_SAFE} == true ]]; then
-        local -a retained_options=()
-        local keep_index
-        for keep_index in "${!MEDIA_RETAINED_PATHS[@]}"; do
-            retained_options+=(--keep "${MEDIA_RETAINED_PATHS[keep_index]}"
-                --keep-identity "${MEDIA_RETAINED_IDENTITIES[keep_index]}")
-        done
-        if [[ -n ${MEDIA_RETAINED_PATH} ]]; then
-            retained_options+=(--keep "${MEDIA_RETAINED_PATH}"
-                --keep-identity "${MEDIA_RETAINED_IDENTITY}")
-        fi
-        if ! python3 -I -B "${PRIVATE_ARIA2_HELPER}" cleanup-workspace \
-            --path "${MEDIA_WORKSPACE}" --identity "${MEDIA_WORKSPACE_IDENTITY}" \
-            "${retained_options[@]}"; then
-            engine_stderr "Warning: local media workspace cleanup was incomplete: ${MEDIA_WORKSPACE}"
-        fi
-    fi
+    cleanup_media_workspace
     local resource_fd
     for resource_fd in "${RESOURCE_LOCK_FDS[@]}"; do
         exec {resource_fd}>&- 2>/dev/null || true

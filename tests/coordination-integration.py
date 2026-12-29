@@ -3696,6 +3696,81 @@ exit 91
 
 
 class WorkspaceCleanupTests(unittest.TestCase):
+    def test_exit_preserves_ordered_media_path_identity_pairs(self):
+        engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+        self.assertTrue(engine.endswith('main "$@"\n'))
+        actor = r'''
+MEDIA_WORKSPACE=work
+MEDIA_WORKSPACE_IDENTITY=7:1
+MEDIA_RETAINED_PATHS=([1]='work/first clip.ts' [4]='work/second.mkv')
+MEDIA_RETAINED_IDENTITIES=([1]=7:2 [4]=7:3)
+MEDIA_RETAINED_PATH='work/final clip.mkv'
+MEDIA_RETAINED_IDENTITY=7:4
+PRIVATE_ARIA2_HELPER=fixture
+python3() { printf '%s\0' "$@" >>request; }
+trap cleanup EXIT
+exit 73
+'''
+        with tempfile.TemporaryDirectory() as work:
+            script = engine.removesuffix('main "$@"\n') + actor
+            result = subprocess.run(['bash', '-s'], input=script.encode(), cwd=work,
+                                    capture_output=True, timeout=5)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (73, b'', b''))
+            expected = ['-I', '-B', 'fixture', 'cleanup-workspace', '--path', 'work', '--identity', '7:1',
+                        '--keep', 'work/first clip.ts', '--keep-identity', '7:2',
+                        '--keep', 'work/second.mkv', '--keep-identity', '7:3',
+                        '--keep', 'work/final clip.mkv', '--keep-identity', '7:4']
+            self.assertEqual((Path(work) / 'request').read_bytes(), b''.join(x.encode() + b'\0' for x in expected))
+
+    def test_exit_respects_staging_and_media_handoff(self):
+        engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+        self.assertTrue(engine.endswith('main "$@"\n'))
+        actor = r'''
+PRIVATE_ARIA2_HELPER=$1
+MEDIA_WORKSPACE=$PWD/media
+OUTPUT_DIR=$MEDIA_WORKSPACE
+PRIVATE_ARIA2_STAGING=$MEDIA_WORKSPACE/.yt-dlp-aria2.ABCDef12
+get_path_identity MEDIA_WORKSPACE_IDENTITY "$MEDIA_WORKSPACE" directory
+get_path_identity PRIVATE_ARIA2_STAGING_IDENTITY "$PRIVATE_ARIA2_STAGING" directory
+MEDIA_WORKSPACE_HANDOFF_PENDING=$2
+trap cleanup EXIT
+exit 130
+'''
+        script = engine.removesuffix('main "$@"\n') + actor
+        for case in ('unknown', 'clean', 'pending'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as work:
+                media = Path(work).resolve() / 'media'
+                media.mkdir(mode=0o700)
+                staging = media / '.yt-dlp-aria2.ABCDef12'
+                staging.mkdir(mode=0o700)
+                marker = staging / '.yt-dlp-aria2-owner-v1'
+                marker.write_bytes(b'yt-dlp-aria2-private-staging-v1\n')
+                marker.chmod(0o600)
+                witness = staging / 'notes.txt'
+                if case == 'unknown':
+                    witness.write_bytes(b'keep me')
+                    witness.chmod(0o600)
+                    original = witness.stat()
+                pending = 'true' if case == 'pending' else 'false'
+                result = subprocess.run(['bash', '-s', '--', str(HELPER), pending], input=script.encode(),
+                                        cwd=work, capture_output=True, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (130, b''), result.stderr)
+                if case == 'unknown':
+                    self.assertTrue(witness.is_file())
+                    self.assertTrue(os.path.samestat(original, witness.stat()))
+                    self.assertEqual(witness.read_bytes(), b'keep me')
+                    self.assertEqual(result.stderr, b'Warning: preserving ambiguous active private aria2 '
+                                     b'staging directory: .yt-dlp-aria2.ABCDef12\n')
+                elif case == 'pending':
+                    self.assertFalse(staging.exists())
+                    self.assertTrue(media.is_dir())
+                    self.assertEqual(result.stderr, b'Warning: preserving local media for inspection: '
+                                     + os.fsencode(media) + b'\nCheck the destination for a completed download. '
+                                     b'These working files will not be resumed or published automatically.\n')
+                else:
+                    self.assertFalse(media.exists())
+                    self.assertEqual(result.stderr, b'')
+
     def test_publication_interruption_keeps_cleanup_warning(self):
         """A warning raised by EXIT must survive cancellation inside receipt creation."""
         engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
