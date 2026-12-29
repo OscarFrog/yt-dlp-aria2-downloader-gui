@@ -84,9 +84,9 @@ probes = (
     (needle, needle + "            mock_trace_pre_env deferred-recorded\n", 1),
     ("    SIGNAL_REGISTRATION_ACTIVE=false\n",
      "    mock_trace_pre_env finish-entry\n    SIGNAL_REGISTRATION_ACTIVE=false\n", 1),
-    ("            DOWNLOAD_WORKER_START_TIME true || DOWNLOAD_WORKER_START_TIME=''\n",
-     "            DOWNLOAD_WORKER_START_TIME true || DOWNLOAD_WORKER_START_TIME=''\n"
-     "        mock_trace_pre_env registered-child\n", 2),
+    ("        DOWNLOAD_WORKER_START_TIME true || DOWNLOAD_WORKER_START_TIME=''\n",
+     "        DOWNLOAD_WORKER_START_TIME true || DOWNLOAD_WORKER_START_TIME=''\n"
+     "    mock_trace_pre_env registered-child\n", 1),
     ("    local wait_status=0\n\n    for ((attempt = 0; attempt < attempts; attempt++)); do\n",
      "    local wait_status=0\n\n    mock_trace_pre_env wait-entry\n"
      "    for ((attempt = 0; attempt < attempts; attempt++)); do\n", 1),

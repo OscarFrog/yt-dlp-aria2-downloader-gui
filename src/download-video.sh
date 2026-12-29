@@ -1888,18 +1888,6 @@ run_supervised_command() {
             exec "$@"
         ' bash "${DOWNLOAD_READY_FILE}" "${worker_command[@]}" &
         DOWNLOAD_WORKER_PID=$!
-        # shellcheck disable=SC2310 # A fast failure is handled after registration.
-        process_is_direct_child_of \
-            "${DOWNLOAD_WORKER_PID}" "${BASHPID}" \
-            DOWNLOAD_WORKER_START_TIME true || DOWNLOAD_WORKER_START_TIME=''
-        # Keep signals deferred until env has restored their default disposition
-        # and the post-env wrapper has atomically published its readiness.
-        # shellcheck disable=SC2310
-        if wait_for_download_registration ready; then
-            registration_ready=true
-            cleanup_download_registration_files
-        fi
-        finish_signal_registration
     else
         begin_signal_registration
         if ! pending_record=$(mktemp \
@@ -2059,21 +2047,28 @@ except OSError:
             exit "${command_status}"
         ' bash "${DOWNLOAD_PGID_FILE}" "${worker_command[@]}" &
         DOWNLOAD_WORKER_PID=$!
-        # shellcheck disable=SC2310 # A fast failure is handled after registration.
-        process_is_direct_child_of \
-            "${DOWNLOAD_WORKER_PID}" "${BASHPID}" \
-            DOWNLOAD_WORKER_START_TIME true || DOWNLOAD_WORKER_START_TIME=''
-        # PGID publication happens only after the inner env restored signal
-        # dispositions inside the new session.
-        # Holding the registration critical section until then prevents an
-        # inherited ignored SIGINT from consuming the first shutdown request.
-        # shellcheck disable=SC2310
+    fi
+
+    # shellcheck disable=SC2310 # A fast failure is handled after registration.
+    process_is_direct_child_of \
+        "${DOWNLOAD_WORKER_PID}" "${BASHPID}" \
+        DOWNLOAD_WORKER_START_TIME true || DOWNLOAD_WORKER_START_TIME=''
+    # Keep shutdown deferred until the post-env wrapper has restored signal
+    # dispositions and published readiness or the standalone PGID.
+    # shellcheck disable=SC2310
+    if [[ ${REUSE_CURRENT_SESSION} == true ]]; then
+        if wait_for_download_registration ready; then
+            registration_ready=true
+        fi
+    else
         if wait_for_download_registration pgid; then
             registration_ready=true
-            cleanup_download_registration_files
         fi
-        finish_signal_registration
     fi
+    if [[ ${registration_ready} == true ]]; then
+        cleanup_download_registration_files
+    fi
+    finish_signal_registration
 
     # A command may fail before its readiness marker appears. Preserve the real
     # command status instead of converting a legitimate fast failure into the
