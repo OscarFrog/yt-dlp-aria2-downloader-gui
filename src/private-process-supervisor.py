@@ -432,20 +432,7 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
             except (OSError, ValueError, IndexError):
                 alive = True
         if not alive:
-            try:
-                result = collect_exit_status(pid)
-            except OSError as error:
-                if mask_failure is None:
-                    report_capability_error(error)
-                result = 69
-            if requested:
-                return 128 + requested
-            if mask_failure is not None:
-                report_capability_error(mask_failure)
-                return 69
-            if timed_out:
-                return 137 if kill_sent else 124
-            return result
+            break
         now = time.monotonic()
         delivery = None
         skip_leader = False
@@ -486,6 +473,21 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
             # even if both kernel waits fail. Never sleep on a borrowed fd.
             with suppress(OSError):
                 select.select([], [], [], 0.02)
+
+    try:
+        result = collect_exit_status(pid)
+    except OSError as error:
+        if mask_failure is None:
+            report_capability_error(error)
+        result = 69
+    if requested:
+        return 128 + requested
+    if mask_failure is not None:
+        report_capability_error(mask_failure)
+        return 69
+    if timed_out:
+        return 137 if kill_sent else 124
+    return result
 
 
 def main() -> int:
