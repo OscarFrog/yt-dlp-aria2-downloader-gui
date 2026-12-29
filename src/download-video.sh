@@ -1911,7 +1911,7 @@ run_supervised_command() {
             wait "${command_pid}" || command_status=$?
 
             process_threads_are_quiescent() {
-                local pid=$1 expected_start=$2 task_path task_observation
+                local pid=$1 expected_start=$2 task_id task_path task_observation
                 local tasks="" previous_tasks=""
                 local -a fields=() task_stat=() task_paths=()
 
@@ -1920,9 +1920,10 @@ run_supervised_command() {
                     # A disappearing task list must veto cleanup even under failglob.
                     compgen -V task_paths -G "/proc/${pid}/task/[0-9]*" || return 1
                     for task_path in "${task_paths[@]}"; do
+                        task_id=${task_path##*/}
                         task_path+=/stat
                         { mapfile -d "" -n 1 task_stat <"${task_path}"; } 2>/dev/null || return 1
-                        [[ ${task_stat[0]-} == *"${stat_lf}" ]] || return 1
+                        [[ ${task_stat[0]-} == "${task_id} ("*") "*"${stat_lf}" ]] || return 1
                         IFS=" " read -r -a fields <<<"${task_stat[0]##*) }" || return 1
                         ((${#fields[@]} > 19)) || return 1
                         [[ ${fields[19]} =~ ^[0123456789]+$ ]] || return 1
@@ -1934,7 +1935,7 @@ run_supervised_command() {
                     previous_tasks=${tasks}
                 done
                 { mapfile -d "" -n 1 task_stat <"/proc/${pid}/stat"; } 2>/dev/null || return 1
-                [[ ${task_stat[0]-} == *"${stat_lf}" ]] || return 1
+                [[ ${task_stat[0]-} == "${pid} ("*") "*"${stat_lf}" ]] || return 1
                 IFS=" " read -r -a fields <<<"${task_stat[0]##*) }" || return 1
                 [[ ${fields[19]:-} == "${expected_start}" ]]
             }

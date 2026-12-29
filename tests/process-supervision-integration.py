@@ -7548,12 +7548,17 @@ if [[ $scenario == veto || $scenario == *_sid || $scenario == *_lookup ]]; then
 elif [[ $scenario == veto_short ]]; then
     mkdir 900002
     printf '900002 (user) S 1 900002 90000\n' >900002/stat
-elif [[ $scenario == veto_thread || $scenario == retired ]]; then
+elif [[ $scenario == veto_thread || $scenario == veto_consumer_pid || $scenario == retired ]]; then
     mkdir -p 900002/task/900002 900002/task/900003
     { printf '900002 (user) Z 1 900002 900001'; printf ' 0%.0s' {1..15}; printf ' 67890\n'; } >900002/stat
     cp 900002/stat 900002/task/900002/stat
-    state=S
-    [[ $scenario != retired ]] || state=Z
+    state=Z
+    [[ $scenario != veto_thread ]] || state=S
+    if [[ $scenario == veto_consumer_pid ]]; then
+        # Both tasks are terminal. Only the consumer's own record has the wrong PID.
+        row=$(<900002/stat)
+        printf '900005 %s\n' "${row#* }" >900002/stat
+    fi
     { printf '900003 (child) %s 1 900002 900001' "$state"; printf ' 0%.0s' {1..15}; printf ' 67891\n'; } >900002/task/900003/stat
 fi
 reads=0
@@ -7588,7 +7593,7 @@ read() {
         elif [[ $scenario == veto_short ]]; then
             [[ ${#fields[@]} == 4 && ${fields[3]} == 90000 ]] || exit 89
             printf 'short veto\n'
-        elif [[ $scenario == veto_thread || $scenario == retired ]]; then
+        elif [[ $scenario == veto_thread || $scenario == veto_consumer_pid || $scenario == retired ]]; then
             [[ ${fields[0]} == Z && ${fields[19]} == 67890 ]] || exit 90
             printf 'consumer checked\n'
         fi
@@ -7646,7 +7651,7 @@ exit 143
             if action == 'TERM':
                 scenarios.append('subgroup')
             elif role == 'leader':
-                scenarios.extend(('veto', 'veto_short', 'veto_thread', 'retired',
+                scenarios.extend(('veto', 'veto_short', 'veto_thread', 'veto_consumer_pid', 'retired',
                                   'veto_bad_sid', 'veto_padded_sid', 'retired_zero_sid'))
             elif role == 'wrapper':
                 scenarios = ['stable', 'multiline', 'wrapper', 'wrapper_replaced']
@@ -7691,7 +7696,7 @@ exit 143
                         observed = 'consumer SID 0900001\n'
                     elif scenario == 'retired_zero_sid':
                         observed = 'consumer SID 0\ntoken read\n'
-                    elif scenario in ('veto_thread', 'retired'):
+                    elif scenario in ('veto_thread', 'veto_consumer_pid', 'retired'):
                         observed = 'consumer checked\n' + ('token read\n' if scenario == 'retired' else '')
                     elif scenario == 'folded_mismatch':
                         observed = 'case Fixture\ntoken read\n'
@@ -7741,13 +7746,13 @@ write_state() {
     # targeted generation field can veto these otherwise identical scans.
     printf '%s %s\n' "$row" "${5-12345}" >"$FIXTURE_ROOT/$1/stat"
     printf '%s %s\n' "$row" "${6-12345}" >"$FIXTURE_ROOT/$1/task/$1/stat"
-    if [[ $2 == Z && (${scenario-} == short-task || ${scenario-} == live-task) ]]; then
+    if [[ $2 == Z && ${scenario-} == @(short|live|quiet)-task ]]; then
         mkdir "$FIXTURE_ROOT/$1/task/900000004" || exit 97
-        # A terminal sibling lacks its final LF. A live sibling has a complete record.
+        # The complete sibling records differ only in state. The short one lacks its final LF.
         if [[ $scenario == short-task ]]; then
             printf '900000004 %s 12346' "${row#* }"
         else
-            row=${row/ Z / S }
+            [[ $scenario != live-task ]] || row=${row/ Z / S }
             printf '900000004 %s 12346\n' "${row#* }"
         fi >"$FIXTURE_ROOT/$1/task/900000004/stat" || exit 98
         if [[ $scenario == short-task ]]; then
@@ -7825,6 +7830,11 @@ mapfile() {
     # In the single-task model both task observations precede the leader reread.
     if [[ ${*: -1} == task_stat ]]; then
         case "$scenario:$task_reads" in
+            task-pid:1|leader-pid:2)
+                [[ ${task_stat[0]} == '900000001 '* ]] || exit 106
+                task_stat[0]=${task_stat[0]/#900000001/900000002}
+                printf '%s' "$scenario" >injected || exit 107
+                ;;
             task-read:0|leader-read:2|leader-short:2)
                 [[ ${task_stat[0]} == *$' 12345\n' ]] || exit 100
                 printf '%s' "$scenario" >injected || exit 101
@@ -7921,11 +7931,12 @@ printf '%s\n' "$status"
         for label, (probe, suffix, retained, released) in cases.items():
             self.assertEqual(probe.count('for observation in 1 2; do'), 1)
             faults = ('split', 'task-split', 'leader-split', 'short', 'short-task', 'live-task',
-                      'task-read', 'leader-read', 'leader-short', 'member-pid', 'member-ticks', 'task-ticks',
+                      'task-read', 'leader-read', 'leader-short', 'member-pid', 'task-pid', 'leader-pid',
+                      'member-ticks', 'task-ticks',
                       'bad-sid', 'negative-sid', 'padded-sid', 'double-zero-sid', 'missing-tasks', 'lost-tasks')
             foreign = ('foreign', 'foreign-zero', 'foreign-ticks', 'foreign-zero-ticks')
             lookups = ('open-loop', 'open-gone', 'read-loop', 'read-gone')
-            for scenario in ('fork', 'one-pass', *foreign, 'zombie', 'empty-ifs', *faults, *lookups, 'directory-only'):
+            for scenario in ('fork', 'one-pass', *foreign, 'zombie', 'quiet-task', 'empty-ifs', *faults, *lookups, 'directory-only'):
                 with self.subTest(target=label, scenario=scenario):
                     code = probe if scenario != 'one-pass' else probe.replace(
                         'for observation in 1 2; do', 'for observation in 1; do', 1)
