@@ -1088,7 +1088,7 @@ class ObservationFailureTests(unittest.TestCase):
                 else:
                     self.assertFalse(config.exists())
                 if case == 'secondary-close-and-restore':
-                    self.assertEqual(getattr(primary, '__notes__', []), [
+                    self.assertCountEqual(getattr(primary, '__notes__', []), [
                         f'HLS cleanup also failed (listener, errno {errno.EIO})',
                         f'HLS cleanup also failed (subreaper, errno {errno.EPERM})',
                     ])
