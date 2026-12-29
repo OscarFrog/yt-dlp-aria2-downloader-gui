@@ -2953,13 +2953,23 @@ with tempfile.TemporaryDirectory(dir=sys.argv[2]) as work:
 
     # Bash can add its own termination notice. Require the wrapper's
     # advice exactly once even when the helper could not run cleanup.
-    result = subprocess.run(
-        ["bash", "./install-gui.sh", "uninstall"], cwd=work, capture_output=True, timeout=10,
+    # The expected output fits in one page. Leave both pipes bounded until
+    # exit so a looping wait builtin cannot flood the test runner's memory.
+    with subprocess.Popen(
+        ["bash", "./install-gui.sh", "uninstall"], cwd=work,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, pipesize=4096,
         env=dict(os.environ, XDG_DATA_HOME=work, ACTION="uninstall", STATUS="kill", NOTE=""),
-    )
+    ) as wrapper:
+        try:
+            wrapper.wait(timeout=10)
+        except subprocess.TimeoutExpired as error:
+            wrapper.kill()
+            output, errors = wrapper.communicate(timeout=1)
+            raise RuntimeError(("terminated helper timeout", output, errors)) from error
+        output, errors = wrapper.communicate(timeout=1)
     advice = b"Error: launcher helper returned status 137. Check the launcher files before retrying."
-    if result.returncode != 1 or result.stdout or result.stderr.splitlines().count(advice) != 1:
-        raise RuntimeError(("terminated helper", result))
+    if wrapper.returncode != 1 or output or errors.splitlines().count(advice) != 1 or b"wait_for:" in errors:
+        raise RuntimeError(("terminated helper", wrapper.returncode, output, errors))
 
 # The helper cannot exit successfully until the controller resumes it.
 helper = """
@@ -2985,7 +2995,9 @@ wait() {
         builtin wait -f "$INSTALLER_HELPER_PID" || cleanup_rc=$?
         printf 'cleanup wait %s\n' "$cleanup_rc"
     fi
-    if [[ $- == *m* || $1 != -f ]]; then exit 83; fi
+    if [[ $- == *m* || $# != 3 || $1 != -p || $2 != completed_pid || $3 != "$INSTALLER_HELPER_PID" ]]; then
+        exit 83
+    fi
     return "$rc"
 }
 source ./install-gui.sh uninstall

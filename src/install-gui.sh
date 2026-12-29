@@ -254,7 +254,9 @@ run_private_launcher_helper() {
         helper_status=0
         # Distinguish a collected status from a trapped signal that
         # interrupted the wait with the same code.
-        wait -f -p completed_pid "${INSTALLER_HELPER_PID}" || helper_status=$?
+        # Job control is already off. With -f, Bash 5.3.15 can loop inside
+        # wait after SIGKILL, reporting a missing process without returning.
+        wait -p completed_pid "${INSTALLER_HELPER_PID}" || helper_status=$?
         if [[ -v completed_pid ]]; then
             break
         fi

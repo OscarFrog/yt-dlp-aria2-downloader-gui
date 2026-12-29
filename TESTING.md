@@ -2981,9 +2981,12 @@ The automated suite checks, among other things:
   Confirm no extra diagnostic on 0, 65, 70 or 75. Also let the disposable
   helper terminate itself with SIGKILL. Require status 1 and exactly one
   wrapper advisory for status 137 even if Bash prints its own notice.
+  Bound the captured output of this case before reading it. A repeated
+  missing-process diagnostic or a blocked wait must fail the test.
 - Start the wrapper with inherited Bash job control in a new session.
   Confirm its disposable launcher helper stays in the wrapper's process
-  group and job control is disabled during the wait. Stop the helper after
+  group and job control is disabled during the wait. Require `wait -p`
+  with the registered PID and no `-f` option. Stop the helper after
   its PID and the waiter's PID argument agree. Observe the stopped state,
   resume the same helper by pidfd and require its completion message before
   the collected PID and status zero. A stop status cannot finish the wrapper.

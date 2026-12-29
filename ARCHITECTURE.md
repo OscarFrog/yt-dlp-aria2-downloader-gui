@@ -174,7 +174,9 @@ inherited job control locally before starting the helper. Otherwise Bash
 can report a stop status even with `wait -f` when the helper resumes and
 exits before Bash processes both changes. The helper stays in the wrapper's
 process group and owns its transaction until it terminates. The wrapper
-uses `wait -f -p` for collection and restores shell options on return.
+uses `wait -p` with the exact child PID and restores shell options on return.
+With job control already disabled, adding `-f` can leave Bash 5.3.15
+repeating a missing-process diagnostic inside the builtin after SIGKILL.
 The wrapper resumes an interrupted wait even if procfs was unreadable.
 Persistent observation failure can prevent cancellation, so the helper may finish normally while
 the wrapper preserves the requested signal status.
