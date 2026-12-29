@@ -826,6 +826,16 @@ class CatalogueTests(unittest.TestCase):
         with self.assertRaisesRegex(ARTE.ArteError, "^Request headers are invalid$"):
             self.catalogue()
 
+        # Do not consume a later exclusion before checking the first admitted language.
+        excluded = {"url": BASE + "two.vtt", "hearing_impaired": True, "language": "x" * 33}
+        admitted = dict(first, language="?")
+        for entries, error in (([admitted, excluded], "Track language is invalid"),
+                               ([excluded, admitted], "Track metadata contains invalid text")):
+            with self.subTest(error=error):
+                self.plan["subtitles"] = {"fr": entries}
+                with self.assertRaisesRegex(ARTE.ArteError, f"^{error}$"):
+                    self.catalogue()
+
     def test_subtitle_matching_counts_only_rendition_matches(self):
         self.resources[MASTER] = b"#EXTM3U\n" + b"".join(
             f'#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="{n}",URI="one.vtt"\n'.encode() for n in range(127))

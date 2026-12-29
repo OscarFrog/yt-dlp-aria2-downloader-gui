@@ -963,6 +963,37 @@ def match_subtitle_sources(raw_sources: list, renditions: list) -> list:
     return subtitle_entries
 
 
+def group_subtitle_tracks(entries) -> tuple[list[DiscoveredTrack], list[DiscoveredTrack]]:
+    """Resolve subtitle aliases by request and keep uncertain tracks out of the public choices."""
+    # The extractor key can be the only language evidence. Keep every key
+    # until the same request and DASH representation have been compared.
+    exact_sources: dict[tuple, list[DiscoveredTrack]] = {}
+    for raw_key, source, rendition, evidence, role, _, request in entries:
+        declared_language = (rendition or {}).get("LANGUAGE") or source.get("language")
+        lang = language(declared_language or key_language(raw_key))
+        exact_sources.setdefault(request, []).append({
+            "language": lang, "role": role, "forced": role == "forced", "source": source,
+            "evidence": evidence, "source_identity": source_identity(source, evidence),
+        })
+    subtitles: list[DiscoveredTrack] = []
+    quarantined = []
+    for aliases in exact_sources.values():
+        reliable = [alias for alias in aliases if not subtitle_language_issue(alias)]
+        # A full translation wins over a misleading forced alias. A sort
+        # order alone cannot settle contradictory primary languages.
+        item = min(reliable or aliases, key=lambda alias: (alias["role"] != "full", alias["language"]))
+        if len({alias["language"].partition("-")[0] for alias in reliable}) > 1:
+            issue = "conflicting_language"
+        else:
+            issue = None if reliable else subtitle_language_issue(item)
+        if issue:
+            item["quarantine_reason"] = issue
+            quarantined.append(item)
+        else:
+            subtitles.append(item)
+    return subtitles, quarantined
+
+
 def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict:
     if plan.get("extractor_key") not in ("ArteTV", "ArteTVEmbed") and plan.get("extractor") not in ("ArteTV", "arte:tv", "arte"):
         raise ArteError("Track selection requires a supported video extractor")
@@ -1086,32 +1117,7 @@ def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict
         return {"audio": audio, "excluded": excluded}
 
     subtitle_entries = match_subtitle_sources(raw_sources, renditions["subtitle"])
-    # The extractor key can be the only language evidence. Keep every key
-    # until the same request and DASH representation have been compared.
-    exact_sources: dict[tuple, list[DiscoveredTrack]] = {}
-    for raw_key, source, rendition, evidence, role, _, request in eligible(subtitle_entries, "subtitle"):
-        declared_language = (rendition or {}).get("LANGUAGE") or source.get("language")
-        lang = language(declared_language or key_language(raw_key))
-        exact_sources.setdefault(request, []).append({
-            "language": lang, "role": role, "forced": role == "forced", "source": source,
-            "evidence": evidence, "source_identity": source_identity(source, evidence),
-        })
-    subtitles: list[DiscoveredTrack] = []
-    quarantined = []
-    for aliases in exact_sources.values():
-        reliable = [alias for alias in aliases if not subtitle_language_issue(alias)]
-        # A full translation wins over a misleading forced alias. A sort
-        # order alone cannot settle contradictory primary languages.
-        item = min(reliable or aliases, key=lambda alias: (alias["role"] != "full", alias["language"]))
-        if len({alias["language"].partition("-")[0] for alias in reliable}) > 1:
-            issue = "conflicting_language"
-        else:
-            issue = None if reliable else subtitle_language_issue(item)
-        if issue:
-            item["quarantine_reason"] = issue
-            quarantined.append(item)
-        else:
-            subtitles.append(item)
+    subtitles, quarantined = group_subtitle_tracks(eligible(subtitle_entries, "subtitle"))
     if not 1 <= len(audio) <= 15 or len(subtitles) > MAX_TRACKS:
         raise ArteError("Track selection requires between one and fifteen admissible audios and bounded subtitles")
     private_tracks: dict[str, dict[str, DiscoveredTrack]] = {"audio": {}, "subtitles": {}}
