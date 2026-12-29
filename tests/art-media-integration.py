@@ -35,7 +35,7 @@ import unittest
 from unittest import mock
 
 
-PROJECT = Path(__file__).resolve().parents[1]
+PROJECT = Path(__file__).resolve().parents[1] / "src"
 spec = importlib.util.spec_from_file_location("art_media", PROJECT / "private-art-media.py")
 MEDIA = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(MEDIA)
@@ -405,7 +405,9 @@ class SubtitleReferenceTests(unittest.TestCase):
         self.write_reference([self.entry])
         source = self.root / "private-art-subtitle.py"
         failure = r"^Subtitle reference parser is unavailable\Z"
-        with mock.patch.object(MEDIA, "__file__", str(self.root / "private-art-media.py")):
+        # Only the parser lives in the fixture, even with a cold track validator cache.
+        with (mock.patch.object(MEDIA, "track_validator", return_value=TRACKS),
+              mock.patch.object(MEDIA, "__file__", str(self.root / "private-art-media.py"))):
             for content, cause in (("def parse_srt(:\n", SyntaxError),
                                    ("raise ImportError('private parser path')\n", ImportError),
                                    ("parse_srt = None\nSubtitleError = Exception\n", None),
@@ -1195,6 +1197,12 @@ class MediaValidationTests(unittest.TestCase):
             with mock.patch.object(MEDIA, "compare_clocks") as compare:
                 with self.assertRaisesRegex(MEDIA.MediaError, "language differs"):
                     MEDIA.validate_media(self.probe, self.expected, {}, components=source)
+                # A mismatched audio record takes precedence over its invalid language.
+                video, audio = source["files"]
+                for field in ("path", "source_identity"):
+                    with (self.subTest(field=field), mock.patch.dict(audio, {field: video[field]}),
+                          self.assertRaisesRegex(MEDIA.MediaError, r"^Source timing provenance changed\Z")):
+                        MEDIA.validate_media(self.probe, self.expected, {}, components=source)
                 compare.assert_not_called()
 
     def test_packet_inventory_matches_every_stream_before_comparing_clocks(self) -> None:
@@ -1684,6 +1692,14 @@ class MediaValidationTests(unittest.TestCase):
                 ["-disposition:s:0", first], ["-disposition:s:1", second],
             ])
 
+    def test_final_subtitle_inventory_requires_exact_track_ids(self) -> None:
+        """Check the complete inventory before comparing any individual cue."""
+        good = self.probe["subtitle_cues"]["fr"]
+        reason = r"^Final subtitle reference inventory changed\Z"
+        for cues in ({"fr": good, "de": good}, {"de": good}, {"fr": [], "de": good}):
+            with self.subTest(cues=cues), self.assertRaisesRegex(MEDIA.MediaError, reason):
+                MEDIA.validate_media(dict(self.probe, subtitle_cues=cues), self.expected, {})
+
     def test_subtitle_final_cues_require_exact_count_text_and_milliseconds(self) -> None:
         cue = {"start_ms": 0, "end_ms": 1, "text": "Complete dialogue"}
         prepared = {"tracks": [{"id": "fr", "cues": [cue]}]}
@@ -2128,6 +2144,7 @@ class MediaValidationTests(unittest.TestCase):
         # A partial frame must be uniquely identifiable. An earlier tie
         # disappears when a later maximum arrives, even in decode order.
         earlier = observe(original, [old[0], old[0], old[2], old[1]], "5.005")
+        self.assertNotIn("tied_pts", earlier["terminal_packet"])
         self.assertTrue(MEDIA.aac_partial_terminal_frame(original, current, earlier, remux, tick))
         for side, stream, packets, duration in (("source", original, old, "5.005"),
                                                 ("output", current, tail, "5.020")):
@@ -2137,6 +2154,9 @@ class MediaValidationTests(unittest.TestCase):
                     with self.subTest(side=side, identical=other_hash == digest, first=first):
                         sample = [extra, *packets] if first else [*packets, extra]
                         tied = observe(stream, sample, duration)
+                        peak = tied["terminal_packet"]
+                        self.assertEqual((peak["pts"], peak["data_hash"]),
+                                         ("5.000", other_hash) if first else ("5", digest))
                         before = tied if side == "source" else reference
                         after = tied if side == "output" else remux
                         self.assertFalse(MEDIA.aac_partial_terminal_frame(original, current, before, after, tick))
@@ -2162,6 +2182,17 @@ class MediaValidationTests(unittest.TestCase):
                     for after in (reference, remux):
                         with self.assertRaisesRegex(MEDIA.MediaError, "presentation timestamps"):
                             MEDIA.compare_clocks([current], {"0": after}, [original], {"0": ambiguous})
+        # A missing PTS prevents ranking. Later packets still contribute to
+        # the end time, and an invalid DTS must still stop the observation.
+        mixed = [tail[0], dict(tail[1], pts_time="N/A"), tail[2],
+                 dict(tail[2], pts_time="N/A", dts_time="5.02")]
+        observed = observe(original, mixed, "5.04")
+        self.assertIsNone(observed["terminal_packet"])
+        self.assertEqual(observed["unranked_packet"]["dts"], "5.02")
+        self.assertEqual((observed["count"], observed["end"]), (4, "5.040"))
+        with self.assertRaisesRegex(MEDIA.MediaError, r"^Invalid packet decode timestamp\Z"):
+            observe(original, [*mixed[:2], dict(tail[2], dts_time="invalid"), mixed[3]], "5.04")
+
         video = dict(index=0, codec_type="video", codec_name="h264", time_base="1/1000")
         reordering = copy.deepcopy(tail)
         del reordering[0]["pts_time"]
@@ -2614,23 +2645,92 @@ class MediaValidationTests(unittest.TestCase):
                         packets.assert_not_called()
                     probe.assert_called_once()
 
+    def retained_component_files(self, directory: str) -> list[Path]:
+        """Bind both retained streams to disposable files in the same directory."""
+        root = Path(directory)
+        parent = root.stat()
+        paths = [root / "video.mp4", root / "audio-日本語.mp4"]
+        self.remove_fixture_subtitle(self.probe)
+        self.component_fixture(self.probe)
+        for path, entry in zip(paths, self.probe["files"], strict=True):
+            path.write_bytes(b"owned component")
+            entry.update(path=str(path), identity=MEDIA.file_identity(path.stat()),
+                         parent_identity=[parent.st_dev, parent.st_ino])
+        return paths
+
+    def test_component_measurement_precedes_renumbering(self) -> None:
+        """Observe physical stream indices while the two probes are running."""
+        with tempfile.TemporaryDirectory() as directory:
+            paths = self.retained_component_files(directory)
+            probes = [{"streams": [dict(s, index=0)]} for s in self.probe["streams"]]
+            measured = []
+
+            def measure(path, stream, selected, duration):
+                self.assertEqual(duration, Decimal(20))
+                measured.append((path, stream["index"]))
+                return {"track": selected["format_id"]}
+
+            with (mock.patch.object(MEDIA, "component_paths", return_value=paths),
+                  mock.patch.object(MEDIA, "run_probe", side_effect=probes),
+                  mock.patch.object(MEDIA, "stream_evidence", side_effect=measure)):
+                result = MEDIA.probe_components({}, self.expected)
+            self.assertEqual(measured, [(paths[0], 0), (paths[1], 0)])
+            self.assertEqual([s["index"] for s in result["streams"]], [0, 1])
+            self.assertEqual(result["files"], self.probe["files"])
+            self.assertEqual(result["packet_evidence"]["1"],
+                             {"track": self.expected["audio"][0]["format_id"]})
+
+    def test_component_change_during_measurement_stops_before_audio(self) -> None:
+        """Refuse the changed video before opening the next stream."""
+        with tempfile.TemporaryDirectory() as directory:
+            paths = self.retained_component_files(directory)
+            video = self.probe["streams"][0]
+
+            def change(path, stream, *_):
+                self.assertEqual((path, stream["index"]), (paths[0], 0))
+                path.write_bytes(b"changed video fixture")
+                return {}
+
+            reason = r"^Source component changed during the timing probe\Z"
+            with (mock.patch.object(MEDIA, "component_paths", return_value=paths),
+                  mock.patch.object(MEDIA, "run_probe", return_value={"streams": [video]}) as probe,
+                  mock.patch.object(MEDIA, "stream_evidence", side_effect=change) as measure,
+                  self.assertRaisesRegex(MEDIA.MediaError, reason)):
+                MEDIA.probe_components({}, self.expected)
+            probe.assert_called_once()
+            measure.assert_called_once()
+
     def test_component_cleanup_preserves_replaced_or_symbolic_sources(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            paths = [root / "video.mp4", root / "audio-日本語.mp4"]
-            parent = root.stat()
-            records = {"files": []}
-            for path in paths:
-                path.write_bytes(b"owned component")
-                records["files"].append({"identity": MEDIA.file_identity(path.stat()),
-                                          "parent_identity": [parent.st_dev, parent.st_ino]})
+            paths = self.retained_component_files(directory)
             paths[1].unlink()
             paths[1].symlink_to(paths[0])
-            with mock.patch.object(MEDIA, "validate_component_records", return_value=(paths, [])):
+            with mock.patch.object(MEDIA, "component_paths", return_value=paths):
                 with self.assertRaisesRegex(MEDIA.MediaError, "identity changed"):
-                    MEDIA.cleanup_components(records, self.expected, {})
-            self.assertTrue(paths[0].is_file())
+                    MEDIA.cleanup_components(self.probe, self.expected, {})
+            self.assertEqual(paths[0].read_bytes(), b"owned component")
             self.assertTrue(paths[1].is_symlink())
+
+    def test_component_cleanup_rechecks_each_file_before_removal(self) -> None:
+        """A change after the first removal must preserve the remaining file."""
+        with tempfile.TemporaryDirectory() as directory:
+            paths = self.retained_component_files(directory)
+            video, audio = paths
+            remove = os.unlink
+
+            def remove_then_change(name, *, dir_fd):
+                remove(name, dir_fd=dir_fd)
+                if name == video.name:
+                    audio.write_bytes(b"changed component")
+
+            reason = r"^Source component changed during cleanup; retained for inspection\Z"
+            with (mock.patch.object(MEDIA, "component_paths", return_value=paths),
+                  mock.patch.object(os, "unlink", side_effect=remove_then_change) as unlink,
+                  self.assertRaisesRegex(MEDIA.MediaError, reason)):
+                MEDIA.cleanup_components(self.probe, self.expected, {})
+            unlink.assert_called_once_with(video.name, dir_fd=mock.ANY)
+            self.assertFalse(os.path.lexists(video))
+            self.assertEqual(audio.read_bytes(), b"changed component")
 
     def test_component_cleanup_removes_only_the_bound_files(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -2661,8 +2761,11 @@ class MediaValidationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             parent = root.stat()
-            for fault in ("identity", "unlink", "none"):
-                with self.subTest(fault=fault):
+            for fault, number, expected in (
+                    ("identity", errno.EIO, errno.EIO), ("unlink", errno.EIO, errno.EIO),
+                    ("unlink", "private-errno", "unknown"), ("unlink", 4096, "unknown"),
+                    ("none", errno.EIO, None)):
+                with self.subTest(fault=fault, number=number):
                     path = root / fault
                     path.write_bytes(b"component")
                     records = {"files": [{"identity": MEDIA.file_identity(path.stat()),
@@ -2670,7 +2773,7 @@ class MediaValidationTests(unittest.TestCase):
                     if fault == "identity":
                         path.write_bytes(b"changed component")
                     primary = PermissionError(errno.EACCES, "private-unlink-sentinel")
-                    secondary = OSError(errno.EIO, "private-close-sentinel")
+                    secondary = OSError(number, "private-close-sentinel")
                     def late_close(fd):
                         real_close(fd)
                         raise secondary
@@ -2682,6 +2785,7 @@ class MediaValidationTests(unittest.TestCase):
                     closed.assert_called_once()
                     if fault == "none":
                         self.assertIs(caught.exception, secondary)
+                        self.assertFalse(getattr(caught.exception, "__notes__", ()))
                         self.assertFalse(path.exists())
                     else:
                         if fault == "identity":
@@ -2690,9 +2794,9 @@ class MediaValidationTests(unittest.TestCase):
                         else:
                             self.assertIs(caught.exception, primary)
                         self.assertTrue(path.exists())
-                        note, = caught.exception.__notes__
-                        self.assertIn(f"errno {errno.EIO}", note)
-                        self.assertNotIn("private-", note)
+                        self.assertEqual(caught.exception.__notes__, [
+                            f"Component directory cleanup also failed (errno {expected})."
+                        ])
 
     def test_no_subtitles_skips_workspace_acquisition_and_reference_builder(self) -> None:
         source = (PROJECT / "download-video.sh").read_text().rsplit('\nmain "$@"', 1)[0]
@@ -3290,6 +3394,8 @@ if REAL_TOOLS:
                 "if '--batch-file' in args:\n"
                 "    index = args.index('--batch-file'); del args[index:index + 2]\n"
                 "    args += ['--load-info-json', os.environ['ARTE_FIXTURE_SEED']]\n"
+                "if '--load-info-json' in args and args.count('--abort-on-unavailable-fragments') != 1:\n"
+                "    sys.exit('Expected one shared fragment failure policy')\n"
                 "os.execv(os.environ['ARTE_FIXTURE_REAL_YTDLP'], [os.environ['ARTE_FIXTURE_REAL_YTDLP'], *args])\n", encoding="utf-8")
             shim.chmod(0o700)
             home = cls.root / "home"

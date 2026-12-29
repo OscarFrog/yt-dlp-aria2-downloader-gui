@@ -11,7 +11,7 @@ umask 077
 
 PROJECT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly PROJECT_DIR
-readonly MONITOR="${PROJECT_DIR}/progress-monitor.sh"
+readonly MONITOR="${PROJECT_DIR}/src/progress-monitor.sh"
 
 for command_name in awk ffmpeg ffprobe grep mktemp python3 sleep stat tail; do
     command -v "${command_name}" >/dev/null 2>&1 || {

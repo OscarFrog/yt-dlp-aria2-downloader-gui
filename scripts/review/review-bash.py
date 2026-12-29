@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""yt-dlp-aria2-downloader-gui: scripts/review-bash.py.
+"""yt-dlp-aria2-downloader-gui: scripts/review/review-bash.py.
 
 Collect Bash source positions from the repository-pinned shfmt parser. The
 caller owns and verifies its executable descriptor. Source words and origins

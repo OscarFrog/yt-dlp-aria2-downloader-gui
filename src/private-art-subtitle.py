@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Verify and prepare ARTE subtitles for yt-dlp-aria2-downloader-gui.
 
-Repository path: private-art-subtitle.py
+Repository path: src/private-art-subtitle.py
 
 Preserved native HLS fragments are parsed independently of FFmpeg. Their
 absolute media-clock cues form the reference for conversion and final MKV

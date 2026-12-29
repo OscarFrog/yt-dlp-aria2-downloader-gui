@@ -3495,7 +3495,7 @@ class WindowTitleTests(unittest.TestCase):
 
 class LocaleProtocolTests(unittest.TestCase):
     def test_gui_utf8_boundary_preserves_host_and_non_character_categories(self):
-        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        source = (PROJECT / 'src/download-video-gui.sh').read_text(encoding='utf-8')
         self.assertEqual(source.count('\nmain "$@"'), 1)
         source = source.rsplit('\nmain "$@"', 1)[0]
         categories = ('LC_ALL', 'LC_CTYPE', 'LANG', 'LANGUAGE', 'LC_MESSAGES',
@@ -3736,7 +3736,7 @@ resolve_script_dir() {
                 self.assertEqual(b'--pulsate' in arguments, target == 'arte')
 
     def test_gui_utf8_boundary_is_wired_to_startup_and_all_three_launch_sites(self):
-        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        source = (PROJECT / 'src/download-video-gui.sh').read_text(encoding='utf-8')
         for target in ('capture', 'arte', 'progress'):
             with self.subTest(target=target):
                 self.run_gui_locale_callsite(source, target)
@@ -3882,7 +3882,8 @@ class PublicationWitnessTests(unittest.TestCase):
         self.record = self.parent / 'result.txt'
         self.final = self.root / 'native-remux.mkv'
         self.final.write_bytes(b'unconfirmed native remux bytes')
-        self.engine = self.root / 'download-video.sh'
+        self.engine = self.root / 'src' / 'download-video.sh'
+        self.engine.parent.mkdir(mode=0o700)
         self.engine.write_text("#!/usr/bin/bash\nprintf 'publication-ready\\n'\nread -r unused\nexit 0\n")
         self.engine.chmod(0o700)
         self.enterContext(mock.patch.object(CHECK, 'PROJECT', self.root))
@@ -5567,7 +5568,7 @@ class TerminalVerdictTests(unittest.TestCase):
                     self.assertIs(first, observer.error)
                     self.assertEqual((first.origin, first.errno, first.detail['operation']), ('native', errno.EIO, wire['operation']))
                     self.assertIs(first.registered_group_read_incomplete, not valid)
-                    request = b'SAMPLE_RESULT ' + os.fsencode(PROJECT / 'download-video.sh').hex().encode('ascii')
+                    request = b'SAMPLE_RESULT ' + os.fsencode(PROJECT / 'src/download-video.sh').hex().encode('ascii')
                     self.assertEqual(writer.getvalue().splitlines(), [request, b'URL_FINDINGS', b'KNOWN'])
                     summary = log.snapshot()
                     self.assertIs(summary['complete'], valid)

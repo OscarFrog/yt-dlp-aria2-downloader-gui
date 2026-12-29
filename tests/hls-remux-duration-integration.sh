@@ -54,7 +54,7 @@ run_case() {
 
     set +e
     timeout --signal=TERM --kill-after=5s "${ENGINE_TIMEOUT_SECONDS}s" \
-        bash "${PROJECT_DIR}/download-video.sh" \
+        bash "${PROJECT_DIR}/src/download-video.sh" \
         --mode video \
         --youtube-hls-firefox \
         --output-dir "${output_dir}" \

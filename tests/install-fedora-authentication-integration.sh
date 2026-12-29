@@ -33,7 +33,7 @@ prepare_fixture() {
     # install-fedora.sh is an executable, not a sourced library. Remove only
     # its final main invocation in the private test copy so the real functions
     # and constants can be exercised without a privileged transaction.
-    sed '$d' "${PROJECT_DIR}/install-fedora.sh" >"${library_copy}"
+    sed '$d' "${PROJECT_DIR}/src/install-fedora.sh" >"${library_copy}"
     chmod 0600 -- "${library_copy}"
 
     mkdir -p -- "${mock_bin}"
@@ -1385,7 +1385,7 @@ test_installer_account() {
         assert_status_split "${expected}" "${variant} installer checks identity before platform" \
             env PATH="${mock_bin}:/usr/bin:/bin" MOCK_KERNEL_ARCH=other MOCK_FEDORA_VERSION=45 \
             MOCK_ROOT_COMMAND_LOG="${TEST_ROOT}/entry-sudo.log" HOME="${TEST_ROOT}" \
-            bash "${PROJECT_DIR}/install-fedora.sh" "${arguments[@]}"
+            bash "${PROJECT_DIR}/src/install-fedora.sh" "${arguments[@]}"
         assert_equals "${diagnostic}" "${ASSERT_STDERR}" "${variant} installer refusal"
         assert_equals '' "${ASSERT_STDOUT}" "${variant} must not start installation"
         [[ -f ${TEST_ROOT}/entry-sudo.log && ! -s ${TEST_ROOT}/entry-sudo.log ]] \

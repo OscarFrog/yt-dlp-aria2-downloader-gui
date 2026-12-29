@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # ==============================================================================
 # Project     : yt-dlp-aria2-downloader-gui
-# File        : install-fedora.sh
+# File        : src/install-fedora.sh
 # Purpose     : Verify and install the Fedora RPM and required system dependencies.
 # ==============================================================================
 
@@ -309,9 +309,9 @@ resolve_rpm_signing_key() {
     if [[ ${signature_state} == signed ]]; then
         if [[ -f ${SCRIPT_DIR}/${RPM_SIGNING_KEY_NAME} && ! -L ${SCRIPT_DIR}/${RPM_SIGNING_KEY_NAME} ]]; then
             resolved_key="${SCRIPT_DIR}/${RPM_SIGNING_KEY_NAME}"
-        elif [[ -f ${SCRIPT_DIR}/packaging/keys/${RPM_SIGNING_KEY_NAME} &&
-            ! -L ${SCRIPT_DIR}/packaging/keys/${RPM_SIGNING_KEY_NAME} ]]; then
-            resolved_key="${SCRIPT_DIR}/packaging/keys/${RPM_SIGNING_KEY_NAME}"
+        elif [[ -f ${SCRIPT_DIR%/src}/packaging/keys/${RPM_SIGNING_KEY_NAME} &&
+            ! -L ${SCRIPT_DIR%/src}/packaging/keys/${RPM_SIGNING_KEY_NAME} ]]; then
+            resolved_key="${SCRIPT_DIR%/src}/packaging/keys/${RPM_SIGNING_KEY_NAME}"
         else
             error "RPM signing public key is missing: ${RPM_SIGNING_KEY_NAME}"
             exit 66

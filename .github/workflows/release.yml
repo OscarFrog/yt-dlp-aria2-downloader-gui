@@ -254,15 +254,15 @@ jobs:
           git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
           git merge-base --is-ancestor "${tag_commit}" origin/main
           version=${RELEASE_TAG#v}
-          reported_version=$(./download-video.sh --version)
+          reported_version=$(./src/download-video.sh --version)
           expected_reported_version="download-video.sh version ${version}"
           if [[ ${reported_version} != "${expected_reported_version}" ]]; then
             printf 'Error: release executable version mismatch: expected=%q actual=%q\n' \
               "${expected_reported_version}" "${reported_version}" >&2
             exit 65
           fi
-          grep -Fqx "readonly VERSION=\"${version}\"" download-video.sh
-          grep -Fqx "readonly APP_VERSION='${version}'" install-fedora.sh
+          grep -Fqx "readonly VERSION=\"${version}\"" src/download-video.sh
+          grep -Fqx "readonly APP_VERSION='${version}'" src/install-fedora.sh
           grep -Fq "development version is **${version}**." README.md
           grep -Fq "développement actuelle est la **${version}**." README.fr.md
           python3 -B scripts/check-push-version.py coherence
@@ -483,7 +483,7 @@ jobs:
           PREVIOUS_COMMIT: ${{ steps.previous.outputs.commit }}
         shell: bash
         run: |
-          bash scripts/verify-previous-packages.sh "${PREVIOUS_TAG}" "${PREVIOUS_COMMIT}"
+          bash scripts/release/verify-previous-packages.sh "${PREVIOUS_TAG}" "${PREVIOUS_COMMIT}"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: artifact
@@ -543,7 +543,7 @@ jobs:
           mkdir -p dist
           git archive --format=zip --prefix="${package}/" --output="dist/${package}.zip" HEAD
           unzip -t "dist/${package}.zip"
-          python3 -I scripts/verify-source-archive.py "dist/${package}.zip" "${package}/" "$(git rev-parse HEAD)"
+          python3 -I scripts/release/verify-source-archive.py "dist/${package}.zip" "${package}/" "$(git rev-parse HEAD)"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: artifact
         with:
@@ -1056,7 +1056,7 @@ jobs:
           chmod 0640 "${wrong_rpm}"
           set +e
           runuser -u qualification -- env -i HOME="${INSTALLER_HOME}" PATH=/usr/bin:/usr/sbin TMPDIR=/var/tmp LC_ALL=C \
-            bash ./install-fedora.sh "${wrong_rpm}" >"${log}" 2>&1
+            bash ./src/install-fedora.sh "${wrong_rpm}" >"${log}" 2>&1
           status=$?
           set -e
 
@@ -1079,7 +1079,7 @@ jobs:
           visudo -cf tests/install-fedora-ci.sudoers
           install -m 0440 tests/install-fedora-ci.sudoers /etc/sudoers.d/yt-rpm-qualification
           runuser -u qualification -- env -i HOME="${INSTALLER_HOME}" PATH=/usr/bin:/usr/sbin TMPDIR=/var/tmp \
-            bash ./install-fedora.sh "${packages[0]}"
+            bash ./src/install-fedora.sh "${packages[0]}"
       - name: Validate installed environment
         shell: bash
         run: |
@@ -1205,7 +1205,7 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          install -m 0755 -- install-fedora.sh dist/install-fedora.sh
+          install -m 0755 -- src/install-fedora.sh dist/install-fedora.sh
           install -m 0644 -- packaging/keys/RPM-GPG-KEY-OscarFrog dist/RPM-GPG-KEY-OscarFrog
           cd dist
           payloads=(
@@ -1365,7 +1365,7 @@ jobs:
         run: |
           set -Eeuo pipefail
 
-          install -m 0755 -- install-fedora.sh expected/install-fedora.sh
+          install -m 0755 -- src/install-fedora.sh expected/install-fedora.sh
           install -m 0644 -- \
             packaging/keys/RPM-GPG-KEY-OscarFrog \
             expected/RPM-GPG-KEY-OscarFrog

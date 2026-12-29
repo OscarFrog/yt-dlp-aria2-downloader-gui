@@ -35,7 +35,7 @@ import urllib.response
 from pathlib import Path
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[1] / "src"
 SPEC = importlib.util.spec_from_file_location("art_tracks", ROOT / "private-art-tracks.py")
 ARTE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ARTE)
@@ -166,6 +166,17 @@ class CatalogueTests(unittest.TestCase):
                 catalogue = self.catalogue()
                 with self.assertRaisesRegex(ARTE.ArteError, "Video format identifier"):
                     self.apply(catalogue, ARTE.choose(catalogue))
+
+    def test_selected_format_ids_must_differ_even_with_distinct_extensions(self):
+        """The selection uses identifiers alone, regardless of component file names."""
+        video = self.plan["requested_downloads"][0]["requested_formats"][0]
+        audio = next(item for item in self.plan["formats"] if item.get("language") == "ja")
+        audio.update(format_id=video["format_id"], ext="m4a")
+        catalogue = self.catalogue()
+        choice = ARTE.choose(catalogue, audio_mode="custom", audios=["ja"], subtitle_mode="none")
+        reason = r"^Selected formats do not have distinct identifiers\Z"
+        with self.assertRaisesRegex(ARTE.ArteError, reason):
+            self.apply(catalogue, choice)
 
     def coherent_alias_catalogue(self):
         # This separate synthetic case has reliable Japanese metadata. A
@@ -2408,6 +2419,29 @@ class CatalogueTests(unittest.TestCase):
                 sources = catalogue["_private"]["subtitles"]
                 self.assertEqual(sources["de-forced"]["source"]["url"], ordinary["url"])
                 self.assertNotIn(adapted["url"], json.dumps(sources))
+
+    def test_audio_plan_requires_an_audio_codec_on_the_chosen_track(self):
+        """A format with no video can explicitly lack audio too."""
+        audio = next(item for item in self.plan["formats"] if item.get("language") == "ja")
+        audio["acodec"] = "none"
+        self.plan["requested_downloads"] = [dict(audio, filename="/private/example.mp4")]
+        reason = r"^Audio selection lacks a usable local format\Z"
+        with self.assertRaisesRegex(ARTE.ArteError, reason):
+            ARTE.audio_plan(self.plan, self.fetch)
+
+    def test_audio_replay_rechecks_the_role_of_the_bound_track(self):
+        """A matching replay must independently satisfy the audio policy."""
+        plan = ARTE.audio_plan(self.plan, self.fetch)
+        track = plan["formats"][0]
+        track["visual_impaired"] = plan["visual_impaired"] = True
+        binding = plan["arte_audio_selection"]
+        binding["source_identity"] = ARTE.source_identity(track, binding["evidence"])
+        root = {k: v for k, v in plan.items()
+                if k not in ("webpage_url", "original_url", "formats", "requested_downloads")}
+        replay = dict(root, formats=[root], requested_downloads=[{}])
+        reason = r"^An accessibility track is forbidden by engine policy\Z"
+        with self.assertRaisesRegex(ARTE.ArteError, reason):
+            ARTE.check_audio_replay(plan, replay)
 
     def test_no_accessibility_fallback_in_audio_only_or_video(self):
         self.add_audio("Commentaire", "public.accessibility.describes-video", "described")

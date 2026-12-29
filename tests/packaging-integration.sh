@@ -32,7 +32,7 @@ for command_name in desktop-file-validate readlink stat; do
     }
 done
 
-version_output=$("${PROJECT_DIR}/download-video.sh" --version)
+version_output=$("${PROJECT_DIR}/src/download-video.sh" --version)
 version=${version_output##* }
 [[ ${version} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
     || fail "Invalid project version: ${version}"
@@ -204,14 +204,14 @@ test_install_tree_source_identity() {
 
     # Only the intended source contains the first input. A wrong parent
     # fails on that file, not on the deliberately absent second one.
-    mkdir -p -- "${source_dir}/packaging" "${root}/source/packaging"
+    mkdir -p -- "${source_dir}/packaging" "${source_dir}/src" "${root}/source/packaging"
     cp -- "${PROJECT_DIR}/packaging/install-tree.sh" "${source_dir}/packaging/"
-    : >"${source_dir}/download-video.sh"
+    : >"${source_dir}/src/download-video.sh"
     for search in '' . "${root}/source"; do
         assert_status_split 66 'install-tree resolves its own source root' \
             env -C "${source_dir}" "CDPATH=${search}" bash packaging/install-tree.sh \
             "${stage}" "${version}" /usr/libexec/yt-dlp-aria2-downloader
-        assert_equals 'Error: required packaging input is absent: download-video-gui.sh' \
+        assert_equals 'Error: required packaging input is absent: src/download-video-gui.sh' \
             "${ASSERT_STDERR}" 'only the second input is missing'
         [[ ! -e ${stage} && ! -L ${stage} ]] || fail 'Incomplete source created a staging directory.'
     done

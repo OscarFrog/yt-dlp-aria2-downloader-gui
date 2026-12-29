@@ -3,7 +3,7 @@
 Manage portable desktop-launcher files through anchored directory descriptors.
 
 Project: yt-dlp-aria2-downloader-gui
-Repository path: private-launcher-manager.py
+Repository path: src/private-launcher-manager.py
 
 The helper opens every XDG path component without following symbolic links,
 keeps the managed directories open across each transaction, and performs all

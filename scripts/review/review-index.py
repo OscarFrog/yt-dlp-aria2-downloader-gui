@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""yt-dlp-aria2-downloader-gui: scripts/review-index.py.
+"""yt-dlp-aria2-downloader-gui: scripts/review/review-index.py.
 
 Compare, index and locate private review records without changing the scan collector.
 Only the reviewed sibling driver supplies syntax and receipt validation.

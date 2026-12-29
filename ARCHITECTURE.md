@@ -39,18 +39,24 @@ flowchart TD
     validate --> result[Final media and private result record]
 ```
 
-`download-video.sh` is the single source of truth for application version and
+`src/download-video.sh` is the single source of truth for application version and
 download behavior. The GUI collects a request and supervises the engine; it
 does not implement a second download pipeline.
 
 ## Entrypoints and installed layout
 
+In the source tree, keep the application entry points and their private
+helpers together in `src/`. Resolve the portable icon and public keys from
+`packaging/` at the repository root. The RPM still installs the programs
+side by side in its private directory. The standalone Fedora installer and
+its public key remain adjacent release assets.
+
 | Interface | Source | Installed form | Responsibility |
 | --- | --- | --- | --- |
-| Graphical | `download-video-gui.sh` | `/usr/bin/yt-dlp-aria2-downloader-gui` symlink | Collect one request, supervise it, render progress, and report the result |
-| Command line | `download-video.sh` | `/usr/bin/yt-dlp-aria2-downloader` symlink | Validate inputs and runtimes, select transport, download, validate, and publish one result |
-| Portable launcher management | `install-gui.sh` plus `private-launcher-manager.py` | Run from a Git checkout or ZIP | Validate the request, then install or remove the current user's desktop launcher through anchored filesystem operations |
-| Fedora bootstrap | `install-fedora.sh` | Published beside release packages | Authenticate a release RPM on Fedora 45, install dependencies and the package, then prepare managed runtimes |
+| Graphical | `src/download-video-gui.sh` | `/usr/bin/yt-dlp-aria2-downloader-gui` symlink | Collect one request, supervise it, render progress, and report the result |
+| Command line | `src/download-video.sh` | `/usr/bin/yt-dlp-aria2-downloader` symlink | Validate inputs and runtimes, select transport, download, validate, and publish one result |
+| Portable launcher management | `src/install-gui.sh` plus `src/private-launcher-manager.py` | Run from a Git checkout or ZIP | Validate the request, then install or remove the current user's desktop launcher through anchored filesystem operations |
+| Fedora bootstrap | `src/install-fedora.sh` | Published beside release packages | Authenticate a release RPM on Fedora 45, install dependencies and the package, then prepare managed runtimes |
 
 The engine, GUI, progress monitor, runtime manager and Fedora installer select their own
 exit statuses for invalid input or failed startup. A failed diagnostic write
@@ -250,7 +256,7 @@ claiming post-return immutability.
 
 ## Graphical session lifecycle
 
-`download-video-gui.sh` supervises one download session:
+`src/download-video-gui.sh` supervises one download session:
 
 1. Resolve physical GUI temporary, XDG configuration, and state paths; accept
    only system/current-user-owned chains whose shared writable components use
@@ -295,7 +301,7 @@ claiming post-return immutability.
    The new log must be empty with a single link. Replay a pending signal
    after accepting or rejecting each path. This assumes a trusted allocator
    and does not protect against a later replacement by the same UID.
-4. With shell job control explicitly disabled, start `download-video.sh` as the
+4. With shell job control explicitly disabled, start `src/download-video.sh` as the
    directly supervised leader of a dedicated session using no-fork
    `setsid --wait`; the registered PID, PGID, and SID are therefore identical.
    The GUI passes the URL through `--url-file`. Both entry points disable
@@ -309,7 +315,7 @@ claiming post-return immutability.
    Only the success dialog checks the marker. It uses fixed text and ignores
    log messages. The CLI warns on standard error after publication.
 5. Feed the private live log to a separately supervised
-   `progress-monitor.sh`, which emits Zenity's numeric/text protocol through a
+   `src/progress-monitor.sh`, which emits Zenity's numeric/text protocol through a
    private mode-`0600` FIFO. Before launching either child the GUI opens
    both directions on one descriptor. Each child reopens its own direction
    through `/proc/self/fd` and closes the inherited descriptor. The parent
@@ -499,7 +505,7 @@ to the current single native-audio profile.
 
 ## Engine pipeline
 
-`download-video.sh` owns the end-to-end download contract:
+`src/download-video.sh` owns the end-to-end download contract:
 
 1. Parse one URL from a direct argument or a private `--url-file`; stdin is not
    a URL input interface. Reject
@@ -850,10 +856,13 @@ and thread start ticks must be decimal before they can identify a generation.
 A zombie thread leader remains active while
 any sibling thread can still use resources.
 
-The engine and GUI load `private-process-signals.sh` beside the physical
-entry point. The library checks for absent process directories, absent groups
-and quiescent threads. It also provides identity-bound signaling and escalation.
-Both entry points require the group and thread checks before launching work.
+The engine and GUI load `src/private-process-signals.sh` beside the physical
+entry point. The library checks session leaders, absent process directories,
+absent groups and quiescent threads. It also provides identity-bound signaling
+and escalation. Both entry points require the leader, group and thread checks
+before launching work. The leader check reads a single record and returns
+the start time only after verifying the process group, session and any
+expected parent.
 Each caller validates its own group ID and owns its traps, grace periods and
 cleanup decisions. The CLI sentinel runs in a separate shell and keeps its
 own thread check.
@@ -867,11 +876,11 @@ name in a complete LF-terminated procfs stat record on explicit spaces.
 A signal handler can inherit the temporary IFS of an interrupted read.
 That must not change the process identity check. A newline or closing
 parenthesis inside a member name does not change its session or start ticks.
-Token-only leader authentication retains
-its stricter multiline-name refusal. Incomplete evidence never grants
-delivery authority or confirms that the last consumer has exited.
+Only the GUI requires a single-line leader name when it has no confirmed
+parent. Incomplete evidence never grants delivery authority or confirms
+that the last consumer has exited.
 
-Timed runtime and FFprobe commands use `private-process-supervisor.py`. It
+Timed runtime and FFprobe commands use `src/private-process-supervisor.py`. It
 remains in its caller's outer SID. Its direct child resets signal dispositions
 with shutdown signals blocked, creates a private SID and checks that its owner
 is still the parent before unblocking and executing the command. Cancellation
@@ -1245,7 +1254,7 @@ engine's completion marker. The helper must succeed. Path and classification
 replies end with LF. Reservation and build receipts end with their own dot
 and no trailing bytes. Only the reader uses the C locale for byte counting.
 
-`private-aria2-plan.py` provides the shared storage allocator and these transport commands:
+`src/private-aria2-plan.py` provides the shared storage allocator and these transport commands:
 
 - `resource-plan` derives normalized filename-family locks and the full
   media/request/format/profile resume binding, and writes the private frozen
@@ -1650,7 +1659,7 @@ line, including one left by an extra final LF, and any unrecognized field.
 
 ### Track catalogue, selection and assembly
 
-`private-art-tracks.py` owns the selection policy identifier. The transfer
+`src/private-art-tracks.py` owns the selection policy identifier. The transfer
 classifier loads it only for a provider plan requiring this binding. The
 media validator reads it from the same adjacent module used for track roles.
 An obsolete binding requires a new selection. The engine validates the
@@ -1670,7 +1679,7 @@ suffixes such as `-forced` and `-acc` describe roles separately.
 For video accepted by the track-selection helper, the GUI starts the ordinary
 supervised engine with private `--track-catalog` and `--track-selection` paths.
 After metadata extraction the
-engine calls `private-art-tracks.py` inside a timed supervised worker. The
+engine calls `src/private-art-tracks.py` inside a timed supervised worker. The
 helper reads the HLS rendition metadata, normalizes languages and roles,
 excludes hearing-impaired subtitles, comfort audio and audio description before
 ranking or deduplication, and identifies exact aliases without fetching subtitles.
@@ -1872,7 +1881,7 @@ both native passes. Native preflight rechecks the reserved family against its
 admitted ownership snapshot, including late subtitle/conversion collisions;
 a refused foreign resource invalidates resume authority before cleanup.
 
-`private-art-subtitle.py` builds cue references independently of FFmpeg.
+`src/private-art-subtitle.py` builds cue references independently of FFmpeg.
 Its bounded UTF-8 parser handles BOM/line endings, cue IDs, text entities,
 basic text markup, NOTE, unused STYLE/REGION and overlapping cues. WebVTT and
 SRT readers consume runs of blank separator lines together after normalizing
@@ -1933,7 +1942,7 @@ references remain in the private metadata session until the normal cleanup.
 This data policy follows the [WebVTT specification](https://www.w3.org/TR/webvtt1/)
 and the timestamp-map boundary in [HLS section 3.5](https://www.rfc-editor.org/rfc/rfc8216#section-3.5).
 
-`private-art-media.py` probes the assembled intermediate before a local copy
+`src/private-art-media.py` probes the assembled intermediate before a local copy
 remux. It checks exactly one content video and the planned audio/subtitle
 counts and packet evidence; unexpected tracks cannot be hidden by mapping.
 The multitrack yt-dlp merger uses copyts with negative-timestamp adjustment
@@ -2090,7 +2099,7 @@ are not appended to progress messages, which retain speed and ETA. The later
 `MediaPublication` postprocessor event announces the final destination copy.
 
 The GUI captures the engine's human diagnostics and machine records in one
-private live log. `progress-monitor.sh` tails that log and maintains a monotonic
+private live log. `src/progress-monitor.sh` tails that log and maintains a monotonic
 display model for yt-dlp native downloads, aria2 direct transfers, yt-dlp
 post-processing, and FFmpeg remux progress.
 
@@ -2212,7 +2221,7 @@ explicit compatibility decision, and test producer/consumer fixtures together.
 
 ## Managed runtimes and persistent state
 
-`runtime-manager.sh` manages yt-dlp and Deno under:
+`src/runtime-manager.sh` manages yt-dlp and Deno under:
 
 ```text
 ${XDG_DATA_HOME:-$HOME/.local/share}/yt-dlp-aria2-downloader/runtime/
@@ -2731,7 +2740,7 @@ that tree:
 
 The RPM jobs test install/remove/reinstall and an upgrade from the
 previous immutable release. Each workflow selects its own predecessor, then
-its read-only job runs `scripts/verify-previous-packages.sh` to bind the RPM
+its read-only job runs `scripts/release/verify-previous-packages.sh` to bind the RPM
 and checksum manifest to that release, source commit and signing workflow.
 The receiving upgrade job checks the transferred digest and RPM signature.
 Package assembly intentionally installs current
@@ -3049,7 +3058,7 @@ The read-only `source-context` API binds automation to main, target and tag
 identities without preparing a bump. `next-version` is an explicit release
 planning recommendation from numeric tags and an already prepared main version,
 not a mandatory version derived from working branches. The offline
-`scripts/prepare-source-version.py` retains an unpublished target or prepares an
+`scripts/release/prepare-source-version.py` retains an unpublished target or prepares an
 explicitly selected new one across seven carriers, preserving modes and
 rolling back controlled errors. Repeating the same target is a no-op.
 

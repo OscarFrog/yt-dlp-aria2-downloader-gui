@@ -2387,7 +2387,7 @@ body = source.split("<<'PY_EXISTING_ASSEMBLED'\n", 1)[1].split("\nPY_EXISTING_AS
 function = next(node for node in ast.parse(body).body
                 if isinstance(node, ast.FunctionDef) and node.name == "capture_engine")
 implementation = compile(ast.Module(body=[function], type_ignores=[]), "real-tool-supervision", "exec")
-engine_source = (project / "download-video.sh").read_text(encoding="utf-8")
+engine_source = (project / "src/download-video.sh").read_text(encoding="utf-8")
 if not engine_source.endswith('main "$@"\n'):
     raise AssertionError("engine entrypoint changed")
 engine_source = engine_source[:-len('main "$@"\n')]
@@ -2399,7 +2399,7 @@ if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
 with tempfile.TemporaryDirectory(prefix="real-tool-supervision-") as directory:
     base = Path(directory)
     engine = base / "engine.sh"
-    engine.write_text(engine_source + "\n" + (project / "private-process-signals.sh").read_text() + "\n" + traps + '''
+    engine.write_text(engine_source + "\n" + (project / "src/private-process-signals.sh").read_text() + "\n" + traps + '''
 OUTPUT_LOCK_ROOT=$1
 export ENGINE_FIXTURE_PID=$$
 run_supervised_command python3 "$2"
@@ -3136,7 +3136,7 @@ with tempfile.TemporaryDirectory(prefix="real-tool-optimization-") as directory:
         case = root / label
         case.mkdir()
         project = case / "project"
-        project.mkdir()
+        (project / "src").mkdir(parents=True)
         media = case / "media"
         media.mkdir()
         # The extracted qualification needs only inert DASH and HLS paths
@@ -3150,7 +3150,7 @@ with tempfile.TemporaryDirectory(prefix="real-tool-optimization-") as directory:
         hls.mkdir(parents=True)
         for index in range(3):
             (hls / f"segment-{index:03d}.ts").touch()
-        (project / "download-video.sh").write_text(engine_source, encoding="ascii")
+        (project / "src/download-video.sh").write_text(engine_source, encoding="ascii")
         # The unisolated mutant must cross the repeated-output assertions and
         # reach this first encoder. Its fixed failure bounds that proof before
         # later HLS witnesses, whose live-process contract this inert engine
@@ -3828,7 +3828,7 @@ stubs += f'mock_engine_internal_record_cleanup() {{ mock_dispatch_record {compos
 leaf = f"yt-dlp-aria2-downloader-{os.geteuid()}"
 cache = tempfile.gettempdir()
 probe = subprocess.run(
-    [sys.executable, "-IB", str(tests.parent / "private-aria2-plan.py"), "private-root", "--disk"],
+    [sys.executable, "-IB", str(tests.parent / "src/private-aria2-plan.py"), "private-root", "--disk"],
     env=dict(os.environ, HOME="", XDG_CACHE_HOME=cache),
     check=True, capture_output=True, timeout=10,
 )
@@ -3841,8 +3841,9 @@ with tempfile.TemporaryDirectory(prefix="mock-dispatch-", dir=parent) as directo
     project = root / "project"
     library_root = project / "tests/lib"
     library_root.mkdir(parents=True)
+    (project / "src").mkdir()
     for name in ("download-video.sh", "private-aria2-plan.py", "private-process-supervisor.py", "private-process-signals.sh"):
-        shutil.copy2(tests.parent / name, project / name)
+        shutil.copy2(tests.parent / "src" / name, project / "src" / name)
     for name in ("assert.sh", "test-runner.sh"):
         shutil.copy2(tests / "lib" / name, library_root / name)
     for name in ("process-observer.py", "observer_build.py"):
@@ -4020,7 +4021,8 @@ stubs += "".join(f"{name}() {{ plan_step {name}; }}\n" for name in declared)
 with tempfile.TemporaryDirectory(prefix="plan-dispatch-") as directory:
     root = Path(directory)
     (root / "tests/lib").mkdir(parents=True)
-    (root / "private-aria2-plan.py").touch()
+    (root / "src").mkdir()
+    (root / "src/private-aria2-plan.py").touch()
     shutil.copyfile(tests / "lib/assert.sh", root / "tests/lib/assert.sh")
     specimen = root / "tests" / suite.name
     specimen.write_text(source.removesuffix(entry) + stubs + entry, encoding="utf-8")
@@ -4598,7 +4600,7 @@ source = runner.read_text()
 match = re.search(r"<<'PY_DOCTOR_PRIVATE_TEMP'\n(.*?)\nPY_DOCTOR_PRIVATE_TEMP\n", source, re.S)
 assert match is not None, 'missing actual private-path doctor probe'
 probe = match[1]
-helper = runner.parent.parent / 'private-aria2-plan.py'
+helper = runner.parent.parent / 'src/private-aria2-plan.py'
 # Only ownership observations are modeled; real descriptor traversal, modes,
 # symlink refusal and the production helper predicates remain under test.
 # A fixed effective UID keeps these oracles independent of the runner's UID.

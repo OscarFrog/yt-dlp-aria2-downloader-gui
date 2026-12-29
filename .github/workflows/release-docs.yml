@@ -154,11 +154,11 @@ jobs:
           fi
           git checkout --detach "${base_sha}"
           git merge-base --is-ancestor "${RELEASE_SHA}" "${main_sha}"
-          python3 -B scripts/update-published-version.py "${version}"
+          python3 -B scripts/release/update-published-version.py "${version}"
           printf 'version=%s\n' "${version}" >>"${GITHUB_OUTPUT}"
           # An idempotent update produces no source commit.
           if [[ -z $(git diff --name-only --no-renames) ]]; then
-            python3 -B scripts/update-published-version.py --check "${version}"
+            python3 -B scripts/release/update-published-version.py --check "${version}"
             printf '%s\n' 'update=false' >>"${GITHUB_OUTPUT}"
             printf '%s\n' 'Published release documentation already matches the release.'
             exit 0
@@ -175,7 +175,7 @@ jobs:
           git diff --name-only --no-renames | LC_ALL=C sort >"${changed_paths}"
           cmp -s -- "${expected_paths}" "${changed_paths}"
           [[ -z $(git diff --summary) ]]
-          python3 -B scripts/update-published-version.py --check "${version}"
+          python3 -B scripts/release/update-published-version.py --check "${version}"
           python3 -B scripts/check-push-version.py coherence
           git diff --check
           bash ./test-static.sh
@@ -309,7 +309,7 @@ jobs:
           paths=(README.fr.md README.md test-static.sh)
           sha256sum -- "${paths[@]}" >"${RUNNER_TEMP}/release-docs-base-tree.sha256"
           # Recompute on a fresh base before applying or executing any candidate bytes.
-          python3 -B scripts/update-published-version.py "${RELEASE_VERSION}"
+          python3 -B scripts/release/update-published-version.py "${RELEASE_VERSION}"
           [[ -n $(git diff --name-only --no-renames) ]]
           expected_patch=$(mktemp)
           trap 'rm -f -- "${expected_patch}"' EXIT
@@ -317,7 +317,7 @@ jobs:
           cmp -s -- "${expected_patch}" "${handoff_dir}/release-docs.patch"
           [[ -z $(git diff --summary) ]]
           git diff --check
-          python3 -B scripts/update-published-version.py --check "${RELEASE_VERSION}"
+          python3 -B scripts/release/update-published-version.py --check "${RELEASE_VERSION}"
           python3 -B scripts/check-push-version.py coherence
 
       - name: Install complete-validation dependencies
@@ -451,9 +451,9 @@ jobs:
               "repos/${GITHUB_REPOSITORY}/contents/${path}?ref=${base_sha}" >"${base_tree_dir}/${path}"
           done
           gh api -H 'Accept: application/vnd.github.raw+json' \
-            "repos/${GITHUB_REPOSITORY}/contents/download-video.sh?ref=${base_sha}" >"${base_tree_dir}/base-engine.txt"
+            "repos/${GITHUB_REPOSITORY}/contents/src/download-video.sh?ref=${base_sha}" >"${base_tree_dir}/base-engine.txt"
           gh api -H 'Accept: application/vnd.github.raw+json' \
-            "repos/${GITHUB_REPOSITORY}/contents/download-video.sh?ref=${main_sha}" >"${base_tree_dir}/main-engine.txt"
+            "repos/${GITHUB_REPOSITORY}/contents/src/download-video.sh?ref=${main_sha}" >"${base_tree_dir}/main-engine.txt"
           gh api "repos/${GITHUB_REPOSITORY}/git/commits/${base_sha}" >"${base_tree_dir}/base-commit.json"
           base_tree_sha=$(jq -er '.tree.sha | select(test("^[0-9a-f]{40}$"))' "${base_tree_dir}/base-commit.json")
           gh api "repos/${GITHUB_REPOSITORY}/git/trees/${base_tree_sha}?recursive=true" >"${base_tree_dir}/base-tree.json"

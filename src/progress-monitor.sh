@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # ==============================================================================
 # Project     : yt-dlp-aria2-downloader-gui
-# File        : progress-monitor.sh
+# File        : src/progress-monitor.sh
 # Purpose     : Convert downloader events into a unified Zenity progress stream.
 # ==============================================================================
 

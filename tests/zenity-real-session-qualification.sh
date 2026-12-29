@@ -11,7 +11,7 @@ umask 077
 
 PROJECT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly PROJECT_DIR
-readonly GUI="${PROJECT_DIR}/download-video-gui.sh"
+readonly GUI="${PROJECT_DIR}/src/download-video-gui.sh"
 
 SESSION_ROOT=''
 GUI_PID=''

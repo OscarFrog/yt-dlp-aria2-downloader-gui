@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""yt-dlp-aria2-downloader-gui scripts/review-rust.py validates Rust syntax reports."""
+"""yt-dlp-aria2-downloader-gui scripts/review/review-rust.py validates Rust syntax reports."""
 
 from array import array
 from bisect import bisect_right

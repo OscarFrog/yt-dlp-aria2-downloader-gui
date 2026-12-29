@@ -99,13 +99,13 @@ write_fake_gui() {
 test_installer_initial_installation() {
     local actual_exec expected_exec gio_start gio_timeout
 
-    [[ -x ${PROJECT_DIR}/install-gui.sh ]] \
+    [[ -x ${PROJECT_DIR}/src/install-gui.sh ]] \
         || fail 'install-gui.sh is not executable in the source tree.'
 
     mkdir -p -- "${COPIED_PROJECT}"
     cp -- \
-        "${PROJECT_DIR}/install-gui.sh" \
-        "${PROJECT_DIR}/private-launcher-manager.py" \
+        "${PROJECT_DIR}/src/install-gui.sh" \
+        "${PROJECT_DIR}/src/private-launcher-manager.py" \
         "${COPIED_PROJECT}/"
     write_fake_gui "${COPIED_PROJECT}/download-video-gui.sh"
     chmod +x -- "${COPIED_PROJECT}/install-gui.sh"
@@ -284,9 +284,9 @@ test_installer_source_directory_bytes() {
     local bin="${TEST_ROOT}/line-break-source-bin"
 
     mkdir -- "${project}" "${bin}"
-    cp -- "${PROJECT_DIR}/install-gui.sh" \
-        "${PROJECT_DIR}/private-launcher-manager.py" \
-        "${PROJECT_DIR}/download-video-gui.sh" "${project}/"
+    cp -- "${PROJECT_DIR}/src/install-gui.sh" \
+        "${PROJECT_DIR}/src/private-launcher-manager.py" \
+        "${PROJECT_DIR}/src/download-video-gui.sh" "${project}/"
     # Stop at the first sibling import, before opening any dialog.
     printf '%s\n' '#!/usr/bin/env bash' 'exit 99' >"${bin}/zenity"
     chmod 700 -- "${bin}/zenity"
@@ -309,6 +309,35 @@ EOF_GUI_SOURCE
     assert_no_launcher_leaves_at "${data_home}" 'LF source uninstall'
     assert_no_install_temporary_files_at "${data_home}" 'LF source cleanup'
     printf '%s\n' 'Installer and GUI preserved the source directory ending in LF.'
+}
+
+test_installer_source_layout_update() {
+    local project="${TEST_ROOT}/portable checkout"
+    local data_home="${TEST_ROOT}/layout-data"
+    local link="${data_home}/yt-dlp-aria2-downloader/launch"
+    local icon='yt-dlp-aria2-downloader.svg'
+
+    mkdir -p -- "${project}/src" "${project}/packaging/icons"
+    cp -- "${PROJECT_DIR}/src/install-gui.sh" "${PROJECT_DIR}/src/private-launcher-manager.py" "${project}/"
+    write_fake_gui "${project}/download-video-gui.sh"
+    assert_status 0 'install from a flat checkout' \
+        env XDG_DATA_HOME="${data_home}" bash "${project}/install-gui.sh" install
+    assert_link_target "${link}" "${project}/download-video-gui.sh" 'flat checkout launcher'
+
+    # A checkout update leaves the old target dangling. The embedded fallback
+    # icon must not hide a lookup in src/packaging instead of packaging.
+    mv -- "${project}"/{download-video-gui.sh,install-gui.sh,private-launcher-manager.py} "${project}/src/"
+    printf '%s\n' '<svg xmlns="http://www.w3.org/2000/svg"><title>Layout test</title></svg>' \
+        >"${project}/packaging/icons/${icon}"
+    assert_status 0 'refresh launcher after the scripts move into src' \
+        env XDG_DATA_HOME="${data_home}" bash "${project}/src/install-gui.sh" install
+    assert_link_target "${link}" "${project}/src/download-video-gui.sh" 'updated checkout launcher'
+    cmp -- "${project}/packaging/icons/${icon}" "${data_home}/icons/hicolor/scalable/apps/${icon}" \
+        || fail 'The updated launcher did not use the project icon.'
+    assert_status 0 'remove launcher from the new layout' \
+        env XDG_DATA_HOME="${data_home}" bash "${project}/src/install-gui.sh" uninstall
+    assert_no_launcher_leaves_at "${data_home}" 'updated checkout uninstall'
+    assert_no_install_temporary_files_at "${data_home}" 'updated checkout cleanup'
 }
 
 test_installer_failure_modes() {
@@ -385,7 +414,7 @@ PYTHON_INSTALLER_STDERR
 
     readonly MISSING_PROJECT="${TEST_ROOT}/missing-gui-project"
     mkdir -p -- "${MISSING_PROJECT}"
-    cp -- "${PROJECT_DIR}/install-gui.sh" "${MISSING_PROJECT}/"
+    cp -- "${PROJECT_DIR}/src/install-gui.sh" "${MISSING_PROJECT}/"
     chmod +x -- "${MISSING_PROJECT}/install-gui.sh"
     assert_status 1 'installation rejects a missing GUI script' \
         env XDG_DATA_HOME="${TEST_ROOT}/missing-data" \
@@ -2475,7 +2504,7 @@ PYTHON_TRANSACTION_ROLLBACKS
 }
 
 test_installer_directory_descriptor_ownership() {
-    python3 -I -B - "${PROJECT_DIR}/private-launcher-manager.py" "${TEST_ROOT}" <<'PY_DIRECTORY_OWNERSHIP'
+    python3 -I -B - "${PROJECT_DIR}/src/private-launcher-manager.py" "${TEST_ROOT}" <<'PY_DIRECTORY_OWNERSHIP'
 import errno
 import importlib.util
 import io
@@ -2684,7 +2713,7 @@ PY_DIRECTORY_OWNERSHIP
 }
 
 test_validator_descendant_quiescence() {
-    python3 -I -B - "${PROJECT_DIR}/private-launcher-manager.py" "${TEST_ROOT}" <<'PY_VALIDATOR_DESCENDANTS'
+    python3 -I -B - "${PROJECT_DIR}/src/private-launcher-manager.py" "${TEST_ROOT}" <<'PY_VALIDATOR_DESCENDANTS'
 import ctypes
 import importlib.util
 import os
@@ -4451,6 +4480,7 @@ main() {
     test_installer_initial_installation
     test_installer_reinstallation
     test_installer_source_directory_bytes
+    test_installer_source_layout_update
     test_installer_failure_modes
     test_installer_ancestor_directory_policy
     test_installer_uninstall_symlink_boundaries

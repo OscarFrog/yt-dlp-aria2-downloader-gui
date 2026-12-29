@@ -140,7 +140,7 @@ source "${PROJECT_DIR}/tests/lib/mock-common.sh"
 case ${MOCK_GROUP} in
     all | engine | engine-network)
         mock_disk_parent=$(HOME='' XDG_CACHE_HOME="${TMPDIR:-/tmp}" \
-            python3 -IB "${PROJECT_DIR}/private-aria2-plan.py" private-root --disk)
+            python3 -IB "${PROJECT_DIR}/src/private-aria2-plan.py" private-root --disk)
         TMPDIR="${mock_disk_parent}" create_mock_test_root
         ;;
     *) create_mock_test_root ;;
@@ -174,7 +174,7 @@ readonly GUI_SIGNAL_REGISTRATION_UNDER_TEST="${MOCK_BIN}/gui-signal-registration
 readonly GUI_GROUP_DESCENDANT_UNDER_TEST="${MOCK_BIN}/gui-group-descendant-under-test"
 readonly GUI_GROUP_CHILD_UNDER_TEST="${MOCK_BIN}/gui-group-child-under-test"
 readonly CLI_SIGNAL_REGISTRATION_UNDER_TEST="${MOCK_BIN}/cli-signal-registration-under-test"
-export MOCK_GUI_REAL="${PROJECT_DIR}/download-video-gui.sh"
+export MOCK_GUI_REAL="${PROJECT_DIR}/src/download-video-gui.sh"
 export MOCK_GUI_SCENARIO_TIMEOUT_SECONDS=${GUI_SCENARIO_TIMEOUT_SECONDS}
 mkdir -p -- \
     "${MOCK_BIN}" "${OUTPUT_DIR}" "${HOME_DIR}" "${RUNTIME_DIR}" \

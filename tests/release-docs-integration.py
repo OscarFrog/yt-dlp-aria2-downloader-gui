@@ -26,8 +26,8 @@ from unittest import mock
 
 PROJECT = Path(__file__).resolve().parents[1]
 SOURCE_PATHS = (
-    "CHANGELOG.md", "README.fr.md", "README.md", "download-video.sh",
-    "install-fedora.sh", "packaging/rpm/yt-dlp-aria2-downloader-gui.spec", "test-static.sh",
+    "CHANGELOG.md", "README.fr.md", "README.md", "src/download-video.sh",
+    "src/install-fedora.sh", "packaging/rpm/yt-dlp-aria2-downloader-gui.spec", "test-static.sh",
 )
 PATHS = ("README.fr.md", "README.md", "test-static.sh")
 MAIN, TARGET, RELEASE, TREE = (letter * 40 for letter in "abcd")
@@ -251,7 +251,7 @@ class ReleaseDocsReplay(unittest.TestCase):
     @staticmethod
     def command(script, *arguments):
         return subprocess.run(
-            ["python3", "-B", str(PROJECT / "scripts" / script), *map(str, arguments)],
+            ["python3", "-B", str(PROJECT / "scripts/release" / script), *map(str, arguments)],
             capture_output=True, text=True, timeout=15, check=True,
         )
 
@@ -261,8 +261,8 @@ class ReleaseDocsReplay(unittest.TestCase):
                               capture_output=True, text=True, timeout=15, check=True)
 
     def initialize_git_source(self):
-        (self.base / "scripts").mkdir()
-        for name in ("check-push-version.py", "prepare-source-version.py", "update-published-version.py"):
+        (self.base / "scripts/release").mkdir(parents=True)
+        for name in ("check-push-version.py", "release/prepare-source-version.py", "release/update-published-version.py"):
             shutil.copy2(PROJECT / "scripts" / name, self.base / "scripts" / name)
         remote = self.root / "remote.git"
         self.git("init", "--bare", remote, cwd=self.root)
@@ -365,7 +365,7 @@ class ReleaseDocsReplay(unittest.TestCase):
         (self.root / "tree.json").write_text(json.dumps({
             "sha": TREE, "truncated": False, "tree": [{
                 "path": path, "type": "blob", "mode": "100755" if path in
-                ("download-video.sh", "install-fedora.sh", "test-static.sh") else "100644",
+                ("src/download-video.sh", "src/install-fedora.sh", "test-static.sh") else "100644",
             } for path in PATHS],
         }))
         (self.root / "api-state.json").write_text(json.dumps({
@@ -434,7 +434,7 @@ class ReleaseDocsReplay(unittest.TestCase):
             self.assertEqual(copied.stat().st_mode, original.stat().st_mode)
             self.assertEqual(len({(path.stat().st_dev, path.stat().st_ino)
                                   for path in (original, copied, other)}), 3)
-        (self.base / "download-video.sh").write_text("mutated private source\n")
+        (self.base / "src/download-video.sh").write_text("mutated private source\n")
         self.prepare()
         self.assertFalse((sibling / "api-state.json").exists())
         self.assertFalse((self.seed / "api-state.json").exists())
@@ -584,10 +584,10 @@ class ReleaseDocsReplay(unittest.TestCase):
     def test_preparation_noop_preserves_source_version_and_creates_no_handoff(self):
         self.command("update-published-version.py", RELEASE_VERSION, "--root", self.base)
         sha = self.initialize_git_source()
-        before = (self.base / "download-video.sh").read_bytes()
+        before = (self.base / "src/download-video.sh").read_bytes()
         result = self.run_preparation(sha)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.base / "download-video.sh").read_bytes(), before)
+        self.assertEqual((self.base / "src/download-video.sh").read_bytes(), before)
         self.assertEqual(self.git("diff", "--name-only").stdout, "")
         self.assertIn("update=false\n", (self.root / "prepare-output").read_text())
         self.assertFalse((self.root / "prepare-runtime/release-docs-candidate").exists())
@@ -696,7 +696,7 @@ class ReleaseDocsReplay(unittest.TestCase):
         self.assertNotIn("floor_version", context)
         self.assertEqual(set(self.git("diff", "--name-only").stdout.splitlines()), set(PATHS))
         declarations = re.findall(r"^readonly VERSION=[\"']([0-9.]+)[\"']$",
-                                  (self.base / "download-video.sh").read_text(), re.M)
+                                  (self.base / "src/download-video.sh").read_text(), re.M)
         self.assertEqual(declarations, ["103.0.1"])
         self.assertIn("update=true\n", (self.root / "prepare-output").read_text())
         for path in set(SOURCE_PATHS) - set(PATHS):
@@ -752,7 +752,7 @@ class ReleaseDocsReplay(unittest.TestCase):
         ):
             with self.subTest(version=rejected):
                 result = subprocess.run([
-                    "python3", "-B", str(PROJECT / "scripts/update-published-version.py"),
+                    "python3", "-B", str(PROJECT / "scripts/release/update-published-version.py"),
                     rejected, "--root", str(self.base),
                 ], capture_output=True, text=True, timeout=15)
                 self.assertEqual(result.returncode, 65, result.stderr)

@@ -11,18 +11,18 @@
 # that root or change to it before passing the lists to external tools.
 # shellcheck disable=SC2034 # Arrays are read by scripts that source this file.
 PRODUCTION_SHELL_FILES=(
-    private-process-signals.sh
-    download-video.sh
-    download-video-gui.sh
-    progress-monitor.sh
-    runtime-manager.sh
-    install-gui.sh
+    src/private-process-signals.sh
+    src/download-video.sh
+    src/download-video-gui.sh
+    src/progress-monitor.sh
+    src/runtime-manager.sh
+    src/install-gui.sh
 )
 
 # shellcheck disable=SC2034 # Arrays are read by scripts that source this file.
 PACKAGING_SHELL_FILES=(
-    install-fedora.sh
-    scripts/release-preflight.sh
+    src/install-fedora.sh
+    scripts/release/release-preflight.sh
     packaging/install-tree.sh
     packaging/package-user-cleanup.sh
     packaging/rpm/build-rpm.sh
@@ -80,15 +80,15 @@ DEVELOPMENT_SHELL_FILES=(
     scripts/ci-fedora-media.sh
     scripts/format-shell.sh
     scripts/git-inspect.sh
-    scripts/release-evidence-qualification.sh
-    scripts/verify-previous-packages.sh
+    scripts/release/release-evidence-qualification.sh
+    scripts/release/verify-previous-packages.sh
 )
 
 # Shell files sourced by other scripts. These libraries must not change their
 # caller's shell-option state and are exempt from the executable main() rule.
 # shellcheck disable=SC2034 # Array is read by test-static.sh.
 SOURCED_SHELL_FILES=(
-    private-process-signals.sh
+    src/private-process-signals.sh
     tests/static/application-contracts.sh
     tests/lib/assert.sh
     tests/lib/mock-fixtures.sh
@@ -107,7 +107,7 @@ SOURCED_SHELL_FILES=(
 # instead of relying on errexit. Each file carries its durable local rationale.
 # shellcheck disable=SC2034 # Array is read by test-static.sh.
 NO_ERREXIT_SHELL_FILES=(
-    runtime-manager.sh
+    src/runtime-manager.sh
     packaging/package-user-cleanup.sh
 )
 
@@ -129,14 +129,14 @@ ALL_SHELL_FILES=(
 # than the Bash-only header contract in SHELL_STYLE.md.
 # shellcheck disable=SC2034 # Array is read by test-static.sh.
 PYTHON_FILES=(
-    private-aria2-plan.py
-    private-art-tracks.py
-    private-art-media.py
-    private-art-subtitle.py
+    src/private-aria2-plan.py
+    src/private-art-tracks.py
+    src/private-art-media.py
+    src/private-art-subtitle.py
     tests/art-tracks-integration.py
     tests/art-media-integration.py
     tests/art-subtitle-integration.py
-    private-process-supervisor.py
+    src/private-process-supervisor.py
     tests/hls-cancellation-witness.py
     tests/lib/mock-ytdlp-options.py
     tests/lib/run-all-hup-observer.py
@@ -150,18 +150,18 @@ PYTHON_FILES=(
     tests/process-supervision-integration.py
     tests/fixture-safety-integration.py
     tests/coordination-integration.py
-    private-launcher-manager.py
-    scripts/update-published-version.py
+    src/private-launcher-manager.py
+    scripts/release/update-published-version.py
     scripts/check-push-version.py
-    scripts/prepare-source-version.py
+    scripts/release/prepare-source-version.py
     scripts/ci-validation.py
     scripts/ci-validation-diagnostics.py
-    scripts/review-contracts.py
-    scripts/review-index.py
-    scripts/review-evidence.py
-    scripts/review-bash.py
-    scripts/review-rust.py
-    scripts/verify-source-archive.py
+    scripts/review/review-contracts.py
+    scripts/review/review-index.py
+    scripts/review/review-evidence.py
+    scripts/review/review-bash.py
+    scripts/review/review-rust.py
+    scripts/release/verify-source-archive.py
     tests/ci-validation-integration.py
     tests/source-archive-integration.py
     tests/push-version-integration.py

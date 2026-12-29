@@ -17,7 +17,7 @@ body:
     attributes:
       label: Application version
       description: Include the version and, for a Git checkout, the commit if known.
-      placeholder: Output of yt-dlp-aria2-downloader --version or ./download-video.sh --version
+      placeholder: Output of yt-dlp-aria2-downloader --version or ./src/download-video.sh --version
     validations:
       required: true
 

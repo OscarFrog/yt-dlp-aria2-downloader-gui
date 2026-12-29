@@ -21,7 +21,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/shfmt-update.yml"
 VERSION_PATHS = (
-    "download-video.sh", "install-fedora.sh", "test-static.sh", "README.md", "README.fr.md",
+    "src/download-video.sh", "src/install-fedora.sh", "test-static.sh", "README.md", "README.fr.md",
     "CHANGELOG.md", "packaging/rpm/yt-dlp-aria2-downloader-gui.spec",
 )
 SHELL_PATHS = VERSION_PATHS[:3]
@@ -92,7 +92,7 @@ class ShfmtVersionHandoffTests(unittest.TestCase):
                         MOCK_ASSET_SHA=ASSET_SHA, MOCK_ASSET_PAYLOAD=PAYLOAD.decode("ascii"))
         self.env["PATH"] = str(self.bin) + os.pathsep + os.environ["PATH"]
         for relative in (*VERSION_PATHS, PIN_PATH, "scripts/dev-tools/ensure-shfmt.sh", "scripts/check-push-version.py",
-                         "scripts/update-published-version.py"):
+                         "scripts/release/update-published-version.py"):
             path = self.seed / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / relative, path)
@@ -239,7 +239,7 @@ class ShfmtVersionHandoffTests(unittest.TestCase):
 
     def test_unchanged_published_version_handoff_and_actual_local_branch_push(self):
         originals = {path: (self.seed / path).read_bytes() for path in VERSION_PATHS}
-        source = originals["download-video.sh"].decode("utf-8")
+        source = originals["src/download-video.sh"].decode("utf-8")
         version = next(line.split("=", 1)[1].strip("\"'") for line in source.splitlines()
                        if line.startswith("readonly VERSION="))
         self.git(self.seed, "tag", "v" + version)
@@ -258,7 +258,7 @@ class ShfmtVersionHandoffTests(unittest.TestCase):
 
     def test_candidate_runtime_change_is_rejected_before_mock_docker(self):
         self.prepare()
-        with (self.seed / "download-video.sh").open("a") as output:
+        with (self.seed / "src/download-video.sh").open("a") as output:
             output.write("\nprintf 'unauthorized runtime change'\n")
         result = self.verify(success=False)
         self.assertIn("canonical shell semantics/content", result.stderr)
@@ -280,7 +280,7 @@ class ShfmtVersionHandoffTests(unittest.TestCase):
 
     def test_candidate_source_version_change_is_rejected(self):
         self.prepare()
-        path = self.seed / "download-video.sh"
+        path = self.seed / "src/download-video.sh"
         text = path.read_text(encoding="utf-8")
         path.write_text(text.replace(self.env["PROJECT_VERSION"], "999.0.0", 1), encoding="utf-8")
         self.assertIn("canonical shell semantics/content", self.verify(success=False).stderr)
@@ -290,7 +290,7 @@ class ShfmtVersionHandoffTests(unittest.TestCase):
         self.prepare()
         self.candidate_handoff()
         verifier = self.clone("verifier")
-        with (verifier / "download-video.sh").open("a") as output:
+        with (verifier / "src/download-video.sh").open("a") as output:
             output.write("\nprintf 'unapproved baseline change'\n")
         trace = self.runtime / "dirty-verifier-git-events"
         self.env["GIT_TRACE2_EVENT"] = str(trace)
@@ -329,7 +329,7 @@ class ShfmtVersionHandoffTests(unittest.TestCase):
     def test_publisher_rejects_changed_bytes_with_unchanged_version_and_complete_manifest(self):
         self.prepare()
         self.verify()
-        path = self.seed / "download-video.sh"
+        path = self.seed / "src/download-video.sh"
         with path.open("a") as output:
             output.write("\nprintf 'unverified runtime change'\n")
         handoff = self.runtime / "shfmt-verified-handoff"
@@ -346,7 +346,7 @@ class ShfmtVersionHandoffTests(unittest.TestCase):
         publisher = self.clone("publisher")
         result = self.run_step("Verify base and apply allowlisted patch", publisher, success=False)
         self.assertIn("shfmt-update.patch: OK", result.stdout)
-        self.assertIn("download-video.sh: FAILED", result.stdout)
+        self.assertIn("src/download-video.sh: FAILED", result.stdout)
         self.assertIn("computed checksum did NOT match", result.stderr)
         self.assertEqual((handoff / "shfmt-tested-tree.sha256").read_bytes(), manifest)
         self.assertEqual(self.git(publisher, "rev-parse", "HEAD").stdout.strip(), self.base_sha)
@@ -356,7 +356,7 @@ class ShfmtVersionHandoffTests(unittest.TestCase):
     def test_publisher_rejects_version_change_even_with_matching_tested_digests(self):
         self.prepare()
         self.verify()
-        path = self.seed / "download-video.sh"
+        path = self.seed / "src/download-video.sh"
         text = path.read_text(encoding="utf-8")
         path.write_text(text.replace(self.env["PROJECT_VERSION"], "999.0.0", 1), encoding="utf-8")
         handoff = self.runtime / "shfmt-verified-handoff"

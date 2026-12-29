@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""yt-dlp-aria2-downloader-gui: private-art-media.py.
+"""yt-dlp-aria2-downloader-gui: src/private-art-media.py.
 
 Validate the selected ARTE streams before and after a lossless local remux.
 Probe children inherit the engine's supervised process group. Private JSON
@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import ModuleType
 
 
 MAX_JSON_BYTES = 16 * 1024 * 1024
@@ -88,6 +89,7 @@ class MediaError(Exception):
 
 @contextmanager
 def release_media_resource(release, phase: str):
+    """Release once, preserving any earlier error and its cleanup diagnostic."""
     try:
         yield
     except BaseException as primary:
@@ -97,7 +99,7 @@ def release_media_resource(release, phase: str):
             number = secondary.errno
             if type(number) is not int or not 1 <= number <= 4095:
                 number = "unknown"
-            primary.add_note(f"Media {phase} also failed (errno {number}).")
+            primary.add_note(f"{phase} also failed (errno {number}).")
         raise
     else:
         release()
@@ -110,9 +112,9 @@ def private_media_stream(path: Path | str, flags: int, mode: str):
         descriptor = os.open(path, flags, 0o600)
     else:
         descriptor = os.open(path, flags)
-    with release_media_resource(partial(os.close, descriptor), "descriptor close"):
+    with release_media_resource(partial(os.close, descriptor), "Media descriptor close"):
         handle = os.fdopen(descriptor, mode, closefd=False)
-        with release_media_resource(handle.close, "stream close"):
+        with release_media_resource(handle.close, "Media stream close"):
             yield handle
 
 
@@ -250,22 +252,32 @@ def checked_expected(expected: dict) -> None:
         raise MediaError("Selection contains several default subtitles")
 
 
-@cache
-def track_validator():
-    source = Path(__file__).with_name("private-art-tracks.py")
-    spec = importlib.util.spec_from_file_location("art_tracks_validation", source)
+def load_media_helper(module_name: str, filename: str, unavailable: str, *,
+                      disable_bytecode_writes: bool) -> ModuleType:
+    """Load a sibling module without caching it or exposing its path in diagnostics."""
+    source = Path(__file__).with_name(filename)
+    spec = importlib.util.spec_from_file_location(module_name, source)
     if source.is_symlink() or spec is None or spec.loader is None:
-        raise MediaError("Provenance validator is unavailable")
-    sys.dont_write_bytecode = True
+        raise MediaError(unavailable)
+    if disable_bytecode_writes:
+        sys.dont_write_bytecode = True
     try:
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
     except (ImportError, OSError, SyntaxError, ValueError) as exc:
-        raise MediaError("Provenance validator is unavailable") from exc
+        raise MediaError(unavailable) from exc
+    return module
+
+
+@cache
+def track_validator():
+    unavailable = "Provenance validator is unavailable"
+    module = load_media_helper("art_tracks_validation", "private-art-tracks.py", unavailable,
+                               disable_bytecode_writes=True)
     if (not isinstance(getattr(module, "POLICY", None), str) or not module.POLICY
             or not isinstance(getattr(module, "KEY_RE", None), re.Pattern)
             or not isinstance(getattr(module, "LANGUAGE_TAG", None), re.Pattern)):
-        raise MediaError("Provenance validator is unavailable")
+        raise MediaError(unavailable)
     return module
 
 
@@ -288,20 +300,13 @@ def validate_provenance(plan: dict, expected: dict) -> None:
 
 
 def subtitle_parser():
-    source = Path(__file__).with_name("private-art-subtitle.py")
-    spec = importlib.util.spec_from_file_location("art_subtitle_validation", source)
-    if source.is_symlink() or spec is None or spec.loader is None:
-        raise MediaError("Subtitle reference parser is unavailable")
-    sys.dont_write_bytecode = True
-    try:
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-    except (ImportError, OSError, SyntaxError, ValueError) as exc:
-        raise MediaError("Subtitle reference parser is unavailable") from exc
+    unavailable = "Subtitle reference parser is unavailable"
+    module = load_media_helper("art_subtitle_validation", "private-art-subtitle.py", unavailable,
+                               disable_bytecode_writes=True)
     error = getattr(module, "SubtitleError", None)
     if (not callable(getattr(module, "parse_srt", None))
             or not isinstance(error, type) or not issubclass(error, Exception)):
-        raise MediaError("Subtitle reference parser is unavailable")
+        raise MediaError(unavailable)
     return module
 
 
@@ -723,15 +728,10 @@ def stream_evidence(path: Path, stream: dict, selected: dict, video_duration: De
 
 def component_paths(plan: dict, expected: dict) -> list[Path]:
     validate_provenance(plan, expected)
-    module_path = Path(__file__).with_name("private-aria2-plan.py")
-    spec = importlib.util.spec_from_file_location("arte_component_paths", module_path)
-    if module_path.is_symlink() or spec is None or spec.loader is None:
-        raise MediaError("Component path validator is unavailable")
-    try:
-        helper = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(helper)
-    except (ImportError, OSError, SyntaxError, ValueError) as exc:
-        raise MediaError("Component path validator is unavailable") from exc
+    helper = load_media_helper(
+        "arte_component_paths", "private-aria2-plan.py",
+        "Component path validator is unavailable", disable_bytecode_writes=False,
+    )
     try:
         selected = helper.selected_download(plan)
         destination = Path(selected.get("filename") or selected.get("_filename"))
@@ -749,7 +749,23 @@ def file_identity(metadata: os.stat_result) -> list[int]:
     return [metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns]
 
 
+def probe_component_stream(path: Path, kind: str) -> dict:
+    """Require one stream at physical index zero before choosing an FFprobe selector."""
+    probe = run_probe(["-show_streams", "-show_entries",
+                       "stream=index,codec_type,codec_name,start_time,duration,time_base,sample_rate,initial_padding:"
+                       "stream_tags:stream_disposition", str(path)])
+    streams = probe.get("streams")
+    stream = streams[0] if isinstance(streams, list) and len(streams) == 1 else None
+    if (not isinstance(stream, dict) or stream.get("codec_type") != kind
+            or type(stream.get("index")) is not int or stream["index"] != 0):
+        raise MediaError("Source component contains unexpected streams")
+    if kind == "audio":
+        check_stream_role(stream, kind)
+    return stream
+
+
 def probe_components(plan: dict, expected: dict) -> dict:
+    """Measure each source before assigning its output index and recording its identity."""
     paths = component_paths(plan, expected)
     result = {"version": 1, "plan_digest": expected["plan_digest"],
               "selection_digest": expected["selection_digest"], "streams": [], "packet_evidence": {}, "files": []}
@@ -759,20 +775,7 @@ def probe_components(plan: dict, expected: dict) -> dict:
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid() or metadata.st_size <= 0:
             raise MediaError("Retained source component is missing or unsafe")
         identity = file_identity(metadata)
-        probe = run_probe(["-show_streams", "-show_entries",
-                           "stream=index,codec_type,codec_name,start_time,duration,time_base,sample_rate,initial_padding:"
-                           "stream_tags:stream_disposition", str(path)])
-        streams = probe.get("streams")
-        kind = "video" if index == 0 else "audio"
-        # The unfiltered component probe must report a single stream at
-        # index zero before that index can be used as an FFprobe selector.
-        if (not isinstance(streams, list) or len(streams) != 1 or not isinstance(streams[0], dict)
-                or streams[0].get("codec_type") != kind
-                or type(streams[0].get("index")) is not int or streams[0]["index"] != 0):
-            raise MediaError("Source component contains unexpected streams")
-        stream = streams[0]
-        if kind == "audio":
-            check_stream_role(stream, kind)
+        stream = probe_component_stream(path, "video" if index == 0 else "audio")
         duration = duration_from_stream(stream) or decimal_value(selected.get("duration"), positive=True)
         if duration is None:
             raise MediaError("Source component duration is unavailable")
@@ -811,7 +814,7 @@ def cleanup_components(records: dict, expected: dict, plan: dict) -> None:
     paths, _ = validate_component_records(records, expected, plan)
     parent = paths[0].parent
     descriptor = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    try:
+    with release_media_resource(partial(os.close, descriptor), "Component directory cleanup"):
         metadata = os.fstat(descriptor)
         parent_identity = [metadata.st_dev, metadata.st_ino]
         for path, entry in zip(paths, records["files"]):
@@ -825,13 +828,6 @@ def cleanup_components(records: dict, expected: dict, plan: dict) -> None:
             if not stat.S_ISREG(current.st_mode) or not matches_component_identity(entry["identity"], file_identity(current)):
                 raise MediaError("Source component changed during cleanup; retained for inspection")
             os.unlink(path.name, dir_fd=descriptor)
-    except BaseException as primary:
-        try:
-            os.close(descriptor)
-        except OSError as secondary:
-            primary.add_note(f"Component directory cleanup also failed (errno {secondary.errno}).")
-        raise
-    os.close(descriptor)
 
 
 def extract_subtitle_cues(path: Path, subtitles: list[dict], expected: dict,
@@ -860,7 +856,7 @@ def extract_subtitle_cues(path: Path, subtitles: list[dict], expected: dict,
             raise OSError(errno.EBUSY, "Subtitle extractor exit is unconfirmed")
         workspace.cleanup()
 
-    with release_media_resource(cleanup_extraction, "subtitle workspace cleanup"):
+    with release_media_resource(cleanup_extraction, "Media subtitle workspace cleanup"):
         outputs = [Path(workspace.name) / f"{index}.srt" for index in range(len(subtitles))]
         arguments = ["-nostdin", "-y", "-copyts", "-i", str(path)]
         for index, output in enumerate(outputs):
@@ -970,6 +966,16 @@ def check_final_tracks(audio: list[dict], subtitles: list[dict], expected: dict,
                 raise MediaError(f"Output forced {kind} disposition differs from the selection")
 
 
+def check_final_subtitle_cues(cues: object, prepared: dict) -> None:
+    """Match all track IDs before checking dialogue and exact cue times."""
+    if not isinstance(cues, dict) or cues.keys() != {track["id"] for track in prepared["tracks"]}:
+        raise MediaError("Final subtitle reference inventory changed")
+    for track in prepared["tracks"]:
+        actual = cues.get(track["id"])
+        if not has_integer_cue_times(actual) or actual != track["cues"]:
+            raise MediaError("Final subtitle cues differ in count, text or exact millisecond timing")
+
+
 def check_final_metadata(probe: dict, video: list[dict], audio: list[dict], subtitles: list[dict]) -> None:
     """Check the final container and streams after check_final_tracks and any baseline comparison."""
     video_default = video[0].get("disposition", {}).get("default", 0)
@@ -1029,12 +1035,7 @@ def validate_media(probe: dict, expected: dict, plan: dict, *, source: bool = Fa
     if not source:
         check_final_tracks(audio, subtitles, expected, evidence)
         prepared = read_subtitle_reference(reference, expected)
-        cues = probe.get("subtitle_cues", {})
-        if not isinstance(cues, dict) or set(cues) != {track["id"] for track in prepared["tracks"]}:
-            raise MediaError("Final subtitle reference inventory changed")
-        for track in prepared["tracks"]:
-            if not has_integer_cue_times(cues.get(track["id"])) or cues[track["id"]] != track["cues"]:
-                raise MediaError("Final subtitle cues differ in count, text or exact millisecond timing")
+        check_final_subtitle_cues(probe.get("subtitle_cues", {}), prepared)
         if baseline is not None:
             source_video, source_audio, _ = check_counts(baseline, expected, source=True)
             compare_clocks([*video, *audio], evidence, [*source_video, *source_audio], checked_packet_evidence(baseline))
@@ -1234,7 +1235,45 @@ def check_terminal_clocks(before: dict, after: dict, allowance: Decimal) -> None
         raise MediaError("The terminal packet decode timestamps changed")
 
 
+def check_stream_boundaries(previous: dict, stream: dict, before: dict, after: dict, allowance: Decimal) -> None:
+    """Compare stream endpoints, allowing only verified final-packet rounding or padding."""
+    kind = stream.get("codec_type")
+    if kind not in ("video", "audio"):
+        kind = "media"
+    for key, boundary in (("first_pts_time", "beginning"), ("end", "end")):
+        left, right = decimal_value(before.get(key)), decimal_value(after.get(key))
+        if left is None or right is None:
+            raise MediaError(f"Output {kind} {boundary} timestamp is unavailable")
+        drift = abs(left - right)
+        if drift > allowance:
+            if key == "end" and rounded_video_end(previous, stream, before, after):
+                continue
+            if key == "end" and aac_partial_terminal_frame(previous, stream, before, after, allowance):
+                continue
+            delta_ms = drift * 1000
+            difference = f"{delta_ms:.3f}" if delta_ms <= 1000000 else "more than 1000000"
+            raise MediaError(f"Output {kind} timestamps changed at the {boundary} ({difference} ms difference from the source clock)")
+
+
+def check_initial_clocks(before: dict, after: dict, allowance: Decimal) -> None:
+    """Compare known decode times and check that the initial window is complete."""
+    old = initial_packet_clocks(before)
+    new = initial_packet_clocks(after)
+    compared_dts = False
+    for (_, left), (_, right) in pair_initial_packet_clocks(old, new, allowance):
+        # Matroska may omit DTS for reordered B-frames.
+        if left is not None and right is not None:
+            compared_dts = True
+            if abs(left - right) > allowance:
+                raise MediaError("Packet decode timestamps changed for corresponding packets")
+    if (not compared_dts and any(dts is not None for _, dts in old)
+            and any(dts is not None for _, dts in new)):
+        raise MediaError("Known decode timestamps could not be compared")
+    check_initial_window_end(before, after, old, new, allowance)
+
+
 def compare_clocks(streams: list[dict], evidence: dict, originals: list[dict], source_evidence: dict) -> None:
+    """Check each track in order, preserving the first failed timing check."""
     for stream, previous in zip(streams, originals):
         codec = previous.get("codec_name")
         if (not isinstance(codec, str) or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", codec)
@@ -1248,35 +1287,8 @@ def compare_clocks(streams: list[dict], evidence: dict, originals: list[dict], s
             raise MediaError("Source or output has no complete end-of-stream packet evidence")
         allowance = clock_tolerance(stream, previous)
         check_terminal_clocks(before, after, allowance)
-        kind = stream.get("codec_type")
-        if kind not in ("video", "audio"):
-            kind = "media"
-        for key, boundary in (("first_pts_time", "beginning"), ("end", "end")):
-            left, right = decimal_value(before.get(key)), decimal_value(after.get(key))
-            if left is None or right is None:
-                raise MediaError(f"Output {kind} {boundary} timestamp is unavailable")
-            drift = abs(left - right)
-            if drift > allowance:
-                if key == "end" and rounded_video_end(previous, stream, before, after):
-                    continue
-                if key == "end" and aac_partial_terminal_frame(previous, stream, before, after, allowance):
-                    continue
-                delta_ms = drift * 1000
-                difference = f"{delta_ms:.3f}" if delta_ms <= 1000000 else "more than 1000000"
-                raise MediaError(f"Output {kind} timestamps changed at the {boundary} ({difference} ms difference from the source clock)")
-        old = initial_packet_clocks(before)
-        new = initial_packet_clocks(after)
-        compared_dts = False
-        for (_, left), (_, right) in pair_initial_packet_clocks(old, new, allowance):
-            # Matroska may omit DTS for reordered B-frames.
-            if left is not None and right is not None:
-                compared_dts = True
-                if abs(left - right) > allowance:
-                    raise MediaError("Packet decode timestamps changed for corresponding packets")
-        if (not compared_dts and any(dts is not None for _, dts in old)
-                and any(dts is not None for _, dts in new)):
-            raise MediaError("Known decode timestamps could not be compared")
-        check_initial_window_end(before, after, old, new, allowance)
+        check_stream_boundaries(previous, stream, before, after, allowance)
+        check_initial_clocks(before, after, allowance)
 
 
 def same_terminal_payload(old: dict, new: dict) -> bool:

@@ -1131,14 +1131,14 @@ jobs:
               fail("invalid immutable source identity")
           source_pattern = r'(?m)^readonly VERSION=([\x22\x27])([0-9]+\.[0-9]+\.[0-9]+)\1$'
           original = subprocess.check_output(
-              ["git", "show", f"{base}:download-video.sh"], text=True
+              ["git", "show", f"{base}:src/download-video.sh"], text=True
           )
           source_versions = re.findall(source_pattern, original)
           if len(source_versions) != 1 or source_versions[0][1] != project_text:
               fail("project version differs from the immutable base")
           declarations = {
-              "download-video.sh": (source_pattern, project_text),
-              "install-fedora.sh": (r"(?m)^readonly APP_VERSION='([0-9]+\.[0-9]+\.[0-9]+)'$", project_text),
+              "src/download-video.sh": (source_pattern, project_text),
+              "src/install-fedora.sh": (r"(?m)^readonly APP_VERSION='([0-9]+\.[0-9]+\.[0-9]+)'$", project_text),
               "test-static.sh": (r"(?m)^readonly EXPECTED_VERSION='([0-9]+\.[0-9]+\.[0-9]+)'$", project_text),
           }
           for path, (pattern, expected) in declarations.items():

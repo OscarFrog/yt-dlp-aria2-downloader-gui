@@ -134,7 +134,7 @@ line is empty, the installer names the affected program and exits with 65.
 With the RPM, the launcher and icon are installed automatically in the desktop application menu.
 **Do not run `install-gui.sh` after installing a package.**
 When replacing a ZIP/Git installation, first remove its old launcher from that
-source directory with `./install-gui.sh uninstall`.
+source directory with `./src/install-gui.sh uninstall` or `./install-gui.sh uninstall` if the script is at the top level.
 
 ### Portable ZIP or Git checkout
 
@@ -152,9 +152,12 @@ SHA256SUMS
 sha256sum --ignore-missing --check SHA256SUMS
 unzip yt-dlp-aria2-downloader-gui-2.4.8.zip
 cd yt-dlp-aria2-downloader-gui-2.4.8
-chmod +x download-video.sh download-video-gui.sh runtime-manager.sh install-gui.sh
 chmod +x test-static.sh tests/*.sh
-./install-gui.sh install
+(
+  if [[ -d src ]]; then cd src || exit 1; fi
+  chmod +x download-video.sh download-video-gui.sh runtime-manager.sh install-gui.sh
+  ./install-gui.sh install
+)
 ```
 
 </details>
@@ -167,15 +170,21 @@ Install the [system requirements](#requirements) first, then run:
 ```bash
 git clone https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui.git
 cd yt-dlp-aria2-downloader-gui
-chmod +x download-video.sh download-video-gui.sh runtime-manager.sh install-gui.sh
+chmod +x src/download-video.sh src/download-video-gui.sh src/runtime-manager.sh src/install-gui.sh
 chmod +x test-static.sh tests/*.sh
-./install-gui.sh install
+./src/install-gui.sh install
 ```
 
 </details>
 
-For ZIP/Git, keep the source directory: the launcher points to it. Run
-`./install-gui.sh install` again after moving it.
+**Updating the GNOME shortcut.** After moving to the `src/` layout or extracting
+a new ZIP, run `./src/install-gui.sh install` from the new copy. Otherwise the
+shortcut may disappear from the menu or launch the old version.
+Keep the source directory that the shortcut uses.
+
+For ZIP and Git copies, run commands from the project root. If the scripts
+are at the top level, replace `./src/` with `./` throughout this guide,
+including when updating the shortcut.
 
 If `install-gui.sh` reports helper status 129, 130, 137 or 143 during
 installation or removal, check the launcher files before retrying. The
@@ -233,7 +242,7 @@ yt-dlp-aria2-downloader-gui
 From a ZIP or Git directory instead:
 
 ```bash
-./download-video-gui.sh
+./src/download-video-gui.sh
 ```
 
 1. Paste one video URL. Playlists are disabled.
@@ -356,7 +365,7 @@ subtitle preparation. The media transfer has not started.
 ## Command-line usage
 
 The examples below run from a ZIP/Git directory. For an RPM installation,
-replace `./download-video.sh` with `yt-dlp-aria2-downloader`.
+replace `./src/download-video.sh` with `yt-dlp-aria2-downloader`.
 Replace the example address with your URL and keep it quoted.
 Choose a destination without line breaks. The GUI and command line check
 both the path you supply and the target of any symbolic link.
@@ -366,7 +375,7 @@ its resolved parent directory.
 Complete video:
 
 ```bash
-./download-video.sh \
+./src/download-video.sh \
   --mode video \
   --output-dir "${HOME}/Videos" \
   'https://example.com/video'
@@ -375,7 +384,7 @@ Complete video:
 Native audio:
 
 ```bash
-./download-video.sh \
+./src/download-video.sh \
   --mode audio \
   --output-dir "${HOME}/Music" \
   'https://example.com/video'
@@ -388,7 +397,7 @@ The last option also works with either of the first two. The exclusions above ap
 YouTube HLS with Firefox cookies:
 
 ```bash
-./download-video.sh \
+./src/download-video.sh \
   --mode video \
   --youtube-hls-firefox \
   --output-dir "${HOME}/Videos" \
@@ -398,8 +407,8 @@ YouTube HLS with Firefox cookies:
 Help and version:
 
 ```bash
-./download-video.sh --help
-./download-video.sh --version
+./src/download-video.sh --help
+./src/download-video.sh --version
 ```
 
 For packaged help:
@@ -507,7 +516,7 @@ Include the application version and diagnostic identifier when reporting a probl
 
 | Problem | First check |
 | --- | --- |
-| **Open folder** does nothing | Your file is saved. Use the path shown in the completion dialog to open the folder in your file manager. The button uses `xdg-open` from `xdg-utils`. |
+| The folder stays closed after you click **Open folder** | Your file was saved. Open the destination folder you selected in your file manager. The button requires `xdg-open` from `xdg-utils` and a configured file manager. |
 | Missing dependency | System requirements and the reported tool version; on Fedora use the bootstrap with full RPM Fusion FFmpeg. |
 | YouTube HLS unavailable | Firefox login, the selected profile and current availability for that session. |
 | `HLS_LIVE_UNSAFE` | Live or uncertain HLS is refused before media transfer. Use a validated on-demand recording; changing cookies does not bypass this protection. |
@@ -548,7 +557,7 @@ reader is still waiting six seconds after the validation interval.
 From a ZIP/Git directory, explicitly download and prepare missing runtimes with:
 
 ```bash
-./runtime-manager.sh ensure
+./src/runtime-manager.sh ensure
 ```
 
 If the manager takes the update lock but cannot verify it, it stops with
@@ -557,7 +566,7 @@ lock file in place.
 
 If automatic recovery cannot read a version link, it retries the read
 once while the link exists. If reading still fails, check access to the
-runtime directory and run `./runtime-manager.sh versions` before retrying.
+runtime directory and run `./src/runtime-manager.sh versions` before retrying.
 A new version may already be active.
 
 After a system restart, `ensure` or `update` can reclaim older yt-dlp and
@@ -569,13 +578,13 @@ There is no fixed disk usage limit.
 If a verified previous version is available, roll back the affected component:
 
 ```bash
-./runtime-manager.sh rollback yt-dlp
-./runtime-manager.sh rollback deno
+./src/runtime-manager.sh rollback yt-dlp
+./src/runtime-manager.sh rollback deno
 ```
 
 If rollback cannot use the `previous` link, check the preceding diagnostic.
 A regular file at that location prevents rollback. Leave it in place and
-check which version is active with `./runtime-manager.sh versions`.
+check which version is active with `./src/runtime-manager.sh versions`.
 
 After a successful rollback, updates on the channel you left skip releases
 up to and including the version you left. You can switch yt-dlp channels.
@@ -590,7 +599,7 @@ A matching interruption of the output reader no longer reports a separate
 capture error.
 Running the command again selects the previous verified version, which may
 have changed after an update. If rollback reports an error, check
-`./runtime-manager.sh versions` before retrying. The active version may
+`./src/runtime-manager.sh versions` before retrying. The active version may
 already have changed.
 
 If the manager cannot tell whether a previous version is available,
@@ -599,7 +608,7 @@ If a previous version fails validation, recovery can continue with a fresh
 installation. Wait for the final result before retrying.
 If activating a verified version fails, the manager can retry with the local
 file. It will not download that same version again during the command.
-If recovery fails, run `./runtime-manager.sh ensure` again. A new command
+If recovery fails, run `./src/runtime-manager.sh ensure` again. A new command
 can download a missing or invalid runtime.
 
 </details>
@@ -624,7 +633,7 @@ Portable launcher links are preserved by package cleanup.
 For a launcher installed from a portable ZIP or Git checkout, run from its source directory:
 
 ```bash
-./install-gui.sh uninstall
+./src/install-gui.sh uninstall
 ```
 
 The portable installer needs read and search permissions on every parent
@@ -662,6 +671,8 @@ original file is in place. Check the installed file before restoring a copy.
 ## More documentation
 
 - [Architecture and safety boundaries](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/ARCHITECTURE.md)
+- [File inventory](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/REPOSITORY_FILES.md) · [Bash style](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/SHELL_STYLE.md) · [Rust style](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/RUST_STYLE.md)
+- [Application](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/tree/main/src) · [Tests](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/tree/main/tests) · [Review tools](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/tree/main/scripts/review) · [Release preparation](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/tree/main/scripts/release)
 - [Tests and qualification](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/TESTING.md)
 - [Version coherence and release preparation](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/TESTING.md#version-coherence-and-release-preparation)
 - [Codex setup and task routing](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/TESTING.md#codex-session-setup-and-task-routing)

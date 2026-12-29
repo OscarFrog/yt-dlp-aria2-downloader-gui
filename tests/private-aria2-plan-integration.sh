@@ -17,7 +17,7 @@ readonly SCRIPT_DIR PROJECT_DIR
 # shellcheck source=lib/assert.sh
 source "${SCRIPT_DIR}/lib/assert.sh"
 
-readonly HELPER="${PROJECT_DIR}/private-aria2-plan.py"
+readonly HELPER="${PROJECT_DIR}/src/private-aria2-plan.py"
 
 TEST_ROOT=''
 CASE_ROOT=''
@@ -319,6 +319,8 @@ reject('root-live', lambda p: p.update(is_live=True))
 reject('selected-live', lambda p: delta(p).update(is_live=True))
 reject('live-with-empty-selection', lambda p: delta(p).update(is_live=True, requested_formats=[]))
 reject('vod-with-empty-selection', lambda p: delta(p).update(is_live=False, requested_formats=[]), 'PLAN_INVALID')
+reject('too-many-formats', lambda p: delta(p).update(requested_formats=[{}] * 17), 'PLAN_INVALID')
+reject('boolean-component', lambda p: delta(p).update(requested_formats=[False]), 'PLAN_INVALID')
 reject('url-only-live', lambda p: delta(p).update(is_live=True, http_headers={}))
 reject('header-only-live', lambda p: delta(p).update(is_live=True, url='https://example.invalid/public.m3u8'))
 reject('public-live', lambda p: delta(p).update(is_live=True, url='https://example.invalid/public.m3u8', http_headers={}))
@@ -470,6 +472,10 @@ for label, template, safe, transport, diagnostic_id in refused + accepted:
             assert result.returncode == 65 and not result.stdout, context
             assert f'[{diagnostic_id}]' in result.stderr, context
             assert not state.exists() and not (private / 'transfer-plan.json').exists(), context
+            if label == 'too-many-formats':
+                assert result.stderr.splitlines()[0] == 'Error: [PLAN_INVALID] resource planning requires bounded formats', context
+            if label == 'boolean-component':
+                assert result.stderr.splitlines()[0] == 'Error: [PLAN_INVALID] invalid planned component', context
         after = witness.stat()
         assert (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, stat.S_IMODE(after.st_mode)) == before_identity, context
         assert witness.read_bytes() == b'pre-existing user bytes', context
@@ -1346,7 +1352,7 @@ test_network_media_permissions() {
 
 test_space_admission_before_transfer() {
     new_case 'space-admission-before-transfer'
-    python3 -I -B - "${PROJECT_DIR}" "${CASE_ROOT}" <<'PY_SPACE_ADMISSION'
+    python3 -I -B - "${PROJECT_DIR}/src" "${CASE_ROOT}" <<'PY_SPACE_ADMISSION'
 import json
 import os
 from pathlib import Path
@@ -4589,7 +4595,7 @@ PY_DIRECTORY_INCARNATION
 
 test_frozen_replay_contract() {
     new_case 'frozen-replay'
-    python3 -I -B - "${PROJECT_DIR}" "${CASE_ROOT}" <<'PY_FROZEN_REPLAY'
+    python3 -I -B - "${PROJECT_DIR}/src" "${CASE_ROOT}" <<'PY_FROZEN_REPLAY'
 import argparse
 import contextlib
 import copy
@@ -4736,7 +4742,7 @@ PY_FROZEN_REPLAY
 
 test_resource_activation_signal_handoff() {
     new_case 'resource-activation-signal'
-    python3 -I -B - "${PROJECT_DIR}" "${CASE_ROOT}" <<'PY_RESOURCE_SIGNAL'
+    python3 -I -B - "${PROJECT_DIR}/src" "${CASE_ROOT}" <<'PY_RESOURCE_SIGNAL'
 import json
 import os
 from pathlib import Path

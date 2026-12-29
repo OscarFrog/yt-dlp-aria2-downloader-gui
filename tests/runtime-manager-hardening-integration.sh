@@ -11,7 +11,7 @@ umask 077
 
 PROJECT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly PROJECT_DIR
-readonly RUNTIME_MANAGER="${PROJECT_DIR}/runtime-manager.sh"
+readonly RUNTIME_MANAGER="${PROJECT_DIR}/src/runtime-manager.sh"
 # shellcheck disable=SC1090 # Resolve the shared library from the repository root.
 source "${PROJECT_DIR}/tests/lib/assert.sh"
 # shellcheck disable=SC1090 # Compare registry records with the shared byte-exact receipt assertion.
@@ -922,7 +922,7 @@ test_bounded_runtime_probes() {
     # Reuse the same complete fixture for both readers. A final option farther
     # left invalidates every earlier heading. A failed read must veto the prefix.
     "${runtime_env[@]}" YTDLP_NO_PLUGINS=1 python3 -I -B - \
-        "${PROJECT_DIR}" "${ytdlp_root}/2026.06.09/${YTDLP_ASSET}" <<'PY_CAPABILITY_READ'
+        "${PROJECT_DIR}/src" "${ytdlp_root}/2026.06.09/${YTDLP_ASSET}" <<'PY_CAPABILITY_READ'
 from pathlib import Path
 import subprocess
 import sys
@@ -2789,8 +2789,8 @@ source = manager.read_bytes()
 probe = b'boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()'
 assert source.count(probe) == 1
 (work / "keys").mkdir(mode=0o700)
-for name in ("packaging/keys/yt-dlp-public.key", "private-process-supervisor.py"):
-    shutil.copyfile(manager.parent / name, work / name.removeprefix("packaging/"))
+shutil.copyfile(manager.parent.parent / "packaging/keys/yt-dlp-public.key", work / "keys/yt-dlp-public.key")
+shutil.copyfile(manager.with_name("private-process-supervisor.py"), work / "private-process-supervisor.py")
 
 
 def simulated_manager(epoch):

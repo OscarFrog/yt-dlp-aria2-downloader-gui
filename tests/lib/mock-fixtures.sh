@@ -19,7 +19,7 @@ declare -g \
 # and GUI deadlines come from that entry point; REAL_* exports are shared with
 # the generated command wrappers. Loading this library creates no fixtures.
 create_mock_fixtures() {
-    install -m 0755 -- "${PROJECT_DIR}/download-video.sh" "${MANAGED_ENGINE_UNDER_TEST}"
+    install -m 0755 -- "${PROJECT_DIR}/src/download-video.sh" "${MANAGED_ENGINE_UNDER_TEST}"
     # Observe return from the first deferred handler only in the private fixture.
     python3 -I -B - "${MANAGED_ENGINE_UNDER_TEST}" <<'PY_DEFERRED_SIGNAL_ACK'
 from pathlib import Path
@@ -101,10 +101,10 @@ for before, after, expected in probes:
 path.write_text(source, encoding="utf-8")
 PY_DEFERRED_SIGNAL_ACK
     install -m 0644 -- \
-        "${PROJECT_DIR}/private-aria2-plan.py" \
+        "${PROJECT_DIR}/src/private-aria2-plan.py" \
         "${MANAGED_ENGINE_DIR}/private-aria2-plan.py"
-    install -m 0644 -- "${PROJECT_DIR}/private-process-signals.sh" \
-        "${PROJECT_DIR}/private-process-supervisor.py" "${MANAGED_ENGINE_DIR}/"
+    install -m 0644 -- "${PROJECT_DIR}/src/private-process-signals.sh" \
+        "${PROJECT_DIR}/src/private-process-supervisor.py" "${MANAGED_ENGINE_DIR}/"
     cat >"${MANAGED_ENGINE_DIR}/runtime-manager.sh" <<'EOF_RUNTIME_MANAGER'
 #!/usr/bin/env bash
 set -euo pipefail

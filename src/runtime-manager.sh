@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # ==============================================================================
 # Project     : yt-dlp-aria2-downloader-gui
-# File        : runtime-manager.sh
+# File        : src/runtime-manager.sh
 # Purpose     : Manage verified per-user yt-dlp and Deno runtimes.
 # ==============================================================================
 
@@ -2594,8 +2594,8 @@ initialize_runtime_platform() {
 
     if [[ -f ${SCRIPT_DIR}/keys/yt-dlp-public.key ]]; then
         YTDLP_PUBLIC_KEY=${SCRIPT_DIR}/keys/yt-dlp-public.key
-    elif [[ -f ${SCRIPT_DIR}/packaging/keys/yt-dlp-public.key ]]; then
-        YTDLP_PUBLIC_KEY=${SCRIPT_DIR}/packaging/keys/yt-dlp-public.key
+    elif [[ -f ${SCRIPT_DIR%/src}/packaging/keys/yt-dlp-public.key ]]; then
+        YTDLP_PUBLIC_KEY=${SCRIPT_DIR%/src}/packaging/keys/yt-dlp-public.key
     else
         error 'yt-dlp signing key is missing.'
         return 66

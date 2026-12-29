@@ -193,7 +193,7 @@ run_engine() {
     local mode=$1
     local scenario=$2
     local url=$3
-    local engine=${4:-"${PROJECT_DIR}/download-video.sh"}
+    local engine=${4:-"${PROJECT_DIR}/src/download-video.sh"}
     local scenario_dir="${MEDIA_ROOT}/${scenario}"
     local canonical_scenario_dir=''
     local media_mode=''
@@ -507,7 +507,7 @@ EOF_ARIA2_SHIM
     export YTDLP_DISABLE_REMOTE_EJS=1
 
     # shellcheck disable=SC2310 # Predicate failure is the assertion result.
-    assert_native_fragment_routing "${PROJECT_DIR}/download-video.sh" || {
+    assert_native_fragment_routing "${PROJECT_DIR}/src/download-video.sh" || {
         (printf 'FAIL: native DASH/HLS routing invariant is absent.\n' >&2) || :
         exit 65
     }
@@ -758,7 +758,7 @@ def media_requests():
 def run(scenario, label, output, mode="video"):
     result = root / f"assembled-{scenario}-{label}.result"
     completed = capture_engine(
-        ["bash", str(project / "download-video.sh"), "--mode", mode,
+        ["bash", str(project / "src/download-video.sh"), "--mode", mode,
          "--output-dir", str(output), "--result-file", str(result), base + "/controlled-page"],
         environment,
     )
@@ -1119,7 +1119,7 @@ spy_log.write_text("")
 result = privacy_root / "vod.result"
 before = len(media_requests())
 completed = capture_engine(
-    ["bash", str(project / "download-video.sh"), "--mode", "video",
+    ["bash", str(project / "src/download-video.sh"), "--mode", "video",
      "--output-dir", str(output), "--result-file", str(result), base + "/controlled-page"],
     privacy_environment,
 )
@@ -1159,7 +1159,7 @@ seed.write_text(json.dumps(hls_metadata("delegated-vod", delegated_url,
 spy_log.write_text("")
 result = privacy_root / "delegated.result"
 completed = capture_engine(
-    ["bash", str(project / "download-video.sh"), "--mode", "video",
+    ["bash", str(project / "src/download-video.sh"), "--mode", "video",
      "--output-dir", str(output), "--result-file", str(result), base + "/controlled-page"],
     privacy_environment,
 )
@@ -1190,7 +1190,7 @@ for label, url, headers, status_only in (
     result = privacy_root / (label + ".result")
     before = len(media_requests())
     completed = capture_engine(
-        ["bash", str(project / "download-video.sh"), "--mode", "video",
+        ["bash", str(project / "src/download-video.sh"), "--mode", "video",
          "--output-dir", str(output), "--result-file", str(result), base + "/controlled-page"],
         privacy_environment,
     )
@@ -1224,7 +1224,7 @@ missing.rename(saved)
 try:
     before = len(media_requests())
     completed = capture_engine(
-        ["bash", str(project / "download-video.sh"), "--mode", "video",
+        ["bash", str(project / "src/download-video.sh"), "--mode", "video",
          "--machine-progress", "--output-dir", str(output), "--result-file", str(result),
          hls_url], hls_environment, timeout=100,
     )
@@ -1241,7 +1241,7 @@ finally:
     saved.rename(missing)
 restart_before = len(media_requests())
 completed = capture_engine(
-    ["bash", str(project / "download-video.sh"), "--mode", "video",
+    ["bash", str(project / "src/download-video.sh"), "--mode", "video",
      "--machine-progress", "--output-dir", str(output), "--result-file", str(result),
      hls_url], hls_environment, timeout=100,
 )
@@ -1275,7 +1275,7 @@ for label, fragment, mode, transient in (
         fragment.rename(saved)
     try:
         completed = capture_engine(
-            ["bash", str(project / "download-video.sh"), "--mode", mode,
+            ["bash", str(project / "src/download-video.sh"), "--mode", mode,
              "--machine-progress", "--output-dir", str(output), "--result-file", str(result),
              hls_url], hls_environment, timeout=100,
         )
@@ -1314,7 +1314,7 @@ witness = witness_module.CancellationWitness(
     result=result, output=output)
 try:
     completed = capture_engine(
-        ["bash", str(project / "download-video.sh"), "--mode", "video",
+        ["bash", str(project / "src/download-video.sh"), "--mode", "video",
          "--machine-progress", "--output-dir", str(output), "--result-file", str(result),
          hls_url], hls_environment, timeout=100, cancel_observed=observed,
         cancellation=witness,
@@ -1344,10 +1344,10 @@ test_real_media_validation_mutations() {
     # Mutation tests execute temporary copies of the engine. Keep the private
     # aria2 planning helper beside those copies so direct HTTP reaches the
     # intended mutated validation logic instead of failing dependency discovery.
-    cp -- "${PROJECT_DIR}/private-aria2-plan.py" "${TEST_ROOT}/private-aria2-plan.py"
+    cp -- "${PROJECT_DIR}/src/private-aria2-plan.py" "${TEST_ROOT}/private-aria2-plan.py"
     chmod 644 -- "${TEST_ROOT}/private-aria2-plan.py"
-    cp -- "${PROJECT_DIR}/private-process-supervisor.py" \
-        "${PROJECT_DIR}/private-process-signals.sh" "${TEST_ROOT}/"
+    cp -- "${PROJECT_DIR}/src/private-process-supervisor.py" \
+        "${PROJECT_DIR}/src/private-process-signals.sh" "${TEST_ROOT}/"
 
     # VAL-001 regression: create a clean physical truncation that still exposes
     # both expected streams and retains fewer content-video packets. A temporary
@@ -1395,7 +1395,7 @@ PY_VAL001_TRUNCATE
     }
 
     val001_mutant="${TEST_ROOT}/download-video-val001-mutant.sh"
-    cp -- "${PROJECT_DIR}/download-video.sh" "${val001_mutant}"
+    cp -- "${PROJECT_DIR}/src/download-video.sh" "${val001_mutant}"
     python3 - "${val001_mutant}" <<'PY_VAL001_MUTATE'
 from pathlib import Path
 import sys
@@ -1441,7 +1441,7 @@ PY_VAL001_MUTATE
     # video. The valid attached-cover fixture must then be rejected, proving this
     # test protects the content-video distinction.
     mutated_cover_engine="${TEST_ROOT}/download-video-cover-mutated.sh"
-    cp -- "${PROJECT_DIR}/download-video.sh" "${mutated_cover_engine}"
+    cp -- "${PROJECT_DIR}/src/download-video.sh" "${mutated_cover_engine}"
     python3 - "${mutated_cover_engine}" <<'PY_COVER_MUTATION'
 from pathlib import Path
 import sys
@@ -1480,7 +1480,7 @@ PY_COVER_MUTATION
     # combined A/V source then remains A/V, and final validation must reject it
     # with EX_DATAERR instead of publishing an audio success result.
     mutated_no_extract_engine="${TEST_ROOT}/download-video-no-extract-mutated.sh"
-    cp -- "${PROJECT_DIR}/download-video.sh" "${mutated_no_extract_engine}"
+    cp -- "${PROJECT_DIR}/src/download-video.sh" "${mutated_no_extract_engine}"
     extract_audio_count=$(LC_ALL=C grep -Ec '^[[:space:]]*--extract-audio[[:space:]]*$' \
         "${mutated_no_extract_engine}") || inspection_status=$?
     if ((inspection_status > 1)); then
@@ -1578,7 +1578,7 @@ test_real_fragment_routing_and_mutations() {
     # Contract check: structural validation remains part of real-tool qualification.
     rm -f -- "${TEST_ROOT}/video-only.result"
     set +e
-    bash "${PROJECT_DIR}/download-video.sh" \
+    bash "${PROJECT_DIR}/src/download-video.sh" \
         --mode video \
         --output-dir "${TEST_ROOT}/output" \
         --result-file "${TEST_ROOT}/video-only.result" \
@@ -1591,7 +1591,7 @@ test_real_fragment_routing_and_mutations() {
 
     # Mutation test: deleting the protocol-specific override must be detected.
     mutated_engine="${TEST_ROOT}/download-video-mutated.sh"
-    cp -- "${PROJECT_DIR}/download-video.sh" "${mutated_engine}"
+    cp -- "${PROJECT_DIR}/src/download-video.sh" "${mutated_engine}"
     sed -i "/--downloader 'dash,m3u8:native'/d" "${mutated_engine}"
     # shellcheck disable=SC2310 # Predicate success means the mutation escaped detection.
     if assert_native_fragment_routing "${mutated_engine}"; then
@@ -1608,7 +1608,7 @@ test_real_fragment_routing_and_mutations() {
     # Mutation test: forcing MP3 in a temporary engine copy must be caught by the
     # Opus codec-preservation assertion. The repository source is never changed.
     mutated_audio_engine="${TEST_ROOT}/download-video-audio-mutated.sh"
-    cp -- "${PROJECT_DIR}/download-video.sh" "${mutated_audio_engine}"
+    cp -- "${PROJECT_DIR}/src/download-video.sh" "${mutated_audio_engine}"
     python3 - "${mutated_audio_engine}" <<'PY_FORCE_MP3'
 from pathlib import Path
 import sys

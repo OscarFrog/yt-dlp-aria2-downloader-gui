@@ -17,7 +17,7 @@ import zlib
 
 
 PROJECT = Path(__file__).resolve().parents[1]
-CHECK = PROJECT / "scripts/verify-source-archive.py"
+CHECK = PROJECT / "scripts/release/verify-source-archive.py"
 PREFIX = "yt-dlp-aria2-downloader-gui-1.2.3/"
 
 

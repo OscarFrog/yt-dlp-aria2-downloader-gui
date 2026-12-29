@@ -26,7 +26,7 @@ SPEC = importlib.util.spec_from_file_location("push_version", PROJECT / "scripts
 CHECK = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CHECK)
 PREPARE_SPEC = importlib.util.spec_from_file_location(
-    "prepare_version", PROJECT / "scripts/prepare-source-version.py"
+    "prepare_version", PROJECT / "scripts/release/prepare-source-version.py"
 )
 PREPARE = importlib.util.module_from_spec(PREPARE_SPEC)
 PREPARE_SPEC.loader.exec_module(PREPARE)
@@ -34,10 +34,11 @@ PREPARE_SPEC.loader.exec_module(PREPARE)
 
 def write_version_sources(root, version, published="2.3.11"):
     """Write small source carriers and the exact maintained publication shapes."""
-    (root / "download-video.sh").write_text(
+    (root / "src").mkdir(exist_ok=True)
+    (root / "src/download-video.sh").write_text(
         f'#!/usr/bin/env bash\nreadonly VERSION="{version}"\n', encoding="utf-8"
     )
-    (root / "install-fedora.sh").write_text(f"readonly APP_VERSION='{version}'\n")
+    (root / "src/install-fedora.sh").write_text(f"readonly APP_VERSION='{version}'\n")
     (root / "test-static.sh").write_text(
         f"readonly EXPECTED_VERSION='{version}'\n"
         f"readonly EXPECTED_PUBLISHED_VERSION='{published}'\n"
@@ -77,10 +78,10 @@ class PushVersionTests(unittest.TestCase):
         self.git("init", "--bare", "--initial-branch=main", str(self.remote))
         self.git("init", "--initial-branch=main")
         self.git("remote", "add", "origin", str(self.remote))
-        (self.repo / "scripts").mkdir()
+        (self.repo / "scripts/release").mkdir(parents=True)
         (self.repo / ".githooks").mkdir()
         shutil.copy2(PROJECT / "scripts/check-push-version.py", self.repo / "scripts/check-push-version.py")
-        shutil.copy2(PROJECT / "scripts/update-published-version.py", self.repo / "scripts/update-published-version.py")
+        shutil.copy2(PROJECT / "scripts/release/update-published-version.py", self.repo / "scripts/release/update-published-version.py")
         shutil.copy2(PROJECT / ".githooks/pre-push", self.repo / ".githooks/pre-push")
         self.commit("2.3.12", "baseline")
         self.git("push", "origin", "main")
@@ -185,10 +186,43 @@ class PushVersionTests(unittest.TestCase):
         self.assertEqual(plan["next_version"], "2.3.12")
         self.assertEqual(plan["refs_sha256"], context["refs_sha256"])
 
+    def test_pre_migration_main_is_readable_but_not_a_current_push_candidate(self):
+        other = self.root / "historical checkout"
+        self.git("clone", str(self.remote), str(other))
+        write_version_sources(other, "2.3.13")
+        for name in ("download-video.sh", "install-fedora.sh"):
+            (other / "src" / name).rename(other / name)
+        self.git("add", ".", cwd=other)
+        self.git("commit", "--no-gpg-sign", "-m", "root layout", cwd=other)
+        self.git("push", "origin", "main", cwd=other)
+        self.git("fetch", "origin")
+        context = json.loads(self.check("source-context", "--branch", "feature").stdout)
+        self.assertEqual(context["current_version"], "2.3.13")
+        result = self.git("push", "origin", "origin/main:refs/heads/feature", expected=1)
+        self.assertIn(b"Committed src/download-video.sh must be a regular file", result.stderr)
+        self.assertEqual(self.remote_ref(), b"")
+
+    def test_mixed_main_layout_is_ambiguous_even_with_a_valid_engine(self):
+        other = self.root / "mixed checkout"
+        self.git("clone", str(self.remote), str(other))
+        (other / "download-video.sh").write_text('readonly VERSION="2.3.11"\n')
+        engine = other / CHECK.ENGINE_PATH
+        for case in ("two regular engines", "symbolic engine"):
+            with self.subTest(case=case):
+                if case == "symbolic engine":
+                    engine.unlink()
+                    engine.symlink_to("../download-video.sh")
+                self.git("add", ".", cwd=other)
+                self.git("commit", "--no-gpg-sign", "-m", case, cwd=other)
+                self.git("push", "origin", "main", cwd=other)
+                self.git("fetch", "origin")
+                result = self.check("source-context", "--branch", "feature", expected=65)
+                self.assertIn(b"Ambiguous engine layout", result.stderr)
+
     def test_ordinary_push_needs_no_remote_version_objects_but_context_does(self):
         other = self.root / "other checkout"
         self.git("clone", str(self.remote), str(other))
-        (other / "download-video.sh").write_text('readonly VERSION="2.3.13"\n')
+        (other / "src/download-video.sh").write_text('readonly VERSION="2.3.13"\n')
         self.git("add", ".", cwd=other)
         self.git("commit", "--no-gpg-sign", "-m", "remote advance", cwd=other)
         self.git("push", "origin", "main", cwd=other)
@@ -203,7 +237,7 @@ class PushVersionTests(unittest.TestCase):
         self.commit("2.3.13", "valid branch")
         self.git("switch", "-c", "invalid", "main")
         self.commit("2.3.12", "invalid branch")
-        (self.repo / "install-fedora.sh").write_text("readonly APP_VERSION='2.3.11'\n")
+        (self.repo / "src/install-fedora.sh").write_text("readonly APP_VERSION='2.3.11'\n")
         self.git("add", ".")
         self.git("commit", "--no-gpg-sign", "-m", "incoherent source")
         self.git("push", "origin", "feature", "invalid", expected=1)
@@ -212,7 +246,7 @@ class PushVersionTests(unittest.TestCase):
 
     def test_engine_only_bump_is_rejected_before_remote_lookup_or_push(self):
         self.commit("2.3.12", "coherent baseline")
-        (self.repo / "download-video.sh").write_text('readonly VERSION="2.3.13"\n')
+        (self.repo / "src/download-video.sh").write_text('readonly VERSION="2.3.13"\n')
         result = self.check("check", "--remote", "not-configured", expected=65)
         self.assertIn(b"test-static.sh development version", result.stderr)
         self.git("add", ".")
@@ -223,7 +257,7 @@ class PushVersionTests(unittest.TestCase):
 
     def test_committed_incoherence_cannot_be_hidden_by_worktree_repairs(self):
         self.commit("2.3.13", "candidate")
-        (self.repo / "install-fedora.sh").write_text("readonly APP_VERSION='2.3.12'\n")
+        (self.repo / "src/install-fedora.sh").write_text("readonly APP_VERSION='2.3.12'\n")
         self.git("add", ".")
         self.git("commit", "--no-gpg-sign", "-m", "stale bootstrap")
         write_version_sources(self.repo, "2.3.13")
@@ -234,18 +268,18 @@ class PushVersionTests(unittest.TestCase):
 
     def test_committed_symlink_carrier_is_rejected(self):
         self.commit("2.3.13", "candidate")
-        bootstrap = self.repo / "install-fedora.sh"
+        bootstrap = self.repo / "src/install-fedora.sh"
         bootstrap.unlink()
         bootstrap.symlink_to("readonly APP_VERSION='2.3.13'\n")
         self.git("add", ".")
         self.git("commit", "--no-gpg-sign", "-m", "symbolic bootstrap")
         result = self.git("push", "origin", "feature", expected=1)
-        self.assertIn(b"Committed install-fedora.sh must be a regular file", result.stderr)
+        self.assertIn(b"Committed src/install-fedora.sh must be a regular file", result.stderr)
         self.assertEqual(self.remote_ref(), b"")
 
     def test_local_replace_refs_cannot_disguise_the_pushed_commit(self):
         self.commit("2.3.12", "source before corruption")
-        (self.repo / "install-fedora.sh").write_text("readonly APP_VERSION='2.3.11'\n")
+        (self.repo / "src/install-fedora.sh").write_text("readonly APP_VERSION='2.3.11'\n")
         self.git("add", ".")
         self.git("commit", "--no-gpg-sign", "-m", "incoherent source")
         invalid = self.git("rev-parse", "HEAD").stdout.strip().decode()
@@ -260,7 +294,7 @@ class PushVersionTests(unittest.TestCase):
         self.git("push", "origin", "feature", expected=1)
         self.assertFalse((self.repo / "SHOULD_NOT_EXIST").exists())
         self.commit("2.3.13", "valid literal")
-        with (self.repo / "download-video.sh").open("a") as output:
+        with (self.repo / "src/download-video.sh").open("a") as output:
             output.write('readonly VERSION="9.9.9"\n')
         self.check("check", expected=65)
 
@@ -326,10 +360,10 @@ class PushAttestationTests(unittest.TestCase):
         self.hook = self.repo / ".githooks/pre-push"
         self.helper = self.repo / "scripts/git-inspect.sh"
         files = (".githooks/pre-push", "scripts/git-inspect.sh", "scripts/check-push-version.py",
-                 "scripts/update-published-version.py")
+                 "scripts/release/update-published-version.py")
         for name in files:
             destination = self.repo / name
-            destination.parent.mkdir(exist_ok=True)
+            destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(PROJECT / name, destination)
         self.git("add", "--", *files)
         self.git("commit", "--no-gpg-sign", "-m", "Fixture")
@@ -600,7 +634,7 @@ class OfflineCoherenceTests(unittest.TestCase):
         write_version_sources(self.root, "2.3.13")
 
     def test_published_version_fields_must_be_convertible(self):
-        helper = PROJECT / "scripts/update-published-version.py"
+        helper = PROJECT / "scripts/release/update-published-version.py"
         command = [sys.executable, "-IB", "-X", "int_max_str_digits=640", str(helper),
                    "--root", str(self.root), "--check"]
         ordinary = subprocess.run([*command, "2.3.11"], capture_output=True, timeout=5)
@@ -627,7 +661,7 @@ class OfflineCoherenceTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_every_source_carrier_is_checked(self):
-        for name in ("download-video.sh", "install-fedora.sh", "test-static.sh",
+        for name in ("src/download-video.sh", "src/install-fedora.sh", "test-static.sh",
                      "README.md", "README.fr.md", "CHANGELOG.md", PREPARE.RPM_PATH):
             with self.subTest(carrier=name):
                 write_version_sources(self.root, "2.3.13")
@@ -741,7 +775,7 @@ class SourceVersionPreparationTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         write_version_sources(self.root, "2.3.13")
-        (self.root / "download-video.sh").chmod(0o755)
+        (self.root / "src/download-video.sh").chmod(0o755)
 
     def snapshot(self):
         return {path: (self.root / path).read_bytes() for path in PREPARE.SOURCE_PATHS}
@@ -754,7 +788,7 @@ class SourceVersionPreparationTests(unittest.TestCase):
         environment = os.environ.copy()
         environment["PATH"] = str(self.root / "no-commands")
         result = subprocess.run(
-            [sys.executable, "-B", str(PROJECT / "scripts/prepare-source-version.py"),
+            [sys.executable, "-B", str(PROJECT / "scripts/release/prepare-source-version.py"),
              "--root", str(self.root), "--floor-version", "2.3.20", "--date", "2026-09-02",
              "--reason", "Prepare the next release."],
             env=environment, capture_output=True, timeout=5,
@@ -770,7 +804,7 @@ class SourceVersionPreparationTests(unittest.TestCase):
         CHECK.PUBLISHED.check_published_version(self.root, "2.3.11")
         self.assertIn(b"* Wed Sep 02 2026 OscarFrog", after[PREPARE.RPM_PATH])
         self.assertTrue(after["CHANGELOG.md"].endswith(before["CHANGELOG.md"].removeprefix(b"# Changelog\n\n")))
-        self.assertEqual((self.root / "download-video.sh").stat().st_mode & 0o777, 0o755)
+        self.assertEqual((self.root / "src/download-video.sh").stat().st_mode & 0o777, 0o755)
         self.assertFalse(list(self.root.rglob(".*")))
 
     def test_staging_preserves_sync_error_if_temporary_unlink_fails(self):
@@ -900,8 +934,8 @@ class SourceVersionPreparationTests(unittest.TestCase):
         self.assertEqual(self.snapshot(), invalid)
 
     def test_symlink_carrier_or_parent_is_rejected_without_writing_elsewhere(self):
-        source = self.root / "install-fedora.sh"
-        other = self.root / "other-file"
+        source = self.root / "src/install-fedora.sh"
+        other = source.with_name("other-file")
         source.rename(other)
         source.symlink_to(other.name)
         with self.assertRaisesRegex(PREPARE.CHECK.CheckError, "regular file"):
@@ -972,14 +1006,14 @@ class SourceVersionPreparationTests(unittest.TestCase):
             staged = real_stage(path, text)
             calls += 1
             if calls == 14:
-                (self.root / "install-fedora.sh").write_text("foreign writer\n")
+                (self.root / "src/install-fedora.sh").write_text("foreign writer\n")
             return staged
 
         with patch.object(PREPARE.CHECK.PUBLISHED, "stage_text", side_effect=stage):
             with self.assertRaisesRegex(PREPARE.CHECK.CheckError, "changed while"):
                 self.prepare()
-        self.assertEqual((self.root / "install-fedora.sh").read_text(), "foreign writer\n")
-        self.assertEqual(CHECK.extract_version((self.root / "download-video.sh").read_bytes()), (2, 3, 13))
+        self.assertEqual((self.root / "src/install-fedora.sh").read_text(), "foreign writer\n")
+        self.assertEqual(CHECK.extract_version((self.root / "src/download-video.sh").read_bytes()), (2, 3, 13))
         self.assertFalse(list(self.root.rglob(".*")))
 
 

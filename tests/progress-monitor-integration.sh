@@ -13,13 +13,13 @@ readonly PROJECT_DIR
 # shellcheck disable=SC1090
 source "${PROJECT_DIR}/tests/lib/assert.sh"
 # shellcheck disable=SC1090 # Use the project-owned child absence check before wait.
-source "${PROJECT_DIR}/private-process-signals.sh"
+source "${PROJECT_DIR}/src/private-process-signals.sh"
 
 for required_command in awk bash cmp grep head mkdir mkfifo mktemp mv python3 rm sed sleep stat tail timeout tr wc; do
     require_test_command "${required_command}"
 done
 
-readonly MONITOR="${PROJECT_DIR}/progress-monitor.sh"
+readonly MONITOR="${PROJECT_DIR}/src/progress-monitor.sh"
 assert_readable_file "${MONITOR}" 'progress monitor'
 
 read_monitor_integer_constant() {

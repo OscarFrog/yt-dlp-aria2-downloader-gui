@@ -27,7 +27,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 
-PROJECT = Path(__file__).resolve().parents[1]
+PROJECT = Path(__file__).resolve().parents[1] / 'src'
 HELPER = PROJECT / 'private-aria2-plan.py'
 
 # Relocate the two historical parents and inject named filesystem faults
@@ -3589,7 +3589,7 @@ trap cleanup EXIT
         installer_exit = """remove_root_stage() { [[ $1 == synthetic ]] || exit 81; printf 'stage checked\\n'; return 1; }
 ROOT_APPLICATION_STAGE=synthetic
 trap cleanup EXIT
-exit 74"""
+exit 73"""
         dialog = """run_zenity_capture() { ZENITY_STATUS=1; printf 'dialog failed\\n'; }
 show_error fixture
 exit 73"""
@@ -3679,7 +3679,7 @@ require_install_tree_commands"""
              b'Error: staging requires Fedora 45 x86_64.\n'),
             ('packaging/install-tree.sh', staging_tool, 127, b'Error: required command is absent: install\n'),
             ('packaging/install-tree.sh', 'PROJECT_DIR=$PWD\nvalidate_packaging_inputs', 66,
-             b'Error: required packaging input is absent: download-video.sh\n'),
+             b'Error: required packaging input is absent: src/download-video.sh\n'),
             ('progress-monitor.sh', 'main foreign 1 result video missing', 2,
              b'Error: invalid output directory: missing\n'),
             ('progress-monitor.sh', 'main foreign 0 result video .', 2, b'Error: invalid worker PID: 0\n'),
@@ -3719,7 +3719,7 @@ require_install_tree_commands"""
             ('runtime-manager.sh', runtime_exit, 75, b'Warning: preserving an identity-changed runtime temporary path: foreign\n'),
             ('install-fedora.sh', 'initialize_fedora_paths missing.rpm ignored', 66, b'Error: RPM not found: missing.rpm\n'),
             ('install-fedora.sh', 'parse_fedora_arguments allow rpm', 2, b'Usage:\n'),
-            ('install-fedora.sh', installer_exit, 74, b'Warning: unable to remove root-owned application staging: synthetic\n'),
+            ('install-fedora.sh', installer_exit, 73, b'Warning: unable to remove root-owned application staging: synthetic\n'),
             ('download-video-gui.sh', dialog, 73, b'Error: fixture\n'),
             ('download-video-gui.sh', diagnostic, 74, b'Warning: the diagnostic dialog could not be displayed.\n'),
             ('download-video-gui.sh', settings, 0, b'Warning: GUI settings could not be saved.\n'),
@@ -3745,7 +3745,8 @@ require_install_tree_commands"""
             foreign.write_bytes(b'preserve')
             original = foreign.lstat()
             for filename, code, expected, message in cases:
-                source = (PROJECT / filename).read_text(encoding='utf-8')
+                base = PROJECT.parent if filename.startswith('packaging/') else PROJECT
+                source = (base / filename).read_text(encoding='utf-8')
                 self.assertTrue(source.endswith('main "$@"\n'))
                 (Path(root) / 'definitions').write_text(source.removesuffix('main "$@"\n'), encoding='utf-8')
                 for sink, target in sinks:

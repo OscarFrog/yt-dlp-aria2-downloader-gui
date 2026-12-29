@@ -24,7 +24,7 @@ from unittest import mock
 from pathlib import Path
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[1] / "src"
 SPEC = importlib.util.spec_from_file_location("art_subtitle", ROOT / "private-art-subtitle.py")
 SUBS = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SUBS)
