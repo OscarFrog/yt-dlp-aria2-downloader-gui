@@ -1201,14 +1201,12 @@ signal_worker_tree() {
     fi
 
     # A successful existence probe cannot establish delivery.
-    if [[ -n ${WORKER_PGID} ]]; then
-        # shellcheck disable=SC2310 # Only an authenticated leader can receive a group request.
-        if worker_group_is_current && worker_group_has_live_member; then
-            group_status=0
-            # shellcheck disable=SC2310 # A refusal allows only independently authenticated fallback.
-            signal_owned_process "${WORKER_PGID}" "${WORKER_PGID_START_TIME}" \
-                "${WORKER_PGID}" "${signal_name}" group || group_status=$?
-        fi
+    # shellcheck disable=SC2310 # Only an authenticated leader can receive a group request.
+    if [[ -n ${WORKER_PGID} ]] && worker_group_is_current && worker_group_has_live_member; then
+        group_status=0
+        # shellcheck disable=SC2310 # A refusal allows only independently authenticated fallback.
+        signal_owned_process "${WORKER_PGID}" "${WORKER_PGID_START_TIME}" \
+            "${WORKER_PGID}" "${signal_name}" group || group_status=$?
     fi
 
     # timeout and timed probes can own another group in this session. A
@@ -1219,20 +1217,19 @@ signal_worker_tree() {
     for process_dir in /proc/[0-9]*; do
         process_pid=${process_dir##*/}
         # shellcheck disable=SC2310 # Token plus revalidated session identity grants authority.
-        if process_has_worker_group_identity "${process_pid}" '' member_start; then
-            if ! { mapfile -d '' -n 1 process_stat <"${process_dir}/stat"; } 2>/dev/null \
-                || [[ ${process_stat[0]-} != *$'\n' ]]; then
-                continue
-            fi
-            IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || continue
-            # A second stat may be short or describe a replacement without the token.
-            [[ ${process_fields[19]:-} == "${member_start}" ]] || continue
-            [[ ${group_status} == 75 || ${process_fields[2]} != "${WORKER_PGID}" ]] || continue
-            # shellcheck disable=SC2310 # Recheck immediately before individual delivery.
-            if process_has_worker_group_identity "${process_pid}" "${member_start}"; then
-                attempted[${process_pid}]=${member_start}
-                signal_owned_process "${process_pid}" "${member_start}" "${WORKER_PGID}" "${signal_name}" || true
-            fi
+        process_has_worker_group_identity "${process_pid}" '' member_start || continue
+        if ! { mapfile -d '' -n 1 process_stat <"${process_dir}/stat"; } 2>/dev/null \
+            || [[ ${process_stat[0]-} != *$'\n' ]]; then
+            continue
+        fi
+        IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || continue
+        # A second stat may be short or describe a replacement without the token.
+        [[ ${process_fields[19]:-} == "${member_start}" ]] || continue
+        [[ ${group_status} == 75 || ${process_fields[2]} != "${WORKER_PGID}" ]] || continue
+        # shellcheck disable=SC2310 # Recheck immediately before individual delivery.
+        if process_has_worker_group_identity "${process_pid}" "${member_start}"; then
+            attempted[${process_pid}]=${member_start}
+            signal_owned_process "${process_pid}" "${member_start}" "${WORKER_PGID}" "${signal_name}" || true
         fi
     done
 
