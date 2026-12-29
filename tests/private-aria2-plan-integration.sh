@@ -6142,6 +6142,57 @@ PY_LATE_COMMIT_SIGNAL
 }
 
 main() {
+    local step='' selected=''
+    local -a steps=(
+        test_resource_directory_incarnation
+        test_frozen_replay_contract
+        test_resource_activation_signal_handoff
+        test_resource_reservations_and_resume
+        test_arte_resource_selection_and_progress
+        coordination
+        test_workspace_mount_oracle_ignores_optimization
+        test_workspace_mount_boundaries
+        test_network_media_permissions
+        test_space_admission_before_transfer
+        test_private_roots_and_media_faults
+        test_private_hls_live_admission
+        test_private_plan_classification
+        test_private_plan_protocol_metadata
+        test_private_plan_duplicate_headers
+        test_private_plan_input_validation
+        test_private_plan_existing_destinations
+        test_private_plan_final_destination_preflight
+        test_native_final_destination_preflight
+        test_native_audio_final_destination_preflight
+        test_private_plan_duplicate_staging_names
+        test_private_plan_publication_safety
+        test_private_plan_rollback_safety
+        test_private_plan_signal_rollback
+        test_private_plan_late_commit_signal
+        test_private_plan_ownership
+        test_https_direct_requires_explicit_opt_in
+    )
+
+    if (($# == 1)) && builtin test "$1" = --list; then
+        for step in "${steps[@]}"; do
+            [[ ${step} == test_* ]] || continue
+            printf '%s\n' "${step}"
+        done
+        return 0
+    fi
+    if (($# == 2)) && builtin test "$1" = --case; then
+        for step in "${steps[@]}"; do
+            if [[ ${step} == test_* ]] && builtin test "$2" = "${step}"; then
+                selected=${step}
+                break
+            fi
+        done
+    fi
+    if (($#)) && [[ -z ${selected} ]]; then
+        printf 'Usage: private-aria2-plan-integration.sh [--list | --case NAME]\n' >&2
+        return 64
+    fi
+
     require_test_command cmp
     require_test_command python3
     require_test_command stat
@@ -6155,33 +6206,19 @@ main() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
 
-    test_resource_directory_incarnation
-    test_frozen_replay_contract
-    test_resource_activation_signal_handoff
-    test_resource_reservations_and_resume
-    test_arte_resource_selection_and_progress
-    python3 -I -B "${PROJECT_DIR}/tests/coordination-integration.py"
-    test_workspace_mount_oracle_ignores_optimization
-    test_workspace_mount_boundaries
-    test_network_media_permissions
-    test_space_admission_before_transfer
-    test_private_roots_and_media_faults
-    test_private_hls_live_admission
-    test_private_plan_classification
-    test_private_plan_protocol_metadata
-    test_private_plan_duplicate_headers
-    test_private_plan_input_validation
-    test_private_plan_existing_destinations
-    test_private_plan_final_destination_preflight
-    test_native_final_destination_preflight
-    test_native_audio_final_destination_preflight
-    test_private_plan_duplicate_staging_names
-    test_private_plan_publication_safety
-    test_private_plan_rollback_safety
-    test_private_plan_signal_rollback
-    test_private_plan_late_commit_signal
-    test_private_plan_ownership
-    test_https_direct_requires_explicit_opt_in
+    # Keep each test outside conditional command lists so errexit stays active.
+    if [[ -n ${selected} ]]; then
+        "${selected}"
+        printf 'Private aria2 plan scenario passed: %s\n' "${selected}"
+        return 0
+    fi
+    for step in "${steps[@]}"; do
+        if [[ ${step} == coordination ]]; then
+            python3 -I -B "${PROJECT_DIR}/tests/coordination-integration.py"
+        else
+            "${step}"
+        fi
+    done
     printf '%s\n' 'Private aria2 plan integration tests passed.'
 }
 

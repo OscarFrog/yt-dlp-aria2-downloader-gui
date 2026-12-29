@@ -2256,6 +2256,21 @@ manifest sets the supported compiler floor and the unsafe-code lints. Record
 the Fedora package and compiler versions when qualifying a floor change.
 Rust is a development and qualification dependency.
 
+### Private aria2 plan scenarios
+
+To rerun one Bash scenario during development, list the accepted function
+names and select exactly one of them.
+
+```bash
+./tests/private-aria2-plan-integration.sh --list
+./tests/private-aria2-plan-integration.sh --case test_private_hls_live_admission
+```
+
+A focused run reports only that scenario's result. It skips the separate
+Python coordination suite. An unknown name or invalid argument list returns
+64 before the test workspace is created. Run the script without arguments
+for the complete suite in its original order, as FAST and FULL do.
+
 ### Mock suite groups
 
 The runtime compatibility group drives synthetic newer tool versions through
