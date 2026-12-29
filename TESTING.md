@@ -5560,7 +5560,8 @@ With no new child, require retirement despite a multiline name in a foreign
 session or in the zombie and its task. Remove only the final newline or
 fail one field split after assignment, isolating the process inventory,
 first task read and final leader recheck. Each fault must be observed
-and veto retirement.
+and veto retirement. Also change only the valid start ticks of a terminal
+task between the two inventories. Require a veto before the leader reread.
 For Zenity and the monitor, check the direct child without a signal-zero
 probe, with zero, one or two output variables. Verify that the delivery helper
 receives the registered start ticks, current SID and intended signal.

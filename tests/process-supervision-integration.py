@@ -8067,6 +8067,9 @@ mapfile() {
     # In the single-task model both task observations precede the leader reread.
     if [[ ${*: -1} == task_stat ]]; then
         case "$scenario:$task_reads" in
+            # A different valid start must veto cleanup before the leader reread.
+            changed-ticks:1) task_stat[0]=${task_stat[0]/%$' 12345\n'/$' 12346\n'} ;;
+            changed-ticks:2) exit 108 ;;
             task-pid:1|leader-pid:2)
                 [[ ${task_stat[0]} == '900000001 '* ]] || exit 106
                 task_stat[0]=${task_stat[0]/#900000001/900000002}
@@ -8111,6 +8114,10 @@ read() {
         if [[ $scenario == task-ticks && $task_reads == 1 ]]; then
             [[ ${fields[19]} == 1_7 ]] || exit 82
             printf '%s' "$scenario" >"$FIXTURE_ROOT/injected"
+        fi
+        if [[ $scenario == changed-ticks && $task_reads == 2 ]]; then
+            [[ $task_observation == 2 && ${fields[0]} == Z && ${fields[19]} == 12346 ]] || exit 109
+            printf '%s' "$scenario" >injected || exit 110
         fi
     elif [[ ${*: -1} == process_fields &&
         ${process_path:-${process_dir:-}/stat} == "$FIXTURE_ROOT/900000001/stat" ]]; then
@@ -8169,7 +8176,7 @@ printf '%s\n' "$status"
             self.assertEqual(probe.count('for observation in 1 2; do'), 1)
             faults = ('split', 'task-split', 'leader-split', 'short', 'short-task', 'live-task',
                       'task-read', 'leader-read', 'leader-short', 'member-pid', 'task-pid', 'leader-pid',
-                      'member-ticks', 'task-ticks',
+                      'member-ticks', 'task-ticks', 'changed-ticks',
                       'bad-sid', 'negative-sid', 'padded-sid', 'double-zero-sid', 'missing-tasks', 'lost-tasks')
             foreign = ('foreign', 'foreign-zero', 'foreign-ticks', 'foreign-zero-ticks')
             lookups = ('open-loop', 'open-gone', 'read-loop', 'read-gone')
@@ -8202,9 +8209,9 @@ printf '%s\n' "$status"
                         for number in (1, 2):
                             (directory / f'ready-{number}').symlink_to('.')
                             (directory / f'loop-{number}').symlink_to('view')
-                    code = code.replace('/proc/', './')
+                    program = (setup + code + suffix).replace('/proc/', './')
                     completed = subprocess.run(
-                        ['bash', '-c', setup + code + suffix, 'bash', str(directory), label, scenario,
+                        ['bash', '-c', program, 'bash', str(directory), label, scenario,
                          str(SOURCE_DIR / 'private-process-signals.sh')],
                         capture_output=True, text=True, timeout=5)
                     self.assertEqual(completed.stderr, '')
