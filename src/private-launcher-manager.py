@@ -879,13 +879,8 @@ def stop_validator_session(process: subprocess.Popen[bytes]) -> None:
     with suppress(ProcessLookupError):
         os.killpg(process.pid, signal.SIGKILL)
     stop_deadline = time.monotonic() + 2
-    empty_scans = 0
-    while empty_scans < 2:
-        if retire_validator_members(process.pid):
-            empty_scans = 0
-        else:
-            empty_scans += 1
-            continue
+    # Require two consecutive idle scans. Only a busy scan needs a delay.
+    while retire_validator_members(process.pid) or retire_validator_members(process.pid):
         if time.monotonic() >= stop_deadline:
             raise TemporaryLauncherError(
                 "desktop-file-validate group did not stop after termination"

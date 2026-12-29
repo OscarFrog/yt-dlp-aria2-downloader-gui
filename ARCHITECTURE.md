@@ -1011,7 +1011,11 @@ The engine, its sentinel and the GUI require a positive task inventory
 to establish thread quiescence. Missing tasks veto cleanup without
 interrupting the supervisor under `failglob`. Private timed-command SIDs remain
 the helper's responsibility, with the live helper connecting their lifetime to
-outer supervision. Graceful fallback to a single wrapper or child uses
+outer supervision. If an external SIGKILL terminates the helper, its private
+command session can outlive it. The outer session checks in the engine and
+GUI cannot establish that the private command session has ended in that case.
+
+Graceful fallback to a single wrapper or child uses
 its observed start ticks and SID, which can still be the launching session
 before setsid. A failed pidfd send never retries that PID by number or
 establishes quiescence. If the helper refuses the GUI's request because the

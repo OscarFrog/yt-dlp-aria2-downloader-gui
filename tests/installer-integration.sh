@@ -3971,6 +3971,9 @@ live = stat_prefix + "101" + stat_tail
 reaping = "314 (worker) S 0 -1 -1" + stat_tail
 for label, samples, expected_member in (
     ("member", [live], True),
+    ("threaded-exit", ["314 (worker) Z 1 101 101" + " 0" * 13 + " 2 0 42\n"], True),
+    ("single-exit", ["314 (worker) Z 1 101 101" + " 0" * 13 + " 1 0 42\n"], False),
+    ("single-live", ["314 (worker) S 1 101 101" + " 0" * 13 + " 1 0 42\n"], True),
     ("foreign", [stat_prefix + "102" + stat_tail], False),
     ("cut-session", [stat_prefix + "10"], None),
     ("short", [stat_prefix + "10\n"], None),
@@ -4009,6 +4012,8 @@ entry = pathlib.Path("/proc/314")
 member_fields = ["S", "1", "314", "101"] + ["0"] * 15 + ["42"]
 for label, current, expected in (
     ("stable", member_fields, True),
+    # Joining after the initial group signal does not establish delivery.
+    ("rejoined-group", [*member_fields[:2], "101", *member_fields[3:]], True),
     ("gone", None, False),
     ("new-ticks", [*member_fields[:-1], "43"], False),
     ("other-session", [*member_fields[:3], "102", *member_fields[4:]], False),
