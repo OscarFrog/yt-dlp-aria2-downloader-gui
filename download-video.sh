@@ -5570,8 +5570,8 @@ validate_and_publish_result() {
         MEDIA_RETAINED_IDENTITY=''
         MEDIA_RETAINED_PATHS=()
         MEDIA_RETAINED_IDENTITIES=()
-        emit_machine_postprocess finished MediaPublication
         RESOURCE_COMPLETED_PATH=${final_media_path}
+        emit_machine_postprocess finished MediaPublication
     else
         local share_status=0
         if [[ -n ${current_source_identity} ]]; then

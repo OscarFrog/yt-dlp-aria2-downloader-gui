@@ -6086,6 +6086,56 @@ read() {
         self.assertEqual({path: path.read_bytes() for path in records}, before)
         self.assertEqual(partial.read_bytes(), b'completed synthetic resource')
 
+    def test_published_name_survives_a_failed_completion_event(self):
+        # Force a separate workspace but keep the publisher, both registries
+        # and the final destination check real. Lose stdout only after that check.
+        shim = """
+if sys.argv[1:2] == ['media-local-safe']:
+    print('workspace')
+    sys.exit(0)
+if sys.argv[1:] == ['private-root', '--disk']:
+    print(root / 'home')
+    sys.exit(0)
+"""
+        (self.root / 'helper.py').write_text(HELPER_SHIM.replace('raise SystemExit(m.main())',
+                                                                shim + 'raise SystemExit(m.main())'))
+        script = self.root / 'engine-functions.sh'
+        script.write_text(script.read_text().replace('normalize_path_record() {', 'real_normalize_path_record() {'))
+        actor = ACTOR.replace("RESULT_FILE=''", 'RESULT_FILE=$COORDINATION_FIXTURE/result')
+        actor = actor.replace('\nprepare_output_directory\n', '\nprepare_output_directory >/dev/null\n')
+        (self.root / 'actor.sh').write_text(actor + r'''
+MACHINE_PROGRESS=true
+file=$OUTPUT_DIR/$COORDINATION_NAME
+printf 'validated\n' >"$file"
+printf '%s\n' "$file" >"$PATH_RECORD_FD_PATH"
+validate_final_media_file() { [[ $1 == "$file" && $2 == video && -s $1 ]]; }
+run_supervised_command() {
+    [[ $5 == publish-media ]] || exit 81
+    "$@"
+    DOWNLOAD_STATUS=$?
+}
+normalize_path_record() {
+    real_normalize_path_record "$@" || return 1
+    [[ $2 == "$FINAL_OUTPUT_DIR" && $2 != "$OUTPUT_DIR" ]] || exit 82
+    exec >/dev/full
+}
+validate_and_publish_result
+''')
+        owner = self.admitted(self.launch())
+        self.assertNotEqual(owner['state']['output'], owner['state']['final'])
+        output = self.finish(owner, 1, release=True)
+        self.assertTrue(output.endswith(b'YTDLP_POSTPROCESS|started|MediaPublication\n'), output)
+        self.assertFalse(os.path.lexists(self.root / 'result'))
+        media = self.output / 'same-media.mp4'
+        self.assertEqual(media.read_bytes(), b'validated\n')
+        records = self.checkpoints()
+        self.assertEqual(len(records), 2)
+        for row in records.values():
+            self.assertIs(row['active'], False)
+            self.assertIsNone(row['binding'])
+            self.assertEqual(row['owned'], {})
+            self.assertEqual(row['completed'], media.name)
+
     def test_interrupted_sharing_cannot_readmit_converted_audio(self):
         """Extraction may change the reserved extension before the final access check."""
         actor = ACTOR.replace('MODE=video', 'MODE=audio').replace("'ext': 'mp4'", "'ext': 'webm'")

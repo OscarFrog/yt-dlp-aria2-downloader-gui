@@ -4240,6 +4240,11 @@ must publish the exact path and grant read access. All three retries must
 refuse the completed name before admission without changing either record
 or the media bytes.
 
+For a separate workspace, use the real publisher and redirect progress
+to `/dev/full` after the destination record passes verification. Require
+status 1, no result receipt and intact media. Both passive registries must
+retain the published name without owned files or a resume binding.
+
 Exercise the FFprobe summary, duration and stream-tail paths with
 interruption statuses from the probe and both Python parsers. Confirm
 the exact probe and parser sequence, no fallback after interruption,

@@ -900,8 +900,10 @@ helper refusal yields 73. Neither path publishes a success receipt.
 Local validation registers the actual final name for the checkpoint before
 sharing. Audio extraction can change the extension, so the reserved name
 alone cannot prevent a completed file from being resumed. A separate workspace
-records the actual destination name only after publication and receipt
-verification. On save, an ordinary file with that exact name can veto a
+records the actual destination name after publication and receipt
+verification, before emitting the final publication event. A failed
+event cannot erase the name or authorize a success receipt.
+On save, an ordinary file with that exact name can veto a
 future admission even if a mount maps its UID. A separate workspace save records no
 owned files or resume binding, even if the receipt was interrupted. All other entries retain the normal checks.
 Admission, native preflight and local saves still require matching ownership.
