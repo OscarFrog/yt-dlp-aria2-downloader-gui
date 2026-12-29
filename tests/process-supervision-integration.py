@@ -4939,6 +4939,37 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                 self.assertEqual(closed.call_args_list, [mock.call(fd) for fd in handles])
                 self.assertEqual(result, expected)
 
+    def test_unreadable_leader_after_empty_session_defers_collection(self):
+        module = self.supervisor_module()
+        pid = 42000
+        path = Path(f'/proc/{pid}/stat')
+        fields = ['S', '12', str(pid), str(pid)] + ['0'] * 15 + ['777']
+        observe = mock.call.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        for first in (None, PermissionError()):
+            events = mock.Mock()
+            events.waitid.side_effect = [first, object()]
+            events.active.return_value = False
+            # The first read confirms the SID. The second cannot prove exit.
+            events.stat.side_effect = [fields, PermissionError()]
+            events.waitpid.return_value = (pid, 37 << 8)
+            with (self.subTest(denied=first is not None),
+                  mock.patch.object(module, 'check_capabilities'),
+                  mock.patch.object(signal, 'signal'),
+                  mock.patch.object(signal, 'pthread_sigmask', return_value=set()),
+                  mock.patch.object(os, 'fork', return_value=pid),
+                  mock.patch.object(os, 'waitid', events.waitid),
+                  mock.patch.object(os, 'waitpid', events.waitpid),
+                  mock.patch.object(time, 'monotonic', side_effect=[0, 1]),
+                  mock.patch.object(time, 'sleep', events.pause),
+                  mock.patch.object(module, 'session_alive', events.active),
+                  mock.patch.object(module, 'process_stat', events.stat),
+                  mock.patch.object(module, 'signal_session', events.send),
+                  mock.patch.object(module, 'signal_starting_child', events.direct)):
+                self.assertEqual(module.supervise(['unused-command'], 10, 1), 37)
+                self.assertEqual(events.mock_calls, [
+                    observe, mock.call.stat(path), mock.call.active(pid), mock.call.stat(path),
+                    mock.call.pause(0.02), observe, mock.call.active(pid), mock.call.waitpid(pid, 0)])
+
     def test_final_collection_respects_child_identity_and_cancellation(self):
         module = self.supervisor_module()
         pid = 42000
