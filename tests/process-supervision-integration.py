@@ -5998,6 +5998,14 @@ write_gui_child() {
 write_gui_child 900001 "$BASHPID" 12345
 gui_child_is_confirmed_running "$ZENITY_PID" ZENITY_START_TIME || exit 119
 signal_gui_children TERM
+# A matching parent and start time cannot repair a different PID in the record.
+write_gui_child 900002 "$BASHPID" 12345
+cp -- 900002/stat 900001/stat
+result=0
+gui_child_is_confirmed_running "$ZENITY_PID" partial unknown || result=$?
+[[ $result == 1 && ! -v partial && ! -v unknown ]] || exit 126
+signal_gui_children TERM
+write_gui_child 900001 "$BASHPID" 12345
 PROGRESS_MONITOR_PID=900002
 write_gui_child 900002 "$BASHPID" 67890
 gui_child_is_confirmed_running "$PROGRESS_MONITOR_PID" PROGRESS_MONITOR_START_TIME || exit 120
