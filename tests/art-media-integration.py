@@ -1197,6 +1197,12 @@ class MediaValidationTests(unittest.TestCase):
             with mock.patch.object(MEDIA, "compare_clocks") as compare:
                 with self.assertRaisesRegex(MEDIA.MediaError, "language differs"):
                     MEDIA.validate_media(self.probe, self.expected, {}, components=source)
+                # A mismatched audio record takes precedence over its invalid language.
+                video, audio = source["files"]
+                for field in ("path", "source_identity"):
+                    with (self.subTest(field=field), mock.patch.dict(audio, {field: video[field]}),
+                          self.assertRaisesRegex(MEDIA.MediaError, r"^Source timing provenance changed\Z")):
+                        MEDIA.validate_media(self.probe, self.expected, {}, components=source)
                 compare.assert_not_called()
 
     def test_packet_inventory_matches_every_stream_before_comparing_clocks(self) -> None:
@@ -1687,12 +1693,12 @@ class MediaValidationTests(unittest.TestCase):
             ])
 
     def test_final_subtitle_inventory_requires_exact_track_ids(self) -> None:
-        cues = self.probe["subtitle_cues"]["fr"]
-        for ids in (("fr", "de"), ("de",)):
-            with self.subTest(ids=ids):
-                probe = dict(self.probe, subtitle_cues=dict.fromkeys(ids, cues))
-                with self.assertRaisesRegex(MEDIA.MediaError, r"^Final subtitle reference inventory changed\Z"):
-                    MEDIA.validate_media(probe, self.expected, {})
+        """Check the complete inventory before comparing any individual cue."""
+        good = self.probe["subtitle_cues"]["fr"]
+        reason = r"^Final subtitle reference inventory changed\Z"
+        for cues in ({"fr": good, "de": good}, {"de": good}, {"fr": [], "de": good}):
+            with self.subTest(cues=cues), self.assertRaisesRegex(MEDIA.MediaError, reason):
+                MEDIA.validate_media(dict(self.probe, subtitle_cues=cues), self.expected, {})
 
     def test_subtitle_final_cues_require_exact_count_text_and_milliseconds(self) -> None:
         cue = {"start_ms": 0, "end_ms": 1, "text": "Complete dialogue"}
@@ -2639,59 +2645,92 @@ class MediaValidationTests(unittest.TestCase):
                         packets.assert_not_called()
                     probe.assert_called_once()
 
-    def test_component_measurement_precedes_renumbering_and_rechecks_identity(self) -> None:
-        expected = dict(self.expected, plan_digest="plan", selection_digest="selection")
-        for track in (expected["video"], expected["audio"][0]):
-            track["source_identity"] = track["format_id"]
-        for changed in (False, True):
-            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as directory:
-                paths = [Path(directory) / f"{kind}.mp4" for kind in ("video", "audio")]
-                for path in paths:
-                    path.write_bytes(b"fixture")
-                probes = [{"streams": [{"codec_type": kind, "index": 0}]} for kind in ("video", "audio")]
-                measured = []
+    def retained_component_files(self, directory: str) -> list[Path]:
+        """Bind both retained streams to disposable files in the same directory."""
+        root = Path(directory)
+        parent = root.stat()
+        paths = [root / "video.mp4", root / "audio-日本語.mp4"]
+        self.remove_fixture_subtitle(self.probe)
+        self.component_fixture(self.probe)
+        for path, entry in zip(paths, self.probe["files"], strict=True):
+            path.write_bytes(b"owned component")
+            entry.update(path=str(path), identity=MEDIA.file_identity(path.stat()),
+                         parent_identity=[parent.st_dev, parent.st_ino])
+        return paths
 
-                def measure(path, stream, selected, duration):
-                    # The same stream dict later receives its output index.
-                    self.assertEqual(duration, Decimal(20))
-                    measured.append((path, stream["index"]))
-                    if changed:
-                        path.write_bytes(b"changed fixture")
-                    return {"track": selected["format_id"]}
+    def test_component_measurement_precedes_renumbering(self) -> None:
+        """Observe physical stream indices while the two probes are running."""
+        with tempfile.TemporaryDirectory() as directory:
+            paths = self.retained_component_files(directory)
+            probes = [{"streams": [dict(s, index=0)]} for s in self.probe["streams"]]
+            measured = []
 
-                with (mock.patch.object(MEDIA, "component_paths", return_value=paths),
-                      mock.patch.object(MEDIA, "run_probe", side_effect=probes) as probe,
-                      mock.patch.object(MEDIA, "stream_evidence", side_effect=measure)):
-                    if changed:
-                        reason = r"^Source component changed during the timing probe\Z"
-                        with self.assertRaisesRegex(MEDIA.MediaError, reason):
-                            MEDIA.probe_components({}, expected)
-                        probe.assert_called_once()
-                        self.assertEqual(measured, [(paths[0], 0)])
-                    else:
-                        result = MEDIA.probe_components({}, expected)
-                        self.assertEqual(measured, [(paths[0], 0), (paths[1], 0)])
-                        self.assertEqual([s["index"] for s in result["streams"]], [0, 1])
-                        self.assertEqual(result["packet_evidence"]["1"],
-                                         {"track": expected["audio"][0]["format_id"]})
+            def measure(path, stream, selected, duration):
+                self.assertEqual(duration, Decimal(20))
+                measured.append((path, stream["index"]))
+                return {"track": selected["format_id"]}
+
+            with (mock.patch.object(MEDIA, "component_paths", return_value=paths),
+                  mock.patch.object(MEDIA, "run_probe", side_effect=probes),
+                  mock.patch.object(MEDIA, "stream_evidence", side_effect=measure)):
+                result = MEDIA.probe_components({}, self.expected)
+            self.assertEqual(measured, [(paths[0], 0), (paths[1], 0)])
+            self.assertEqual([s["index"] for s in result["streams"]], [0, 1])
+            self.assertEqual(result["files"], self.probe["files"])
+            self.assertEqual(result["packet_evidence"]["1"],
+                             {"track": self.expected["audio"][0]["format_id"]})
+
+    def test_component_change_during_measurement_stops_before_audio(self) -> None:
+        """Refuse the changed video before opening the next stream."""
+        with tempfile.TemporaryDirectory() as directory:
+            paths = self.retained_component_files(directory)
+            video = self.probe["streams"][0]
+
+            def change(path, stream, *_):
+                self.assertEqual((path, stream["index"]), (paths[0], 0))
+                path.write_bytes(b"changed video fixture")
+                return {}
+
+            reason = r"^Source component changed during the timing probe\Z"
+            with (mock.patch.object(MEDIA, "component_paths", return_value=paths),
+                  mock.patch.object(MEDIA, "run_probe", return_value={"streams": [video]}) as probe,
+                  mock.patch.object(MEDIA, "stream_evidence", side_effect=change) as measure,
+                  self.assertRaisesRegex(MEDIA.MediaError, reason)):
+                MEDIA.probe_components({}, self.expected)
+            probe.assert_called_once()
+            measure.assert_called_once()
 
     def test_component_cleanup_preserves_replaced_or_symbolic_sources(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            paths = [root / "video.mp4", root / "audio-日本語.mp4"]
-            parent = root.stat()
-            records = {"files": []}
-            for path in paths:
-                path.write_bytes(b"owned component")
-                records["files"].append({"identity": MEDIA.file_identity(path.stat()),
-                                          "parent_identity": [parent.st_dev, parent.st_ino]})
+            paths = self.retained_component_files(directory)
             paths[1].unlink()
             paths[1].symlink_to(paths[0])
-            with mock.patch.object(MEDIA, "validate_component_records", return_value=(paths, [])):
+            with mock.patch.object(MEDIA, "component_paths", return_value=paths):
                 with self.assertRaisesRegex(MEDIA.MediaError, "identity changed"):
-                    MEDIA.cleanup_components(records, self.expected, {})
-            self.assertTrue(paths[0].is_file())
+                    MEDIA.cleanup_components(self.probe, self.expected, {})
+            self.assertEqual(paths[0].read_bytes(), b"owned component")
             self.assertTrue(paths[1].is_symlink())
+
+    def test_component_cleanup_rechecks_each_file_before_removal(self) -> None:
+        """A change after the first removal must preserve the remaining file."""
+        with tempfile.TemporaryDirectory() as directory:
+            paths = self.retained_component_files(directory)
+            video, audio = paths
+            remove = os.unlink
+
+            def remove_then_change(name, *, dir_fd):
+                remove(name, dir_fd=dir_fd)
+                if name == video.name:
+                    audio.write_bytes(b"changed component")
+
+            reason = r"^Source component changed during cleanup; retained for inspection\Z"
+            with (mock.patch.object(MEDIA, "component_paths", return_value=paths),
+                  mock.patch.object(os, "unlink", side_effect=remove_then_change) as unlink,
+                  self.assertRaisesRegex(MEDIA.MediaError, reason)):
+                MEDIA.cleanup_components(self.probe, self.expected, {})
+            unlink.assert_called_once_with(video.name, dir_fd=mock.ANY)
+            self.assertFalse(os.path.lexists(video))
+            self.assertEqual(audio.read_bytes(), b"changed component")
 
     def test_component_cleanup_removes_only_the_bound_files(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
