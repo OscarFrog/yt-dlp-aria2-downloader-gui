@@ -4665,6 +4665,7 @@ test_mock_signal_gui_group_identity_after_leader_exit() {
 }
 
 test_mock_signal_gui_untrusted_group_presence() {
+    printf '%s\n' 'Mock scenario: gui-untrusted-group-presence'
     python3 -I -B - "${PROJECT_DIR}/src/download-video-gui.sh" "${TEST_ROOT}" <<'PY_GUI_UNTRUSTED_GROUP'
 import ctypes
 import os
@@ -4777,14 +4778,21 @@ WORKER_PGID_START_TIME='1'
 signal_worker_tree KILL
 kill -0 -- "${descendant}" || exit 76
 if wait_for_worker_exit 1; then exit 77; fi
-# ESRCH, unlike the lost token, is positive proof of an absent numeric group.
+# Even with ESRCH an incomplete session inventory vetoes cleanup. Allow
+# one fresh observation only while both registration fields are intact.
 WORKER_PGID=2147483647
-if ! wait_for_worker_exit 1; then exit 78; fi
-[[ -z ${WORKER_PGID} ]] || exit 79
+if ! wait_for_worker_exit 1; then
+    [[ ${WORKER_PGID} == 2147483647 && ${WORKER_PGID_START_TIME} == 1 ]] || exit 80
+    printf '%s\n' 'GUI absent-group check retained registration on the first observation.'
+    if ! wait_for_worker_exit 1; then exit 78; fi
+fi
+[[ -z ${WORKER_PGID} && -z ${WORKER_PGID_START_TIME} ]] || exit 79
 '''
 try:
     result = subprocess.run(["bash", "-s", "--", str(marker), descendant_program], input=program,
                             encoding="utf-8", capture_output=True, timeout=10)
+    if result.stdout:
+        print(result.stdout, end="")
     if result.returncode:
         raise AssertionError(f"GUI lost-group observation failed: {result.returncode}: {result.stderr}")
 finally:
