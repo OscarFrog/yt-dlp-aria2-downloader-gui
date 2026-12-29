@@ -5343,6 +5343,14 @@ return status only. Validate the record before opening the launch gate or
 using a duration in arithmetic. Reject embedded NUL bytes even when Bash
 command substitution would discard them. A lost status diagnostic fails
 the observation without replacing a prior error or the child's wait status.
+For double INT, keep the first exit observation separate from the total
+through collection and custody closure. Record the observation mode and
+the decision and deadline in CLOCK_BOOTTIME nanoseconds on expiration.
+Distinguish late signal requests from pending observations. For an exit
+already proved, distinguish deadline checks before and after the handles
+close. A late final timer reports post-reap-total without emitting a
+successful duration. Exercise both recheck boundaries. Preserve status 124
+when a diagnostic write fails and skip an already full diagnostic pipe.
 Identity rejection, foreign parent and cached status additionally require a
 successful second observation. Check it after reaping the child. Other cases
 must not count a default success as evidence of that observation.
