@@ -110,7 +110,10 @@ validate_rpm_dependencies() {
     done
     # rpm -qpR does not distinguish runtime requirements from scriptlet ordering.
     dependency_types=$(rpm -qp --qf '[%{REQUIRENAME} %{REQUIREFLAGS:deptype}\n]' -- "${PACKAGE_PATH}")
-    for required_dependency in 'diffutils manual' 'diffutils post'; do
+    for required_dependency in \
+        'diffutils manual' 'diffutils post' \
+        'rpm manual' \
+        'python3 post' 'python3 preun'; do
         if ! grep -Fqx -- "${required_dependency}" <<<"${dependency_types}"; then
             printf 'Error: RPM dependency scope is missing: %s\n' "${required_dependency}" >&2
             exit 65

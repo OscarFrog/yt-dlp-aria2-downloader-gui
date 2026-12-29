@@ -547,6 +547,62 @@ test_forged_marker_preservation() {
     assert_present "${foreign_data}/${APP_ID}/runtime/valuable/keep"
 }
 
+test_default_data_alias_diagnostic() {
+    local home="${root}/home-data-alias"
+    local physical="${root}/data-alias"
+    local marker="${physical}/${APP_ID}/${MARKER}"
+    local traced="${root}/cleanup-alias.sh"
+    local visits="${root}/alias-visits"
+
+    mkdir -p -- "${home}/.local" "${physical}/${APP_ID}/runtime/default"
+    ln -s -- "${physical}" "${home}/.local/share"
+    printf '%s\n' original >"${physical}/independent.txt"
+    printf '%s\n' "${physical}" >"${marker}"
+    chmod 600 -- "${marker}"
+    # A second visit can be silent once the first has removed the runtime.
+    # shellcheck disable=SC2016 # Record the argument in the helper, not the test.
+    sed '/^cleanup_registered_data_home() {$/a\    printf "%s\\n" "${1}" >&3 || exit 91' "${HELPER}" >"${traced}"
+    assert_status_split 0 'a second name for the default data directory' \
+        bash "${traced}" --user-home "${home}" 3>"${visits}"
+    assert_file_text_lf "${visits}" "${home}/.local/share" \
+        'cleanup visits only the default directory and visits it once' \
+        'could not compare cleanup visits'
+    assert_text_contains "${ASSERT_STDERR}" \
+        'already covered by the default data directory' \
+        'an alias of the default directory is handled there'
+    assert_text_not_contains "${ASSERT_STDERR}" "preserving: ${physical}" \
+        'cleanup must not promise to preserve the default runtime'
+    assert_absent "${physical}/${APP_ID}/runtime"
+    assert_absent "${marker}"
+    assert_link_target "${home}/.local/share" "${physical}" 'default data alias'
+    assert_file_text_lf "${physical}/independent.txt" original \
+        'independent file changed' 'cannot compare independent file'
+}
+
+test_owned_default_data_alias() {
+    local home="${root}/home-owned-alias"
+    local physical="${root}/owned-alias"
+    local marker="${physical}/${APP_ID}/${MARKER}"
+
+    mkdir -p -- "${home}/.local" "${physical}/${APP_ID}/runtime/default"
+    ln -s -- "${physical}" "${home}/.local/share"
+    printf '%s\n' original >"${physical}/independent.txt"
+    printf '%s\n' "${physical}" >"${marker}"
+    chmod 600 -- "${marker}"
+    write_valid_sentinel "${physical}" "${home}"
+
+    # Both names are eligible. Check the final state independently of visit count.
+    assert_status_split 0 'a verified alias of the default data directory' \
+        bash "${HELPER}" --user-home "${home}"
+    assert_equals '' "${ASSERT_STDERR}" 'no warning for a verified default data alias'
+    assert_absent "${physical}/${APP_ID}/runtime"
+    assert_absent "${physical}/${APP_ID}/${SENTINEL}"
+    assert_absent "${marker}"
+    assert_link_target "${home}/.local/share" "${physical}" 'verified default data alias'
+    assert_file_text_lf "${physical}/independent.txt" original \
+        'independent file changed' 'cannot compare independent file'
+}
+
 test_multiline_marker_rejection() {
     local home="${root}/home-multiline"
     local default_data="${home}/.local/share"
@@ -929,6 +985,36 @@ test_launcher_migration_account_selection() {
     assert_equals 'Warning: unable to enumerate users from /etc/passwd or getent; skipping all-user cleanup' \
         "${ASSERT_STDERR}" 'lack of account records is reported'
 
+    # A failed enumeration can produce a complete-looking record first.
+    # Neither a timeout nor a command failure should silence the local source.
+    for helper_mode in --user-home --user-home-migrate-launcher; do
+        for fault in 2 124; do
+            # shellcheck disable=SC2016 # Arguments belong to the isolated helper.
+            assert_status_split 0 "failed account enumeration (${helper_mode}, ${fault})" bash -c '
+                source "$1" || exit 78
+                fault=$2
+                mode=$3
+                getent() {
+                    printf "%s\n" "partial:x:1002:1012::/sample/partial:/bin/bash"
+                    return "$fault"
+                }
+                timeout() {
+                    [[ $# == 3 && $1 == 8s && $2 == getent && $3 == passwd ]] || exit 91
+                    shift
+                    "$@"
+                }
+                run_as_user() {
+                    [[ $# == 5 && $4 == "$mode" && $5 == enumerated ]] || exit 92
+                    printf "%s:%s:%s\n" "$1" "$2" "$3"
+                }
+                enumerate_users "$mode" <<<"local:x:1001:1011::/sample/local:/bin/bash"
+            ' bash "${account_copy}" "${fault}" "${helper_mode}"
+            assert_equals '1001:1011:/sample/local' "${ASSERT_STDOUT}" 'only the local record is used'
+            assert_equals 'Warning: getent account enumeration failed or timed out' \
+                "${ASSERT_STDERR}" 'the failed account source is reported once'
+        done
+    done
+
     # A failed line read can leave a service record ending just after HOME:.
     # A failed field split can leave all seven assignments looking valid.
     # Observe the injection and every dispatch, including the independent source.
@@ -1156,6 +1242,8 @@ main() {
     test_launcher_migration_preserves_nonlegacy_candidates
     test_valid_custom_xdg_cleanup
     test_forged_marker_preservation
+    test_default_data_alias_diagnostic
+    test_owned_default_data_alias
     test_multiline_marker_rejection
     test_symlinked_sentinel_rejection
     test_terminal_runtime_symlink

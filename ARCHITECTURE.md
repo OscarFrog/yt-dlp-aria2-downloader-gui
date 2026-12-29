@@ -2228,12 +2228,20 @@ Fedora 45 x86_64 is the only officially supported platform. The graphical refere
 `packaging/install-tree.sh` assembles the shared payload from the physical
 parent of its packaging directory. A relative invocation must ignore
 `CDPATH` and preserve trailing newlines in the source directory name.
+Stage into a fresh tree with both public command names unoccupied. The
+final status message can fail after all payload files and links have been
+placed. Treat a nonzero result as a failed stage even in that case.
 The staging destination still rejects CR and LF. A diagnostic write failure
 preserves the original refusal status. The format-specific builders wrap
 that tree:
 
 - `packaging/rpm/build-rpm.sh` archives committed sources, builds the x86_64 RPM
-  through the spec, and validates the produced payload;
+  through the spec, and validates the produced payload. The RPM check phase
+  requires the staged command to exit successfully before comparing its
+  version output with the requested package version.
+- the CLI, GUI and runtime manager use `rpm --eval` to check the architecture
+  at runtime. The package therefore requires `rpm` even though the version
+  check exits before platform initialization.
 - the RPM keeps `package-user-cleanup.sh` for two allowlisted lifecycle tasks:
   its install/upgrade scriptlet retires only exact historical project desktop
   entries that used the generic icon and would mask the system entry. The
@@ -2257,21 +2265,33 @@ that tree:
   byte coverage of the open regular file. NSS input always ends in LF.
   An empty read at status 1 is indistinguishable from EOF. Require
   all six separators and a successful field split even for an empty shell.
-  Keep earlier complete records and the independent source. In both
-  automatic passes the dispatcher silently skips missing homes and directories
+  Keep earlier complete records and the independent source. A failed or
+  timed-out `getent` command contributes no records, even if it produced
+  output. Warn once about that source when local records are available.
+  Otherwise, the empty-list warning covers both sources. In both
+  automatic passes the dispatcher uses Python to distinguish an absent
+  home from an inspection error. Declare Python for both `%post` and
+  `%preun` as well as for normal runtime use. The dispatcher silently
+  skips missing homes and directories
   owned by another UID before launching a worker. It warns on owner lookup
   failure or a path inspection error. An empty local and NSS account list
   also raises a warning. A worker stops at a missing HOME. Otherwise it must
   establish ownership under its effective UID before entering either action.
-  Explicit single-home requests keep their diagnostics. Both modes
-  reject the placeholder homes `/nonexistent` and `/var/empty` even with a
+  Explicit single-home requests keep their diagnostics. After successful
+  argument and caller checks, a zero status from `--numeric-home` means
+  the dispatcher handled the request. A warning can still indicate a
+  skipped home or a failed worker. Both cleanup and migration reject
+  the placeholder homes `/nonexistent` and `/var/empty` even with a
   trailing slash. After validating HOME, single-home workers drop one final
   slash before building child paths, as in account enumeration. Repeated
   separators remain invalid. Cleanup rejects ASCII controls, UTF-8 C1 controls and the
   UTF-8 line and paragraph separators even alongside other non-UTF-8 bytes.
   The caller's locale does not affect the decision. Usage text, warnings and
   removal notices are best effort. A broken output pipe must preserve the
-  helper's status and let independent cleanup continue;
+  helper's status and let independent cleanup continue. If an unverified
+  marker names the default data directory through another path, report
+  that the default selection already covers it. The identity comparison
+  changes only the diagnostic and never selects a directory for removal.
 
 The RPM jobs test install/remove/reinstall and an upgrade from the
 previous immutable release. Each workflow selects its own predecessor, then

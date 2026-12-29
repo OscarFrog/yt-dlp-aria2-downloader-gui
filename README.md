@@ -141,7 +141,8 @@ Fedora 45 x86_64 for the managed runtimes, with:
 
 - Bash **5.3 or newer**, Python **3.15 or newer**, aria2 **1.37.0 or newer**;
 - FFmpeg and `ffprobe`, Zenity, CA certificates, curl, GnuPG and unzip;
-- GNU coreutils/grep, diffutils (`cmp`), findutils and util-linux (`setsid`, `flock`);
+- The `rpm` command for the architecture check, GNU coreutils/grep,
+  diffutils (`cmp`), findutils and util-linux (`setsid`, `flock`);
 - usable Linux pidfds, WNOWAIT and readable procfs process/thread information.
 
 The GUI needs the `locale` utility and an installed UTF-8 locale to display
@@ -198,7 +199,9 @@ From a ZIP or Git directory instead:
    has already been saved and the result is confirmed, the GUI can still show
    completion. In that case, any reported publication error takes precedence.
    After success, use
-   **Open folder**, **New download** or **Close**.
+   **Open folder**, **New download** or **Close**. Opening the folder requires
+   `xdg-open` from `xdg-utils` and a configured file manager. If the folder
+   does not open, the downloaded file stays in the selected directory.
 
 ### Authenticated YouTube HLS video
 
@@ -453,9 +456,12 @@ sudo dnf remove yt-dlp-aria2-downloader-gui
 ```
 
 Final RPM removal attempts cleanup of verified managed runtimes and known legacy
-user files. Upgrades preserve them. Automatic cleanup quietly skips missing
+user files. Upgrades preserve them. Automatic cleanup covers only accounts
+listed by the system. If the account lookup fails or times out, cleanup
+warns and continues with available local records. It quietly skips missing
 home directories and homes owned by another account. Cleanup failures still
-produce warnings.
+produce warnings. If a custom data path and the default data path name the
+same directory, cleanup of the default directory still applies.
 Portable launcher links are preserved by package cleanup.
 
 For a launcher installed from a portable ZIP or Git checkout, run from its source directory:

@@ -3049,15 +3049,34 @@ The automated suite checks, among other things:
 - construct the native RPM with phase scripts confined to the private build
   workspace. Verify the extracted package license is a regular file matching
   the source bytes with mode `0644`. A failing install-tree command must stop
-  the RPM install phase before copying the license.
+  the RPM install phase before copying the license. The staging suite runs
+  the spec's check phase with a local command that reports the expected
+  version, reports a different version or prints the expected version and
+  exits with status 73. Only the first case may pass. As a separate manual
+  check, stage into two fresh trees to test the final message, once with
+  standard output open and once with it closed. Compare file contents,
+  modes and link targets. The latter run must fail even when the trees
+  match.
 - package install-tree layout, stable command symlinks, system desktop entry,
   dedicated hicolor icon, documentation permissions, positive inclusion of the
   native aria2 helper, and exclusion of tests, obsolete images, and the
   portable-only launcher helper. The staging test distinguishes sibling
   source directories by the first missing input with an empty search path,
   the current directory and a competing package directory in `CDPATH`.
+  Check that the private path starts with the literal `/usr/` even with
+  Bash `nocasematch` enabled. Reject line breaks and empty components
+  before creating a staging directory.
   The coordination suite verifies the install-tree refusal statuses 2, 66,
   69 and 127 with ordinary, closed, full and broken diagnostic streams;
+- the static suite checks the complete `Requires:       rpm` line for the
+  architecture check. After building, verify that `rpm -qp --requires`
+  lists `rpm` on its own line. The `rpmlib(...)` entries describe package
+  features and cannot satisfy this check.
+- Python is a declared scriptlet dependency for both RPM migration and
+  final erase so the missing home check can run during either transaction.
+  Before installation, the lifecycle test reads dependency types from the
+  built RPM. It requires separate `python3 post` and `python3 preun` rows
+  and an ordinary `rpm manual` row, in addition to the two diffutils checks.
 - Fedora RPM install/upgrade migration of every verified historical per-user
   desktop schema that used `video-x-generic` and masks the system launcher:
   the three strict direct-Exec comment variants (including an exact 302-byte
@@ -3664,6 +3683,9 @@ The automated suite checks, among other things:
   Keep earlier complete records and the other source, including an empty
   shell. Check a complete local last line without LF. No failed record
   or later line from the interrupted source may reach a worker.
+  For both automatic actions, have the fake getent return 2 or 124 after
+  producing a record. Require one warning, status zero and dispatch of
+  only the local record.
   Neither worker may enter its action after observing a missing home
   or uncertain owner. Empty passwd and NSS sources must produce a warning;
 - adversarial cleanup coverage for forged, multi-line, NUL-containing and oversized
@@ -3675,6 +3697,18 @@ The automated suite checks, among other things:
   through the predicate alone. Exercise cleanup and migration on owned homes
   with one trailing slash. Require their normal effects and preserve unrelated
   files. Reject double separators before normalization.
+  Point the default data directory at a temporary directory and write its
+  physical path to the marker without an ownership record. Check that the
+  warning describes default cleanup. Verify the exact link target and
+  compare an unrelated file in the physical directory byte for byte,
+  including its final newline. Record each
+  call to `cleanup_registered_data_home` in a test copy of the helper.
+  Require exactly one call with the default path. A second visit can be
+  silent after the first removal. Repeat with a valid ownership record
+  for the physical directory. Both names are then eligible. Require
+  cleanup of the runtime, ownership record and marker without a warning
+  or damage to the link and unrelated file. Do not prescribe a visit
+  count in this case. Retain the distinct-directory assertion.
   Include a non-UTF-8 byte in both an allowed
   name and one with a control character. Check both UTF-8 line separators.
   Under `C` and `C.UTF-8`, a root containing

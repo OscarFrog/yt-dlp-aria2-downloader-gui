@@ -143,7 +143,8 @@ Fedora 45 x86_64 pour les runtimes gérés, avec :
 
 - Bash **5.3 ou plus récent**, Python **3.15 ou plus récent**, aria2 **1.37.0 ou plus récent** ;
 - FFmpeg et `ffprobe`, Zenity, certificats CA, curl, GnuPG et unzip ;
-- GNU coreutils/grep, diffutils (`cmp`), findutils et util-linux (`setsid`, `flock`) ;
+- La commande `rpm` pour vérifier l’architecture, GNU coreutils/grep,
+  diffutils (`cmp`), findutils et util-linux (`setsid`, `flock`) ;
 - pidfds Linux et WNOWAIT utilisables, informations procfs des processus/threads lisibles.
 
 L’interface graphique a besoin de l’utilitaire `locale` et d’une locale UTF-8
@@ -205,6 +206,9 @@ Depuis un dossier ZIP ou Git, utilisez plutôt :
    encore indiquer la fin du téléchargement. Dans ce cas, toute erreur de
    publication signalée reste prioritaire. Après un succès, utilisez
    **Open folder** (ouvrir le dossier), **New download** (nouveau téléchargement) ou **Close** (fermer).
+   L’ouverture du dossier nécessite `xdg-open` du paquet `xdg-utils` et un
+   gestionnaire de fichiers configuré. Si le dossier ne s’ouvre pas, le fichier
+   téléchargé reste dans le répertoire choisi.
 
 ### Vidéo YouTube HLS authentifiée
 
@@ -486,8 +490,13 @@ sudo dnf remove yt-dlp-aria2-downloader-gui
 
 La désinstallation finale du RPM tente de nettoyer les runtimes gérés vérifiés
 et les anciens fichiers utilisateur reconnus. Les mises à niveau les préservent.
-Le nettoyage automatique ignore sans avertissement les répertoires personnels
-absents ou appartenant à un autre compte. Les échecs de nettoyage restent signalés.
+Le nettoyage automatique concerne uniquement les comptes énumérés par le
+système. Si la recherche échoue ou dépasse le délai, il émet un avertissement
+et traite les comptes locaux disponibles. Il ignore sans avertissement les
+répertoires personnels absents ou appartenant à un autre compte. Les échecs
+de nettoyage restent signalés.
+Si un chemin personnalisé et le chemin par défaut désignent le même
+répertoire de données, le nettoyage du répertoire par défaut s’applique.
 Le nettoyage des paquets conserve les liens des lanceurs portables.
 
 Pour un lanceur installé depuis une archive ZIP portable ou un checkout Git, exécutez depuis son dossier source :
