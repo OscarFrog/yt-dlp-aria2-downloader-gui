@@ -1779,7 +1779,6 @@ stop_download_worker() {
 run_supervised_command() {
     local registration_ready=false
     local pending_record=''
-    local worker_status=0
     local -a worker_command=("$@")
 
     DOWNLOAD_STATUS=125
@@ -1787,9 +1786,7 @@ run_supervised_command() {
         error 'previous command shutdown is unconfirmed; refusing to replace its process tracking.'
         return 0
     fi
-    DOWNLOAD_WORKER_PID=''
     DOWNLOAD_WORKER_START_TIME=''
-    DOWNLOAD_WORKER_PGID=''
     DOWNLOAD_WORKER_PGID_START_TIME=''
     if [[ -n ${DOWNLOAD_PGID_FILE} || -n ${DOWNLOAD_READY_FILE} ]]; then
         cleanup_download_registration_files
@@ -2036,15 +2033,13 @@ except OSError:
     # command status instead of converting a legitimate fast failure into the
     # internal startup status 125.
     if [[ ${registration_ready} != true ]]; then
-        worker_status=0
         # shellcheck disable=SC2310
         if ! process_is_running "${DOWNLOAD_WORKER_PID}" "${DOWNLOAD_WORKER_START_TIME}" \
             && wait_for_download_exit 1; then
-            worker_status=${DOWNLOAD_WAITED_STATUS:-125}
             if [[ ${SHUTDOWN_REQUESTED} == true ]]; then
                 DOWNLOAD_STATUS=${REQUESTED_EXIT_STATUS:-143}
             else
-                DOWNLOAD_STATUS=${worker_status}
+                DOWNLOAD_STATUS=${DOWNLOAD_WAITED_STATUS:-125}
             fi
             cleanup_download_registration_files
             return 0
