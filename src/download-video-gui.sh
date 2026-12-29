@@ -783,7 +783,6 @@ recover_worker_pgid() {
         return 0
     fi
 
-    [[ -r ${children_file} ]] || return 1
     # Keep the trailing space on every procfs PID so a truncated prefix cannot match.
     { mapfile -d ' ' child_pids <"${children_file}"; } 2>/dev/null || return 1
 
@@ -1198,9 +1197,7 @@ signal_worker_tree() {
     # shellcheck disable=SC2310 # A current direct-child identity gates the snapshot.
     if [[ -n ${WORKER_PID} ]] && worker_pid_is_current false; then
         children_file="/proc/${WORKER_PID}/task/${WORKER_PID}/children"
-        if [[ -r ${children_file} ]]; then
-            { mapfile -d ' ' child_pids <"${children_file}"; } 2>/dev/null || child_pids=()
-        fi
+        { mapfile -d ' ' child_pids <"${children_file}"; } 2>/dev/null || child_pids=()
     fi
 
     # A successful existence probe cannot establish delivery.

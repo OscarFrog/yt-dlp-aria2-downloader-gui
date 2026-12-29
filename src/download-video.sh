@@ -1453,7 +1453,6 @@ recover_download_pgid() {
     fi
 
     children_file="/proc/${DOWNLOAD_WORKER_PID}/task/${DOWNLOAD_WORKER_PID}/children"
-    [[ -r ${children_file} ]] || return 1
     # procfs terminates each child PID with a space, including the last.
     { mapfile -d ' ' child_pids <"${children_file}"; } 2>/dev/null || return 1
 

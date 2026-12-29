@@ -5424,14 +5424,16 @@ mapfile() {
     fi
     builtin mapfile "$@"
 }
-for mode in valid mixed prefix error; do
-    printf '900002 900006' >"$list"
-    [[ $mode == prefix ]] || printf ' ' >>"$list"
-    # A short last PID can also spell the name of the preceding valid child.
-    [[ $mode != mixed ]] || printf '900006' >>"$list"
+for mode in missing valid mixed prefix error; do
+    if [[ $mode != missing ]]; then
+        printf '900002 900006' >"$list"
+        [[ $mode == prefix ]] || printf ' ' >>"$list"
+        # A short last PID can also spell the name of the preceding valid child.
+        [[ $mode != mixed ]] || printf '900006' >>"$list"
+    fi
     status=0
 '''
-        recovered = '0 900006 12345\n0 900006 12345\n1 - -\nfailed\n1 - -\n'
+        recovered = '1 - -\n0 900006 12345\n0 900006 12345\n1 - -\nfailed\n1 - -\n'
         # An old setsid parent and its child need independent generations.
         # Keep the child valid while replacing the wrapper during discovery.
         generation = launch + r'''
@@ -5840,7 +5842,7 @@ for transition in entered refused delivered unchanged replaced leader; do
     signal_worker_tree TERM
     printf '%s registered %s\n' "$transition" "${WORKER_PGID:--}"
 done
-''', '0 900006 12345\nchild group\n0 900006 12345\nchild group\n'
+''', '1 - -\nwrapper refused\n0 900006 12345\nchild group\n0 900006 12345\nchild group\n'
                  '1 - -\nwrapper refused\nfailed\n1 - -\nfailed\nwrapper refused\n'
                  'wrapper changed\nwrapper changed\nchild sent\nchild refused\nwrapper refused\n'
                  'new 75\ndirect 900006\nnew 1\ndirect 900005\n'

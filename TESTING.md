@@ -5490,8 +5490,11 @@ conversion would recover the expected ID. Resume an already stopped parent
 on refusal and close every acquired pidfd. For a well-formed SID change
 with unchanged start ticks, require both direct and escalation helpers
 to close the pidfd without sending even the first signal.
-In both PGID recovery paths and the GUI's TERM fallback, model a procfs
-children file with a trailing space and no newline. Remove just the final
+In both PGID recovery paths and the GUI's TERM fallback, start with a
+missing procfs children file. Require silent discovery failure and only
+the authenticated wrapper fallback in the GUI. Keep the error redirection
+around the entire read, including the open. Then create a children file
+with a trailing space and no newline. Remove just the final
 space so the truncated PID still names an otherwise eligible child. Reject
 that token and an injected failed read that left an array populated.
 Require direct TERM fallback to the authenticated wrapper in both refusals.
