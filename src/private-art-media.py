@@ -89,6 +89,7 @@ class MediaError(Exception):
 
 @contextmanager
 def release_media_resource(release, phase: str):
+    """Release once, preserving any earlier error and its cleanup diagnostic."""
     try:
         yield
     except BaseException as primary:
@@ -98,7 +99,7 @@ def release_media_resource(release, phase: str):
             number = secondary.errno
             if type(number) is not int or not 1 <= number <= 4095:
                 number = "unknown"
-            primary.add_note(f"Media {phase} also failed (errno {number}).")
+            primary.add_note(f"{phase} also failed (errno {number}).")
         raise
     else:
         release()
@@ -111,9 +112,9 @@ def private_media_stream(path: Path | str, flags: int, mode: str):
         descriptor = os.open(path, flags, 0o600)
     else:
         descriptor = os.open(path, flags)
-    with release_media_resource(partial(os.close, descriptor), "descriptor close"):
+    with release_media_resource(partial(os.close, descriptor), "Media descriptor close"):
         handle = os.fdopen(descriptor, mode, closefd=False)
-        with release_media_resource(handle.close, "stream close"):
+        with release_media_resource(handle.close, "Media stream close"):
             yield handle
 
 
@@ -810,7 +811,7 @@ def cleanup_components(records: dict, expected: dict, plan: dict) -> None:
     paths, _ = validate_component_records(records, expected, plan)
     parent = paths[0].parent
     descriptor = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    try:
+    with release_media_resource(partial(os.close, descriptor), "Component directory cleanup"):
         metadata = os.fstat(descriptor)
         parent_identity = [metadata.st_dev, metadata.st_ino]
         for path, entry in zip(paths, records["files"]):
@@ -824,13 +825,6 @@ def cleanup_components(records: dict, expected: dict, plan: dict) -> None:
             if not stat.S_ISREG(current.st_mode) or not matches_component_identity(entry["identity"], file_identity(current)):
                 raise MediaError("Source component changed during cleanup; retained for inspection")
             os.unlink(path.name, dir_fd=descriptor)
-    except BaseException as primary:
-        try:
-            os.close(descriptor)
-        except OSError as secondary:
-            primary.add_note(f"Component directory cleanup also failed (errno {secondary.errno}).")
-        raise
-    os.close(descriptor)
 
 
 def extract_subtitle_cues(path: Path, subtitles: list[dict], expected: dict,
@@ -859,7 +853,7 @@ def extract_subtitle_cues(path: Path, subtitles: list[dict], expected: dict,
             raise OSError(errno.EBUSY, "Subtitle extractor exit is unconfirmed")
         workspace.cleanup()
 
-    with release_media_resource(cleanup_extraction, "subtitle workspace cleanup"):
+    with release_media_resource(cleanup_extraction, "Media subtitle workspace cleanup"):
         outputs = [Path(workspace.name) / f"{index}.srt" for index in range(len(subtitles))]
         arguments = ["-nostdin", "-y", "-copyts", "-i", str(path)]
         for index, output in enumerate(outputs):

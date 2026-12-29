@@ -2663,8 +2663,11 @@ class MediaValidationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             parent = root.stat()
-            for fault in ("identity", "unlink", "none"):
-                with self.subTest(fault=fault):
+            for fault, number, expected in (
+                    ("identity", errno.EIO, errno.EIO), ("unlink", errno.EIO, errno.EIO),
+                    ("unlink", "private-errno", "unknown"), ("unlink", 4096, "unknown"),
+                    ("none", errno.EIO, None)):
+                with self.subTest(fault=fault, number=number):
                     path = root / fault
                     path.write_bytes(b"component")
                     records = {"files": [{"identity": MEDIA.file_identity(path.stat()),
@@ -2672,7 +2675,7 @@ class MediaValidationTests(unittest.TestCase):
                     if fault == "identity":
                         path.write_bytes(b"changed component")
                     primary = PermissionError(errno.EACCES, "private-unlink-sentinel")
-                    secondary = OSError(errno.EIO, "private-close-sentinel")
+                    secondary = OSError(number, "private-close-sentinel")
                     def late_close(fd):
                         real_close(fd)
                         raise secondary
@@ -2692,9 +2695,9 @@ class MediaValidationTests(unittest.TestCase):
                         else:
                             self.assertIs(caught.exception, primary)
                         self.assertTrue(path.exists())
-                        note, = caught.exception.__notes__
-                        self.assertIn(f"errno {errno.EIO}", note)
-                        self.assertNotIn("private-", note)
+                        self.assertEqual(caught.exception.__notes__, [
+                            f"Component directory cleanup also failed (errno {expected})."
+                        ])
 
     def test_no_subtitles_skips_workspace_acquisition_and_reference_builder(self) -> None:
         source = (PROJECT / "download-video.sh").read_text().rsplit('\nmain "$@"', 1)[0]
