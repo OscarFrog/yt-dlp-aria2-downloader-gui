@@ -3589,7 +3589,7 @@ trap cleanup EXIT
         installer_exit = """remove_root_stage() { [[ $1 == synthetic ]] || exit 81; printf 'stage checked\\n'; return 1; }
 ROOT_APPLICATION_STAGE=synthetic
 trap cleanup EXIT
-exit 74"""
+exit 73"""
         dialog = """run_zenity_capture() { ZENITY_STATUS=1; printf 'dialog failed\\n'; }
 show_error fixture
 exit 73"""
@@ -3719,7 +3719,7 @@ require_install_tree_commands"""
             ('runtime-manager.sh', runtime_exit, 75, b'Warning: preserving an identity-changed runtime temporary path: foreign\n'),
             ('install-fedora.sh', 'initialize_fedora_paths missing.rpm ignored', 66, b'Error: RPM not found: missing.rpm\n'),
             ('install-fedora.sh', 'parse_fedora_arguments allow rpm', 2, b'Usage:\n'),
-            ('install-fedora.sh', installer_exit, 74, b'Warning: unable to remove root-owned application staging: synthetic\n'),
+            ('install-fedora.sh', installer_exit, 73, b'Warning: unable to remove root-owned application staging: synthetic\n'),
             ('download-video-gui.sh', dialog, 73, b'Error: fixture\n'),
             ('download-video-gui.sh', diagnostic, 74, b'Warning: the diagnostic dialog could not be displayed.\n'),
             ('download-video-gui.sh', settings, 0, b'Warning: GUI settings could not be saved.\n'),
