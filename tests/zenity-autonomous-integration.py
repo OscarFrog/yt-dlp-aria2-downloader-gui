@@ -2482,6 +2482,44 @@ class AdapterFailureTests(unittest.TestCase):
                     child.kill()
                 child.communicate(timeout=5)
 
+    def test_completion_replies_match_the_gui(self):
+        new = b'New download'
+        replies = ((0, new, True), (1, new + b'\n\n', True), (5, new, False), (42, new, False),
+                   (0, new + b' \n', False), (1, b'\t' + new, False),
+                   (0, new + b'\r\n', False), (1, b'\n' + new, False))
+        folders = ((0, b'\n\n', True), (1, b'', False), (0, b' \n', False),
+                   (0, b'\t\n', False), (0, b'\r\n', False))
+        for autonomous, action, cases in (('0', 'new-download', replies), ('1', 'new-download', replies),
+                                          ('1', 'open-folder', folders)):
+            env = dict(FIXTURE_AUTONOMOUS=autonomous, FIXTURE_LABEL=action, FIXTURE_SCENARIO=action)
+            marker = self.root / (action + '.new-download')
+            for status, reply, valid in cases:
+                self.record.unlink(missing_ok=True)
+                marker.unlink(missing_ok=True)
+                child = mock.Mock(returncode=status, stdout=io.BytesIO(), stdin=None)
+                child.poll.return_value = status
+                child.communicate.return_value = (reply, None)
+                display = mock.Mock()
+                display.action.return_value = 102
+                display.capture.return_value = {'window': 102, 'real_window': True}
+                output = io.BytesIO()
+                with (self.subTest(autonomous=autonomous, action=action, status=status, reply=reply),
+                      mock.patch.dict(os.environ, env), mock.patch.object(ADAPTER, 'Display', return_value=display),
+                      mock.patch.object(ADAPTER.subprocess, 'Popen', return_value=child),
+                      redirect_stdout(SimpleNamespace(buffer=output))):
+                    if valid:
+                        self.assertEqual(ADAPTER.dialog(self.success_args()), status)
+                    else:
+                        with self.assertRaisesRegex(AssertionError, 'New download|Open folder'):
+                            ADAPTER.dialog(self.success_args())
+                        self.assertEqual(self.events()[-1]['event'], 'adapter-failed-before-rescue')
+                    self.assertEqual(output.getvalue(), reply if valid else b'')
+                    self.assertEqual(marker.exists(), valid and action == 'new-download')
+                    if autonomous == '0':
+                        result, = (row for row in self.events() if row['event'] == 'dialog-result')
+                        self.assertEqual(result['status'], status)
+                        self.assertEqual(result['selected_new_download'], valid or status in (5, 42))
+
     def test_zero_exit_without_selected_new_download_is_failure(self):
         # A real successful process exit cannot manufacture the selected
         # completion button's output, even if the input adapter accepted keys.
@@ -3366,6 +3404,35 @@ class WindowTitleTests(unittest.TestCase):
                 else:
                     driver.validate_native_dialogs([keyboard, *records], {'entry-window-close'})
 
+    def test_multi_progress_gestures_keep_the_observed_window(self):
+        driver = load_module('multi_progress', PROJECT / 'tests/multi-instance-real.py')
+        session = ADAPTER.Session.__new__(ADAPTER.Session)
+        session.env = {'FIXTURE_X11_EVENTS': 'events'}
+        for label, action in (('cycle0-A', 'window-close'), ('cycle1-A', 'cancel')):
+            with self.subTest(label=label):
+                title = f'qualification:{label}:progress'
+                session.display = mock.create_autospec(ADAPTER.Display, instance=True)
+                session.display.wait_window.return_value = 17
+                driver.request_progress_closure(session, label)
+                self.assertEqual(session.display.method_calls, [
+                    mock.call.wait_window(title),
+                    mock.call.action(title, action, 'events', expected_window=17),
+                ])
+
+    def test_multi_progress_rejects_replaced_window_before_input(self):
+        driver = load_module('multi_replaced', PROJECT / 'tests/multi-instance-real.py')
+        session = ADAPTER.Session.__new__(ADAPTER.Session)
+        session.env = {'FIXTURE_X11_EVENTS': 'events'}
+        session.display = self.display()
+        title = 'qualification:cycle0-A:progress'
+        session.display.mapped_windows = mock.Mock(side_effect=[
+            [dict(title=title, window=17)], [dict(title=title, window=18)]])
+        with mock.patch.object(ADAPTER, 'record_event') as record:
+            with self.assertRaisesRegex(AssertionError, 'progress window changed'):
+                driver.request_progress_closure(session, 'cycle0-A')
+            record.assert_not_called()
+        session.display.x.XSendEvent.assert_not_called()
+
     def test_multi_native_dialog_verdict_refuses_missing_or_crossed_records(self):
         driver = load_module('multi_native_dialogs', PROJECT / 'tests/multi-instance-real.py')
         self.assertTrue(hasattr(driver, 'validate_native_dialogs'), 'native dialog acknowledgement consumer missing')
@@ -3542,6 +3609,11 @@ class LocaleProtocolTests(unittest.TestCase):
                       'LC_NUMERIC', 'LC_COLLATE', 'LC_TIME', 'LC_MONETARY')
         probe = 'for category in ' + ' '.join(categories) + '; do\n'
         probe += '    printf "%s\\0" "${!category-}"\ndone\n'
+        overrides = tuple(f'{prefix}_{response}' for prefix in ('ZENITY', 'DIALOG')
+                          for response in ('OK', 'CANCEL', 'ESC', 'ERROR', 'TIMEOUT', 'EXTRA'))
+        # Even an empty override can change a dialog's return code.
+        probe += 'for response in ' + ' '.join(overrides) + '; do\n'
+        probe += '    printf "%s\\0" "${!response-unset}"\ndone\n'
         self.assertEqual(source.count('\nmain "$@"'), 1)
         source = source.rsplit('\nmain "$@"', 1)[0]
         with tempfile.TemporaryDirectory(prefix='zenity-locale-callsite-') as temporary:
@@ -3580,6 +3652,7 @@ class LocaleProtocolTests(unittest.TestCase):
                                LC_ALL='C', LC_CTYPE='C', LANG='fr_FR.utf8', LANGUAGE='fr_FR:fr',
                                LC_MESSAGES='fr_FR.utf8', LC_NUMERIC='fr_FR.utf8',
                                LC_COLLATE='fr_FR.utf8', LC_TIME='fr_FR.utf8', LC_MONETARY='fr_FR.utf8')
+            environment.update(dict.fromkeys(overrides, '0'))
             # Actual main and startup run until script resolution, where the
             # fixture enters the real launch function without a media session.
             # Registered children are waited, and only fixture-owned files exist.
@@ -3603,6 +3676,8 @@ finish_signal_registration() {
 }
 bash() { return 0; }
 run_fixture() {
+    # Later diagnostics must also stay private when other programs run.
+    [[ ${ZENITY_ERROR@a} != *x* ]] || exit 92
     RUNTIME_TMPDIR=${LOCALE_TEST_ROOT}
     PROGRESS_PIPE=${LOCALE_TEST_ROOT}/input
     PROGRESS_DIALOG_ERROR_FILE=${LOCALE_TEST_ROOT}/dialog-error
@@ -3636,10 +3711,14 @@ resolve_script_dir() {
             registered = (root / 'registered.pid').read_bytes()
             self.assertRegex(registered, rb'\A[1-9][0-9]*\n\Z')
             self.assertEqual(registered, (root / 'child.pid').read_bytes())
+            # The GUI reuses ZENITY_ERROR for the current dialog's diagnostic.
             parent = [environment[name].encode('utf-8') for name in categories]
+            parent.extend(b'' if name == 'ZENITY_ERROR' else b'0' for name in overrides)
             self.assertEqual((root / 'parent-before.env').read_bytes().split(b'\0')[:-1], parent)
             self.assertEqual((root / 'parent-after.env').read_bytes().split(b'\0')[:-1], parent)
-            child = dict(zip(categories, (root / 'child.env').read_bytes().split(b'\0')[:-1]))
+            child_values = (root / 'child.env').read_bytes().split(b'\0')[:-1]
+            self.assertEqual(child_values[len(categories):], [b'unset'] * len(overrides))
+            child = dict(zip(categories, child_values[:len(categories)], strict=True))
             self.assertEqual(child['LC_ALL'], b'', 'Zenity launch bypassed the UTF-8 boundary')
             self.assertEqual(child['LC_CTYPE'], b'C.UTF-8', 'Zenity launch bypassed the UTF-8 boundary')
             self.assertEqual(child['LANG'], b'fr_FR.utf8')

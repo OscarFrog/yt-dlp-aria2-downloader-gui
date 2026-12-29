@@ -132,7 +132,37 @@ PY_GUI_FAILURE
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 }
 
+# Each profile has its own capture of the completion question.
+assert_gui_profile_completion() {
+    local question_log=$1 warning=${2:-}
+    local media="${OUTPUT_DIR}/Mock media [abc123].webm"
+    local resolved option expected='The download is complete.'
+    local -a arguments=() texts=()
+
+    [[ -f ${media} && ! -L ${media} ]] || fail 'The GUI lost the completed media.'
+    assert_file_text_lf "${media}" 'mock media payload' \
+        'The GUI changed the completed media.' 'Cannot compare the completed media'
+    resolved=$(realpath -e -- "${media}") || test_error 'Cannot resolve the completed media.'
+    if [[ -n ${warning} ]]; then
+        expected+=$'\n\n'"${warning}"
+    fi
+    expected+=$'\n\nFile: '"${resolved}"
+
+    read_arguments "${question_log}" arguments
+    assert_array_contains arguments '--question' 'GUI completion dialog'
+    for option in "${arguments[@]}"; do
+        if [[ ${option} == --text=* ]]; then
+            texts+=("${option#--text=}")
+        fi
+    done
+    assert_equals 1 "${#texts[@]}" 'GUI completion text count'
+    assert_equals "${expected}" "${texts[0]}" 'GUI completion text'
+}
+
 test_mock_gui_profiles() {
+    local audio_question="${TEST_ROOT}/gui-audio-question.bin"
+    local short_video_question="${TEST_ROOT}/gui-short-video-question.bin"
+    local video_question="${TEST_ROOT}/gui-video-question.bin"
     local profile_bundle="${TEST_ROOT}/profile-engine-bundle"
     local config_file profile_case removed_profile_label requested_url scenario
     local remembered_profile expected_profile youtube_expected
@@ -233,17 +263,27 @@ EOF_PROFILE_ENGINE
     prepare_argument_log 'gui-ytdlp-progress'
     MOCK_PLAN_PROTOCOL='m3u8_native' \
         MOCK_PROGRESS_CAPTURE="${YTDLP_PROGRESS_CAPTURE}" \
+        MOCK_QUESTION_ARGS_LOG="${audio_question}" \
         "${GUI_UNDER_TEST}"
     assert_file_has_line "${YTDLP_PROGRESS_CAPTURE}" '15' \
         'yt-dlp progress maps into the global download phase'
     assert_file_contains "${YTDLP_PROGRESS_CAPTURE}" \
         '# Downloading the audio track - 12% - 1.00MiB/s - 00:07 remaining' \
         'yt-dlp progress message'
+    assert_gui_profile_completion "${audio_question}"
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 
     prepare_argument_log 'gui-video'
-    MOCK_PROFILE='Complete video (MKV)' \
+    assert_status 0 'The GUI keeps a video when only the audio reaches the expected end' \
+        env MOCK_PROFILE='Complete video (MKV)' \
+        MOCK_FFPROBE_VIDEO_TAIL_PTS='90.000000' \
+        MOCK_FFPROBE_VIDEO_TAIL_DURATION='0.000000' \
+        MOCK_FFPROBE_AUDIO_TAIL_PTS='119.500000' \
+        MOCK_FFPROBE_AUDIO_TAIL_DURATION='0.500000' \
+        MOCK_QUESTION_ARGS_LOG="${short_video_question}" \
         "${GUI_UNDER_TEST}"
+    assert_gui_profile_completion "${short_video_question}" \
+        'Warning: Audio reached the expected end, but the last video frames could not be verified. Check the end of the file.'
     # shellcheck disable=SC2034 # Read indirectly through nameref helpers.
     video_gui_arguments=()
     read_arguments "${MOCK_ARG_LOG}" video_gui_arguments
@@ -287,6 +327,7 @@ EOF_PROFILE_ENGINE
     assert_status 0 'non-YouTube URL replaces an incompatible persisted profile' \
         env MOCK_USE_DEFAULT_PROFILE=1 \
         MOCK_ZENITY_ENTRY_VALUE='https://vimeo.com/123456789' \
+        MOCK_QUESTION_ARGS_LOG="${video_question}" \
         "${GUI_UNDER_TEST}"
     # shellcheck disable=SC2034 # Read indirectly through nameref helpers.
     list_arguments=()
@@ -302,6 +343,7 @@ EOF_PROFILE_ENGINE
     assert_array_not_contains incompatible_default_arguments \
         '--cookies-from-browser' \
         'incompatible persisted profile does not enable Firefox cookies'
+    assert_gui_profile_completion "${video_question}"
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 }
 
@@ -313,6 +355,7 @@ test_mock_gui_progress_completion() {
     local new_download_bundle new_download_config new_download_marker
     local new_download_state new_download_tmp progress_check_status
     local renamed_gui
+    local media="${OUTPUT_DIR}/Mock media [abc123].webm"
     local -a completion_error_logs=() completion_timeout_logs=()
 
     # The mock waits for the extraction label before replaying a download
@@ -372,7 +415,7 @@ test_mock_gui_progress_completion() {
 
     # A timeout after successful publication must keep the live diagnostic
     # until it has been sanitized and offered through the shared View log UI.
-    rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
+    rm -f -- "${media}"
     completion_timeout_state="${TEST_ROOT}/completion-timeout-state"
     completion_timeout_log_dir="${completion_timeout_state}/yt-dlp-aria2-downloader"
     completion_timeout_question_log="${TEST_ROOT}/completion-timeout-question.bin"
@@ -384,8 +427,11 @@ test_mock_gui_progress_completion() {
         MOCK_COMPLETION_QUESTION_STATUS=5 \
         MOCK_QUESTION_ARGS_LOG="${completion_timeout_question_log}" \
         "${GUI_UNDER_TEST}"
+    [[ -f ${media} && ! -L ${media} ]] || fail 'The completion dialog timeout lost the published media.'
+    assert_file_text_lf "${media}" 'mock media payload' \
+        'The completion dialog timeout changed the published media.' 'Cannot compare the published media'
     assert_diagnostic_question "${completion_timeout_question_log}" \
-        'The completion dialog timed out.' \
+        'The file was saved, but the completion dialog timed out.' \
         'completion-timeout retained diagnostic'
     shopt -s nullglob
     completion_timeout_logs=("${completion_timeout_log_dir}"/download-*.log)
@@ -401,7 +447,7 @@ test_mock_gui_progress_completion() {
 
     # A technical failure of the completion dialog exposes its bounded Zenity
     # diagnostic and still retains the completed session log during EXIT cleanup.
-    rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
+    rm -f -- "${media}"
     completion_error_state="${TEST_ROOT}/completion-error-state"
     completion_error_log_dir="${completion_error_state}/yt-dlp-aria2-downloader"
     completion_error_question_log="${TEST_ROOT}/completion-error-question.bin"
@@ -414,8 +460,11 @@ test_mock_gui_progress_completion() {
         MOCK_COMPLETION_QUESTION_ERROR='Simulated completion dialog failure.' \
         MOCK_QUESTION_ARGS_LOG="${completion_error_question_log}" \
         "${GUI_UNDER_TEST}"
+    [[ -f ${media} && ! -L ${media} ]] || fail 'The completion dialog error lost the published media.'
+    assert_file_text_lf "${media}" 'mock media payload' \
+        'The completion dialog error changed the published media.' 'Cannot compare the published media'
     assert_diagnostic_question "${completion_error_question_log}" \
-        'Zenity could not display the completion dialog.' \
+        'The file was saved, but Zenity could not display the completion dialog.' \
         'completion-dialog technical diagnostic'
     assert_file_contains "${completion_error_question_log}" \
         'Select View log to inspect the private interface diagnostic.' \
@@ -434,7 +483,7 @@ test_mock_gui_progress_completion() {
 
     # New download re-execs the resolved source path. Exercise a deliberately
     # renamed installation and cancel the second lifecycle at its URL dialog.
-    rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
+    rm -f -- "${media}"
     new_download_bundle="${TEST_ROOT}/renamed-gui-bundle"
     new_download_config="${TEST_ROOT}/renamed-gui-config"
     new_download_marker="${TEST_ROOT}/renamed-gui-second-cycle"
@@ -1102,6 +1151,7 @@ assert_mock_rejected_payload() {
         || test_error 'Cannot prepare rejected-payload dialog logs.'
     env PATH="${bundle}/probe:${PATH}" \
         XDG_STATE_HOME="${proof}" MOCK_GUI_REAL="${bundle}/download-video-gui.sh" \
+        MOCK_FAKE_ENGINE_READY="${proof}/progress-ready" \
         MOCK_WHITESPACE_DIAGNOSTIC="${whitespace}" \
         MOCK_BOUNDED_WHITESPACE_DIAGNOSTIC="${bounded}" \
         MOCK_SNAPSHOT_KIND="${kind}" MOCK_SNAPSHOT_RECEIPT="${proof}/input" \
@@ -1320,7 +1370,13 @@ if (($# == 1)) && [[ $1 == --version ]]; then
     printf '%s\n' 'yt-dlp-aria2-downloader-gui 9.9.9'
     exit 0
 fi
-sleep 0.2
+# An exit before the GUI confirms the process group has a startup diagnostic.
+# Keep the worker alive until the progress dialog acknowledges this launch.
+for _ in {1..500}; do
+    [[ -s ${MOCK_FAKE_ENGINE_READY:?} ]] && break
+    sleep 0.01
+done
+[[ -s ${MOCK_FAKE_ENGINE_READY} ]] || exit 70
 if [[ ${MOCK_WHITESPACE_DIAGNOSTIC:-0} == 1 ]]; then
     printf '  \n\t\n'
     exit 7
@@ -2081,8 +2137,16 @@ else:
     raise AssertionError('unexpected extra track dialog')
 if '--radiolist' in args or '--question' in args or any(x.startswith('--extra-button') for x in args):
     raise AssertionError('track selection added modes, summary or extra buttons')
-if '--ok-label=Continue' not in args or '--cancel-label=Cancel' not in args:
-    raise AssertionError('track checklist controls changed')
+width = 800 if stage == 'audio' else 820
+options = [
+    '--list', '--checklist', '--title=Track selection', '--text=' + text,
+    '--column=Select', '--column=ID', '--column=' + stage.title(), '--hide-column=2',
+    '--print-column=2', '--separator=|', '--ok-label=Continue', '--cancel-label=Cancel',
+    f'--width={width}', '--height=520',
+]
+cells = args[len(options):]
+if args[:len(options)] != options or not cells or len(cells) % 3:
+    raise AssertionError(f'{stage} checklist arguments changed')
 target = Path(os.environ.get('ARTE_GUI_ACTIVE_SELECTION', str(root / 'session' / 'selection.json')))
 try:
     target.lstat()
@@ -2121,6 +2185,7 @@ sys.exit(status)
 fixture = r'''
 # shellcheck source=download-video-gui.sh
 source "$1"
+APP_DIALOG_TITLE='Track selection'
 TEMP_DIR="$2/session"
 RUNTIME_TMPDIR="$2"
 SCRIPT_DIR="$3"
@@ -2221,7 +2286,10 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
                 verify_handoff(case_id, draft, exit_code)
             lines = [diagnostic]
         elif exit_code == 65:
-            if case_id == 'empty-audio':
+            if case_id == 'rows-full':
+                lines = ['Error: invalid track catalogue or selection; analyze the programme again.',
+                         'The track catalogue is invalid. Analyze the programme again.']
+            elif case_id == 'empty-audio':
                 lines = ['Select at least one audio track.']
             elif case_id.startswith(('invalid-public-', 'excluded-audio-')) or case_id == 'obsolete-policy':
                 if case_id == 'obsolete-policy':
@@ -2264,7 +2332,9 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
         case.mkdir(mode=0o700)
         session = case / 'session'
         session.mkdir(mode=0o700)
-        if name == 'draft-move':
+        if name == 'rows-full':
+            (session / 'arte-rows').symlink_to('/dev/full')
+        elif name == 'draft-move':
             (session / 'arte-selection-confirmation.json').mkdir(mode=0o700)
         elif name == 'log-open':
             (session / 'live.log').mkdir(mode=0o700)
@@ -2292,7 +2362,7 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
             stderr=subprocess.PIPE, timeout=20, check=False)
         if result.returncode != expected:
             raise AssertionError(f'{name}: expected {expected}, got {result.returncode}')
-        if expected == 73 and result.stdout:
+        if (expected == 73 or name == 'rows-full') and result.stdout:
             raise AssertionError(name + ': unexpected output on storage failure')
         confirmed = session / ('second-selection.json' if second_data is not None else 'selection.json')
         verify_handoff(name, confirmed, expected)
@@ -2320,6 +2390,7 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
             assert selected['audio_mode'] == 'custom' and selected['subtitle_mode'] in ('none', 'custom'), name
         return selected, dialogs, states
 
+    run('rows-full', {}, 65, count=0)
     run('draft-move', {}, 73, count=0)
     run('log-open', {}, 73, count=0)
     selected, dialogs, states = run('initial-vo-french', {}, 0)
@@ -2366,6 +2437,7 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
         selected, dialogs, states = run(name, {'audio': audio}, 0, data)
         seed = states[1]['selection']
         assert seed['default_audio'] == default and seed['subtitles'] == subtitles, (name, seed)
+        assert selected['audio'] == audio.split('|'), (name, selected)
         assert selected['default_audio'] == default and selected['subtitles'] == subtitles, (name, selected)
         checks = checklist(dialogs[1])
         assert checks[none_id][0] == (not subtitles), name
@@ -2373,6 +2445,16 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
             assert all('(default)' not in label for checked, label in checks.values()), name
         else:
             assert checks['fr'][0] and '(default)' in checks['fr'][1], name
+
+    # Two originals and two full French translations require separate notices.
+    ambiguous = copy.deepcopy(catalogue)
+    ambiguous['audio'] = [dict(track, original=True) for track in catalogue['audio'] if track['id'] != 'fr']
+    ambiguous['subtitles'] = [dict(catalogue['subtitles'][0], id=key) for key in ('fr', 'fr-two')]
+    selected, dialogs, states = run('ambiguous-recommendations', {}, 0, ambiguous)
+    assert states[0]['selection']['messages'] == ['original_audio_ambiguous', 'french_full_ambiguous']
+    assert states[1]['selection']['messages'] == ['french_full_ambiguous']
+    assert checklist(dialogs[1])[none_id][0] and selected['subtitles'] == []
+    assert selected['subtitle_mode'] == 'none' and selected['default_subtitle'] is None
 
     prior_default = copy.deepcopy(unknown)
     prior_default['audio'] = [x for x in prior_default['audio'] if x['language'] != 'fr']
@@ -2405,6 +2487,15 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
         assert all('(default)' not in label for checked, label in retried.values()), name
         assert any('not both' in x for x in dialogs[2]), name
         assert selected['subtitles'] == expected_subtitles, name
+    # The first full track differs from the original recommendation.
+    # Clearing a conflict must agree with the same direct checklist.
+    german_first = copy.deepcopy(catalogue)
+    german_first['subtitles'] = [catalogue['subtitles'][2], catalogue['subtitles'][0]]
+    direct, _, _ = run('direct-both', {'audio': 'de', 'subtitles': 'de|fr'}, 0, german_first)
+    retried_selection, _, _ = run('retry-both', {
+        'audio': 'de', 'subtitles': [none_id + '|de|fr', 'de|fr']}, 0, german_first, count=3)
+    assert direct['default_subtitle'] == 'fr' and set(direct['subtitles']) == {'de', 'fr'}
+    assert retried_selection == direct, 'resolving a conflict changed the default subtitle'
     run('conflict-then-cancel', {'subtitles': none_id + '|fr',
         'cancel': {'stage': 'subtitles', 'occurrence': 2}}, 130, count=3)
     run('cancel-audio', {'cancel': 'audio'}, 130, count=1)
@@ -2477,9 +2568,9 @@ if sys.argv[2] == 'ready':
     temporary.write_text('{}')
     temporary.chmod(0o600)
     os.replace(temporary, target)
-elif sys.argv[2] == 'missing':
+elif sys.argv[2] in ('missing', 'empty'):
     pathlib.Path(sys.argv[1]).with_suffix('.refused').touch(exist_ok=False)
-    sys.exit(65)
+    sys.exit(65 if sys.argv[2] == 'missing' else 0)
 while True:
     time.sleep(0.2)
 ''')
@@ -2501,7 +2592,7 @@ ARTE_CATALOG_FILE="$1"
 identity="$3"
 if [[ $identity == pause-open ]]; then ARTE_CATALOG_FILE="$4.pending"; fi
 writer_path=''
-gui_child_is_running() {
+gui_child_is_confirmed_running() {
     [[ $1 == "$!" && $PROGRESS_CHANNEL_FD =~ ^[0-9]+$ ]] || exit 86
     writer_path=/proc/$BASHPID/fd/$PROGRESS_CHANNEL_FD
     [[ $writer_path -ef $PROGRESS_PIPE ]] || exit 87
@@ -2675,10 +2766,31 @@ COMMAND=(python3 -I -B "$4" "${ARTE_CATALOG_FILE}" "$5")
 start_download_worker
 wait_for_arte_catalogue
 '''
+    exited = (b'with-log\0Track analysis failed\0The download process exited during track analysis '
+              b'with status 65.\0')
     missing = (b'with-log\0Track analysis failed\0No track catalogue was produced. '
                b'The programme may be unavailable; inspect the diagnostic log and retry.\0')
+    # Keep the real worker and dialog. Veto only the first one or two
+    # group observations during analysis, leaving EXIT unmodified.
+    group = 'worker_group_may_be_alive() {\n'
+    baseline = functions.read_text(encoding='utf-8')
+    if baseline.count(group) != 1:
+        raise AssertionError('worker group observation changed')
+    probe = r"""
+    if [[ ${FUNCNAME[2]-} == wait_for_arte_catalogue && ${FUNCNAME[1]-} == wait_for_worker_exit ]]; then
+        printf 'probe\n' >> "$TEMP_DIR/analysis-probes"
+        if ((remaining_vetoes > 0)); then
+            remaining_vetoes=$((remaining_vetoes - 1))
+            return 0
+        fi
+    fi
+"""
+    observed = root / 'observed-functions.sh'
+    observed.write_text(baseline.replace(group, group + probe), encoding='utf-8')
     for name, config, expected, progress in (
-        ('ready', {}, 0, b'0\n100\n'), ('cancel', {'cancel': 'analysis'}, 130, b'cancel\n'), ('missing', {}, 1, b'0\n'),
+        ('ready', {}, 0, b'0\n100\n'), ('cancel', {'cancel': 'analysis'}, 130, b'cancel\n'),
+        ('missing', {}, 1, b'0\n'), ('empty', {}, 1, b'0\n'),
+        ('missing-retry', {}, 1, b'0\n'), ('missing-uncertain', {}, 1, b'0\n'),
     ):
         case = root / ('analysis-' + name)
         case.mkdir(mode=0o700)
@@ -2686,23 +2798,32 @@ wait_for_arte_catalogue
         (case / 'case.json').write_text(json.dumps(config))
         environment = os.environ.copy()
         environment.update(PATH=str(binary) + os.pathsep + environment['PATH'], ARTE_GUI_CASE=str(case))
-        result = subprocess.run(['bash', '-c', analysis_fixture, 'bash', str(functions), str(case), str(project), str(engine), name],
+        vetoes = {'missing-retry': 1, 'missing-uncertain': 2}.get(name, 0)
+        engine_mode = 'missing' if vetoes else name
+        fixture = f'remaining_vetoes={vetoes}\n' + analysis_fixture if vetoes else analysis_fixture
+        result = subprocess.run(['bash', '-c', fixture, 'bash', str(observed if vetoes else functions),
+                                 str(case), str(project), str(engine), engine_mode],
                                 env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 timeout=15, check=False)
         if result.returncode != expected:
             raise AssertionError(f'analysis-{name}: expected {expected}, got {result.returncode}')
-        if result.stdout != (missing if name == 'missing' else b''):
-            raise AssertionError(f'analysis-{name}: unexpected diagnostic path')
         session = case / 'session'
+        if vetoes and (session / 'analysis-probes').read_bytes() != b'probe\nprobe\n':
+            raise AssertionError(f'analysis-{name}: expected two bounded observations')
+        diagnostic = {'missing': exited, 'missing-retry': exited, 'empty': missing,
+                      'missing-uncertain': missing}.get(name, b'')
+        if result.stdout != diagnostic:
+            kind = 'missing catalogue' if result.stdout == missing else 'engine exit' if result.stdout == exited else 'other'
+            raise AssertionError(f'analysis-{name}: unexpected diagnostic path ({kind})')
         if (case / 'analysis-progress').read_bytes() != progress:
             raise AssertionError(f'analysis-{name}: unexpected dialog events')
-        # Only the missing engine returns naturally. The looping workers must be reaped after TERM.
-        worker_status = 65 if name == 'missing' else 143
+        # Both absent-catalogue engines return naturally. Reap looping workers after TERM.
+        worker_status = {'missing': 65, 'empty': 0}.get(engine_mode, 143)
         cleanup = f'{expected} 0 0 {worker_status}\n'.encode('ascii')
         if (session / 'analysis-cleanup').read_bytes() != cleanup:
             raise AssertionError(f'analysis-{name}: unconfirmed cleanup or missing worker status')
-        if name == 'missing' and (not (session / 'catalogue.refused').is_file()
-                                  or os.path.lexists(session / 'catalogue.json')):
+        if engine_mode in ('missing', 'empty') and (not (session / 'catalogue.refused').is_file()
+                                                    or os.path.lexists(session / 'catalogue.json')):
             raise AssertionError('analysis-missing: engine refusal was not observed')
         if name == 'ready' and (session / 'catalogue.json').read_bytes() != b'{}':
             raise AssertionError('analysis-ready: engine did not publish the catalogue')
@@ -2763,7 +2884,7 @@ select_output_dir() {
 }
 chmod() {
     command chmod "$@" || return
-    if [[ $1 == 600 && ${*: -1} == "${CONFIG_DIR}"/gui.conf.* ]]; then
+    if [[ $# == 3 && $1 == -- && $2 == 600 && $3 == "${CONFIG_DIR}"/gui.conf.* ]]; then
         printf 'inject %s\n' "${SIGNAL_UNDER_TEST}" || exit 70
         kill -"${SIGNAL_UNDER_TEST}" "${BASHPID}" || exit 70
     fi

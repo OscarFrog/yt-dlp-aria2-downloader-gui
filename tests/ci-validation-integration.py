@@ -1892,8 +1892,13 @@ bash() { [[ ${CHECK_FAILURE} != syntax ]] || return 23; }
     def test_fedora_suite_budget_preserves_workers_and_validation_status(self):
         jobs = self.jobs(self.workflow("shell.yml"))
         job = jobs["validate-fedora"]
-        self.assertEqual(re.findall(r"(?m)^    timeout-minutes: (\d+)$", job), ["12"])
-        self.assertEqual(re.findall(r"(?m)^    timeout-minutes: (\d+)$", jobs["validate-nonroot"]), ["12"])
+        archive = self.jobs(self.workflow("packages.yml"))["source-archive"]
+        for name, suite in (("validate-fedora", job), ("validate-nonroot", jobs["validate-nonroot"]),
+                            ("source-archive", archive)):
+            with self.subTest(job=name):
+                self.assertEqual(re.findall(r"(?m)^    timeout-minutes: (\d+)$", suite), ["12"])
+        self.assertEqual(archive.count("./tests/run-all.sh"), 1)
+        self.assertRegex(archive, r"(?m)^ +bash \./tests/run-all\.sh --jobs 4$")
         commands = re.findall(r"(?m)^      - name: Run validation\n        run: (.+)$", job)
         self.assertEqual(commands, [
             "timeout --signal=TERM --kill-after=10s 10m bash ./tests/run-all.sh --jobs 4",

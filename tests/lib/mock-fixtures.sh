@@ -32,7 +32,7 @@ if source.count(needle) != 1:
     raise SystemExit("expected one deferred-signal registration in the engine fixture")
 # A marker published inside the INT trap becomes visible before that trap
 # returns. A second INT during the external mv can arrive before the
-# handler is ready to run again. Both registration polling loops run this probe
+# handler is ready to run again. The shared registration loop runs this probe
 # only after the first handler has returned, retaining the same two-INT test.
 acknowledgement = r'''        if [[ -n ${DEFERRED_SIGNAL_STATUS} &&
             -n ${MOCK_DEFERRED_SIGNAL_RETURNED_MARKER:-} &&
@@ -45,8 +45,13 @@ acknowledgement = r'''        if [[ -n ${DEFERRED_SIGNAL_STATUS} &&
         fi
 '''
 registration_poll = "    for ((attempt = 0; attempt < 500; attempt++)); do\n"
-if source.count(registration_poll) != 2:
-    raise SystemExit("expected both engine registration polling loops")
+waiter = "wait_for_download_registration"
+body = source.partition(f"\n{waiter}() {{\n")[2].partition("\n}\n")[0]
+if source.count(registration_poll) != 1 or registration_poll not in body:
+    raise SystemExit("expected one shared engine registration polling loop")
+calls = [line.strip() for line in source.splitlines() if line.strip().startswith(f"if {waiter} ")]
+if calls != [f"if {waiter} ready; then", f"if {waiter} pgid; then"]:
+    raise SystemExit("expected both engine registration modes in launch order")
 source = source.replace(registration_poll, registration_poll + acknowledgement)
 # Only the private pre-env fixture enables this bounded, builtin-only trace.
 # Never record argv, environment contents, or private authentication tokens.
@@ -73,9 +78,9 @@ mock_trace_pre_env() {
 
 '''
 source = source.replace("request_shutdown() {\n", trace_function + "request_shutdown() {\n", 1)
+handler_entry = "request_shutdown() {\n    local signal_name=$1\n    local exit_status=$2\n\n"
 probes = (
-    ("    local exit_status=$2\n\n    if [[ ${SIGNAL_REGISTRATION_ACTIVE}",
-     "    local exit_status=$2\n\n    mock_trace_pre_env request-entry\n    if [[ ${SIGNAL_REGISTRATION_ACTIVE}", 1),
+    (handler_entry, handler_entry + "    mock_trace_pre_env request-entry\n", 1),
     (needle, needle + "            mock_trace_pre_env deferred-recorded\n", 1),
     ("    SIGNAL_REGISTRATION_ACTIVE=false\n",
      "    mock_trace_pre_env finish-entry\n    SIGNAL_REGISTRATION_ACTIVE=false\n", 1),
@@ -1931,7 +1936,7 @@ set -euo pipefail
 declare -g MOCK_OUTPUT_DIR MOCK_LATE_CANCEL_RECEIPT MOCK_CANCEL_DIALOG_RECEIPT
 
 wait_for_mock_worker_start() {
-    local attempt=0
+    local attempt=0 attempts=100
     local worker_start_marker=${MOCK_STARTED_MARKER:-}
 
     [[ ${MOCK_ZENITY_WAIT_FOR_WORKER_START:-0} == 1 ]] || return 0
@@ -1940,7 +1945,13 @@ wait_for_mock_worker_start() {
             'MOCK_ZENITY_WAIT_FOR_WORKER_START requires MOCK_STARTED_MARKER.' >&2
         exit 64
     fi
-    for ((attempt = 0; attempt < 100; attempt++)); do
+    # Late cancellation waits for the entire download and validation.
+    # Keep the outer GUI timeout and all other waits unchanged.
+    if [[ ${MOCK_BLOCK_AFTER_RESULT_PUBLICATION:-0} == 1 &&
+        ${worker_start_marker} == "${MOCK_RESULT_PUBLICATION_MARKER:-}" ]]; then
+        attempts=200
+    fi
+    for ((attempt = 0; attempt < attempts; attempt++)); do
         [[ -f ${worker_start_marker} ]] && return 0
         sleep 0.1
     done

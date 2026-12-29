@@ -86,7 +86,8 @@ sanitize_integer() {
 }
 
 parse_aria_size() {
-    local value=${1:-}
+    local size_output=$1
+    local value=${2:-}
     local whole
     local fraction
     local unit
@@ -94,8 +95,9 @@ parse_aria_size() {
     local bytes
     local fractional_bytes
 
+    # Both callers supply local variable names, never values from the log.
+    printf -v "${size_output}" '%d' 0
     if [[ ! ${value} =~ ^([0-9]{1,16})([.]([0-9]{1,3}))?(B|KiB|Ki|MiB|Mi|GiB|Gi|TiB|Ti)?$ ]]; then
-        printf '0'
         return 0
     fi
 
@@ -108,14 +110,10 @@ parse_aria_size() {
         Mi | MiB) multiplier=1048576 ;;
         Gi | GiB) multiplier=1073741824 ;;
         Ti | TiB) multiplier=1099511627776 ;;
-        *)
-            printf '0'
-            return 0
-            ;;
+        *) return 0 ;;
     esac
 
     if ((whole > MAX_SAFE_COUNTER / multiplier)); then
-        printf '0'
         return 0
     fi
     bytes=$((whole * multiplier))
@@ -128,7 +126,7 @@ parse_aria_size() {
     else
         bytes=$((bytes + fractional_bytes))
     fi
-    printf '%d' "${bytes}"
+    printf -v "${size_output}" '%d' "${bytes}"
 }
 
 sanitize_percent() {
@@ -137,12 +135,7 @@ sanitize_percent() {
     local integer_part
 
     value=${2:-}
-    value=${value#"${value%%[![:space:]]*}"}
-    value=${value%"${value##*[![:space:]]}"}
-    value=${value%%%}
-    value=${value#"${value%%[![:space:]]*}"}
-    value=${value%"${value##*[![:space:]]}"}
-    if [[ ${value} =~ ^([0-9]{1,3})([.][0-9]{1,6})?$ ]]; then
+    if [[ ${value} =~ ^[[:space:]]*([0-9]{1,3})([.][0-9]{1,6})?[[:space:]]*(%[[:space:]]*)?$ ]]; then
         integer_part=${BASH_REMATCH[1]}
         value=$((10#${integer_part}))
         if ((value > 100)); then
@@ -179,23 +172,11 @@ PY_PROGRESS_READER
     exit 74
 }
 
-postprocess_message() {
-    case ${1:-} in
-        *Merger*) printf '%s' 'Merging the video and audio streams...' ;;
-        *Remux*) printf '%s' 'Remuxing the media into an MKV container...' ;;
-        *ExtractAudio*) printf '%s' 'Extracting the native audio track...' ;;
-        MediaPublication) printf '%s' 'Copying the validated media to the destination...' ;;
-        *Metadata*) printf '%s' 'Writing media metadata...' ;;
-        *EmbedSubtitle*) printf '%s' 'Embedding subtitles...' ;;
-        *Fixup*) printf '%s' 'Repairing the downloaded media...' ;;
-        *) printf '%s' 'Finalizing the media file...' ;;
-    esac
-}
-
 bounded_advance() {
-    local minimum=$1
-    local maximum=$2
-    local current=$3
+    local percent_output=$1
+    local minimum=$2
+    local maximum=$3
+    local current=$4
 
     if ((current < minimum)); then
         current=${minimum}
@@ -203,7 +184,7 @@ bounded_advance() {
         current=$((current + 1))
     fi
 
-    printf '%d' "${current}"
+    printf -v "${percent_output}" '%d' "${current}"
 }
 
 register_item() {
@@ -399,20 +380,17 @@ resolve_native_key() {
     format_id=${SANITIZED_IDENTIFIER}
 
     if [[ -n ${format_id} ]]; then
+        # Prefer an unfinished match, falling back to the first completed one.
         for index in "${!PLANNED_KEYS[@]}"; do
+            [[ ${PLANNED_FORMAT_IDS[index]} == "${format_id}" ]] || continue
             key=${PLANNED_KEYS[index]}
-            if [[ ${PLANNED_FORMAT_IDS[index]} == "${format_id}" ]] \
-                && ((${ITEM_PERCENT[${key}]:-0} < 100)); then
+            if ((${ITEM_PERCENT[${key}]:-0} < 100)); then
                 RESOLVED_KEY=${key}
                 return 0
             fi
+            RESOLVED_KEY=${RESOLVED_KEY:-${key}}
         done
-        for index in "${!PLANNED_KEYS[@]}"; do
-            if [[ ${PLANNED_FORMAT_IDS[index]} == "${format_id}" ]]; then
-                RESOLVED_KEY=${PLANNED_KEYS[index]}
-                return 0
-            fi
-        done
+        [[ -z ${RESOLVED_KEY} ]] || return 0
         for index in "${!NATIVE_FORMAT_IDS[@]}"; do
             if [[ ${NATIVE_FORMAT_IDS[index]} == "${format_id}" ]]; then
                 ((${ITEM_INDEX[${NATIVE_FORMAT_KEYS[index]}]:-0} > 0)) || return 0
@@ -464,21 +442,15 @@ resolve_aria_key() {
     # aria2c does not expose yt-dlp's format identifier. Associate each new GID
     # with the first planned stream that has not already been assigned to aria2c
     # and is not known to be complete through the native downloader.
+    # Keep the first free slot as a fallback if all free streams are complete.
     for candidate in "${PLANNED_KEYS[@]}"; do
-        if [[ -z ${ARIA_KEY_ASSIGNED[${candidate}]+x} ]] \
-            && ((${ITEM_PERCENT[${candidate}]:-0} < 100)); then
+        [[ -z ${ARIA_KEY_ASSIGNED[${candidate}]+x} ]] || continue
+        if ((${ITEM_PERCENT[${candidate}]:-0} < 100)); then
             key=${candidate}
             break
         fi
+        key=${key:-${candidate}}
     done
-    if [[ -z ${key} ]]; then
-        for candidate in "${PLANNED_KEYS[@]}"; do
-            if [[ -z ${ARIA_KEY_ASSIGNED[${candidate}]+x} ]]; then
-                key=${candidate}
-                break
-            fi
-        done
-    fi
     if [[ -z ${key} ]]; then
         [[ ${plan_kind} == none ]] || return 0
         key="gid:${gid}"
@@ -584,8 +556,19 @@ calculate_download_percent() {
 }
 
 update_stable_download_display() {
+    local key=$1 percent=$2 downloaded=$3 total=$4
     local global_percent
     local candidate
+
+    if ((percent >= 0 && percent > ${ITEM_PERCENT[${key}]:-0})); then
+        ITEM_PERCENT[${key}]=${percent}
+    fi
+    if ((downloaded > ${ITEM_DOWNLOADED[${key}]:-0})); then
+        ITEM_DOWNLOADED[${key}]=${downloaded}
+    fi
+    if ((total > 0)); then
+        ITEM_TOTAL[${key}]=${total}
+    fi
 
     calculate_download_percent global_percent
     candidate=$((DOWNLOAD_START + global_percent * (DOWNLOAD_END - DOWNLOAD_START) / 100))
@@ -639,29 +622,17 @@ format_download_message() {
     message=${text}
 }
 
-handle_plan() {
-    local _prefix=$1
-    local _media_id=$2
-    local combined_id=$3
-    local first_id=$4
-    local second_id=$5
-
-    set_plan "${combined_id}" "${first_id}" "${second_id}"
-}
-
 handle_v2_progress() {
-    local _prefix=$1
-    local _media_id=$2
-    local format_id=$3
-    local status=$4
-    local downloaded_text=$5
-    local total_text=$6
-    local estimate_text=$7
-    local fragment_index_text=$8
-    local fragment_count_text=$9
-    local percent_text=${10}
-    local speed=${11}
-    local eta=${12}
+    local format_id=$1
+    local status=$2
+    local downloaded_text=$3
+    local total_text=$4
+    local estimate_text=$5
+    local fragment_index_text=$6
+    local fragment_count_text=$7
+    local percent_text=$8
+    local speed=$9
+    local eta=${10}
     local key
     local downloaded
     local total
@@ -726,48 +697,12 @@ handle_v2_progress() {
     if ((percent > 100)); then
         percent=100
     fi
-    if ((percent >= 0 && percent > ${ITEM_PERCENT[${key}]:-0})); then
-        ITEM_PERCENT[${key}]=${percent}
-    fi
-    if ((downloaded > ${ITEM_DOWNLOADED[${key}]:-0})); then
-        ITEM_DOWNLOADED[${key}]=${downloaded}
-    fi
-    if ((total > 0)); then
-        ITEM_TOTAL[${key}]=${total}
-    fi
-
-    update_stable_download_display
-    format_download_message "${key}" native "${percent}" "${speed}" "${eta}"
-}
-
-handle_legacy_progress() {
-    local _prefix=$1
-    local _status=$2
-    local percent_text=$3
-    local speed=$4
-    local eta=$5
-    local key
-    local percent
-
-    if [[ ${phase} == postprocessing || ${phase} == verifying ]]; then
-        return 0
-    fi
-    phase='downloading'
-    resolve_native_key ''
-    key=${RESOLVED_KEY}
-    [[ -n ${key} ]] || return 0
-    register_item "${key}"
-    sanitize_percent percent "${percent_text}"
-    if ((percent >= 0 && percent > ${ITEM_PERCENT[${key}]:-0})); then
-        ITEM_PERCENT[${key}]=${percent}
-    fi
-    update_stable_download_display
+    update_stable_download_display "${key}" "${percent}" "${downloaded}" "${total}"
     format_download_message "${key}" native "${percent}" "${speed}" "${eta}"
 }
 
 handle_aria_plan() {
-    local _prefix=$1
-    local count_text=$2
+    local count_text=$1
     local slot weighted=false
     local -a slots=()
     [[ ${count_text} =~ ^([1-9]|1[0-6])$ ]] || return 0
@@ -814,12 +749,16 @@ handle_aria_progress() {
         fi
     fi
 
+    # Read every field from the first GID only. Leave stray brackets inside
+    # a field for its validator.
+    line=${line%%'] ['*}
+    line=${line%']'}
     if [[ ${line} =~ [[:space:]]([^/[:space:]]+)/([^()[:space:]]+)\(([0-9]{1,3})%\) ]]; then
         downloaded_text=${BASH_REMATCH[1]}
         total_text=${BASH_REMATCH[2]}
         percent=$((10#${BASH_REMATCH[3]}))
-        downloaded=$(parse_aria_size "${downloaded_text}")
-        total=$(parse_aria_size "${total_text}")
+        parse_aria_size downloaded "${downloaded_text}"
+        parse_aria_size total "${total_text}"
     elif [[ ${line} =~ \(([0-9]{1,3})%\) ]]; then
         percent=$((10#${BASH_REMATCH[1]}))
     fi
@@ -827,20 +766,7 @@ handle_aria_progress() {
     if ((percent > 100)); then
         percent=100
     fi
-    if ((percent >= 0 && percent > ${ITEM_PERCENT[${key}]:-0})); then
-        ITEM_PERCENT[${key}]=${percent}
-    fi
-    if ((downloaded > ${ITEM_DOWNLOADED[${key}]:-0})); then
-        ITEM_DOWNLOADED[${key}]=${downloaded}
-    fi
-    if ((total > 0)); then
-        ITEM_TOTAL[${key}]=${total}
-    fi
 
-    # Strip the console frame and optional following status blocks. A stray
-    # bracket or arbitrary suffix inside a field must reach the validator.
-    line=${line%%'] ['*}
-    line=${line%']'}
     if [[ ${line} == *' DL:'* ]]; then
         speed=${line##* DL:}
     elif [[ ${line} == *' SPD:'* ]]; then
@@ -852,13 +778,12 @@ handle_aria_progress() {
         eta=${line##* ETA:}
     fi
 
-    update_stable_download_display
+    update_stable_download_display "${key}" "${percent}" "${downloaded}" "${total}"
     format_download_message "${key}" aria2 "${percent}" "${speed}" "${eta}"
 }
 
 handle_ffmpeg_duration() {
-    local _prefix=$1
-    local duration_text=${2:-0}
+    local duration_text=${1:-0}
 
     sanitize_integer ffmpeg_duration_us "${duration_text}"
     ffmpeg_out_time_us=0
@@ -884,18 +809,13 @@ handle_ffmpeg_progress() {
     else
         candidate=$((POSTPROCESS_START + value * (POSTPROCESS_END - POSTPROCESS_START) / ffmpeg_duration_us))
     fi
-    if ((candidate > POSTPROCESS_END)); then
-        candidate=${POSTPROCESS_END}
-    fi
     if ((candidate > stable_percent)); then
         stable_percent=${candidate}
     fi
 }
 
 handle_postprocess() {
-    local _prefix=$1
-    local _status=$2
-    local processor=${3:-}
+    local processor=${1:-}
 
     # --parse-metadata is implemented by yt-dlp as the MetadataParser
     # postprocessor and runs at pre_process by default, before the media
@@ -912,7 +832,16 @@ handle_postprocess() {
     if ((stable_percent < POSTPROCESS_START)); then
         stable_percent=${POSTPROCESS_START}
     fi
-    message=$(postprocess_message "${processor}")
+    case ${processor} in
+        *Merger*) message='Merging the video and audio streams...' ;;
+        *Remux*) message='Remuxing the media into an MKV container...' ;;
+        *ExtractAudio*) message='Extracting the native audio track...' ;;
+        MediaPublication) message='Copying the validated media to the destination...' ;;
+        *Metadata*) message='Writing media metadata...' ;;
+        *EmbedSubtitle*) message='Embedding subtitles...' ;;
+        *Fixup*) message='Repairing the downloaded media...' ;;
+        *) message='Finalizing the media file...' ;;
+    esac
 }
 
 process_line() {
@@ -920,15 +849,19 @@ process_line() {
     local -a fields=()
 
     [[ -n ${line} ]] || return 0
-    [[ ${line} != "${last_line}" ]] || return 0
-    last_line=${line}
+    # A repeated completion could otherwise claim the next fallback slot.
+    # Restore the previous display without applying the same event twice.
+    if [[ ${line} == "${last_line}" ]]; then
+        message=${message_before_warning:-${message}}
+        message_before_warning=''
+        return 0
+    fi
 
     case ${line} in
         'YTDLP_PREPARE|subtitles')
             if [[ ${phase} == analyzing ]]; then
                 message='Preparing and verifying the selected subtitles...'
             fi
-            return 0
             ;;
         'YTDLP_STORAGE|local-disk')
             # Keep storage diagnostics in the log without changing the display.
@@ -937,13 +870,13 @@ process_line() {
         ARIA2_PLAN\|*)
             IFS='|' read -r -a fields <<<"${line}"
             ((${#fields[@]} == 2)) || return 0
-            handle_aria_plan "${fields[@]:0:2}"
+            handle_aria_plan "${fields[1]}"
             ;;
         YTDLP_PLAN\|*)
             IFS='|' read -r -a fields <<<"${line}"
             ((${#fields[@]} <= 5)) || return 0
             while ((${#fields[@]} < 5)); do fields+=(''); done
-            handle_plan "${fields[@]:0:5}"
+            set_plan "${fields[@]:2:3}"
             ;;
         YTDLP_PLAN_V2\|*)
             IFS='|' read -r -a fields <<<"${line}"
@@ -954,34 +887,43 @@ process_line() {
             IFS='|' read -r -a fields <<<"${line}"
             ((${#fields[@]} <= 12)) || return 0
             while ((${#fields[@]} < 12)); do fields+=(''); done
-            handle_v2_progress "${fields[@]:0:12}"
+            handle_v2_progress "${fields[@]:2:10}"
             ;;
         YTDLP_PROGRESS\|*)
             IFS='|' read -r -a fields <<<"${line}"
             ((${#fields[@]} <= 5)) || return 0
             while ((${#fields[@]} < 5)); do fields+=(''); done
-            handle_legacy_progress "${fields[@]:0:5}"
+            # Legacy records have no format ID or counters. Ignore their status, even finished.
+            handle_v2_progress '' '' 0 0 0 0 0 "${fields[@]:2:3}"
             ;;
         YTDLP_POSTPROCESS\|*)
             IFS='|' read -r -a fields <<<"${line}"
             ((${#fields[@]} <= 3)) || return 0
             while ((${#fields[@]} < 3)); do fields+=(''); done
-            handle_postprocess "${fields[@]:0:3}"
+            handle_postprocess "${fields[2]}"
             ;;
         FFMPEG_PROGRESS_DURATION\|*)
             IFS='|' read -r -a fields <<<"${line}"
             ((${#fields[@]} == 2)) || return 0
-            handle_ffmpeg_duration "${fields[@]:0:2}"
+            handle_ffmpeg_duration "${fields[1]}"
             ;;
         out_time_us=*)
+            local previous_time=${ffmpeg_out_time_us}
             handle_ffmpeg_progress "${line#out_time_us=}"
+            # Preserve the last accepted event across invalid or stale times.
+            ((ffmpeg_out_time_us > previous_time)) || return 0
+            message=${message_before_warning:-${message}}
             ;;
         \[#*)
             handle_aria_progress "${line}"
             ;;
         *)
+            # Unrelated tool diagnostics do not separate progress events.
+            return 0
             ;;
     esac
+    last_line=${line}
+    message_before_warning=''
 }
 
 # Preserve the record delimiter so a newline cannot select a sibling path.
@@ -1001,23 +943,32 @@ result_file_confirms_output() {
     local final_path=''
     local resolved_path=''
     local record_size=''
+    local result_fd='' read_status=0
     local bytes=0
 
     # Bash read discards NUL. Count the bytes and actual LF delimiters so
     # a shortened record cannot silently name a different existing file.
     [[ -f ${RESULT_FILE} && -s ${RESULT_FILE} ]] || return 1
     record_size=$(LC_ALL=C stat -Lc '%s' -- "${RESULT_FILE}" 2>/dev/null) || return 1
-    # A loop's status loses the final read error, even with errexit.
+    # Silence only the open. A broken stderr pipe must not trigger the
+    # progress reader's PIPE trap, but later read diagnostics must survive.
+    if ! { command exec {result_fd}<"${RESULT_FILE}"; } 2>/dev/null; then
+        monitor_stderr 'Error: unable to open the download result.'
+        return 1
+    fi
+    # Retain the terminal read status across descriptor cleanup.
     while :; do
         IFS= read -r candidate || {
-            (($? == 1)) || return 1
+            read_status=$?
             break
         }
         bytes=$((bytes + ${#candidate} + 1))
         if [[ -n ${candidate} ]]; then
             final_path=${candidate}
         fi
-    done <"${RESULT_FILE}" || return 1
+    done <&"${result_fd}" || read_status=2
+    command exec {result_fd}<&- || return 1
+    ((read_status == 1)) || return 1
     if [[ -n ${candidate} ]]; then
         bytes=$((bytes + ${#candidate}))
         final_path=${candidate}
@@ -1036,22 +987,22 @@ render_tick() {
 
     case ${phase} in
         analyzing)
-            rendered=$(bounded_advance 0 3 "${display_percent}")
+            bounded_advance rendered 0 3 "${display_percent}"
             ;;
         downloading)
             if [[ ${message} == *'size unknown'* ]]; then
-                rendered=$(bounded_advance \
+                bounded_advance rendered \
                     "${stable_percent}" \
                     "$((stable_percent + 2 > DOWNLOAD_END ? DOWNLOAD_END : stable_percent + 2))" \
-                    "${display_percent}")
+                    "${display_percent}"
             fi
             ;;
         postprocessing)
             if ((ffmpeg_duration_us > 0)); then
                 rendered=${stable_percent}
             else
-                rendered=$(bounded_advance \
-                    "${POSTPROCESS_START}" "${POSTPROCESS_END}" "${display_percent}")
+                bounded_advance rendered \
+                    "${POSTPROCESS_START}" "${POSTPROCESS_END}" "${display_percent}"
             fi
             ;;
         verifying)
@@ -1082,21 +1033,17 @@ consume_log_data() {
     # complete >1 MiB string is unnecessarily expensive. pending_data therefore
     # contains only a bounded unterminated prefix.
     while [[ -n ${chunk} ]]; do
-        if [[ ${discarding_record} == true ]]; then
-            if [[ ${chunk} != *$'\n'* ]]; then
-                return 0
-            fi
-            chunk=${chunk#*$'\n'}
-            discarding_record=false
-            continue
-        fi
-
         if [[ ${chunk} == *$'\n'* ]]; then
             prefix=${chunk%%$'\n'*}
-            chunk=${chunk#*$'\n'}
+            chunk=${chunk:${#prefix}+1}
+            if [[ ${discarding_record} == true ]]; then
+                discarding_record=false
+                continue
+            fi
 
             if ((${#pending_data} + ${#prefix} > MAX_PENDING_CHARS)); then
                 pending_data=''
+                message_before_warning=${message_before_warning:-${message}}
                 message='Progress information contained an oversized record; the download continues...'
                 continue
             fi
@@ -1107,9 +1054,13 @@ consume_log_data() {
             continue
         fi
 
+        if [[ ${discarding_record} == true ]]; then
+            return 0
+        fi
         if ((${#pending_data} + ${#chunk} > MAX_PENDING_CHARS)); then
             pending_data=''
             discarding_record=true
+            message_before_warning=${message_before_warning:-${message}}
             message='Progress information contained an oversized record; the download continues...'
             return 0
         fi
@@ -1205,6 +1156,7 @@ initialize_progress_state() {
     display_percent=0
     message='Analyzing the webpage...'
     phase='analyzing'
+    message_before_warning=''
     ffmpeg_duration_us=0
     ffmpeg_out_time_us=0
     last_line=''
@@ -1223,7 +1175,9 @@ open_progress_log() {
     # lost. Carriage-return console updates are normalized in memory.
     # Keep FD 3 in this shell. Suppress only Bash's redirection diagnostic,
     # which would otherwise reach the same failed stderr before ours.
-    if ! { exec 3<"${LOG_FILE}"; } 2>/dev/null; then
+    # In POSIX mode a special builtin can exit the shell on redirection
+    # failure. Keep the descriptor on success and the explicit status on error.
+    if ! { command exec 3<"${LOG_FILE}"; } 2>/dev/null; then
         monitor_stderr "Error: unable to open progress log: ${LOG_FILE}"
         return 66
     fi
@@ -1233,8 +1187,7 @@ open_progress_log() {
 # if the worker is still writing. Completion depends on its separate receipt.
 discard_damaged_progress_record() {
     pending_data=''
-    # A repeated valid event must be able to replace the error message.
-    last_line=''
+    message_before_warning=${message_before_warning:-${message}}
     discarding_record=true
     message='Progress information is unavailable; the download continues...'
 }
@@ -1245,7 +1198,10 @@ drain_progress_log() {
     while true; do
         chunk=''
         read_status=0
+        # A diagnostic on stderr cannot tell us whether the progress reader left.
+        trap '' PIPE
         IFS= read -r -N 65536 chunk <&3 || read_status=$?
+        trap 'exit 0' PIPE
         if ((read_status != 0 && read_status != 1)); then
             discard_damaged_progress_record
             return 0
@@ -1268,7 +1224,9 @@ monitor_worker_progress() {
     while true; do
         chunk=''
         read_status=0
+        trap '' PIPE
         IFS= read -r -N 65536 chunk <&3 || read_status=$?
+        trap 'exit 0' PIPE
         # A regular file reports status 1 at its current EOF. That is expected
         # while the worker is still appending; poll at a bounded rate rather than
         # spinning. Any other read failure is surfaced but does not abort the
@@ -1280,6 +1238,7 @@ monitor_worker_progress() {
             consume_log_data "${chunk}"
         fi
         if [[ ! -r ${LOG_FILE} ]]; then
+            message_before_warning=${message_before_warning:-${message}}
             message='Progress information is unavailable; the download continues...'
         fi
 
@@ -1303,7 +1262,8 @@ monitor_worker_progress() {
         fi
 
         render_tick
-        if [[ -z ${chunk} ]]; then
+        # Even with fresh data, give a failed presence check one polling interval to recover.
+        if [[ -z ${chunk} || ${observation_failed} == true ]]; then
             # Isolate only the timer. The monitor must retain its live output
             # and its log offset for the whole pause.
             sleep 0.4 3<&- 0<>/dev/null 1>&0 2>&0 || {
@@ -1318,8 +1278,10 @@ monitor_worker_progress() {
 report_progress_completion() {
     # The atomic result file is necessary but not sufficient: confirm that its
     # final path names an actual regular file before presenting 100 percent.
+    # A read diagnostic sent to a broken stderr pipe must not run the
+    # parent's progress-reader PIPE trap before the final status is emitted.
     # shellcheck disable=SC2310 # Predicate failure is the expected incomplete case.
-    if result_file_confirms_output; then
+    if (result_file_confirms_output); then
         phase='verifying'
         message='Verifying the final media file...'
         emit_progress "${VERIFY_PERCENT}" "${message}"

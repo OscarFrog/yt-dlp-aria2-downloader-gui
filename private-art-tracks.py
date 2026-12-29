@@ -12,6 +12,7 @@ It is deliberately non-executable; invoke it with python3.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from collections.abc import Mapping
 from contextlib import contextmanager, redirect_stderr, suppress
 import copy
@@ -38,9 +39,10 @@ from typing import NotRequired, TypedDict
 
 
 POLICY = "ordinary-tracks-v2"
-CATALOGUE_POLICY = "track-local-accessibility-v9"
+CATALOGUE_POLICY = "track-local-accessibility-v10"
 MAX_JSON = 16 * 1024 * 1024
 MAX_MANIFEST = 2 * 1024 * 1024
+MAX_SUBTITLE_FRAGMENTS = 4096
 MAX_SUBTITLE = 8 * 1024 * 1024
 MAX_NETWORK = 32 * 1024 * 1024
 MAX_TRACKS = 32
@@ -132,9 +134,6 @@ VERSION_DESCRIPTION = re.compile(r"\bv(?:o?[fa]|o|oeu)aud\b")
 VERSION_SDH = re.compile(r"\bv(?:o?[fa]|o|oeu)? (?:mal|stm[fa]|stsm)\b")
 COMFORT_RESOURCE = re.compile(r"(?:^|_)aud_v[a-z]+-[a-z]+(?:_[a-z0-9-]+)*_ca(?:\.|$)", re.I)
 PURPOSE = {"1": "audio_description", "2": "audio_comfort", "8": "audio_comfort"}
-SELECTION_MESSAGES = frozenset(("original_audio_unknown", "original_audio_ambiguous",
-                                "audio_language_unknown", "french_full_unavailable",
-                                "french_full_ambiguous"))
 QUARANTINE_REASONS = ("conflicting_language", "unidentified_language", "unreliable_language")
 MESSAGE_TEXT = {
     "original_audio_unknown": "Original audio could not be identified; a deterministic available audio was selected.",
@@ -160,7 +159,6 @@ class DiscoveredTrack(TypedDict):
     forced: NotRequired[bool]
     default: NotRequired[bool]
     quarantine_reason: NotRequired[str]
-    base: NotRequired[str]
     id: NotRequired[str]
     label: NotRequired[str]
 
@@ -390,7 +388,12 @@ class SafeRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         try:
             source_url(newurl)
-            check_header_origin(req.full_url, newurl, (key for key, _value in req.header_items()))
+            # urllib creates a non-forwarded Host for each request. Keep
+            # checking any explicit Host and every other header as before.
+            authority = urllib.parse.urlsplit(req.full_url).netloc
+            names = (key for key, value in req.header_items()
+                     if key != "Host" or key in req.headers or value != authority)
+            check_header_origin(req.full_url, newurl, names)
         except BaseException as primary:
             # urllib only releases this intermediate response after our admission.
             close_failed_response(fp, primary)
@@ -478,6 +481,19 @@ def hls_text(payload: bytes) -> str:
     return value
 
 
+def append_dash_descriptors(scope: ElementTree.Element, fields: list) -> None:
+    """Append direct descriptors, counting inherited fields toward the same limit."""
+    for node in scope:
+        tag = node.tag.rsplit("}", 1)[-1]
+        if tag == "Label":
+            fields.append({"label": text_value(node.text or "")})
+        elif tag in ("Role", "Accessibility"):
+            fields.append({tag: {"schemeIdUri": text_value(node.get("schemeIdUri", "")),
+                                 "value": text_value(node.get("value", ""))}})
+        if len(fields) > MAX_TRACKS:
+            raise ArteError("Too many DASH descriptors")
+
+
 def dash_roles(payload: bytes) -> dict[str, list]:
     """Project DASH labels and roles by representation. Never follow XML links."""
     try:
@@ -491,21 +507,18 @@ def dash_roles(payload: bytes) -> dict[str, list]:
         raise ArteError("Expected a DASH manifest")
     result: dict[str, list] = {}
     for group in root.findall("./{*}Period/{*}AdaptationSet"):
+        inherited = None
         for rep in group.findall("{*}Representation"):
             key = text_value(rep.get("id"), limit=128)
             if not key or key in result or len(result) >= 512:
                 raise ArteError("DASH representation identity is ambiguous")
-            fields = []
-            for scope in (group, rep):
-                for node in scope:
-                    tag = node.tag.rsplit("}", 1)[-1]
-                    if tag == "Label":
-                        fields.append({"label": text_value(node.text or "")})
-                    elif tag in ("Role", "Accessibility"):
-                        fields.append({tag: {"schemeIdUri": text_value(node.get("schemeIdUri", "")),
-                                             "value": text_value(node.get("value", ""))}})
-                    if len(fields) > MAX_TRACKS:
-                        raise ArteError("Too many DASH descriptors")
+            # Read the group only after the first valid identity. Give each
+            # representation independent copies, including nested role data.
+            if inherited is None:
+                inherited = []
+                append_dash_descriptors(group, inherited)
+            fields = copy.deepcopy(inherited) if inherited else []
+            append_dash_descriptors(rep, fields)
             result[key] = fields
     return result
 
@@ -550,7 +563,7 @@ def own_evidence(source: dict, rendition: dict | None = None) -> dict:
 def folded(value: str) -> str:
     decomposed = unicodedata.normalize("NFKD", value.casefold().replace("ł", "l"))
     text = "".join(c for c in decomposed if not unicodedata.combining(c))
-    return " ".join(re.sub(r"[\W_]+", " ", text).split())
+    return re.sub(r"[\W_]+", " ", text).strip(" ")
 
 
 def label_role(value: str, kind: str, field: str, lang: str = "") -> str | None:
@@ -564,7 +577,6 @@ def label_role(value: str, kind: str, field: str, lang: str = "") -> str | None:
     elif field == "formatid":
         # The prefix before the rendition group describes a global version.
         value = re.split(r"-(?:audio|subtitles?)_\d+-", value, maxsplit=1, flags=re.I)[-1]
-    text = folded(value)
     title = field in TITLE_FIELDS
     technical = field in ("role", "roles", "kind", "accessibility", "accessibilityrole", "characteristics", "audiopurpose")
     # Rendered titles can begin with a raw language code, including sdh.
@@ -585,6 +597,7 @@ def label_role(value: str, kind: str, field: str, lang: str = "") -> str | None:
             pattern = KEY_LANGUAGE + r"$"
             if re.search((r"^" if title else r"(?:^|[-_. ])") + pattern, prefix, re.ASCII | re.I):
                 return "hearing_impaired"
+    text = folded(value)
     if kind == "audio":
         if (DESCRIPTION_LABEL.search(text) or VERSION_DESCRIPTION.search(text)
                 or (title and (text == "ad" or re.match(r"^\s*ad\s*[-–—:|/]", value, re.I)))
@@ -600,6 +613,12 @@ def label_role(value: str, kind: str, field: str, lang: str = "") -> str | None:
                                         or bool(re.search(r"\bsme\b", text))))):
         return "hearing_impaired"
     return None
+
+
+def positive_track_flag(value: object) -> bool:
+    """Read an affirmative metadata flag without treating other non-empty values as true."""
+    return (value is True or (type(value) in (int, float) and value == 1)
+            or (isinstance(value, str) and value.strip().casefold() in ("true", "yes", "on", "1")))
 
 
 def accessibility_role(evidence: dict, kind: str) -> str | None:
@@ -623,8 +642,7 @@ def accessibility_role(evidence: dict, kind: str) -> str | None:
             for key, child in value.items():
                 tag = field_key(key)
                 if tag in FIELD_FLAGS:
-                    if child is True or (type(child) is int and child == 1) or (
-                            isinstance(child, str) and child.strip().casefold() in ("true", "yes", "on", "1")):
+                    if positive_track_flag(child):
                         return FIELD_FLAGS[tag]
                     continue
                 if tag in ("value", "id", "code", "text") and field in (
@@ -665,7 +683,7 @@ def role_of(evidence: dict, kind: str) -> tuple[str, bool]:
     if kind == "subtitle":
         # Transcribed dialogue alone is common on ordinary translations.
         forced = (hls.get("FORCED") == "YES" or "tv.arte.subtitle.mandatory" in characteristics
-                  or evidence.get("forced") is True or bool(roles & {"forced", "forced subtitle"}))
+                  or positive_track_flag(evidence.get("forced")) or bool(roles & {"forced", "forced subtitle"}))
         return ("forced" if forced else "full"), False
     name = " ".join(str(item) for item in (hls.get("NAME", ""), evidence.get("name", ""), own.get("name", "")))
     original = bool(re.search(r"tv\.arte\.audio\.version\.vo(?:[fa]|eu)?(?:-|,|$)", characteristics)
@@ -695,21 +713,22 @@ def subtitle_language_issue(entry: Mapping[str, object]) -> str | None:
     """Reject unknown or contradictory track-local language evidence."""
     if entry.get("language_uncertain") or entry.get("quarantined") or entry.get("quarantine_reason"):
         return "unreliable_language"
-    lang = language(entry.get("language"))
-    if lang.partition("-")[0] in ("und", "mul", "zxx"):
+    base = language(entry.get("language")).partition("-")[0]
+    if base in ("und", "mul", "zxx"):
         return "unidentified_language"
     evidence = entry.get("evidence", {})
     if not isinstance(evidence, dict) or not isinstance(evidence.get("hls", {}), dict):
         raise ArteError("Subtitle language evidence is invalid")
     hls = evidence.get("hls", {})
-    languages = {lang.partition("-")[0]}
+    languages = {base}
     for declared in (evidence.get("language"), hls.get("LANGUAGE")):
         if declared:
             normalized = language(declared).partition("-")[0]
             if normalized != "und":
                 languages.add(normalized)
     characteristics = str(hls.get("CHARACTERISTICS", ""))
-    for declared in re.findall(r"(?:^|,)tv\.arte\.subtitle\.version\.[a-z]+-([a-z]{3})(?=,|$)", characteristics, re.I):
+    # Ignore ASCII spaces at comma-separated field edges, never inside a version identifier.
+    for declared in re.findall(r"(?:^|,) *tv\.arte\.subtitle\.version\.[a-z]+-([a-z]{3}) *(?=,|$)", characteristics, re.I):
         if declared.lower() in LANG_CODES:
             languages.add(language(declared))
     return "conflicting_language" if len(languages) != 1 else None
@@ -761,7 +780,9 @@ def subtitle_playlist_lines(manifest: str) -> list[str]:
 
 
 def subtitle_segments(manifest: str) -> list[tuple[str, bool]]:
-    """Keep alias proofs and cue normalization on the same segment timeline."""
+    """Apply the same finite playlist contract at selection, replay and conversion."""
+    if len(manifest.encode()) > MAX_MANIFEST:
+        raise ArteError("Subtitle requires a frozen finite HLS playlist")
     unsupported = ("#EXT-X-KEY", "#EXT-X-MAP", "#EXT-X-BYTERANGE", "#EXT-X-GAP")
     segments = []
     discontinuity = False
@@ -773,6 +794,8 @@ def subtitle_segments(manifest: str) -> list[tuple[str, bool]]:
         elif line and not line.startswith("#"):
             segments.append((line, discontinuity))
             discontinuity = False
+    if not 1 <= len(segments) <= MAX_SUBTITLE_FRAGMENTS:
+        raise ArteError("Subtitle fragment count is unsupported")
     return segments
 
 
@@ -805,7 +828,7 @@ def subtitle_content(source: dict, fetch) -> str:
         return hashlib.sha256(payload).hexdigest()
     manifest = hls_text(payload)
     segments = subtitle_segments(manifest)
-    if not 1 <= len(segments) <= 128:
+    if len(segments) > 128:
         raise ArteError("Subtitle alias has an unsupported segment count")
     digest = hashlib.sha256()
     size = 0
@@ -843,29 +866,10 @@ def exclusion_diagnostic(entries: list) -> str:
     return "[TRACK_FILTER] Excluded resources: " + ", ".join(counts)
 
 
-def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict:
-    if plan.get("extractor_key") not in ("ArteTV", "ArteTVEmbed") and plan.get("extractor") not in ("ArteTV", "arte:tv", "arte"):
-        raise ArteError("Track selection requires a supported video extractor")
-    formats = plan.get("formats")
-    if not isinstance(formats, list) or not 1 <= len(formats) <= 512 or any(not isinstance(item, dict) for item in formats):
-        raise ArteError("Format inventory is invalid")
-    fetch = fetch or Fetcher()
-    request_headers = headers(plan.get("http_headers"))
-    plan_origin = plan.get("url") or plan.get("webpage_url") or plan.get("original_url")
-    raw_subtitles = {} if audio_only else plan.get("subtitles") or {}
-    if not isinstance(raw_subtitles, dict) or len(raw_subtitles) > MAX_TRACKS:
-        raise ArteError("Subtitle inventory is invalid")
-    raw_sources = []
-    for raw_key, entries in raw_subtitles.items():
-        text_value(raw_key, limit=96)
-        if not isinstance(entries, list) or len(entries) > MAX_TRACKS:
-            raise ArteError("Subtitle variants are invalid")
-        for entry in entries:
-            if not isinstance(entry, dict):
-                raise ArteError("Subtitle variant is invalid")
-            raw_sources.append((raw_key, entry))
+def master_requests(items: list[dict], plan_origin: str | None, request_headers: dict) -> dict:
+    """Validate all master scopes before reading the first manifest."""
     masters = {}
-    for item in [*formats, *(value for _, value in raw_sources)]:
+    for item in items:
         if not item.get("manifest_url"):
             continue
         url = item["manifest_url"]
@@ -887,6 +891,11 @@ def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict
         aliases.add(url)
     if len(masters) > 16:
         raise ArteError("The track inventory contains too many master manifests")
+    return masters
+
+
+def read_master_manifests(masters: dict, fetch) -> tuple[dict, dict, dict]:
+    """Parse each manifest before requesting the next one."""
     renditions = {"audio": [], "subtitle": []}
     origins = {}
     dash = {}
@@ -910,9 +919,134 @@ def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict
                     renditions[kind].append(attrs)
                     if len(renditions[kind]) > MAX_TRACKS * 4:
                         raise ArteError("Rendition inventory exceeds its limit")
+    return renditions, origins, dash
 
-    def bind_headers(source):
-        url = request_url(source["url"])
+
+def group_audio_tracks(entries, dash: dict) -> list[DiscoveredTrack]:
+    """Keep the last variant in each group's first position."""
+    groups: dict[tuple[object, ...], DiscoveredTrack] = {}
+    metadata = {}
+    for _, source, rendition, evidence, role, original, (audio_url, headers_id, _) in entries:
+        fmt_id = source.get("format_id")
+        if not isinstance(fmt_id, str) or not FORMAT_RE.fullmatch(fmt_id):
+            raise ArteError("Audio format identifier is not representable")
+        # Compare the request used for role admission. Keep the original URL
+        # on the selected source for execution and exact replay checks.
+        if rendition:
+            attributes_id = canonical_digest({k: v for k, v in rendition.items() if k != "GROUP-ID"})
+            if metadata.setdefault(audio_url, attributes_id) != attributes_id:
+                raise ArteError("Audio has conflicting rendition metadata")
+        lang = language(source.get("language") or (rendition or {}).get("LANGUAGE"))
+        # Explicit track IDs can identify alternate encodings. Identical
+        # labels and languages alone cannot identify two different mixes.
+        own = source.get("audio_track") or {}
+        name = (rendition or {}).get("NAME") or own.get("name")
+        if name is None or name == "":
+            name = source.get("name")
+        track_id = own.get("id")
+        # A Boolean or float can compare equal to a different mix's integer ID.
+        if ((name is not None and not isinstance(name, str))
+                or (track_id is not None and type(track_id) not in (str, int))):
+            raise ArteError("Audio track grouping metadata is invalid")
+        semantic = track_id or (audio_url, headers_id, fmt_id if source.get("manifest_url") in dash else None)
+        group = (lang, role, original, semantic, name)
+        explicit_default = ((rendition or {}).get("DEFAULT") == "YES" or own.get("default") is True
+                            or source.get("default") is True)
+        value: DiscoveredTrack = {
+            "language": lang, "language_reliable": audio_language_reliable(lang, evidence),
+            "role": role, "original": original, "default": explicit_default, "source": source,
+            "evidence": evidence, "source_identity": source_identity(source, evidence),
+        }
+        # yt-dlp's sorted inventory is authoritative for technical quality.
+        groups[group] = value
+    return list(groups.values())
+
+
+def match_subtitle_sources(raw_sources: list, renditions: list) -> list:
+    """Match HLS renditions first and preserve extractor order for other sources."""
+    if not renditions:
+        # Without HLS matches, keep URL and header checks in per-source order.
+        return [(key, source, None) for key, source in raw_sources]
+
+    indexed = {rendition["URI"]: [] for rendition in renditions}
+    unmatched = []
+    for key, source in raw_sources:
+        matches = indexed.get(request_url(source.get("url")))
+        if matches is None:
+            unmatched.append((key, source, None))
+        else:
+            matches.append((key, source))
+
+    subtitle_entries = []
+    for rendition in renditions:
+        matches = indexed[rendition["URI"]]
+        if not matches:
+            matches = [(rendition.get("LANGUAGE", "und"),
+                        {"url": rendition["URI"], "ext": "vtt", "protocol": "m3u8_native"})]
+        for raw_key, raw_source in matches:
+            subtitle_entries.append((raw_key, raw_source, rendition))
+            if len(subtitle_entries) > 2048:
+                raise ArteError("Subtitle matching exceeds its limit")
+    subtitle_entries.extend(unmatched)
+    return subtitle_entries
+
+
+def group_subtitle_tracks(entries) -> tuple[list[DiscoveredTrack], list[DiscoveredTrack]]:
+    """Resolve subtitle aliases by request and keep uncertain tracks out of the public choices."""
+    # The extractor key can be the only language evidence. Keep every key
+    # until the same request and DASH representation have been compared.
+    exact_sources: dict[tuple, list[DiscoveredTrack]] = {}
+    for raw_key, source, rendition, evidence, role, _, request in entries:
+        declared_language = (rendition or {}).get("LANGUAGE") or source.get("language")
+        lang = language(declared_language or key_language(raw_key))
+        exact_sources.setdefault(request, []).append({
+            "language": lang, "role": role, "forced": role == "forced", "source": source,
+            "evidence": evidence, "source_identity": source_identity(source, evidence),
+        })
+    subtitles: list[DiscoveredTrack] = []
+    quarantined = []
+    for aliases in exact_sources.values():
+        reliable = [alias for alias in aliases if not subtitle_language_issue(alias)]
+        # A full translation wins over a misleading forced alias. A sort
+        # order alone cannot settle contradictory primary languages.
+        item = min(reliable or aliases, key=lambda alias: (alias["role"] != "full", alias["language"]))
+        if len({alias["language"].partition("-")[0] for alias in reliable}) > 1:
+            issue = "conflicting_language"
+        else:
+            issue = None if reliable else subtitle_language_issue(item)
+        if issue:
+            item["quarantine_reason"] = issue
+            quarantined.append(item)
+        else:
+            subtitles.append(item)
+    return subtitles, quarantined
+
+
+def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict:
+    if plan.get("extractor_key") not in ("ArteTV", "ArteTVEmbed") and plan.get("extractor") not in ("ArteTV", "arte:tv", "arte"):
+        raise ArteError("Track selection requires a supported video extractor")
+    formats = plan.get("formats")
+    if not isinstance(formats, list) or not 1 <= len(formats) <= 512 or any(not isinstance(item, dict) for item in formats):
+        raise ArteError("Format inventory is invalid")
+    fetch = fetch or Fetcher()
+    request_headers = headers(plan.get("http_headers"))
+    plan_origin = plan.get("url") or plan.get("webpage_url") or plan.get("original_url")
+    raw_subtitles = {} if audio_only else plan.get("subtitles") or {}
+    if not isinstance(raw_subtitles, dict) or len(raw_subtitles) > MAX_TRACKS:
+        raise ArteError("Subtitle inventory is invalid")
+    raw_sources = []
+    for raw_key, entries in raw_subtitles.items():
+        text_value(raw_key, limit=96)
+        if not isinstance(entries, list) or len(entries) > MAX_TRACKS:
+            raise ArteError("Subtitle variants are invalid")
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise ArteError("Subtitle variant is invalid")
+            raw_sources.append((raw_key, entry))
+    masters = master_requests([*formats, *(value for _, value in raw_sources)], plan_origin, request_headers)
+    renditions, origins, dash = read_master_manifests(masters, fetch)
+
+    def bind_headers(source, url):
         parents = origins.get(url) or [(plan_origin, request_headers)]
         selected = resource_headers(source, *parents[0])
         if any(resource_headers(source, *parent) != selected for parent in parents[1:]):
@@ -929,8 +1063,8 @@ def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict
         scoped_keys = set()
         for raw_key, item, rendition in candidates:
             source = dict(item)
-            bind_headers(source)
             url = request_url(source["url"])
+            bind_headers(source, url)
             evidence = own_evidence(source, rendition)
             representation = None
             if (master := source.get("manifest_url")) in dash:
@@ -942,9 +1076,9 @@ def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict
                 if url != request_url(master) and not source.get("fragments"):
                     representation = None
             identity = (url, canonical_digest(source["http_headers"]), representation)
-            if kind == "subtitle":
-                if not rendition and raw_key.casefold().endswith(("-forced", "_forced")):
-                    evidence.setdefault("forced", True)
+            if (kind == "subtitle" and not rendition and evidence.get("forced") is None
+                    and raw_key.casefold().endswith(("-forced", "_forced"))):
+                evidence["forced"] = True
             role, original = role_of(evidence, kind)
             if role in EXCLUDED_ROLES:
                 rejected.setdefault(identity, role)
@@ -981,110 +1115,23 @@ def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict
             audio_entries.append(("", item, entry))
             if len(audio_entries) > 2048:
                 raise ArteError("Audio matching exceeds its limit")
-    groups: dict[tuple[object, ...], DiscoveredTrack] = {}
-    metadata = {}
-    for _, source, rendition, evidence, role, original, _ in eligible(audio_entries, "audio"):
-        fmt_id = source.get("format_id")
-        if not isinstance(fmt_id, str) or not FORMAT_RE.fullmatch(fmt_id):
-            raise ArteError("Audio format identifier is not representable")
-        # Compare the request used for role admission. Keep the original URL
-        # on the selected source for execution and exact replay checks.
-        audio_url = request_url(source["url"])
-        if rendition:
-            attributes_id = canonical_digest({k: v for k, v in rendition.items() if k != "GROUP-ID"})
-            if metadata.setdefault(audio_url, attributes_id) != attributes_id:
-                raise ArteError("Audio has conflicting rendition metadata")
-        lang = language(source.get("language") or (rendition or {}).get("LANGUAGE"))
-        # Explicit track IDs can identify alternate encodings. Identical
-        # labels and languages alone cannot identify two different mixes.
-        own = source.get("audio_track") or {}
-        name = (rendition or {}).get("NAME") or own.get("name")
-        if name is None or name == "":
-            name = source.get("name")
-        track_id = own.get("id")
-        # A Boolean or float can compare equal to a different mix's integer ID.
-        if ((name is not None and not isinstance(name, str))
-                or (track_id is not None and type(track_id) not in (str, int))):
-            raise ArteError("Audio track grouping metadata is invalid")
-        semantic = track_id or (audio_url, canonical_digest(source["http_headers"]),
-                                fmt_id if source.get("manifest_url") in dash else None)
-        group = (lang, role, original, semantic, name)
-        explicit_default = ((rendition or {}).get("DEFAULT") == "YES" or own.get("default") is True
-                            or source.get("default") is True)
-        value: DiscoveredTrack = {"language": lang, "language_reliable": audio_language_reliable(lang, evidence),
-                 "role": role, "original": original, "default": explicit_default, "source": source,
-                 "evidence": evidence, "source_identity": source_identity(source, evidence)}
-        # yt-dlp's sorted inventory is authoritative for technical quality.
-        groups[group] = value
-    audio = list(groups.values())
+    # Iterating eligible also records exclusions for the catalogue.
+    audio = group_audio_tracks(eligible(audio_entries, "audio"), dash)
     if not audio:
         raise ArteError("No admissible audio track remains after accessibility filtering. No media downloaded.")
     if audio_only:
         return {"audio": audio, "excluded": excluded}
 
-    subtitle_entries = []
-    if renditions["subtitle"]:
-        represented = set()
-        indexed = {}
-        for key, entry in raw_sources:
-            indexed.setdefault(request_url(entry.get("url")), []).append((key, entry))
-        for rendition in renditions["subtitle"]:
-            matches = indexed.get(rendition["URI"])
-            if not matches:
-                matches = [(rendition.get("LANGUAGE", "und"),
-                            {"url": rendition["URI"], "ext": "vtt", "protocol": "m3u8_native"})]
-            for raw_key, raw_source in matches:
-                subtitle_entries.append((raw_key, raw_source, rendition))
-                if len(subtitle_entries) > 2048:
-                    raise ArteError("Subtitle matching exceeds its limit")
-            represented.add(rendition["URI"])
-        # A future extractor may expose another admissible subtitle outside
-        # these masters. Preserve it with its own metadata, rather than silently
-        # dropping a distinct source merely because it lacks an HLS match.
-        subtitle_entries.extend((key, source, None) for key, source in raw_sources
-                                if request_url(source.get("url")) not in represented)
-    else:
-        subtitle_entries = [(key, source, None) for key, source in raw_sources]
-    # The extractor key can be the only language evidence. Keep every key
-    # until the same request and DASH representation have been compared.
-    exact_sources: dict[tuple, list[DiscoveredTrack]] = {}
-    for raw_key, source, rendition, evidence, role, _, request in eligible(subtitle_entries, "subtitle"):
-        declared_language = (rendition or {}).get("LANGUAGE") or source.get("language")
-        lang = language(declared_language or key_language(raw_key))
-        exact_sources.setdefault(request, []).append({
-            "language": lang, "role": role, "forced": role == "forced", "source": source,
-            "evidence": evidence, "source_identity": source_identity(source, evidence),
-        })
-    subtitles: list[DiscoveredTrack] = []
-    quarantined = []
-    for aliases in exact_sources.values():
-        reliable = [alias for alias in aliases if not subtitle_language_issue(alias)]
-        # A full translation wins over a misleading forced alias. A sort
-        # order alone cannot settle contradictory primary languages.
-        item = min(reliable or aliases, key=lambda alias: (alias["role"] != "full", alias["language"]))
-        if len({alias["language"].partition("-")[0] for alias in reliable}) > 1:
-            issue = "conflicting_language"
-        else:
-            issue = None if reliable else subtitle_language_issue(item)
-        if issue:
-            item["quarantine_reason"] = issue
-            quarantined.append(item)
-        else:
-            subtitles.append(item)
+    subtitle_entries = match_subtitle_sources(raw_sources, renditions["subtitle"])
+    subtitles, quarantined = group_subtitle_tracks(eligible(subtitle_entries, "subtitle"))
     if not 1 <= len(audio) <= 15 or len(subtitles) > MAX_TRACKS:
         raise ArteError("Track selection requires between one and fifteen admissible audios and bounded subtitles")
     private_tracks: dict[str, dict[str, DiscoveredTrack]] = {"audio": {}, "subtitles": {}}
     public_tracks = {}
     for kind, items in (("audio", audio), ("subtitles", subtitles)):
-        counts = {}
-        for item in items:
-            base = item["language"]
-            if item["role"] == "forced":
-                base += "-forced"
-            counts[base] = counts.get(base, 0) + 1
-            item["base"] = base
-        for item in items:
-            key = item.pop("base")
+        bases = [item["language"] + ("-forced" if item["role"] == "forced" else "") for item in items]
+        counts = Counter(bases)
+        for item, key in zip(items, bases, strict=True):
             title = track_title(item["language"], item["role"], item.get("original", False))
             if counts[key] > 1:
                 suffix = item["source_identity"][:10]
@@ -1173,9 +1220,19 @@ def validate_catalogue(catalogue: dict) -> None:
         raise ArteError("Has no admissible audio")
 
 
+def original_ids(entries: list[dict]) -> list[str]:
+    """Return original main audio IDs in the order of the supplied tracks."""
+    return [item["id"] for item in entries if item["role"] == "main" and item.get("original") is True]
+
+
+def full_french_ids(entries: list[dict]) -> list[str]:
+    """Return full French subtitle IDs, including regional language variants."""
+    return [item["id"] for item in entries if item["language"].partition("-")[0] == "fr" and item["role"] == "full"]
+
+
 def preferred_audio(entries: list[dict]) -> dict:
     """Choose deterministically using track-local original/default evidence."""
-    originals = [item["id"] for item in entries if item["role"] == "main" and item.get("original") is True]
+    originals = original_ids(entries)
     original = originals[0] if len(originals) == 1 else None
     return min(entries, key=lambda item: (item["role"] != "main", item["id"] != original,
                                           item["language"].partition("-")[0] != "fr", not item.get("default", False),
@@ -1198,8 +1255,8 @@ def choose(catalogue: dict, preset: str | None = None, audios=None, subtitles=No
         audio_mode, subtitle_mode = "all", "all"
     elif preset == "original-fr":
         audio_mode, subtitle_mode = "custom", "custom"
-        audios = [item["id"] for item in catalogue["audio"] if item.get("original") is True and item["role"] == "main"]
-        subtitles = [item["id"] for item in catalogue["subtitles"] if item["language"].partition("-")[0] == "fr" and item["role"] == "full"]
+        audios = original_ids(catalogue["audio"])
+        subtitles = full_french_ids(catalogue["subtitles"])
         if len(audios) != 1 or len(subtitles) != 1:
             raise ArteError("Original audio and full French subtitles are unavailable or ambiguous; forced subtitles are not a replacement")
     elif preset == "custom":
@@ -1214,13 +1271,13 @@ def choose(catalogue: dict, preset: str | None = None, audios=None, subtitles=No
     if audio_mode == "all":
         audios = [item["id"] for item in catalogue["audio"]]
     elif audio_mode == "auto":
-        originals = [item for item in catalogue["audio"] if item["role"] == "main" and item.get("original") is True]
+        originals = original_ids(catalogue["audio"])
         if len(originals) != 1:
             messages.append("original_audio_ambiguous" if originals else "original_audio_unknown")
         audios = [preferred_audio(catalogue["audio"])["id"]]
     audios = list(audios or [])
     selected_audio = [item for item in catalogue["audio"] if item["id"] in audios]
-    originals = [item["id"] for item in selected_audio if item["role"] == "main" and item.get("original") is True]
+    originals = original_ids(selected_audio)
     if len(originals) == 1:
         default_audio = originals[0]
     elif selected_audio and default_audio not in audios:
@@ -1232,34 +1289,51 @@ def choose(catalogue: dict, preset: str | None = None, audios=None, subtitles=No
     elif subtitle_mode == "auto":
         subtitles = []
         primary = next((item for item in selected_audio if item["id"] == default_audio), {})
-        spoken = primary.get("language", "und")
-        if spoken.partition("-")[0] in ("und", "mul", "zxx") or primary.get("language_reliable") is False:
+        base = primary.get("language", "und").partition("-")[0]
+        if base in ("und", "mul", "zxx") or primary.get("language_reliable") is False:
             messages.append("audio_language_unknown")
-        elif spoken.partition("-")[0] != "fr":
-            full_french = [item for item in catalogue["subtitles"] if item["language"].partition("-")[0] == "fr" and item["role"] == "full"]
+        elif base != "fr":
+            full_french = full_french_ids(catalogue["subtitles"])
             if len(full_french) == 1:
-                subtitles = [full_french[0]["id"]]
+                subtitles = full_french
             else:
                 messages.append("french_full_ambiguous" if full_french else "french_full_unavailable")
     subtitles = list(subtitles or [])
-    if default_subtitle is None:
-        default_subtitle = next((item["id"] for item in catalogue["subtitles"] if item["id"] in subtitles and item["role"] == "full"), subtitles[0] if subtitles else None)
+    if default_subtitle is None and subtitles:
+        selected_full_ids = (item["id"] for item in catalogue["subtitles"]
+                             if item["id"] in subtitles and item["role"] == "full")
+        default_subtitle = next(selected_full_ids, subtitles[0])
     result = {"version": 2, "catalogue_id": catalogue["id"], "audio_mode": audio_mode, "subtitle_mode": subtitle_mode,
               "audio": audios, "subtitles": subtitles, "default_audio": default_audio,
               "default_subtitle": default_subtitle, "messages": messages}
-    validate_selection(catalogue, result)
+    _validate_selection_fields(catalogue, result)
     return result
 
 
 def validate_selection(catalogue: dict, selection: dict) -> None:
+    """Check a new request against the complete catalogue used to make it."""
     validate_catalogue(catalogue)
+    _validate_selection_fields(catalogue, selection)
+    expected = choose(
+        catalogue, audio_mode=selection["audio_mode"], subtitle_mode=selection["subtitle_mode"],
+        audios=selection["audio"] if selection["audio_mode"] == "custom" else None,
+        subtitles=selection["subtitles"] if selection["subtitle_mode"] == "custom" else None,
+        default_audio=selection["default_audio"] if selection["audio_mode"] != "auto" else None,
+        default_subtitle=selection["default_subtitle"] if selection["subtitle_mode"] != "auto" else None,
+    )
+    if expected != selection:
+        raise ArteError("Track choices or messages disagree with the selection modes; select again")
+
+
+def _validate_selection_fields(catalogue: dict, selection: dict) -> None:
+    """Check fields and membership in an already validated inventory."""
     if set(selection) != {"version", "catalogue_id", "audio_mode", "subtitle_mode", "audio", "subtitles", "default_audio", "default_subtitle", "messages"} or not has_schema_version(selection, 2):
         raise ArteError("Selection schema is invalid or obsolete; select the tracks again")
     if selection["audio_mode"] not in ("auto", "all", "custom") or selection["subtitle_mode"] not in ("auto", "none", "all", "custom"):
         raise ArteError("Independent selection mode is invalid")
     messages = selection["messages"]
-    if (not isinstance(messages, list) or len(messages) > len(SELECTION_MESSAGES)
-            or any(not isinstance(item, str) or item not in SELECTION_MESSAGES for item in messages)
+    if (not isinstance(messages, list) or len(messages) > len(MESSAGE_TEXT)
+            or any(not isinstance(item, str) or item not in MESSAGE_TEXT for item in messages)
             or len(messages) != len(set(messages))):
         raise ArteError("Selection messages are invalid")
     if selection.get("catalogue_id") != catalogue["id"]:
@@ -1315,6 +1389,14 @@ def checked_role(entry: dict, kind: str) -> tuple[str, bool]:
     return role, original
 
 
+def checked_source(entry: dict, kind: str) -> tuple[str, bool]:
+    """Check at admission, before each manifest and again after resolving aliases."""
+    role, original = checked_role(entry, kind)
+    if role != entry["role"] or source_identity(entry["source"], entry["evidence"]) != entry["source_identity"]:
+        raise ArteError("Selected source is excluded or changed; analyse and select again")
+    return role, original
+
+
 def resolve_subtitles(private: dict, selection: dict, fetch) -> tuple[dict, dict, list, dict]:
     """Freeze and compare only finally selected, admissible subtitle sources."""
     # Admit the complete selection before any subtitle body is requested.
@@ -1326,13 +1408,13 @@ def resolve_subtitles(private: dict, selection: dict, fetch) -> tuple[dict, dict
         if subtitle_language_issue(entry):
             raise ArteError("Subtitle language is not reliably identified; analyse and select again")
         source = entry["source"]
-        role, _original = checked_role(entry, "subtitle")
-        if role != entry["role"] or source_identity(source, entry["evidence"]) != entry["source_identity"]:
-            raise ArteError("Selected source is excluded or changed; analyse and select again")
+        checked_source(entry, "subtitle")
         if source.get("protocol") in ("m3u8", "m3u8_native"):
             # Native HlsFD later consumes this frozen playlist. In particular,
             # none/empty selections never enter this branch or fetch a body.
-            source["hls_media_playlist_data"] = hls_text(fetch(source["url"], source["http_headers"], MAX_MANIFEST))
+            manifest = hls_text(fetch(source["url"], source["http_headers"], MAX_MANIFEST))
+            subtitle_segments(manifest)
+            source["hls_media_playlist_data"] = manifest
             entry["source_identity"] = source_identity(source, entry["evidence"])
         resolved[key] = entry
     groups = {}
@@ -1376,11 +1458,8 @@ def apply_selection(plan: dict, catalogue: dict, selection: dict, fetch=None) ->
             entry = private[kind][key]
             if kind == "subtitles" and subtitle_language_issue(entry):
                 raise ArteError("Subtitle language is not reliably identified; analyse and select again")
-            role, _original = checked_role(entry, "audio" if kind == "audio" else "subtitle")
-            if (role != entry["role"]
-                    or source_identity(entry["source"], entry["evidence"]) != entry["source_identity"]):
-                raise ArteError("Selected source is excluded or changed; analyse and select again")
-    resolved, selection, removed, aliases = resolve_subtitles(private, selection, fetch or Fetcher())
+            checked_source(entry, "audio" if kind == "audio" else "subtitle")
+    resolved, selection, removed, aliases = resolve_subtitles(private, requested_selection, fetch or Fetcher())
     private["subtitles"] = resolved
     root = selected_root(plan)
     original_formats = root.get("requested_formats")
@@ -1408,9 +1487,7 @@ def apply_selection(plan: dict, catalogue: dict, selection: dict, fetch=None) ->
         for key in selection[kind]:
             entry = copy.deepcopy(private[kind][key])
             source = entry["source"]
-            role, original = checked_role(entry, "audio" if kind == "audio" else "subtitle")
-            if role != entry["role"] or source_identity(source, entry["evidence"]) != entry["source_identity"]:
-                raise ArteError("Selected source is excluded or changed; analyse and select again")
+            role, original = checked_source(entry, "audio" if kind == "audio" else "subtitle")
             target = {"id": key, "language": entry["language"], "role": role, "title": entry["label"],
                       "default": selection["default_audio" if kind == "audio" else "default_subtitle"] == key,
                       "source_identity": entry["source_identity"]}
@@ -1462,6 +1539,37 @@ def apply_selection(plan: dict, catalogue: dict, selection: dict, fetch=None) ->
     return result, expected, {"version": 1, "argv": args}
 
 
+def validate_resolved_selection(selection: dict, requested: dict, aliases: dict,
+                                selected_subtitles: list, removed: list) -> None:
+    """Check intent and alias proofs after validating source shapes, headers and playlists."""
+    preserved = ("version", "catalogue_id", "audio_mode", "subtitle_mode", "audio", "default_audio")
+    if any(selection.get(key) != requested.get(key) for key in preserved):
+        raise ArteError("Resolved selection changed the requested audio or intent")
+    requested_subtitles = requested.get("subtitles")
+    requested_default = requested.get("default_subtitle")
+    if (not isinstance(requested_subtitles, list) or len(requested_subtitles) > MAX_TRACKS
+            or any(not isinstance(key, str) for key in requested_subtitles)
+            or (requested_default is not None and not isinstance(requested_default, str))
+            or any(key not in requested_subtitles for key in aliases)
+            or selection.get("subtitles") != [key for key in requested_subtitles if key not in aliases]
+            or selection.get("default_subtitle") != aliases.get(requested_default, requested_default)):
+        raise ArteError("The resolved subtitles differ from the requested selection")
+    if not aliases and not removed:
+        return
+    retained = {item["id"]: item for item in selected_subtitles}
+    if {item["id"] for item in removed} != set(aliases):
+        raise ArteError("Subtitle aliases lack exact removed-source evidence")
+    for entry in removed:
+        if subtitle_language_issue(entry):
+            raise ArteError("Subtitle alias language is not reliably identified; analyse and select again")
+        target = retained.get(aliases.get(entry.get("id")))
+        checked_role(entry, "subtitle")
+        if (not target or not re.fullmatch(WEBVTT_PROOF_PREFIX + r"[0-9a-f]{64}", str(entry.get("content_identity", "")))
+                or entry["content_identity"] != target.get("content_identity")
+                or source_identity(entry.get("source"), entry["evidence"]) != entry.get("source_identity")):
+            raise ArteError("Subtitle alias identity proof changed")
+
+
 def validate_plan_provenance(plan: dict, expected: dict) -> None:
     clean = {key: value for key, value in plan.items() if key != "_arte_expected"}
     if (not has_schema_version(expected, 1) or expected.get("policy") != POLICY
@@ -1501,38 +1609,28 @@ def validate_plan_provenance(plan: dict, expected: dict) -> None:
         if not isinstance(source, dict):
             raise ArteError("Subtitle request header origin is unavailable")
         check_native_subtitle_headers(source)
-        if (source.get("protocol") in ("m3u8", "m3u8_native")
-                and not isinstance(source.get("hls_media_playlist_data"), str)):
-            raise ArteError("Native subtitle replay requires a frozen playlist")
-    preserved = ("version", "catalogue_id", "audio_mode", "subtitle_mode", "audio", "default_audio")
-    if any(selection.get(key) != requested.get(key) for key in preserved):
-        raise ArteError("Resolved selection changed the requested audio or intent")
-    requested_subtitles = requested.get("subtitles")
-    requested_default = requested.get("default_subtitle")
-    if (not isinstance(requested_subtitles, list) or len(requested_subtitles) > MAX_TRACKS
-            or any(not isinstance(key, str) for key in requested_subtitles)
-            or (requested_default is not None and not isinstance(requested_default, str))
-            or any(key not in requested_subtitles for key in aliases)
-            or selection.get("subtitles") != [key for key in requested_subtitles if key not in aliases]
-            or selection.get("default_subtitle") != aliases.get(requested_default, requested_default)):
-        raise ArteError("The resolved subtitles differ from the requested selection")
-    retained = {item["id"]: item for item in selected_subtitles}
-    if {item["id"] for item in removed} != set(aliases):
-        raise ArteError("Subtitle aliases lack exact removed-source evidence")
-    for entry in removed:
-        if subtitle_language_issue(entry):
-            raise ArteError("Subtitle alias language is not reliably identified; analyse and select again")
-        target = retained.get(aliases.get(entry.get("id")))
-        checked_role(entry, "subtitle")
-        if (not target or not re.fullmatch(WEBVTT_PROOF_PREFIX + r"[0-9a-f]{64}", str(entry.get("content_identity", "")))
-                or entry["content_identity"] != target.get("content_identity")
-                or source_identity(entry.get("source"), entry["evidence"]) != entry.get("source_identity")):
-            raise ArteError("Subtitle alias identity proof changed")
+        if source.get("protocol") in ("m3u8", "m3u8_native"):
+            manifest = source.get("hls_media_playlist_data")
+            if not isinstance(manifest, str):
+                raise ArteError("Native subtitle replay requires a frozen playlist")
+            subtitle_segments(manifest)
+    validate_resolved_selection(selection, requested, aliases, selected_subtitles, removed)
     # Revalidate both intent and resolved data even when a checkpoint has
     # internally consistent digests. In particular, none must never acquire a
     # nonempty track list, and an obsolete selection schema cannot be revived.
     projection = {"version": 1, "policy": POLICY, "id": selection.get("catalogue_id"),
                   "audio": selected_audio, "subtitles": selected_subtitles + removed}
+    video = _validate_expected_tracks(binding, selection, expected)
+    # Replay retains the chosen tracks and merged aliases, not the original
+    # inventory. Recomputing automatic choices here could change a confirmed plan.
+    validate_catalogue(projection)
+    _validate_selection_fields(projection, requested)
+    _validate_selection_fields(projection, selection)
+    _validate_executed_components(plan, expected, sources, selection, video)
+
+
+def _validate_expected_tracks(binding: dict, selection: dict, expected: dict) -> dict:
+    """Match expected tracks and defaults to the selection and return the bound video."""
     video = expected.get("video")
     if not isinstance(video, dict):
         raise ArteError("Expected video provenance is invalid")
@@ -1548,8 +1646,11 @@ def validate_plan_provenance(plan: dict, expected: dict) -> None:
         identities[kind] = [item.get("source_identity") for item in targets]
     if binding.get("sources") != identities:
         raise ArteError("Source identity binding differs from the expected tracks")
-    validate_selection(projection, requested)
-    validate_selection(projection, selection)
+    return video
+
+
+def _validate_executed_components(plan: dict, expected: dict, sources: dict, selection: dict, video: dict) -> None:
+    """Compare frozen components only after validating both selections against the catalogue."""
     selected = selected_root(plan)
     formats = selected.get("requested_formats")
     if not isinstance(formats, list) or len(formats) != len(expected["audio"]) + 1:
@@ -1579,16 +1680,24 @@ def validate_plan_provenance(plan: dict, expected: dict) -> None:
         # Check the actual handed-off table, including presence of an empty
         # mapping that prevents inheritance from the top-level replay.
         check_native_subtitle_headers(source)
+    validate_track_provenance(sources, expected, selected)
+
+
+def validate_track_provenance(sources: dict, expected: dict, selected: dict) -> None:
+    """Compare frozen audio and subtitle tracks with the expected and executed tracks."""
+    formats = selected["requested_formats"]
+    subtitles = selected.get("requested_subtitles", {})
     for kind in ("audio", "subtitles"):
         originals = sources.get(kind)
         targets = expected.get(kind)
         if not isinstance(originals, list) or not isinstance(targets, list) or len(originals) != len(targets):
             raise ArteError("Track provenance count changed")
+        track_kind = "audio" if kind == "audio" else "subtitle"
         for index, (entry, target) in enumerate(zip(originals, targets)):
             if kind == "subtitles" and subtitle_language_issue(entry):
                 raise ArteError("Subtitle language is not reliably identified; analyse and select again")
-            role, _original = checked_role(entry, "audio" if kind == "audio" else "subtitle")
-            if role != target.get("role") or accessibility_role(target, "audio" if kind == "audio" else "subtitle"):
+            role, _original = checked_role(entry, track_kind)
+            if role != target.get("role") or accessibility_role(target, track_kind):
                 raise ArteError("An accessibility track is forbidden by engine policy")
             # Expectations are a separate private file. Their source digest
             # alone cannot authorize changing a frozen track's public labels.
@@ -1596,7 +1705,7 @@ def validate_plan_provenance(plan: dict, expected: dict) -> None:
                 raise ArteError("Expected track labels differ from frozen source metadata")
             source = formats[index + 1] if kind == "audio" else subtitles.get(target["id"])
             if (not isinstance(source, dict)
-                    or accessibility_role(own_evidence(source), "audio" if kind == "audio" else "subtitle")):
+                    or accessibility_role(own_evidence(source), track_kind)):
                 raise ArteError("An accessibility track is forbidden by engine policy")
             # The subtitle reader uses the protocol to choose fragment or direct validation.
             if kind == "subtitles" and source.get("protocol") != entry["source"].get("protocol"):
@@ -1616,10 +1725,13 @@ def check_replay(plan: dict, replay: dict, expected: dict) -> None:
     original = selected_root(plan)
     executed = selected_root(replay)
     forbidden = ("webpage_url", "original_url")
+
+    def without_extraction_urls(record: dict) -> dict:
+        return {key: value for key, value in record.items() if key not in forbidden}
+
     if any(key in replay for key in forbidden):
         raise ArteError("Native replay must not re-extract an unavailable source")
-    clean_formats = [{key: value for key, value in item.items() if key not in forbidden}
-                     for item in original.get("requested_formats", [])]
+    clean_formats = [without_extraction_urls(item) for item in original.get("requested_formats", [])]
     if (canonical_digest(replay.get("duration")) != canonical_digest(plan.get("duration"))
             or canonical_digest(executed.get("duration")) != canonical_digest(original.get("duration"))):
         raise ArteError("Native replay duration differs from the selected plan")
@@ -1630,13 +1742,18 @@ def check_replay(plan: dict, replay: dict, expected: dict) -> None:
     components = executed.get("requested_formats")
     if not isinstance(components, list) or any(not isinstance(item, dict) for item in components):
         raise ArteError("Native replay components are invalid")
-    executed_formats = [{key: value for key, value in item.items() if key not in forbidden}
-                        for item in components]
+    executed_formats = [without_extraction_urls(item) for item in components]
     if executed_formats != clean_formats:
         raise ArteError("Native replay components differ from the selected plan")
     for key in ("subtitles", "requested_subtitles", "automatic_captions", "arte_selection", "_arte_sources"):
         if executed.get(key) != original.get(key) or replay.get(key) != plan.get(key):
             raise ArteError("Native replay subtitle or selection provenance changed")
+    # Match the resource writer's complete projection. Python equality
+    # alone conflates JSON booleans, integers and floating-point values.
+    projected = without_extraction_urls(plan)
+    projected["formats"] = clean_formats
+    if canonical_digest(replay) != canonical_digest(projected):
+        raise ArteError("Native replay differs from the selected plan")
 
 
 def audio_plan(plan: dict, fetch=None) -> dict:
@@ -1689,7 +1806,7 @@ def check_audio_replay(plan: dict, replay: dict) -> None:
             or not isinstance(binding, dict) or binding.get("policy") != POLICY
             or not isinstance(binding.get("evidence"), dict)
             or binding.get("catalogue_policy") != CATALOGUE_POLICY or selected_root(plan) != cleaned
-            or replay != {**cleaned, "formats": [cleaned], "requested_downloads": [{}]}
+            or canonical_digest(replay) != canonical_digest({**cleaned, "formats": [cleaned], "requested_downloads": [{}]})
             or cleaned.get("vcodec") != "none" or cleaned.get("requested_formats") is not None
             or binding.get("source_identity") != source_identity(formats[0], binding["evidence"])
             or any(cleaned.get(k) != v for k, v in formats[0].items() if k not in ("webpage_url", "original_url"))):
@@ -1702,18 +1819,16 @@ def check_audio_replay(plan: dict, replay: dict) -> None:
 def create_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Private track discovery and selection")
     commands = parser.add_subparsers(dest="command", required=True)
-    audio = commands.add_parser("audio-plan")
-    audio.add_argument("--plan", required=True)
-    audio.add_argument("--output", required=True)
-    audio_replay = commands.add_parser("check-audio-replay")
-    audio_replay.add_argument("--plan", required=True)
-    audio_replay.add_argument("--replay", required=True)
-    catalogue = commands.add_parser("catalogue")
-    catalogue.add_argument("--plan", required=True)
-    catalogue.add_argument("--output", required=True)
-    public = commands.add_parser("public")
-    public.add_argument("--catalogue", required=True)
-    public.add_argument("--output", required=True)
+
+    def required_command(name: str, *options: str) -> None:
+        command = commands.add_parser(name)
+        for option in options:
+            command.add_argument(option, required=True)
+
+    required_command("audio-plan", "--plan", "--output")
+    required_command("check-audio-replay", "--plan", "--replay")
+    required_command("catalogue", "--plan", "--output")
+    required_command("public", "--catalogue", "--output")
     select = commands.add_parser("select")
     select.add_argument("--catalogue", required=True)
     select.add_argument("--preset", choices=("all", "original-fr", "custom"))
@@ -1724,19 +1839,11 @@ def create_parser() -> argparse.ArgumentParser:
     select.add_argument("--default-audio")
     select.add_argument("--default-subtitle")
     select.add_argument("--output", required=True)
-    apply = commands.add_parser("apply")
-    for name in ("plan", "catalogue", "selection", "output", "expectation", "options"):
-        apply.add_argument("--" + name, required=True)
-    options = commands.add_parser("options")
-    options.add_argument("--options", required=True)
-    subtitle_languages = commands.add_parser("subtitle-languages")
-    subtitle_languages.add_argument("--expected", required=True)
-    replay = commands.add_parser("check-replay")
-    for name in ("plan", "replay", "expectation"):
-        replay.add_argument("--" + name, required=True)
-    summary = commands.add_parser("summary")
-    summary.add_argument("--catalogue", required=True)
-    summary.add_argument("--selection", required=True)
+    required_command("apply", "--plan", "--catalogue", "--selection", "--output", "--expectation", "--options")
+    required_command("options", "--options")
+    required_command("subtitle-languages", "--expected")
+    required_command("check-replay", "--plan", "--replay", "--expectation")
+    required_command("summary", "--catalogue", "--selection")
     verified = commands.add_parser("verified-summary")
     verified.add_argument("--plan", required=True)
     verified.add_argument("--expectation", required=True)
@@ -1760,6 +1867,16 @@ def diagnostic_output():
                 yield
     else:
         yield
+
+
+def verified_summary(plan: dict, expected: dict) -> str:
+    """Check all display fields before writing the summary or native arguments."""
+    validate_plan_provenance(plan, expected)
+    lines = [f"MKV selected: one video; {len(expected['audio'])} audio(s); {len(expected['subtitles'])} subtitle(s)"]
+    for kind in ("audio", "subtitles"):
+        lines.extend(text_value(item["title"], limit=256) for item in expected[kind])
+    lines.extend(MESSAGE_TEXT[message] for message in plan["arte_selection"]["selection"]["messages"])
+    return "\n".join(lines)
 
 
 def emit_native_options(options: dict, plan: dict | None = None) -> None:
@@ -1847,18 +1964,13 @@ def run_cli() -> int:
                 print(MESSAGE_TEXT[message])
         elif args.command == "verified-summary":
             plan, expected = read_json(args.plan), read_json(args.expectation)
-            validate_plan_provenance(plan, expected)
-            summary = sys.stderr if args.options is not None else sys.stdout
-            print("MKV selected: one video; " + str(len(expected["audio"])) + " audio(s); "
-                  + str(len(expected["subtitles"])) + " subtitle(s)", file=summary)
-            for kind in ("audio", "subtitles"):
-                for item in expected[kind]:
-                    print(text_value(item["title"], limit=256), file=summary)
-            for message in plan["arte_selection"]["selection"]["messages"]:
-                if message not in MESSAGE_TEXT:
-                    raise ArteError("Selection messages are invalid")
-                print(MESSAGE_TEXT[message], file=summary)
-            if args.options is not None:
+            summary = verified_summary(plan, expected)
+            if args.options is None:
+                print(summary)
+            else:
+                # The engine needs the argument vector even if stderr is full.
+                with suppress(OSError):
+                    print(summary, file=sys.stderr)
                 emit_native_options(read_json(args.options), plan)
         return 0
     except ArteError as error:

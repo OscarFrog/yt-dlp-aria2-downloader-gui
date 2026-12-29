@@ -888,8 +888,7 @@ def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
         )
 
     process: subprocess.Popen[bytes] | None = None
-    output_chunks: list[bytes] = []
-    output_size = 0
+    output = bytearray()
     output_truncated = False
     deadline = time.monotonic() + VALIDATOR_TIMEOUT_SECONDS
     timed_out = False
@@ -936,13 +935,10 @@ def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
                             continue
                         if not chunk:
                             break
-                        retained = chunk[
-                            : max(0, MAX_VALIDATOR_OUTPUT_BYTES - output_size)
-                        ]
-                        if retained:
-                            output_chunks.append(retained)
-                            output_size += len(retained)
-                        if len(retained) != len(chunk):
+                        room = MAX_VALIDATOR_OUTPUT_BYTES - len(output)
+                        if room:
+                            output.extend(chunk[:room])
+                        if len(chunk) > room:
                             output_truncated = True
         except BaseException:
             operation_interrupted = True
@@ -1041,7 +1037,7 @@ def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
     if process.returncode == 0:
         return
 
-    validator_output = b"".join(output_chunks).decode("utf-8", "replace")
+    validator_output = output.decode("utf-8", "replace")
     if process.returncode is not None and process.returncode < 0:
         report_diagnostic(
             f"Error: desktop-file-validate was terminated by signal {-process.returncode}."
@@ -1166,6 +1162,22 @@ def restore_published_leaf(
             f"refusing to remove a replacement directory at {target_name}"
         )
     os.unlink(target_name, dir_fd=directory_fd)
+
+
+def restore_or_record_failure(
+    directory_fd: int | None,
+    target_name: str,
+    backup_name: str,
+    *,
+    label: str,
+    rollback_failures: list[tuple[str, BaseException]],
+) -> None:
+    """Record failed restores and leave surplus backup removal to cleanup."""
+    try:
+        restore_published_leaf(directory_fd, target_name, backup_name)
+    except Exception as rollback_error:
+        # Cleanup uses this label to preserve the backup after a failed restore.
+        rollback_failures.append((label, rollback_error))
 
 
 def remove_launcher_staging_directory(parent_fd: int, name: str) -> None:
@@ -1589,37 +1601,21 @@ def install_launcher(
             raise_pending_shutdown()
         except BaseException:
             with defer_shutdown_interruptions():
-                for label, attempted, directory_fd, target_name, backup_name in (
-                    (
-                        "desktop entry",
-                        desktop_publication_attempted,
-                        applications_fd,
-                        DESKTOP_NAME,
-                        desktop_backup,
-                    ),
-                    (
-                        "application icon",
-                        icon_publication_attempted,
-                        icon_fd,
-                        ICON_NAME,
-                        icon_backup,
-                    ),
-                    (
-                        "launcher link",
-                        launcher_publication_attempted,
-                        launcher_fd,
-                        "launch",
-                        launcher_backup,
-                    ),
-                ):
-                    if not attempted:
-                        continue
-                    try:
-                        restore_published_leaf(
-                            directory_fd, target_name, backup_name
-                        )
-                    except Exception as rollback_error:
-                        rollback_failures.append((label, rollback_error))
+                if desktop_publication_attempted:
+                    restore_or_record_failure(
+                        applications_fd, DESKTOP_NAME, desktop_backup,
+                        label="desktop entry", rollback_failures=rollback_failures,
+                    )
+                if icon_publication_attempted:
+                    restore_or_record_failure(
+                        icon_fd, ICON_NAME, icon_backup,
+                        label="application icon", rollback_failures=rollback_failures,
+                    )
+                if launcher_publication_attempted:
+                    restore_or_record_failure(
+                        launcher_fd, "launch", launcher_backup,
+                        label="launcher link", rollback_failures=rollback_failures,
+                    )
             raise
         finally:
             with defer_shutdown_interruptions():
@@ -1776,37 +1772,21 @@ def uninstall_launcher(
             raise_pending_shutdown()
         except BaseException:
             with defer_shutdown_interruptions():
-                for label, attempted, directory_fd, target_name, backup_name in (
-                    (
-                        "application icon",
-                        icon_removal_attempted,
-                        icon_fd,
-                        ICON_NAME,
-                        icon_backup,
-                    ),
-                    (
-                        "launcher link",
-                        launcher_removal_attempted,
-                        launcher_fd,
-                        "launch",
-                        launcher_backup,
-                    ),
-                    (
-                        "desktop entry",
-                        desktop_removal_attempted,
-                        applications_fd,
-                        DESKTOP_NAME,
-                        desktop_backup,
-                    ),
-                ):
-                    if not attempted:
-                        continue
-                    try:
-                        restore_published_leaf(
-                            directory_fd, target_name, backup_name
-                        )
-                    except Exception as rollback_error:
-                        rollback_failures.append((label, rollback_error))
+                if icon_removal_attempted:
+                    restore_or_record_failure(
+                        icon_fd, ICON_NAME, icon_backup,
+                        label="application icon", rollback_failures=rollback_failures,
+                    )
+                if launcher_removal_attempted:
+                    restore_or_record_failure(
+                        launcher_fd, "launch", launcher_backup,
+                        label="launcher link", rollback_failures=rollback_failures,
+                    )
+                if desktop_removal_attempted:
+                    restore_or_record_failure(
+                        applications_fd, DESKTOP_NAME, desktop_backup,
+                        label="desktop entry", rollback_failures=rollback_failures,
+                    )
             raise
         finally:
             with defer_shutdown_interruptions():

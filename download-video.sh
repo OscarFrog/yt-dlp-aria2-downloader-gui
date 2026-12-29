@@ -9,9 +9,13 @@
 set -euo pipefail
 # Keep children in our group until setsid and expand /proc inventories even
 # when the caller exports monitor or noglob through SHELLOPTS.
+# Reopen our private temporary files even with inherited noclobber.
 # An inherited export attribute survives assignment, even after set +a.
 # Keep the newly entered request local to this shell.
-set +amf
+# Turn off shell tracing before reading the private request.
+set +amfCx
+# An active ignore list can hide even our own procfs entry.
+[[ -z ${GLOBIGNORE-} ]] || unset GLOBIGNORE
 export -n URL URL_HOST
 umask 077
 
@@ -36,6 +40,7 @@ ARIA2_HTTPS_DIRECT_SAFE=true
 FINAL_MEDIA_VALIDATION_REASON=''
 PROBE_OUTPUT_FILE=''
 MEDIA_TAIL_VALIDATION_REASON=''
+VIDEO_TAIL_USES_AUDIO=false
 JS_RUNTIME_AVAILABLE=false
 MANAGED_RUNTIME_ATTESTED=false
 MANAGED_YTDLP_VERSION=''
@@ -108,6 +113,7 @@ OUTPUT_LOCK_ROOT=''
 RESOURCE_LOCK_ROOT=''
 RESOURCE_STATE_FILE=''
 RESOURCE_STATE_ACTIVE=false
+RESOURCE_PREFLIGHT_PENDING=false
 RESOURCE_COMPLETED_PATH=''
 RESOURCE_LOCK_FDS=()
 RESOURCE_LOCK_ROOTS=()
@@ -129,6 +135,7 @@ DEFERRED_SIGNAL_STATUS=''
 SIGNAL_REGISTRATION_ACTIVE=false
 REGISTRATION_ESCALATION_REQUESTED=false
 RUNTIME_ATTESTATION_TMP=''
+RUNTIME_ATTESTATION_IDENTITY=''
 REUSE_CURRENT_SESSION=${YTDLP_ARIA2_SUPERVISED_SESSION:-false}
 case ${REUSE_CURRENT_SESSION} in
     true | false) ;;
@@ -141,6 +148,50 @@ engine_stderr() {
     (printf '%s\n' "$@" >&2) || :
 }
 
+# EXIT checks aria2 staging first. An ambiguous child also protects its parent.
+cleanup_media_workspace() {
+    local active_media_staging_safe=true
+    local current_staging_identity=''
+
+    if [[ -n ${PRIVATE_ARIA2_STAGING} &&
+        (-e ${PRIVATE_ARIA2_STAGING} || -L ${PRIVATE_ARIA2_STAGING}) ]]; then
+        # shellcheck disable=SC2310 # Changed or unknown staging is preserved.
+        if ! get_path_identity current_staging_identity "${PRIVATE_ARIA2_STAGING}" directory \
+            || [[ ${current_staging_identity} != "${PRIVATE_ARIA2_STAGING_IDENTITY}" ]] \
+            || ! remove_private_aria2_staging_candidate "${PRIVATE_ARIA2_STAGING}"; then
+            active_media_staging_safe=false
+            engine_stderr "Warning: preserving ambiguous active private aria2 staging directory: ${PRIVATE_ARIA2_STAGING##*/}"
+        fi
+    fi
+    [[ -n ${MEDIA_WORKSPACE} ]] || return 0
+
+    if [[ ${ARTE_MEDIA_VALIDATION_PENDING} == true || ${MEDIA_WORKSPACE_HANDOFF_PENDING} == true ]]; then
+        engine_stderr \
+            "Warning: preserving local media for inspection: ${MEDIA_WORKSPACE}" \
+            'Check the destination for a completed download. These working files will not be resumed or published automatically.'
+        return 0
+    fi
+    if [[ ${active_media_staging_safe} != true || ${MEDIA_WORKSPACE_CLEANUP_SAFE} != true ]]; then
+        return 0
+    fi
+
+    local -a retained_options=()
+    local keep_index
+    for keep_index in "${!MEDIA_RETAINED_PATHS[@]}"; do
+        retained_options+=(--keep "${MEDIA_RETAINED_PATHS[keep_index]}"
+            --keep-identity "${MEDIA_RETAINED_IDENTITIES[keep_index]}")
+    done
+    if [[ -n ${MEDIA_RETAINED_PATH} ]]; then
+        retained_options+=(--keep "${MEDIA_RETAINED_PATH}"
+            --keep-identity "${MEDIA_RETAINED_IDENTITY}")
+    fi
+    if ! python3 -I -B "${PRIVATE_ARIA2_HELPER}" cleanup-workspace \
+        --path "${MEDIA_WORKSPACE}" --identity "${MEDIA_WORKSPACE_IDENTITY}" \
+        "${retained_options[@]}"; then
+        engine_stderr "Warning: local media workspace cleanup was incomplete: ${MEDIA_WORKSPACE}"
+    fi
+}
+
 cleanup() {
     local status=$?
 
@@ -150,8 +201,6 @@ cleanup() {
     trap - EXIT
 
     local active_staging_metadata_safe=true
-    local active_media_staging_safe=true
-    local current_staging_identity=''
 
     if [[ -n ${DOWNLOAD_WORKER_PID} || -n ${DOWNLOAD_WORKER_PGID} ]]; then
         if declare -F stop_download_worker >/dev/null 2>&1; then
@@ -186,11 +235,15 @@ cleanup() {
         MEDIA_WORKSPACE_HANDOFF_PENDING=true
     fi
     if [[ ${RESOURCE_STATE_ACTIVE} == true ]]; then
+        local -a checkpoint_options=()
+        if [[ ${RESOURCE_PREFLIGHT_PENDING} == true ]]; then
+            checkpoint_options+=(--preflight-pending)
+        fi
         if ! python3 -I -B "${PRIVATE_ARIA2_HELPER}" resource-state --action save \
             --state "${RESOURCE_STATE_FILE}" --registry "${RESOURCE_LOCK_ROOT}" \
             "${RESOURCE_REGISTRY_OPTIONS[@]}" \
-            --completed-path "${RESOURCE_COMPLETED_PATH}"; then
-            engine_stderr 'Warning: resource ownership checkpoint failed; ambiguous media will not be resumed.'
+            --completed-path "${RESOURCE_COMPLETED_PATH}" "${checkpoint_options[@]}"; then
+            engine_stderr 'Warning: resource ownership checkpoint failed. This media may remain reserved in this folder.'
         fi
     fi
     if [[ -n ${DOWNLOAD_PGID_FILE} ]]; then
@@ -200,7 +253,12 @@ cleanup() {
         rm -f -- "${DOWNLOAD_READY_FILE}" "${DOWNLOAD_READY_FILE}.tmp" || true
     fi
     if [[ -n ${RUNTIME_ATTESTATION_TMP} ]]; then
-        rm -f -- "${RUNTIME_ATTESTATION_TMP}" || true
+        # A failed first removal can outlive the original directory entry.
+        # shellcheck disable=SC2310 # The helper checks identity before each removal.
+        if ! remove_recorded_private_aria2_sensitive_file \
+            "${RUNTIME_ATTESTATION_TMP}" "${RUNTIME_ATTESTATION_IDENTITY}"; then
+            engine_stderr 'Warning: unable to confirm removal of the private runtime attestation.'
+        fi
     fi
     if [[ -n ${PATH_RECORD_TMP} ]]; then
         if declare -F remove_owned_path_record_temp >/dev/null 2>&1; then
@@ -267,39 +325,7 @@ cleanup() {
             fi
         fi
     fi
-    if [[ -n ${PRIVATE_ARIA2_STAGING} &&
-        (-e ${PRIVATE_ARIA2_STAGING} || -L ${PRIVATE_ARIA2_STAGING}) ]]; then
-        # shellcheck disable=SC2310 # Changed or unknown staging is preserved.
-        if ! get_path_identity current_staging_identity "${PRIVATE_ARIA2_STAGING}" directory \
-            || [[ ${current_staging_identity} != "${PRIVATE_ARIA2_STAGING_IDENTITY}" ]] \
-            || ! remove_private_aria2_staging_candidate "${PRIVATE_ARIA2_STAGING}"; then
-            active_media_staging_safe=false
-            engine_stderr "Warning: preserving ambiguous active private aria2 staging directory: ${PRIVATE_ARIA2_STAGING##*/}"
-        fi
-    fi
-    if [[ -n ${MEDIA_WORKSPACE} && (${ARTE_MEDIA_VALIDATION_PENDING} == true ||
-        ${MEDIA_WORKSPACE_HANDOFF_PENDING} == true) ]]; then
-        engine_stderr \
-            "Warning: Media validation or publication did not finish; preserving local media for inspection: ${MEDIA_WORKSPACE}" \
-            'These files are not a validated final result and will not be resumed or published automatically.'
-    elif [[ -n ${MEDIA_WORKSPACE} && ${active_media_staging_safe} == true &&
-        ${MEDIA_WORKSPACE_CLEANUP_SAFE} == true ]]; then
-        local -a retained_options=()
-        local keep_index
-        for keep_index in "${!MEDIA_RETAINED_PATHS[@]}"; do
-            retained_options+=(--keep "${MEDIA_RETAINED_PATHS[keep_index]}"
-                --keep-identity "${MEDIA_RETAINED_IDENTITIES[keep_index]}")
-        done
-        if [[ -n ${MEDIA_RETAINED_PATH} ]]; then
-            retained_options+=(--keep "${MEDIA_RETAINED_PATH}"
-                --keep-identity "${MEDIA_RETAINED_IDENTITY}")
-        fi
-        if ! python3 -I -B "${PRIVATE_ARIA2_HELPER}" cleanup-workspace \
-            --path "${MEDIA_WORKSPACE}" --identity "${MEDIA_WORKSPACE_IDENTITY}" \
-            "${retained_options[@]}"; then
-            engine_stderr "Warning: local media workspace cleanup was incomplete: ${MEDIA_WORKSPACE}"
-        fi
-    fi
+    cleanup_media_workspace
     local resource_fd
     for resource_fd in "${RESOURCE_LOCK_FDS[@]}"; do
         exec {resource_fd}>&- 2>/dev/null || true
@@ -313,6 +339,11 @@ cleanup() {
 request_shutdown() {
     local signal_name=$1
     local exit_status=$2
+
+    # EXIT already owns the result while cleanup is entering its signal mask.
+    if [[ ${FUNCNAME[1]-} == cleanup ]]; then
+        return 0
+    fi
 
     if [[ ${SIGNAL_REGISTRATION_ACTIVE} == true ]]; then
         # A previous shutdown can outlive its worker into URL batch removal.
@@ -466,7 +497,8 @@ normalize_decimal_component() {
     # Strip all leading zeroes without converting the external decimal string.
     # Bash arithmetic uses fixed-width integers, so conversion must happen only
     # after a caller has proved that the value is representable.
-    decimal_value=${decimal_value#"${decimal_value%%[!0]*}"}
+    local leading_zeros=${decimal_value%%[!0]*}
+    decimal_value=${decimal_value:${#leading_zeros}}
     [[ -n ${decimal_value} ]] || decimal_value=0
     printf -v "${decimal_output_variable}" '%s' "${decimal_value}"
 }
@@ -496,7 +528,6 @@ compare_versions() {
     local LC_ALL=C
     local current=$1
     local minimum=$2
-    local current_triplet=''
     local current_major=''
     local current_minor=''
     local current_patch=''
@@ -518,11 +549,11 @@ compare_versions() {
     if [[ ! ${current} =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
         return 0
     fi
-    current_triplet=${BASH_REMATCH[0]}
+    # The anchored match gives the exact byte offset before normalization.
+    current_suffix=${current:${#BASH_REMATCH[0]}}
     normalize_decimal_component current_major "${BASH_REMATCH[1]}"
     normalize_decimal_component current_minor "${BASH_REMATCH[2]}"
     normalize_decimal_component current_patch "${BASH_REMATCH[3]}"
-    current_suffix=${current#"${current_triplet}"}
     # Match the release label in ASCII regardless of nocasematch. A build
     # suffix can follow a prerelease label without making it stable.
     if [[ ${current_suffix,,} =~ ^-(alpha|beta|pre|preview|rc)([.0-9+-]|$) ]]; then
@@ -552,16 +583,18 @@ compare_versions() {
     fi
 }
 
-check_ytdlp_version() {
-    local yt_dlp_version=$1
+check_minimum_version() {
+    local tool=$1
+    local version=$2
+    local minimum=$3
 
-    compare_versions "${yt_dlp_version}" "${MIN_YT_DLP_VERSION}"
+    compare_versions "${version}" "${minimum}"
     if [[ ${VERSION_PARSE_VALID} != true ]]; then
-        error "unable to parse the yt-dlp version: ${yt_dlp_version:-unknown}."
+        error "unable to parse the ${tool} version: ${version:-unknown}."
         return 1
     fi
     if [[ ${VERSION_AT_LEAST} != true ]]; then
-        error "yt-dlp ${MIN_YT_DLP_VERSION} or later is required; found ${yt_dlp_version}."
+        error "${tool} ${minimum} or later is required; found ${version}."
         return 1
     fi
 }
@@ -590,7 +623,7 @@ check_ytdlp_runtime() {
         error 'unable to determine the yt-dlp version.'
         return 1
     fi
-    check_ytdlp_version "${yt_dlp_version%%$'\n'*}"
+    check_minimum_version yt-dlp "${yt_dlp_version%%$'\n'*}" "${MIN_YT_DLP_VERSION}"
 }
 
 check_deno_runtime() {
@@ -646,80 +679,44 @@ check_ytdlp_capabilities() {
         error 'incomplete yt-dlp capability listing.'
         return 1
     fi
-    for required_option in \
-        --cookies-from-browser \
-        --extractor-args \
-        --print \
-        --progress-template \
-        --progress-delta \
-        --print-to-file \
-        --parse-metadata \
-        --cookies \
-        --dump-single-json \
-        --load-info-json \
-        --no-clean-info-json \
-        --skip-download \
-        --ffmpeg-location \
-        --fixup \
-        --no-warnings \
-        --batch-file \
-        --socket-timeout \
-        --retries \
-        --fragment-retries \
-        --abort-on-unavailable-fragments \
-        --ignore-config \
-        --no-plugin-dirs \
-        --extractor-retries \
-        --retry-sleep \
-        --no-playlist \
-        --no-overwrites \
-        --no-post-overwrites \
-        --break-match-filters \
-        --embed-metadata \
-        --output \
-        --continue \
-        --downloader \
-        --concurrent-fragments \
-        --format \
-        --merge-output-format \
-        --remux-video \
-        --extract-audio \
-        --audio-format \
-        --audio-quality \
-        --newline \
-        --progress \
-        --color \
-        --no-update; do
+    local -a required_options=(
+        --cookies-from-browser --extractor-args
+        --print --progress-template --progress-delta --print-to-file
+        --parse-metadata --cookies --dump-single-json --load-info-json
+        --no-clean-info-json --skip-download --ffmpeg-location --fixup
+        --no-warnings --batch-file --socket-timeout
+        --retries --fragment-retries --abort-on-unavailable-fragments
+        --ignore-config --no-plugin-dirs --extractor-retries --retry-sleep
+        --no-playlist --no-overwrites --no-post-overwrites
+        --break-match-filters --embed-metadata --output --continue
+        --downloader --concurrent-fragments --format --merge-output-format
+        --remux-video --extract-audio --audio-format --audio-quality
+        --newline --progress --color --no-update
+    )
+    if [[ ${JS_RUNTIME_AVAILABLE} == true ]]; then
+        required_options+=(--js-runtimes)
+    fi
+    if [[ ${ARTE_ENABLED} == true ]]; then
+        required_options+=(
+            --audio-multistreams --write-subs --no-write-subs
+            --no-write-auto-subs --keep-fragments
+            --sub-format --sub-langs --convert-subs --postprocessor-args
+            --no-embed-metadata --no-embed-subs --keep-video
+        )
+    fi
+    for required_option in "${required_options[@]}"; do
         if [[ -z ${available[${required_option}]+present} ]]; then
             error "this yt-dlp build does not support ${required_option}."
             return 1
         fi
     done
-    if [[ ${JS_RUNTIME_AVAILABLE} == true ]]; then
-        required_option='--js-runtimes'
-        if [[ -z ${available[${required_option}]+present} ]]; then
-            error "this yt-dlp build does not support ${required_option}."
-            return 1
-        fi
-    fi
-    if [[ ${ARTE_ENABLED} == true ]]; then
-        for required_option in \
-            --audio-multistreams --write-subs --no-write-subs \
-            --no-write-auto-subs --keep-fragments \
-            --sub-format --sub-langs --convert-subs --postprocessor-args \
-            --no-embed-metadata --no-embed-subs --keep-video; do
-            if [[ -z ${available[${required_option}]+present} ]]; then
-                error "this yt-dlp build does not support ${required_option}."
-                return 1
-            fi
-        done
-    fi
 }
 
 check_aria2_runtime() {
     local aria2_version
     local aria2_version_line
     local aria2_version_output
+    local version_status
 
     if ! aria2_version_output=$(LC_ALL=C aria2c --version 2>/dev/null); then
         error 'unable to determine the aria2c version.'
@@ -732,15 +729,10 @@ check_aria2_runtime() {
         return 1
     fi
     aria2_version=${BASH_REMATCH[1]}
-    compare_versions "${aria2_version}" "${MIN_ARIA2_VERSION}"
-    if [[ ${VERSION_PARSE_VALID} != true ]]; then
-        error "unable to parse the aria2c version: ${aria2_version}."
-        return 1
-    fi
-    if [[ ${VERSION_AT_LEAST} != true ]]; then
-        error "aria2c ${MIN_ARIA2_VERSION} or later is required; found ${aria2_version}."
-        return 1
-    fi
+    check_minimum_version aria2c "${aria2_version}" "${MIN_ARIA2_VERSION}"
+    # Conditional callers can reach this point even after a version refusal.
+    version_status=$?
+    ((version_status == 0)) || return "${version_status}"
 
     # aria2 1.37.x with GnuTLS predates upstream Extended Key Usage
     # certificate validation hardening. Keep the application functional by
@@ -755,14 +747,13 @@ check_aria2_runtime() {
 
 check_aria2_capabilities() {
     local aria2_help
-    local required_option
-    local netrc_status=0
+    local option option_status
 
     if ! aria2_help=$(LC_ALL=C aria2c --help=#all 2>&1); then
         error 'unable to inspect aria2c capabilities.'
         return 1
     fi
-    for required_option in \
+    for option in \
         --file-allocation \
         --no-conf \
         --input-file \
@@ -775,44 +766,53 @@ check_aria2_capabilities() {
         --truncate-console-readout \
         --summary-interval \
         --show-console-readout \
-        --stderr; do
-        if ! grep -Eq -- \
-            "^[[:space:]]*(-[^,[:space:]]+,[[:space:]]+)?${required_option}([=[:space:]]|\[|$)" \
-            <<<"${aria2_help}"; then
-            error "this aria2c build does not support ${required_option}."
+        --stderr \
+        --no-netrc; do
+        # Only the last switch is optional. Reset its flag just before probing it.
+        if [[ ${option} == --no-netrc ]]; then
+            ARIA2_SUPPORTS_NO_NETRC=false
+        fi
+        # A failed redirection is not grep's own no-match verdict.
+        option_status=0
+        {
+            LC_ALL=C grep -Eq -- \
+                "^[[:space:]]*(-[^,[:space:]]+,[[:space:]]+)?${option}([=[:space:]]|\[|$)" \
+                || option_status=$?
+        } <<<"${aria2_help}" || option_status=2
+        if ((option_status > 1)); then
+            error "unable to inspect the aria2c ${option} capability."
+            return 1
+        fi
+        if [[ ${option} == --no-netrc ]]; then
+            if ((option_status == 0)); then
+                ARIA2_SUPPORTS_NO_NETRC=true
+            fi
+        elif ((option_status == 1)); then
+            error "this aria2c build does not support ${option}."
             return 1
         fi
     done
-
-    ARIA2_SUPPORTS_NO_NETRC=false
-    # Only grep's own no-match status means an optional feature is absent.
-    # A failed here-string can also return 1 before grep ever runs.
-    {
-        LC_ALL=C grep -Eq -- \
-            '^[[:space:]]*(-[^,[:space:]]+,[[:space:]]+)?--no-netrc([=[:space:]]|\[|$)' \
-            || netrc_status=$?
-    } <<<"${aria2_help}" || netrc_status=2
-    case ${netrc_status} in
-        0) ARIA2_SUPPORTS_NO_NETRC=true ;;
-        1) ;;
-        *)
-            error 'unable to inspect the aria2c --no-netrc capability.'
-            return 1
-            ;;
-    esac
 }
 
 check_setsid_capabilities() {
     local setsid_help
+    local setsid_status=2
 
-    if ! setsid_help=$(LC_ALL=C setsid --help 2>&1); then
-        error 'unable to inspect setsid capabilities.'
-        return 1
+    if setsid_help=$(LC_ALL=C setsid --help 2>&1); then
+        # A failed redirection is not grep's own no-match verdict.
+        setsid_status=0
+        {
+            LC_ALL=C grep -Eq -- \
+                '^[[:space:]]*(-[^[:space:]]+,[[:space:]]+)?--wait([=[:space:]]|$)' \
+                || setsid_status=$?
+        } <<<"${setsid_help}" || setsid_status=2
     fi
-    if ! grep -Eq -- \
-        '^[[:space:]]*(-[^[:space:]]+,[[:space:]]+)?--wait([=[:space:]]|$)' \
-        <<<"${setsid_help}"; then
-        error 'this version of setsid does not support --wait.'
+    if ((setsid_status != 0)); then
+        if ((setsid_status == 1)); then
+            error 'this version of setsid does not support --wait.'
+        else
+            error 'unable to inspect setsid capabilities.'
+        fi
         return 1
     fi
 }
@@ -838,7 +838,7 @@ check_env_capabilities() {
 
 check_runtime_compatibility() {
     if [[ ${MANAGED_RUNTIME_ATTESTED} == true ]]; then
-        check_ytdlp_version "${MANAGED_YTDLP_VERSION}"
+        check_minimum_version yt-dlp "${MANAGED_YTDLP_VERSION}" "${MIN_YT_DLP_VERSION}"
         check_deno_version "${MANAGED_DENO_VERSION}"
     else
         check_ytdlp_runtime
@@ -928,30 +928,39 @@ resolve_lock_root() {
     # The shared Python allocator verifies the actual local filesystem and
     # owner-only access before any URL, cookie or subprocess temporary is written.
     # shellcheck disable=SC2310 # Capture checks both pipeline statuses.
-    if ! capture_aria2_reply candidate private-root "${root_options[@]}"; then
+    capture_aria2_reply candidate private-root "${root_options[@]}" || {
+        preserve_validation_interrupt "$?"
         error 'no safe local private directory is available for download metadata.'
         return 73
-    fi
+    }
     [[ ${candidate} == /* && -d ${candidate} && ! -L ${candidate} ]] || return 73
     printf -v "${output_variable}" '%s' "${candidate}"
 }
 
 resolve_coordination_roots() {
     local candidates='' root
+    local diagnostic='unable to authenticate every historical coordination directory; refusing admission.'
     # One root can be valid after alias deduplication. Require the final
     # delimiter and a separate end marker before trusting a short read.
     # shellcheck disable=SC2310 # Capture checks both pipeline statuses.
-    if ! capture_aria2_reply candidates coordination-roots; then
-        error 'unable to authenticate every historical coordination directory; refusing admission.'
+    capture_aria2_reply candidates coordination-roots || {
+        preserve_validation_interrupt "$?"
+        error "${diagnostic}"
+        return 73
+    }
+    if ! mapfile -t RESOURCE_LOCK_ROOTS <<<"${candidates}"$'\n.' \
+        || ((${#RESOURCE_LOCK_ROOTS[@]} < 2)) \
+        || [[ ${RESOURCE_LOCK_ROOTS[-1]} != . ]]; then
+        error "${diagnostic}"
         return 73
     fi
-    mapfile -t RESOURCE_LOCK_ROOTS <<<"${candidates}"$'\n.' || return 73
-    ((${#RESOURCE_LOCK_ROOTS[@]} >= 2)) || return 73
-    [[ ${RESOURCE_LOCK_ROOTS[-1]} == . ]] || return 73
     unset 'RESOURCE_LOCK_ROOTS[-1]'
     RESOURCE_REGISTRY_OPTIONS=()
     for root in "${RESOURCE_LOCK_ROOTS[@]}"; do
-        [[ ${root} == /* && -d ${root} && ! -L ${root} ]] || return 73
+        if [[ ${root} != /* || ! -d ${root} || -L ${root} ]]; then
+            error "${diagnostic}"
+            return 73
+        fi
         RESOURCE_REGISTRY_OPTIONS+=(--registry "${root}")
     done
     RESOURCE_LOCK_ROOT=${RESOURCE_LOCK_ROOTS[0]}
@@ -1015,7 +1024,7 @@ acquire_output_lock() {
         if ! opened_identity=$(LC_ALL=C stat -Lc '%d:%i:%u' -- "/proc/${BASHPID}/fd/${lock_fd}") \
             || ! visible_identity=$(LC_ALL=C stat -c '%d:%i:%u' -- "${lock_file}") \
             || [[ ${opened_identity} != "${visible_identity}" || ${opened_identity##*:} != "${EUID}" ]] \
-            || ! chmod 600 -- "${lock_file}"; then
+            || ! chmod -- 600 "${lock_file}"; then
             finish_signal_registration
             error 'unable to authenticate the destination lock.'
             return 73
@@ -1043,7 +1052,7 @@ capture_aria2_reply() {
     local reply_bytes='' line_terminated
     case $1 in
         resource-plan | build) line_terminated=false ;;
-        private-root | coordination-roots | classify | check-native-final) line_terminated=true ;;
+        private-root | coordination-roots | classify | check-native-final | media-local-safe) line_terminated=true ;;
         *) return 2 ;;
     esac
     local -a statuses=()
@@ -1054,11 +1063,9 @@ capture_aria2_reply() {
             # Only the helper can report an existing destination with status 1.
             printf '.' || exit 65
         } | (
-            # Normal EOF leaves a short unterminated record. Success means
-            # NUL or the byte limit, both invalid before Bash can discard NUL.
-            if IFS= LC_ALL=C read -r -d '' -n 65536 reply_bytes; then
-                exit 65
-            elif (($? != 1)); then
+            # Accept only EOF (status 1). Success means NUL or the byte limit.
+            # Reject other read errors even if the buffer looks complete.
+            if IFS= LC_ALL=C read -r -d '' -n 65536 reply_bytes || (($? != 1)); then
                 exit 65
             fi
             printf '%s' "${reply_bytes}" || exit 65
@@ -1080,7 +1087,9 @@ capture_aria2_reply() {
         [[ ${reply_bytes} == *$'\n' ]] || return 65
         reply_bytes=${reply_bytes%$'\n'}
     fi
-    if [[ $1 == private-root ]]; then
+    if [[ $1 == media-local-safe ]]; then
+        [[ ${reply_bytes} == local || ${reply_bytes} == workspace ]] || return 65
+    elif [[ $1 == private-root ]]; then
         [[ ${reply_bytes} == /* && ${reply_bytes} != *$'\n'* && ${reply_bytes} != *$'\r'* ]] || return 65
     fi
     printf -v "${reply_variable}" '%s' "${reply_bytes}"
@@ -1103,6 +1112,7 @@ read_native_output_template() {
 
 acquire_resource_reservations() {
     local reservation_keys='' record lock_mode lock_key resource_fd lock_path registry
+    local reservation_error='unable to acquire the media resource reservation safely.'
     local pending_state="${PRIVATE_ARIA2_METADATA}/resources.json"
     local state_identity='' replay_identity=''
     local replay_output_template=''
@@ -1127,6 +1137,7 @@ acquire_resource_reservations() {
         PRIVATE_ARIA2_REPLAY_IDENTITY=${BASH_REMATCH[2]}
     else
         finish_signal_registration
+        error "${reservation_error}"
         return 65
     fi
     # shellcheck disable=SC2310 # Refuse either missing or replaced planner output.
@@ -1144,20 +1155,39 @@ acquire_resource_reservations() {
     reservation_keys=${reservation_keys#*$'\n'}
     # Frame the nonempty list once. A failed read in either registry
     # must never look like the end of a successfully consumed plan.
-    mapfile -t records <<<"${reservation_keys}" || return 73
-    ((${#records[@]} >= 2)) && [[ ${records[-1]} == . ]] || return 65
+    if ! mapfile -t records <<<"${reservation_keys}"; then
+        error "${reservation_error}"
+        return 73
+    fi
+    if ((${#records[@]} < 2)) || [[ ${records[-1]} != . ]]; then
+        error "${reservation_error}"
+        return 65
+    fi
     unset 'records[-1]'
-    ((${#RESOURCE_LOCK_ROOTS[@]} > 0)) || return 73
+    if ((${#RESOURCE_LOCK_ROOTS[@]} == 0)); then
+        error "${reservation_error}"
+        return 73
+    fi
     for registry in "${RESOURCE_LOCK_ROOTS[@]}"; do
         for record in "${records[@]}"; do
-            read -r lock_mode lock_key <<<"${record}" || return 73
-            [[ ${lock_mode} == shared || ${lock_mode} == exclusive ]] || return 65
-            [[ ${lock_key} =~ ^[0123456789abcdef]{64}$ ]] || return 65
+            if ! read -r lock_mode lock_key <<<"${record}"; then
+                error "${reservation_error}"
+                return 73
+            fi
+            if [[ ${lock_mode} != shared && ${lock_mode} != exclusive ]] \
+                || [[ ! ${lock_key} =~ ^[0123456789abcdef]{64}$ ]]; then
+                error "${reservation_error}"
+                return 65
+            fi
             lock_path="${registry}/resource-${lock_key}.lock"
-            [[ ! -L ${lock_path} && (! -e ${lock_path} || -f ${lock_path}) ]] || return 73
+            if [[ -L ${lock_path} || (-e ${lock_path} && ! -f ${lock_path}) ]]; then
+                error "${reservation_error}"
+                return 73
+            fi
             begin_signal_registration
             if ! exec {resource_fd}>>"${lock_path}"; then
                 finish_signal_registration
+                error "${reservation_error}"
                 return 73
             fi
             RESOURCE_LOCK_FDS+=("${resource_fd}")
@@ -1165,6 +1195,7 @@ acquire_resource_reservations() {
                 || ! visible_identity=$(LC_ALL=C stat -c '%d:%i:%u' -- "${lock_path}") \
                 || [[ ${opened_identity} != "${visible_identity}" || ${opened_identity##*:} != "${EUID}" ]]; then
                 finish_signal_registration
+                error "${reservation_error}"
                 return 73
             fi
             status=0
@@ -1175,7 +1206,7 @@ acquire_resource_reservations() {
                     error 'media resources are currently reserved by another download; retry after it finishes.'
                     return 75
                 fi
-                error 'unable to acquire the media resource reservation safely.'
+                error "${reservation_error}"
                 return 73
             fi
             finish_signal_registration
@@ -1185,6 +1216,7 @@ acquire_resource_reservations() {
     # Register cleanup before the helper can publish an active checkpoint.
     # Its transaction identity makes cleanup a no-op if admission never commits
     # or was refused; a signal after commit must not strand an active record.
+    RESOURCE_PREFLIGHT_PENDING=true
     RESOURCE_STATE_ACTIVE=true
     python3 -I -B "${PRIVATE_ARIA2_HELPER}" resource-state --action admit \
         --state "${RESOURCE_STATE_FILE}" --registry "${RESOURCE_LOCK_ROOT}" \
@@ -1341,40 +1373,6 @@ download_group_is_current() {
     [[ ${current_start_time} == "${DOWNLOAD_WORKER_PGID_START_TIME}" ]]
 }
 
-# A zombie leader can retain live sibling threads and their shared FDs.
-process_threads_are_quiescent() {
-    local pid=$1 expected_start=$2 task_path task_observation
-    local tasks="" previous_tasks=""
-    local -a fields=() task_stat=() task_paths=()
-
-    for task_observation in 1 2; do
-        tasks=""
-        # A disappearing task list must veto cleanup even under failglob.
-        compgen -V task_paths -G "/proc/${pid}/task/[0-9]*" || return 1
-        for task_path in "${task_paths[@]}"; do
-            task_path+=/stat
-            if ! { mapfile -d '' -n 1 task_stat <"${task_path}"; } 2>/dev/null \
-                || [[ ${task_stat[0]-} != *$'\n' ]]; then
-                return 1
-            fi
-            IFS=' ' read -r -a fields <<<"${task_stat[0]##*) }" || return 1
-            ((${#fields[@]} > 19)) || return 1
-            [[ ${fields[19]} =~ ^[0123456789]+$ ]] || return 1
-            [[ ${fields[0]} == Z || ${fields[0]} == X ]] || return 1
-            tasks+="${task_path}:${fields[19]} "
-        done
-        [[ -n ${tasks} ]] || return 1
-        [[ ${task_observation} != 2 || ${tasks} == "${previous_tasks}" ]] || return 1
-        previous_tasks=${tasks}
-    done
-    if ! { mapfile -d '' -n 1 task_stat <"/proc/${pid}/stat"; } 2>/dev/null \
-        || [[ ${task_stat[0]-} != *$'\n' ]]; then
-        return 1
-    fi
-    IFS=' ' read -r -a fields <<<"${task_stat[0]##*) }" || return 1
-    [[ ${fields[19]:-} == "${expected_start}" ]]
-}
-
 download_group_has_live_member() {
     local process_path=''
     local -a process_stat=()
@@ -1422,110 +1420,7 @@ download_group_has_live_member() {
 
 download_group_is_absent() {
     [[ ${DOWNLOAD_WORKER_PGID} =~ ^[1-9][0-9]*$ ]] || return 1
-
-    # After losing the leader, require ESRCH or stable zombie-only inventories.
-    # EPERM or incomplete observation preserves state. Signal zero grants no
-    # authority to send a real signal to this possibly recycled group.
-    python3 -I -B - "${DOWNLOAD_WORKER_PGID}" <<'PY_GROUP_ABSENT'
-import os
-from pathlib import Path
-import sys
-
-def process_paths():
-    """An explicit directory scan must fail, rather than silently match nothing."""
-    paths = [entry / 'stat' for entry in Path('/proc').iterdir()
-             if entry.name.isdecimal()]
-    if Path(f'/proc/{os.getpid()}/stat') not in paths:
-        raise OSError('incomplete process inventory')
-    return paths
-
-
-def process_stat(path):
-    record = path.read_text(encoding='ascii', errors='surrogateescape', newline='')
-    if not record.startswith(f'{path.parent.name} (') or not record.endswith('\n'):
-        raise OSError('incomplete process identity')
-    return record.rsplit(') ', 1)[1].split()
-
-
-def process_quiescent(pid, start):
-    """A zombie thread-group leader can still have running sibling threads."""
-    previous = None
-    for attempt in (0, 1):
-        fields = process_stat(Path(f'/proc/{pid}/stat'))
-        if not fields[19].isdecimal() or fields[19] != str(start) or fields[0] not in ('Z', 'X'):
-            return False
-        tasks = set()
-        for task in Path(f'/proc/{pid}/task').iterdir():
-            row = process_stat(task / 'stat')
-            if row[0] not in ('Z', 'X') or not row[19].isdecimal():
-                return False
-            tasks.add((task.name, row[19]))
-        if not tasks or (attempt and tasks != previous):
-            return False
-        previous = tasks
-    return True
-
-
-def group_member(fields, number):
-    # Check both identities before matching either. A short row or an
-    # ambiguous foreign group cannot establish that cleanup is safe.
-    if len(fields) <= 19:
-        raise ValueError('incomplete process identity')
-    for identity in fields[2:4]:
-        if not identity.isdecimal() or (identity != '0' and identity.startswith('0')):
-            raise ValueError('invalid process group or session')
-    return str(number) in fields[2:4]
-
-
-number = int(sys.argv[1])
-try:
-    os.kill(-number, 0)
-except ProcessLookupError:
-    sys.exit(0)
-except OSError:
-    sys.exit(1)
-# An orphaned zombie still makes kill(0) succeed, but owns no live descriptor
-# and cannot create a new child. Require a complete observation and revalidate
-# the positive zombie witnesses instead of waiting for an external reaper.
-zombies = []
-try:
-    for path in process_paths():
-        try:
-            fields = process_stat(path)
-        except FileNotFoundError:
-            continue
-        if group_member(fields, number):
-            if not process_quiescent(path.parent.name, fields[19]):
-                sys.exit(1)
-            zombies.append((path, fields[19]))
-    if not zombies:
-        sys.exit(1)
-    # A member can fork after the first /proc enumeration and then become a
-    # zombie. A second complete inventory must match before witnesses grant
-    # quiescence; checking only the previously enumerated PIDs misses that child.
-    repeated = []
-    for path in process_paths():
-        try:
-            fields = process_stat(path)
-        except FileNotFoundError:
-            continue
-        if group_member(fields, number):
-            if not process_quiescent(path.parent.name, fields[19]):
-                sys.exit(1)
-            repeated.append((path, fields[19]))
-    if set(repeated) != set(zombies):
-        sys.exit(1)
-    for path, start in zombies:
-        try:
-            fields = process_stat(path)
-        except FileNotFoundError:
-            continue
-        if not group_member(fields, number) or fields[19] != start or not process_quiescent(path.parent.name, start):
-            sys.exit(1)
-except (OSError, ValueError, IndexError):
-    sys.exit(1)
-sys.exit(0)
-PY_GROUP_ABSENT
+    process_group_is_absent "${DOWNLOAD_WORKER_PGID}"
 }
 
 get_path_identity() {
@@ -1661,6 +1556,10 @@ signal_download_session_members() {
             || [[ ${stat_record[0]-} != *$'\n' ]]; then
             continue
         fi
+        # A matching fourth field in a full record has a space on each side.
+        # This only skips unrelated records. A hit still requires both reads
+        # and all identity checks before delivery.
+        [[ ${stat_record[0]} == *" ${session_id} "* ]] || continue
         IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || continue
         ((${#fields[@]} > 19)) || continue
         [[ ${fields[3]} == "${session_id}" ]] || continue
@@ -1737,8 +1636,18 @@ signal_download_worker() {
     if [[ -n ${DOWNLOAD_WORKER_PGID} ]]; then
         # The sentinel can retire during the inventory. Pin the leader
         # again at delivery and never signal a remembered PGID by number.
+        # The no-fork sentinel ignores direct graceful requests. Recheck
+        # its identity once after registration, before a first send.
+        # Startup failure has its own stop request below.
         # shellcheck disable=SC2310 # Either predicate may safely revoke authority.
-        if download_group_is_current && download_group_has_live_member; then
+        if {
+            download_group_is_current || {
+                [[ ${signal_name} != KILL && -z ${DOWNLOAD_PGID_FILE:-} &&
+                    ${DOWNLOAD_WORKER_PID} == "${DOWNLOAD_WORKER_PGID}" &&
+                    ${DOWNLOAD_WORKER_START_TIME} == "${DOWNLOAD_WORKER_PGID_START_TIME}" ]] \
+                    && download_group_is_current
+            }
+        } && download_group_has_live_member; then
             if [[ ${signal_name} != KILL ]]; then
                 group_status=0
                 # shellcheck disable=SC2310 # Only a definite refusal permits individual fallback.
@@ -1780,41 +1689,23 @@ signal_download_worker() {
     return 0
 }
 
-wait_for_download_pgid() {
-    local attempt
-
-    for ((attempt = 0; attempt < 500; attempt++)); do
-        if [[ ${REGISTRATION_ESCALATION_REQUESTED} == true ]]; then
-            signal_download_worker KILL
-            return 1
-        fi
-        # shellcheck disable=SC2310 # Predicate success means the PGID is ready.
-        if recover_download_pgid; then
-            return 0
-        fi
-        # shellcheck disable=SC2310 # Failure means the recorded launch is gone.
-        if [[ -n ${DOWNLOAD_WORKER_PID} ]] \
-            && ! process_is_running "${DOWNLOAD_WORKER_PID}" "${DOWNLOAD_WORKER_START_TIME}"; then
-            return 1
-        fi
-        # A predicate cannot rely on errexit. Do not spend all registration
-        # attempts in a tight loop if the primary timer fails.
-        sleep 0.01 || python3 -I -S -B -c "import time; time.sleep(0.01)" || return 1
-    done
-
-    return 1
-}
-
-wait_for_download_ready() {
+wait_for_download_registration() {
+    local registration_mode=${1-}
     local attempt
     local candidate=''
 
+    [[ $# == 1 && (${registration_mode} == pgid || ${registration_mode} == ready) ]] || return 1
     for ((attempt = 0; attempt < 500; attempt++)); do
         if [[ ${REGISTRATION_ESCALATION_REQUESTED} == true ]]; then
             signal_download_worker KILL
             return 1
         fi
-        if [[ -n ${DOWNLOAD_READY_FILE} && -f ${DOWNLOAD_READY_FILE} ]] \
+        if [[ ${registration_mode} == pgid ]]; then
+            # shellcheck disable=SC2310 # Predicate success means the PGID is ready.
+            if recover_download_pgid; then
+                return 0
+            fi
+        elif [[ -n ${DOWNLOAD_READY_FILE} && -f ${DOWNLOAD_READY_FILE} ]] \
             && { IFS= read -r candidate <"${DOWNLOAD_READY_FILE}"; } 2>/dev/null \
             && [[ ${candidate} == "${DOWNLOAD_WORKER_PID}" ]]; then
             return 0
@@ -1824,6 +1715,8 @@ wait_for_download_ready() {
             && ! process_is_running "${DOWNLOAD_WORKER_PID}" "${DOWNLOAD_WORKER_START_TIME}"; then
             return 1
         fi
+        # A predicate cannot rely on errexit. Do not spend all registration
+        # attempts in a tight loop if the primary timer fails.
         sleep 0.01 || python3 -I -S -B -c "import time; time.sleep(0.01)" || return 1
     done
 
@@ -2042,7 +1935,7 @@ run_supervised_command() {
         # Keep signals deferred until env has restored their default disposition
         # and the post-env wrapper has atomically published its readiness.
         # shellcheck disable=SC2310
-        if wait_for_download_ready; then
+        if wait_for_download_registration ready; then
             registration_ready=true
             cleanup_download_registration_files
         fi
@@ -2076,6 +1969,10 @@ run_supervised_command() {
             --default-signal=TERM \
             bash -c '
             set -euo pipefail
+            # BASH_ENV can re-enable noglob in this fresh sentinel shell.
+            # Expand the process and thread inventories before testing them.
+            set +f
+            [[ -z ${GLOBIGNORE-} ]] || unset GLOBIGNORE
             pgid_file=$1
             shift
             # The sentinel must survive the first graceful group signal so it
@@ -2111,10 +2008,8 @@ run_supervised_command() {
                     compgen -V task_paths -G "/proc/${pid}/task/[0-9]*" || return 1
                     for task_path in "${task_paths[@]}"; do
                         task_path+=/stat
-                        if ! { mapfile -d "" -n 1 task_stat <"${task_path}"; } 2>/dev/null \
-                            || [[ ${task_stat[0]-} != *"${stat_lf}" ]]; then
-                            return 1
-                        fi
+                        { mapfile -d "" -n 1 task_stat <"${task_path}"; } 2>/dev/null || return 1
+                        [[ ${task_stat[0]-} == *"${stat_lf}" ]] || return 1
                         IFS=" " read -r -a fields <<<"${task_stat[0]##*) }" || return 1
                         ((${#fields[@]} > 19)) || return 1
                         [[ ${fields[19]} =~ ^[0123456789]+$ ]] || return 1
@@ -2125,10 +2020,8 @@ run_supervised_command() {
                     [[ ${task_observation} != 2 || ${tasks} == "${previous_tasks}" ]] || return 1
                     previous_tasks=${tasks}
                 done
-                if ! { mapfile -d "" -n 1 task_stat <"/proc/${pid}/stat"; } 2>/dev/null \
-                    || [[ ${task_stat[0]-} != *"${stat_lf}" ]]; then
-                    return 1
-                fi
+                { mapfile -d "" -n 1 task_stat <"/proc/${pid}/stat"; } 2>/dev/null || return 1
+                [[ ${task_stat[0]-} == *"${stat_lf}" ]] || return 1
                 IFS=" " read -r -a fields <<<"${task_stat[0]##*) }" || return 1
                 [[ ${fields[19]:-} == "${expected_start}" ]]
             }
@@ -2215,7 +2108,7 @@ except OSError:
         # Holding the registration critical section until then prevents an
         # inherited ignored SIGINT from consuming the first shutdown request.
         # shellcheck disable=SC2310
-        if wait_for_download_pgid; then
+        if wait_for_download_registration pgid; then
             registration_ready=true
             cleanup_download_registration_files
         fi
@@ -2260,7 +2153,13 @@ except OSError:
         return 0
     fi
 
+    # Poll in batches so a shutdown request can interrupt a long job.
+    # Keep the leader identity while descendants can still use the session.
+    # shellcheck disable=SC2310 # Bounded predicates keep long jobs responsive.
+    while [[ ${SHUTDOWN_REQUESTED} != true ]] && ! wait_for_download_exit 10; do :; done
     if [[ ${SHUTDOWN_REQUESTED} == true ]]; then
+        # A request before or during polling gets the same grace period.
+        # Keep tracking the worker if the final wait is inconclusive.
         # shellcheck disable=SC2310
         if ! wait_for_download_exit 100; then
             signal_download_worker KILL
@@ -2269,27 +2168,7 @@ except OSError:
         fi
         DOWNLOAD_STATUS=${REQUESTED_EXIT_STATUS:-143}
     else
-        # Poll rather than immediately reaping the session leader. A command
-        # can exit after leaving a same-session descendant behind; retaining
-        # the leader identity is the only safe authority for later group
-        # cancellation.
-        # shellcheck disable=SC2310 # Bounded predicates keep long jobs responsive.
-        while ! wait_for_download_exit 10; do
-            [[ ${SHUTDOWN_REQUESTED} == true ]] && break
-        done
-        if [[ ${SHUTDOWN_REQUESTED} == true ]]; then
-            # A signal interrupted wait. Bound shutdown and reap any group
-            # member that deliberately ignored the first graceful signal.
-            # shellcheck disable=SC2310
-            if ! wait_for_download_exit 100; then
-                signal_download_worker KILL
-                # shellcheck disable=SC2310
-                wait_for_download_exit 30 || true
-            fi
-            DOWNLOAD_STATUS=${REQUESTED_EXIT_STATUS:-143}
-        else
-            DOWNLOAD_STATUS=${DOWNLOAD_WAITED_STATUS:-125}
-        fi
+        DOWNLOAD_STATUS=${DOWNLOAD_WAITED_STATUS:-125}
     fi
 
     if [[ -z ${DOWNLOAD_WORKER_PID} && -z ${DOWNLOAD_WORKER_PGID} ]]; then
@@ -2577,36 +2456,28 @@ remove_marked_private_aria2_sensitive_metadata() {
     local candidate=$1
     shift
     local candidate_name=${candidate##*/}
-    local candidate_owner=''
-    local candidate_mode=''
+    local candidate_attributes=''
     local candidate_parent=''
     local marker_path="${candidate}/${PRIVATE_ARIA2_STAGING_MARKER}"
-    local marker_owner=''
-    local marker_mode=''
-    local marker_size=''
+    local marker_attributes=''
     local marker_value=''
     local sensitive_name=''
     local sensitive_path=''
-    local sensitive_owner=''
-    local sensitive_mode=''
+    local sensitive_attributes=''
     local removal_status=0
     local -a sensitive_names=("$@")
 
     [[ ${candidate} == "${PRIVATE_ARIA2_METADATA}" ]] || return 1
     [[ ${candidate_name} =~ ^[.]yt-dlp-aria2[.][A-Za-z0-9]{8}$ ]] || return 1
     [[ ! -L ${candidate} && -d ${candidate} ]] || return 1
-    candidate_owner=$(stat -c '%u' -- "${candidate}" 2>/dev/null) || return 1
-    candidate_mode=$(stat -c '%a' -- "${candidate}" 2>/dev/null) || return 1
-    [[ ${candidate_owner} == "${EUID}" && ${candidate_mode} == 700 ]] || return 1
+    candidate_attributes=$(stat -c '%u:%a' -- "${candidate}" 2>/dev/null) || return 1
+    [[ ${candidate_attributes} == "${EUID}:700" ]] || return 1
     candidate_parent=$(realpath -e -- "${candidate}/.." 2>/dev/null) || return 1
     [[ ${candidate_parent} == "${OUTPUT_LOCK_ROOT}" ]] || return 1
 
     [[ ! -L ${marker_path} && -f ${marker_path} ]] || return 1
-    marker_owner=$(stat -c '%u' -- "${marker_path}" 2>/dev/null) || return 1
-    marker_mode=$(stat -c '%a' -- "${marker_path}" 2>/dev/null) || return 1
-    marker_size=$(stat -c '%s' -- "${marker_path}" 2>/dev/null) || return 1
-    [[ ${marker_owner} == "${EUID}" && ${marker_mode} == 600 ]] || return 1
-    [[ ${marker_size} == "$((${#PRIVATE_ARIA2_STAGING_MARKER_VALUE} + 1))" ]] \
+    marker_attributes=$(stat -c '%u:%a:%s' -- "${marker_path}" 2>/dev/null) || return 1
+    [[ ${marker_attributes} == "${EUID}:600:$((${#PRIVATE_ARIA2_STAGING_MARKER_VALUE} + 1))" ]] \
         || return 1
     IFS= read -r marker_value <"${marker_path}" || return 1
     [[ ${marker_value} == "${PRIVATE_ARIA2_STAGING_MARKER_VALUE}" ]] || return 1
@@ -2626,17 +2497,8 @@ remove_marked_private_aria2_sensitive_metadata() {
             removal_status=1
             continue
         fi
-        sensitive_owner=$(stat -c '%u' -- "${sensitive_path}" 2>/dev/null) \
-            || {
-                removal_status=1
-                continue
-            }
-        sensitive_mode=$(stat -c '%a' -- "${sensitive_path}" 2>/dev/null) \
-            || {
-                removal_status=1
-                continue
-            }
-        if [[ ${sensitive_owner} != "${EUID}" || ${sensitive_mode} != 600 ]] \
+        if ! sensitive_attributes=$(stat -c '%u:%a' -- "${sensitive_path}" 2>/dev/null) \
+            || [[ ${sensitive_attributes} != "${EUID}:600" ]] \
             || ! rm -f -- "${sensitive_path}"; then
             removal_status=1
         fi
@@ -2650,15 +2512,12 @@ private_aria2_staging_candidate_is_safe() {
     local candidate=$1
     local -n validated_entries=$2
     local candidate_name=${candidate##*/}
-    local candidate_owner=''
-    local candidate_mode=''
+    local candidate_attributes=''
     local candidate_parent=''
     local entry=''
     local entry_name=''
-    local entry_owner=''
-    local entry_mode=''
+    local entry_attributes=''
     local marker_value=''
-    local marker_size=''
     local marker_seen=false
     local previous_pid=''
     local inventory_pid=''
@@ -2670,9 +2529,8 @@ private_aria2_staging_candidate_is_safe() {
     [[ ${candidate_name} =~ ^[.]yt-dlp-aria2[.][A-Za-z0-9]{8}$ ]] || return 1
     [[ ! -L ${candidate} && -d ${candidate} ]] || return 1
 
-    candidate_owner=$(stat -c '%u' -- "${candidate}" 2>/dev/null) || return 1
-    candidate_mode=$(stat -c '%a' -- "${candidate}" 2>/dev/null) || return 1
-    [[ ${candidate_owner} == "${EUID}" && ${candidate_mode} == 700 ]] || return 1
+    candidate_attributes=$(stat -c '%u:%a' -- "${candidate}" 2>/dev/null) || return 1
+    [[ ${candidate_attributes} == "${EUID}:700" ]] || return 1
 
     candidate_parent=$(realpath -e -- "${candidate}/.." 2>/dev/null) || return 1
     [[ ${candidate_parent} == "${OUTPUT_DIR}" ]] || return 1
@@ -2700,15 +2558,13 @@ private_aria2_staging_candidate_is_safe() {
         entry_name=${entry##*/}
         [[ ! -L ${entry} && -f ${entry} ]] || return 1
 
-        entry_owner=$(stat -c '%u' -- "${entry}" 2>/dev/null) || return 1
-        entry_mode=$(stat -c '%a' -- "${entry}" 2>/dev/null) || return 1
-        [[ ${entry_owner} == "${EUID}" && ${entry_mode} == 600 ]] || return 1
+        entry_attributes=$(stat -c '%u:%a:%s' -- "${entry}" 2>/dev/null) || return 1
+        [[ ${entry_attributes} =~ ^${EUID}:600:[0123456789]+$ ]] || return 1
 
         case ${entry_name} in
             "${PRIVATE_ARIA2_STAGING_MARKER}")
                 [[ ${marker_seen} == false ]] || return 1
-                marker_size=$(stat -c '%s' -- "${entry}" 2>/dev/null) || return 1
-                [[ ${marker_size} == "$((${#PRIVATE_ARIA2_STAGING_MARKER_VALUE} + 1))" ]] \
+                [[ ${entry_attributes} == "${EUID}:600:$((${#PRIVATE_ARIA2_STAGING_MARKER_VALUE} + 1))" ]] \
                     || return 1
                 marker_value=''
                 IFS= read -r marker_value <"${entry}" || return 1
@@ -2753,15 +2609,23 @@ report_abandoned_private_aria2_staging() {
     # Old sessions have no retained identity or live descriptor in this process.
     # A marker, owner, age or familiar basename cannot authorize deletion.
     # Only active, descriptor-bound temporaries are removed by cleanup.
+    local restore_failglob=false
+    if shopt -q failglob; then
+        shopt -u failglob
+        restore_failglob=true
+    fi
     for candidate in "${OUTPUT_DIR}"/.yt-dlp-aria2.????????; do
         [[ -e ${candidate} || -L ${candidate} ]] || continue
         engine_stderr "Warning: preserving legacy staging for manual inspection: ${candidate##*/}"
     done
+    if [[ ${restore_failglob} == true ]]; then
+        shopt -s failglob
+    fi
 }
 
-# The engine and the validator can receive different signals. The engine's
-# own request takes precedence. Preserve child interruption statuses before
-# ordinary probe failures are translated into media-validation reasons.
+# The engine and a planning or validation helper can receive different
+# signals. Honour the engine's own request first, then preserve a helper
+# interruption before translating ordinary failures into diagnostics.
 preserve_validation_interrupt() {
     case $1 in
         129 | 130 | 143) exit "$1" ;;
@@ -2846,9 +2710,10 @@ for stream in streams:
         if attached_pic == 0:
             video_present = True
 
-format_info = payload.get("format") or {}
+# Missing timing data permits structural validation. A malformed section does not.
+format_info = payload.get("format", {})
 if not isinstance(format_info, dict):
-    format_info = {}
+    raise SystemExit(2)
 
 limit = Decimal("9000000000000")
 scale = Decimal(1000000)
@@ -2910,21 +2775,20 @@ probe_duration_microseconds() {
             probe_size=$(stat -Lc '%s' -- /proc/self/fd/0) \
                 && IFS= read -r probe_duration \
                 && [[ ${probe_size} == "$((${#probe_duration} + 1))" ]]
-        } 2>/dev/null <"${PROBE_OUTPUT_FILE}"; then
-        if [[ ${probe_duration} =~ ^([0-9]+)(\.([0-9]+))?$ ]]; then
-            probe_seconds=${BASH_REMATCH[1]}
-            probe_fraction=${BASH_REMATCH[3]:-0}
-            normalize_decimal_component probe_seconds "${probe_seconds}"
-            compare_decimal_components \
-                seconds_bound_comparison "${probe_seconds}" '9000000000000'
-            # Bound the entire decimal before dropping sub-microsecond digits.
-            if ((seconds_bound_comparison < 0)) \
-                || { ((seconds_bound_comparison == 0)) && [[ ${probe_fraction} != *[1-9]* ]]; }; then
-                probe_fraction="${probe_fraction}000000"
-                probe_fraction=${probe_fraction:0:6}
-                probe_duration_microseconds=$((\
-                    10#${probe_seconds} * 1000000 + 10#${probe_fraction}))
-            fi
+        } 2>/dev/null <"${PROBE_OUTPUT_FILE}" \
+        && [[ ${probe_duration} =~ ^([0-9]+)(\.([0-9]+))?$ ]]; then
+        probe_seconds=${BASH_REMATCH[1]}
+        probe_fraction=${BASH_REMATCH[3]:-0}
+        normalize_decimal_component probe_seconds "${probe_seconds}"
+        compare_decimal_components \
+            seconds_bound_comparison "${probe_seconds}" '9000000000000'
+        # Bound the entire decimal before dropping sub-microsecond digits.
+        if ((seconds_bound_comparison < 0)) \
+            || { ((seconds_bound_comparison == 0)) && [[ ${probe_fraction} != *[1-9]* ]]; }; then
+            probe_fraction="${probe_fraction}000000"
+            probe_fraction=${probe_fraction:0:6}
+            probe_duration_microseconds=$((\
+                10#${probe_seconds} * 1000000 + 10#${probe_fraction}))
         fi
     fi
 
@@ -3030,6 +2894,7 @@ validate_media_tail_consistency() {
     local tail_probe_status=0
 
     MEDIA_TAIL_VALIDATION_REASON=''
+    VIDEO_TAIL_USES_AUDIO=false
 
     [[ ${start_microseconds} =~ ^-?[0-9]+$ ]] || return 0
     [[ ${duration_microseconds} =~ ^[1-9][0-9]*$ ]] || return 0
@@ -3067,51 +2932,38 @@ validate_media_tail_consistency() {
         "$((seek_microseconds / 1000000))" \
         "$((seek_microseconds % 1000000))"
 
+    local tail_selector
+    local -a tail_selectors=()
     case ${mode} in
-        video)
-            validate_stream_tail_reaches_target \
-                "${media_path}" 'V:0' "${seek_seconds}" "${target_seconds}"
-            tail_probe_status=$?
-            case ${tail_probe_status} in
-                0) return 0 ;;
-                1) ;;
-                *)
-                    MEDIA_TAIL_VALIDATION_REASON='probe-tail-error'
-                    return 1
-                    ;;
-            esac
-
-            validate_stream_tail_reaches_target \
-                "${media_path}" 'a:0' "${seek_seconds}" "${target_seconds}"
-            tail_probe_status=$?
-            if ((tail_probe_status != 0)); then
-                if ((tail_probe_status == 1)); then
-                    MEDIA_TAIL_VALIDATION_REASON='tail-inconsistent'
-                else
-                    MEDIA_TAIL_VALIDATION_REASON='probe-tail-error'
-                fi
-                return 1
-            fi
-            return 0
-            ;;
-        audio)
-            validate_stream_tail_reaches_target \
-                "${media_path}" 'a:0' "${seek_seconds}" "${target_seconds}"
-            tail_probe_status=$?
-            if ((tail_probe_status != 0)); then
-                if ((tail_probe_status == 1)); then
-                    MEDIA_TAIL_VALIDATION_REASON='tail-inconsistent'
-                else
-                    MEDIA_TAIL_VALIDATION_REASON='probe-tail-error'
-                fi
-                return 1
-            fi
-            return 0
-            ;;
-        *)
-            return 1
-            ;;
+        video) tail_selectors=('V:0' 'a:0') ;;
+        audio) tail_selectors=('a:0') ;;
+        *) return 1 ;;
     esac
+
+    for tail_selector in "${tail_selectors[@]}"; do
+        validate_stream_tail_reaches_target \
+            "${media_path}" "${tail_selector}" "${seek_seconds}" "${target_seconds}"
+        tail_probe_status=$?
+        case ${tail_probe_status} in
+            0)
+                if [[ ${mode} == video && ${tail_selector} == a:0 ]]; then
+                    VIDEO_TAIL_USES_AUDIO=true
+                fi
+                return 0
+                ;;
+            1) continue ;;
+            *)
+                MEDIA_TAIL_VALIDATION_REASON='probe-tail-error'
+                return 1
+                ;;
+        esac
+    done
+    MEDIA_TAIL_VALIDATION_REASON='tail-inconsistent'
+    return 1
+}
+
+report_arte_probe_stop() {
+    engine_stderr '[MEDIA_VALIDATION] Track verification stopped. A timeout or an early process exit is possible. Inspect the media and available storage before retrying.'
 }
 
 validate_arte_media_file() {
@@ -3119,33 +2971,34 @@ validate_arte_media_file() {
     local phase=${2:-final}
     local probe_file="${PRIVATE_ARIA2_METADATA}/arte-probe-${phase}.json"
     local -a validation_options=(--components "${ARTE_COMPONENT_RECORDS}")
-    local -a probe_options=()
+    local -a common_options=()
 
     if [[ ${phase} == source ]]; then
-        validation_options+=(--source)
-        probe_options+=(--source)
+        common_options+=(--source)
     else
         validation_options+=(--baseline "${PRIVATE_ARIA2_METADATA}/arte-probe-source.json")
         if [[ -n ${ARTE_SUBTITLE_REFERENCE} ]]; then
-            validation_options+=(--reference "${ARTE_SUBTITLE_REFERENCE}")
-            probe_options+=(--reference "${ARTE_SUBTITLE_REFERENCE}")
+            common_options+=(--reference "${ARTE_SUBTITLE_REFERENCE}")
         fi
     fi
     FINAL_MEDIA_VALIDATION_REASON=track-validation
     run_supervised_command python3 -I -B "${PROCESS_SUPERVISOR}" \
         --timeout 2400 --grace 2 -- python3 -I -B "${ARTE_MEDIA_HELPER}" probe \
         --expected "${ARTE_EXPECTATION}" --input "${media_path}" --output "${probe_file}" \
-        "${probe_options[@]}"
+        "${common_options[@]}"
     if [[ ${SHUTDOWN_REQUESTED} == true ]]; then
         exit "${REQUESTED_EXIT_STATUS:-143}"
     fi
     if ((DOWNLOAD_STATUS != 0)); then
         preserve_validation_interrupt "${DOWNLOAD_STATUS}"
+        if ((DOWNLOAD_STATUS == 124 || DOWNLOAD_STATUS == 137)); then
+            FINAL_MEDIA_VALIDATION_REASON=probe-timeout
+        fi
         return 1
     fi
     python3 -I -B "${ARTE_MEDIA_HELPER}" validate --expected "${ARTE_EXPECTATION}" \
         --plan "${PRIVATE_ARIA2_PLAN}" --probe "${probe_file}" \
-        "${validation_options[@]}" || {
+        "${validation_options[@]}" "${common_options[@]}" || {
         preserve_validation_interrupt "$?"
         return 1
     }
@@ -3166,6 +3019,7 @@ validate_final_media_file() {
     local tail_status=0
 
     FINAL_MEDIA_VALIDATION_REASON='unknown'
+    VIDEO_TAIL_USES_AUDIO=false
     if [[ ! -f ${final_path} || ! -s ${final_path} ]]; then
         FINAL_MEDIA_VALIDATION_REASON='missing-or-empty-file'
         return 1
@@ -3392,6 +3246,14 @@ parse_arguments() {
                 # arbitrary text. Only echo a conventional option name.
                 local option_name=${1%%=*}
                 if [[ ${option_name} =~ ^--?[abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-]+$ ]]; then
+                    # A short option can have a value attached without an equals sign.
+                    if [[ ${option_name} != --* ]]; then
+                        option_name=${option_name:0:2}
+                        case ${option_name} in
+                            -h | -V | -m | -o) exit_usage_error "unsupported option form: ${option_name}" ;;
+                            *) ;;
+                        esac
+                    fi
                     exit_usage_error "unknown option: ${option_name}"
                 fi
                 exit_usage_error 'unknown option'
@@ -3517,9 +3379,7 @@ PY_PRIVATE_REQUEST
     fi
 
     url_authority=${URL#*://}
-    url_authority=${url_authority%%/*}
-    url_authority=${url_authority%%\?*}
-    url_authority=${url_authority%%\#*}
+    url_authority=${url_authority%%[/?#]*}
     if [[ ${url_authority} == *@* ]]; then
         error 'URLs containing user information are not accepted.'
         exit 2
@@ -3648,6 +3508,11 @@ initialize_runtime_dependencies() {
     fi
     # shellcheck source=private-process-signals.sh
     source "${script_dir}/private-process-signals.sh" || exit 66
+    # An older library can load successfully but lack the shutdown checks.
+    if ! declare -F process_group_is_absent process_threads_are_quiescent >/dev/null; then
+        error 'process signal library is incomplete.'
+        exit 66
+    fi
     runtime_manager="${script_dir}/runtime-manager.sh"
     PRIVATE_ARIA2_HELPER="${script_dir}/private-aria2-plan.py"
     ARTE_TRACKS_HELPER="${script_dir}/private-art-tracks.py"
@@ -3711,12 +3576,13 @@ initialize_runtime_dependencies() {
             || [[ ${pending_attestation%/*} != "${OUTPUT_LOCK_ROOT}" ||
                 ${pending_attestation##*/} != .runtime-attestation.???????? ||
                 -L ${pending_attestation} || ! -f ${pending_attestation} ]] \
-            || ! attestation_attributes=$(LC_ALL=C stat -c '%u:%a:%h:%s' -- "${pending_attestation}" 2>/dev/null) \
-            || [[ ${attestation_attributes} != "${EUID}:600:1:0" ]]; then
+            || ! attestation_attributes=$(LC_ALL=C stat -c '%u:%a:%h:%s:%d:%i' -- "${pending_attestation}" 2>/dev/null) \
+            || [[ ! ${attestation_attributes} =~ ^${EUID}:600:1:0:([0123456789]+:[0123456789]+)$ ]]; then
             finish_signal_registration
             error 'unable to create the private runtime attestation file.'
             exit 70
         fi
+        RUNTIME_ATTESTATION_IDENTITY=${BASH_REMATCH[1]}
         RUNTIME_ATTESTATION_TMP=${pending_attestation}
         finish_signal_registration
         if ! { exec {attestation_fd}>"${RUNTIME_ATTESTATION_TMP}"; } 2>/dev/null; then
@@ -3740,8 +3606,15 @@ initialize_runtime_dependencies() {
             error 'unable to resolve the attested managed runtimes.'
             exit 69
         fi
-        rm -f -- "${RUNTIME_ATTESTATION_TMP}"
+        # shellcheck disable=SC2310 # Preserve the first failure even if EXIT can retry successfully.
+        remove_recorded_private_aria2_sensitive_file \
+            "${RUNTIME_ATTESTATION_TMP}" "${RUNTIME_ATTESTATION_IDENTITY}" || {
+            runtime_status=$?
+            error 'unable to confirm initial removal of the private runtime attestation.'
+            exit "${runtime_status}"
+        }
         RUNTIME_ATTESTATION_TMP=''
+        RUNTIME_ATTESTATION_IDENTITY=''
     fi
     readonly YTDLP_BIN DENO_BIN MANAGED_RUNTIME_ATTESTED
     readonly MANAGED_YTDLP_VERSION MANAGED_DENO_VERSION
@@ -3809,6 +3682,7 @@ private_directory_chain_is_safe() {
 
 # Canonicalize and lock the destination before creating any transfer state.
 prepare_output_directory() {
+    local storage=''
     local opened_identity=''
     local literal_dollar='%(id&$|$)s'
     if [[ -z ${OUTPUT_DIR} ]]; then
@@ -3854,15 +3728,23 @@ prepare_output_directory() {
     readonly FINAL_OUTPUT_IDENTITY
     acquire_output_lock "${OUTPUT_DIR}"
 
-    if python3 -I -B "${PRIVATE_ARIA2_HELPER}" media-local-safe --output-dir "${OUTPUT_DIR}"; then
+    # Exit 1 alone can also mean the interpreter failed before inspection.
+    # shellcheck disable=SC2310 # Capture the helper status before selecting a workspace.
+    capture_aria2_reply storage media-local-safe --output-dir "${OUTPUT_DIR}" --print-verdict || {
+        preserve_validation_interrupt "$?"
+        error 'unable to select the media workspace.'
+        exit 73
+    }
+    if [[ ${storage} == local ]]; then
         report_abandoned_private_aria2_staging
     else
         local media_root=''
         # shellcheck disable=SC2310 # An invalid disk-root reply forbids workspace creation.
-        if ! capture_aria2_reply media_root private-root --disk; then
+        capture_aria2_reply media_root private-root --disk || {
+            preserve_validation_interrupt "$?"
             error 'this destination requires a private local disk workspace, but none is usable.'
             exit 73
-        fi
+        }
         begin_signal_registration
         if ! MEDIA_WORKSPACE=$(mktemp -d --tmpdir="${media_root}" '.media-work.XXXXXXXX'); then
             finish_signal_registration
@@ -4039,7 +3921,7 @@ prepare_private_work_files() {
     YTDLP_BATCH_FILE_TMP=${batch_path}
     finish_signal_registration
     if ! printf '%s\n' "${URL}" >"${YTDLP_BATCH_FILE_TMP}" \
-        || ! chmod 600 -- "${YTDLP_BATCH_FILE_TMP}"; then
+        || ! chmod -- 600 "${YTDLP_BATCH_FILE_TMP}"; then
         error 'unable to secure the private yt-dlp URL batch file.'
         exit 13
     fi
@@ -4055,7 +3937,8 @@ prepare_private_work_files() {
         error 'unable to create the private aria2 staging directory.'
         exit 13
     fi
-    if ! chmod 700 -- "${PRIVATE_ARIA2_STAGING}"; then
+    # Clear inherited setgid before the planner and cleanup require exactly 0700.
+    if ! chmod -- 00700 "${PRIVATE_ARIA2_STAGING}"; then
         finish_signal_registration
         error 'unable to secure the private aria2 staging directory.'
         exit 13
@@ -4076,7 +3959,7 @@ prepare_private_work_files() {
     staging_marker_path="${PRIVATE_ARIA2_STAGING}/${PRIVATE_ARIA2_STAGING_MARKER}"
     if ! printf '%s\n' "${PRIVATE_ARIA2_STAGING_MARKER_VALUE}" \
         >"${staging_marker_path}" \
-        || ! chmod 600 -- "${staging_marker_path}"; then
+        || ! chmod -- 600 "${staging_marker_path}"; then
         finish_signal_registration
         error 'unable to initialize private aria2 staging ownership metadata.'
         exit 13
@@ -4090,7 +3973,7 @@ prepare_private_work_files() {
 
     # shellcheck disable=SC2310 # Failure rejects partially initialized state.
     if ! : >"${PRIVATE_ARIA2_PLAN}" \
-        || ! chmod 600 -- "${PRIVATE_ARIA2_PLAN}" \
+        || ! chmod -- 600 "${PRIVATE_ARIA2_PLAN}" \
         || ! get_path_identity \
             PRIVATE_ARIA2_PLAN_IDENTITY \
             "${PRIVATE_ARIA2_PLAN}" regular-file; then
@@ -4100,7 +3983,7 @@ prepare_private_work_files() {
     # shellcheck disable=SC2310 # Failure rejects partially initialized state.
     if ! printf '%s\n' '# Netscape HTTP Cookie File' \
         >"${PRIVATE_ARIA2_COOKIE_JAR}" \
-        || ! chmod 600 -- "${PRIVATE_ARIA2_COOKIE_JAR}" \
+        || ! chmod -- 600 "${PRIVATE_ARIA2_COOKIE_JAR}" \
         || ! get_path_identity \
             PRIVATE_ARIA2_COOKIE_JAR_IDENTITY \
             "${PRIVATE_ARIA2_COOKIE_JAR}" regular-file; then
@@ -4217,6 +4100,18 @@ configure_download_options() {
     fi
 }
 
+# Check immediately after supervision, before a later step can replace its status.
+check_track_command() {
+    if [[ ${SHUTDOWN_REQUESTED} == true ]]; then
+        exit "${REQUESTED_EXIT_STATUS:-143}"
+    fi
+    if ((DOWNLOAD_STATUS != 0)); then
+        preserve_validation_interrupt "${DOWNLOAD_STATUS}"
+        error "$1"
+        exit "${DOWNLOAD_STATUS}"
+    fi
+}
+
 # Catalogue, selection and execution are separate private documents. Only the
 # public catalogue crosses to the GUI; the engine enforces policy again when
 # freezing the actual transfer, including choices from an older session.
@@ -4235,10 +4130,7 @@ prepare_arte_selection() {
     run_supervised_command python3 -I -B "${PROCESS_SUPERVISOR}" \
         --timeout 180 --grace 2 -- python3 -I -B "${ARTE_TRACKS_HELPER}" catalogue \
         --plan "${PRIVATE_ARIA2_PLAN}" --output "${catalogue}"
-    if ((DOWNLOAD_STATUS != 0)); then
-        error 'track analysis failed; no media was downloaded.'
-        exit "${DOWNLOAD_STATUS}"
-    fi
+    check_track_command 'track analysis failed; no media was downloaded.'
     if [[ -n ${ARTE_CATALOG} ]]; then
         python3 -I -B "${ARTE_TRACKS_HELPER}" public \
             --catalogue "${catalogue}" --output "${ARTE_CATALOG}"
@@ -4252,15 +4144,12 @@ prepare_arte_selection() {
         done
     elif [[ -n ${ARTE_PRESET} ]]; then
         ARTE_SELECTION="${PRIVATE_ARIA2_METADATA}/arte-selection.json"
-        if [[ ${ARTE_PRESET} == original-fr ]]; then
-            selection_options=(--preset original-fr)
-        elif [[ ${ARTE_PRESET} == all ]]; then
-            selection_options=(--audio-mode all --subtitle-mode all)
-        else
-            selection_options=(--audio-mode auto --subtitle-mode auto)
-        fi
         if [[ ${ARTE_NO_SUBTITLES} == true ]]; then
             selection_options=(--audio-mode "${ARTE_PRESET}" --subtitle-mode none)
+        elif [[ ${ARTE_PRESET} == original-fr ]]; then
+            selection_options=(--preset original-fr)
+        else
+            selection_options=(--audio-mode "${ARTE_PRESET}" --subtitle-mode "${ARTE_PRESET}")
         fi
         python3 -I -B "${ARTE_TRACKS_HELPER}" select --catalogue "${catalogue}" \
             "${selection_options[@]}" --output "${ARTE_SELECTION}"
@@ -4271,10 +4160,7 @@ prepare_arte_selection() {
         --catalogue "${catalogue}" --selection "${ARTE_SELECTION}" \
         --output "${selected_plan}" --expectation "${ARTE_EXPECTATION}" \
         --options "${options}"
-    if ((DOWNLOAD_STATUS != 0)); then
-        error 'track selection could not be verified; no audio or video was downloaded.'
-        exit "${DOWNLOAD_STATUS}"
-    fi
+    check_track_command 'track selection could not be verified; no audio or video was downloaded.'
     register_arte_plan "${selected_plan}"
     python3 -I -B "${ARTE_TRACKS_HELPER}" verified-summary --plan "${selected_plan}" \
         --expectation "${ARTE_EXPECTATION}" --options "${options}" >"${arguments}"
@@ -4399,81 +4285,34 @@ prepare_arte_subtitles() {
         --abort-on-unavailable-fragments --sub-format vtt \
         --sub-langs "${subtitle_languages}" --output "${subtitle_template}" \
         --load-info-json "${PRIVATE_ARIA2_METADATA}/transfer-plan.json"
-    if ((DOWNLOAD_STATUS != 0)); then
-        error 'subtitle source acquisition failed; no video or audio was downloaded.'
-        exit "${DOWNLOAD_STATUS}"
-    fi
+    check_track_command 'subtitle source acquisition failed; no video or audio was downloaded.'
     print_human_line 'Checking subtitle text and timing before media download...'
     run_supervised_command python3 -I -B "${PROCESS_SUPERVISOR}" \
         --timeout 240 --grace 2 -- python3 -I -B "${ARTE_SUBTITLES_HELPER}" build \
         --expected "${ARTE_EXPECTATION}" --plan "${PRIVATE_ARIA2_PLAN}" \
         --directory "${subtitle_directory}" --output "${ARTE_SUBTITLE_REFERENCE}"
-    if ((DOWNLOAD_STATUS != 0)); then
-        error 'subtitle validation failed; no video or audio was downloaded.'
-        exit "${DOWNLOAD_STATUS}"
-    fi
+    check_track_command 'subtitle preparation did not complete. No video or audio was downloaded.'
 }
 
-# Run the metadata-only PLAN pass and validate the transport classifier output.
-plan_selected_transport() {
-    local plan_status plan_fd
+# Leave PRIVATE_TRANSPORT and PRIVATE_TRANSFER_COUNT mutable for the caller.
+read_transport_classification() {
     local classification_output=''
     local classification_line
     local classification_error=''
     local read_status=0 consumed=0
     local -a classifier_security_options=()
-    local -a plan_options=(
-        "${YT_DLP_OPTIONS[@]}" "${YT_DLP_MEDIA_OPTIONS[@]}"
-        --skip-download
-        --no-clean-info-json
-        --dump-single-json
-        # An extractor can request a test transfer of an uncertain format.
-        --ffmpeg-location "${PRIVATE_ARIA2_METADATA}"
-    )
 
-    if ! { exec {plan_fd}>"${PRIVATE_ARIA2_PLAN}"; } 2>/dev/null; then
-        error 'unable to open the private transfer plan.'
-        exit 13
-    fi
-    run_supervised_ytdlp \
-        "${YTDLP_BIN}" \
-        "${plan_options[@]}" \
-        --batch-file "${YTDLP_BATCH_FILE_TMP}" \
-        1>&"${plan_fd}" {plan_fd}>&-
-    close_supervised_capture "${plan_fd}"
-
-    plan_status=${DOWNLOAD_STATUS}
-    if ((plan_status != 0)); then
-        engine_stderr '' "Download failed during format planning with exit code ${plan_status}."
-        if [[ ${SHUTDOWN_REQUESTED} != true ]] \
-            && ((plan_status != 129 && plan_status != 130 && plan_status != 143)); then
-            engine_stderr '[ENGINE_PLAN] Format planning failed. The exit status alone does not distinguish access, network or format-selection problems. Review the diagnostic output before retrying.'
-        fi
-        exit "${plan_status}"
-    fi
-
-    if [[ ${ARTE_ENABLED} == true ]]; then
-        prepare_arte_selection
-    elif [[ ${ARTE_AUDIO_ONLY} == true ]]; then
-        run_supervised_command python3 -I -B "${PROCESS_SUPERVISOR}" \
-            --timeout 180 --grace 2 -- python3 -I -B "${ARTE_TRACKS_HELPER}" audio-plan \
-            --plan "${PRIVATE_ARIA2_PLAN}" --output "${PRIVATE_ARIA2_METADATA}/arte-plan.json"
-        if ((DOWNLOAD_STATUS != 0)); then
-            error 'unable to select an admissible audio track. No media was downloaded.'
-            exit "${DOWNLOAD_STATUS}"
-        fi
-        register_arte_plan "${PRIVATE_ARIA2_METADATA}/arte-plan.json"
-    fi
     if [[ ${ARIA2_HTTPS_DIRECT_SAFE} == true ]]; then
         classifier_security_options+=(--allow-https-direct)
     fi
     # shellcheck disable=SC2310 # Any helper or frame error forbids transport.
-    if ! capture_aria2_reply classification_output classify \
+    capture_aria2_reply classification_output classify \
         "${classifier_security_options[@]}" \
-        --plan "${PRIVATE_ARIA2_PLAN}"; then
+        --plan "${PRIVATE_ARIA2_PLAN}" || {
+        preserve_validation_interrupt "$?"
         error 'unable to classify the selected download transport.'
         exit 65
-    fi
+    }
     if [[ -z ${classification_output} ]]; then
         error 'the private transfer classifier returned no output.'
         exit 65
@@ -4538,6 +4377,52 @@ plan_selected_transport() {
         error 'the private transfer classifier did not return a transfer count.'
         exit 65
     fi
+}
+
+# Run the metadata-only PLAN pass and validate the transport classifier output.
+plan_selected_transport() {
+    local plan_status plan_fd
+    local -a plan_options=(
+        "${YT_DLP_OPTIONS[@]}" "${YT_DLP_MEDIA_OPTIONS[@]}"
+        --skip-download
+        --no-clean-info-json
+        --dump-single-json
+        # An extractor can request a test transfer of an uncertain format.
+        --ffmpeg-location "${PRIVATE_ARIA2_METADATA}"
+    )
+
+    if ! { exec {plan_fd}>"${PRIVATE_ARIA2_PLAN}"; } 2>/dev/null; then
+        error 'unable to open the private transfer plan.'
+        exit 13
+    fi
+    run_supervised_ytdlp \
+        "${YTDLP_BIN}" \
+        "${plan_options[@]}" \
+        --batch-file "${YTDLP_BATCH_FILE_TMP}" \
+        1>&"${plan_fd}" {plan_fd}>&-
+    close_supervised_capture "${plan_fd}"
+
+    plan_status=${DOWNLOAD_STATUS}
+    if ((plan_status != 0)); then
+        engine_stderr '' "Download failed during format planning with exit code ${plan_status}."
+        if [[ ${SHUTDOWN_REQUESTED} != true ]] \
+            && ((plan_status != 129 && plan_status != 130 && plan_status != 143)); then
+            engine_stderr '[ENGINE_PLAN] Format planning failed. The exit status alone does not distinguish access, network or format-selection problems. Review the diagnostic output before retrying.'
+        fi
+        exit "${plan_status}"
+    fi
+
+    if [[ ${ARTE_ENABLED} == true ]]; then
+        prepare_arte_selection
+    elif [[ ${ARTE_AUDIO_ONLY} == true ]]; then
+        run_supervised_command python3 -I -B "${PROCESS_SUPERVISOR}" \
+            --timeout 180 --grace 2 -- python3 -I -B "${ARTE_TRACKS_HELPER}" audio-plan \
+            --plan "${PRIVATE_ARIA2_PLAN}" --output "${PRIVATE_ARIA2_METADATA}/arte-plan.json"
+        check_track_command 'unable to select an admissible audio track. No media was downloaded.'
+        register_arte_plan "${PRIVATE_ARIA2_METADATA}/arte-plan.json"
+    fi
+
+    read_transport_classification
 
     if [[ (${ARTE_ENABLED} == true || ${ARTE_AUDIO_ONLY} == true) &&
         ${PRIVATE_TRANSPORT} == direct ]]; then
@@ -4597,6 +4482,9 @@ configure_download_reporting() {
 # Discard any planning or aria2 status before a startup signal can see it.
 # Native output options, if present, precede the fixed replay plan.
 run_final_ytdlp_transfer() {
+    # Only the native transfer or replay after a successful direct commit
+    # can account for new files in the reserved destination.
+    RESOURCE_PREFLIGHT_PENDING=false
     if [[ ${PRIVATE_TRANSPORT} == isolated ]]; then
         # yt-dlp can delegate a manifest to FFmpeg after reading it. Transfer
         # every component while FFmpeg is unavailable, so its arguments never
@@ -4667,6 +4555,7 @@ execute_selected_transport() {
             --manifest "${PRIVATE_ARIA2_MANIFEST}" || build_status=$?
         if ((build_status != 0)); then
             finish_signal_registration
+            preserve_validation_interrupt "${build_status}"
             if ((build_status == 1)); then
                 error 'final media destination already exists; refusing to overwrite it.'
                 exit "${build_status}"
@@ -4798,6 +4687,7 @@ execute_selected_transport() {
             error 'final media destination already exists; refusing to overwrite it.'
             exit 1
         elif ((native_preflight_status != 0)); then
+            preserve_validation_interrupt "${native_preflight_status}"
             error 'unable to validate the native media destination.'
             exit 65
         fi
@@ -4846,18 +4736,15 @@ execute_selected_transport() {
             --timeout 600 --grace 2 -- python3 -I -B "${ARTE_MEDIA_HELPER}" probe-components \
             --expected "${ARTE_EXPECTATION}" --plan "${PRIVATE_ARIA2_PLAN}" \
             --output "${ARTE_COMPONENT_RECORDS}"
-        if ((DOWNLOAD_STATUS != 0)); then
-            error 'Source component timing could not be verified; refusing publication.'
-            exit "${DOWNLOAD_STATUS}"
-        fi
+        check_track_command 'Source component timing could not be verified; refusing publication.'
     fi
     begin_signal_registration
     # shellcheck disable=SC2310 # Do not retry an ambiguous name in the EXIT trap.
     if ! remove_owned_url_batch; then
         PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
         YTDLP_BATCH_FILE_TMP=''
-        finish_signal_registration
         error 'unable to remove the private yt-dlp URL batch file.'
+        finish_signal_registration
         # finalize_download reports the primary transfer failure or cancellation.
         ((DOWNLOAD_STATUS == 0)) || return 0
         exit 13
@@ -4996,7 +4883,9 @@ preserve_verified_hls_remux() {
         || ! private_directory_chain_is_safe "${retained_remux_dir:-/}" \
         || [[ -L ${retained_remux_path} || ! -f ${retained_remux_path} ]]; then
         MEDIA_WORKSPACE_CLEANUP_SAFE=false
-        engine_stderr "Warning: preserving a changed temporary MKV remux in place: ${retained_remux_path}"
+        engine_stderr \
+            'Warning: unable to confirm the temporary MKV remux. It may have been renamed in the same directory.' \
+            "Last known path (verify before use): ${retained_remux_path}"
     else
         retained_remux_identity=${HLS_REMUX_TMP_IDENTITY}
         retained_remux_name=${retained_remux_path##*/}
@@ -5019,7 +4908,9 @@ preserve_verified_hls_remux() {
             current_retained_identity "${retained_remux_path}" regular-file \
             || [[ ${current_retained_identity} != "${retained_remux_identity}" ]]; then
             MEDIA_WORKSPACE_CLEANUP_SAFE=false
-            engine_stderr "Warning: preserving an identity-changed retained MKV remux: ${retained_remux_path}"
+            engine_stderr \
+                'Warning: unable to confirm the retained MKV remux. It may have been renamed in the same directory.' \
+                "Last known path (verify before use): ${retained_remux_path}"
         else
             if [[ -n ${MEDIA_WORKSPACE} ]]; then
                 MEDIA_RETAINED_PATHS+=("${retained_remux_path}")
@@ -5109,7 +5000,7 @@ publish_hls_remux_result() {
         if ! mv -nT -- "${HLS_REMUX_TMP}" "${final_path}" \
             || [[ -e ${HLS_REMUX_TMP} || -L ${HLS_REMUX_TMP} ]]; then
             emit_machine_postprocess error FFmpegVideoRemuxer
-            error 'unable to publish the final MKV without overwriting an existing path.'
+            error "unable to confirm publication of the final MKV. Check this path before use: ${final_path}"
             preserve_verified_hls_remux
             exit 13
         fi
@@ -5119,7 +5010,7 @@ publish_hls_remux_result() {
         current_remux_identity "${final_path}" regular-file \
         || [[ ${current_remux_identity} != "${opened_remux_identity}" ]]; then
         emit_machine_postprocess error FFmpegVideoRemuxer
-        error 'the final MKV identity changed during publication.'
+        error "unable to confirm the final MKV identity during publication. Check this path before use: ${final_path}"
         preserve_verified_hls_remux
         exit 13
     fi
@@ -5272,7 +5163,11 @@ remux_hls_result() {
         hls_final_path="${hls_source_dir}/${hls_source_stem}.tracks.mkv"
         # shellcheck disable=SC2310 # This validator checks each operation explicitly.
         validate_arte_media_file "${hls_source_path}" source || {
-            error 'the assembled media does not match the selected tracks; refusing publication.'
+            if [[ ${FINAL_MEDIA_VALIDATION_REASON} == probe-timeout ]]; then
+                report_arte_probe_stop
+            else
+                error 'The selected tracks could not be verified in the assembled media. No final file was published.'
+            fi
             exit 65
         }
         if [[ -n ${ARTE_SUBTITLE_REFERENCE} ]]; then
@@ -5295,8 +5190,10 @@ remux_hls_result() {
     fi
 
     emit_machine_postprocess started FFmpegVideoRemuxer
+    # The probe silences the tool itself. Leave stderr available to EXIT
+    # cleanup if either duration check receives an interruption.
     probe_duration_microseconds \
-        hls_source_duration_us "${hls_source_path}" 2>/dev/null
+        hls_source_duration_us "${hls_source_path}"
     if [[ ! ${hls_source_duration_us} =~ ^[1-9][0-9]*$ ]]; then
         emit_machine_postprocess error FFmpegVideoRemuxer
         error 'unable to determine the remux source duration; refusing an unverifiable remux.'
@@ -5328,7 +5225,7 @@ remux_hls_result() {
     fi
     HLS_REMUX_TMP=${pending_remux}
     # shellcheck disable=SC2310 # Failure rejects an unbound temporary inode.
-    if ! chmod 600 -- "${HLS_REMUX_TMP}" \
+    if ! chmod -- 600 "${HLS_REMUX_TMP}" \
         || ! get_path_identity \
             HLS_REMUX_TMP_IDENTITY "${HLS_REMUX_TMP}" regular-file; then
         finish_signal_registration
@@ -5367,7 +5264,11 @@ remux_hls_result() {
     ffmpeg_status=${DOWNLOAD_STATUS}
     if ((ffmpeg_status != 0)); then
         emit_machine_postprocess error FFmpegVideoRemuxer
-        error "unable to remux the intermediate file into MKV (FFmpeg status ${ffmpeg_status})."
+        if [[ ${SHUTDOWN_REQUESTED} == true ]]; then
+            engine_stderr "Remux interrupted (exit status ${ffmpeg_status})."
+        else
+            error "unable to remux the intermediate file into MKV (status ${ffmpeg_status})."
+        fi
         engine_stderr "Last known remux source path (verify before use): ${hls_source_path}"
         exit "${ffmpeg_status}"
     fi
@@ -5389,7 +5290,7 @@ remux_hls_result() {
     finish_signal_registration
 
     probe_duration_microseconds \
-        hls_final_duration_us "${HLS_REMUX_TMP}" 2>/dev/null
+        hls_final_duration_us "${HLS_REMUX_TMP}"
     if [[ ! ${hls_final_duration_us} =~ ^[1-9][0-9]*$ ]]; then
         emit_machine_postprocess error FFmpegVideoRemuxer
         error 'unable to determine the remuxed MKV duration; refusing to publish an unverifiable result.'
@@ -5404,7 +5305,11 @@ remux_hls_result() {
         # shellcheck disable=SC2310 # Failure preserves the unconfirmed source.
         validate_arte_media_file "${HLS_REMUX_TMP}" remux || {
             emit_machine_postprocess error FFmpegVideoRemuxer
-            error 'The MKV failed track validation; no final file was published.'
+            if [[ ${FINAL_MEDIA_VALIDATION_REASON} == probe-timeout ]]; then
+                report_arte_probe_stop
+            else
+                error 'The selected tracks could not be verified in the MKV. No final file was published.'
+            fi
             exit 65
         }
     fi
@@ -5421,7 +5326,9 @@ open_publication_record() {
 
     [[ ! -e ${record} && ! -L ${record} ]] || return 1
     set -C
-    exec {publication_fd}>"${record}" || return 1
+    # Silence the open failure, leaving EXIT diagnostics visible during
+    # the subsequent identity checks.
+    { exec {publication_fd}>"${record}"; } 2>/dev/null || return 1
     # shellcheck disable=SC2310 # Only the file just created may be retired by EXIT.
     if ! get_path_identity created_identity "${record}" regular-file \
         || [[ ! ${record} -ef /proc/${BASHPID}/fd/${publication_fd} ]]; then
@@ -5445,12 +5352,116 @@ publication_record_matches() {
     test "${reported}" = "${expected}"
 }
 
-# Validate the final media and atomically publish or discard its path record.
-validate_and_publish_result() {
+# Explain a failed validation without changing the caller's exit decision.
+report_final_media_refusal() {
+    local final_media_path=$1
+
+    error "the final media file failed validation: ${final_media_path}"
+    engine_stderr "Media validation reason: ${FINAL_MEDIA_VALIDATION_REASON:-unknown}"
+    case ${FINAL_MEDIA_VALIDATION_REASON:-unknown} in
+        missing-or-empty-file)
+            engine_stderr '[MEDIA_VALIDATION] Final media validation failed: the file is missing or empty. Inspect the reported media location before retrying.'
+            ;;
+        missing-audio)
+            engine_stderr '[MEDIA_VALIDATION] Final media validation found no audio stream. Inspect the reported media location and selected format before retrying.'
+            ;;
+        missing-content-video)
+            engine_stderr '[MEDIA_VALIDATION] Final media validation found no content video stream. Inspect the reported media location and selected video format before retrying.'
+            ;;
+        unexpected-content-video)
+            engine_stderr '[MEDIA_VALIDATION] Final audio validation found a content video stream. Inspect the reported media location and selected audio format before retrying.'
+            ;;
+        probe-timeout)
+            if [[ ${ARTE_ENABLED} == true ]]; then
+                report_arte_probe_stop
+            else
+                engine_stderr '[MEDIA_VALIDATION] FFprobe validation stopped. A timeout or an early process exit is possible. Inspect the reported media location and storage availability before retrying.'
+            fi
+            ;;
+        probe-error | probe-tail-error)
+            engine_stderr '[MEDIA_VALIDATION] The media contents could not be verified. Inspect the reported media location before retrying.'
+            ;;
+        tail-inconsistent)
+            engine_stderr '[MEDIA_VALIDATION] Final media validation could not confirm the declared end of the media. Inspect the reported media location before retrying.'
+            ;;
+        *)
+            engine_stderr '[MEDIA_VALIDATION] Final media validation could not confirm a usable result. Inspect the reported media location and diagnostic output before retrying.'
+            ;;
+    esac
+    engine_stderr 'Validation did not confirm a usable media result. Inspect the media location and any remaining files; no successful result was published.'
+    if [[ -n ${HLS_SOURCE_TO_CLEAN} ]]; then
+        engine_stderr "Last known remux source path (verify before use): ${HLS_SOURCE_TO_CLEAN}"
+    fi
+}
+
+# Publish the validated path record only after staging any requested GUI notice.
+publish_result_receipt() {
     local current_parent_identity=''
-    local final_media_path=''
     local opened_record_identity=''
     local published_record_identity=''
+
+    # Reauthenticate both endpoints immediately before publication. The
+    # hard link is sourced from the open descriptor so a pathname swap
+    # after validation cannot select a different result-record inode.
+    # shellcheck disable=SC2310 # Failure rejects an unstable parent.
+    if ! get_path_identity \
+        current_parent_identity "${RESULT_FILE_PARENT}" directory \
+        || [[ ${current_parent_identity} != "${RESULT_FILE_PARENT_IDENTITY}" ]]; then
+        error 'the result-file directory changed before publication.'
+        exit 13
+    fi
+    opened_record_identity=$(LC_ALL=C stat -Lc '%d:%i' -- \
+        "${PATH_RECORD_FD_PATH}" 2>/dev/null) || {
+        error 'unable to reauthenticate the private result-path file.'
+        exit 13
+    }
+    if [[ ${opened_record_identity} != "${PATH_RECORD_IDENTITY}" ]]; then
+        error 'the private result-path identity changed before publication.'
+        exit 13
+    fi
+    # Stage a notice in the private GUI session before a late Cancel
+    # can observe the receipt. Only the success dialog consumes it.
+    if [[ ${VIDEO_TAIL_USES_AUDIO:-false} == true && ${MACHINE_PROGRESS:-false} == true &&
+        ${REUSE_CURRENT_SESSION:-false} == true && ${YTDLP_ARIA2_GUI_TAIL_NOTICE:-false} == true ]]; then
+        if ! mkdir -m 700 -- "${RESULT_FILE}.audio-tail" 2>/dev/null; then
+            engine_stderr 'Warning: unable to notify the interface about the video end.'
+        fi
+    fi
+    if ! ln -LT -- "${PATH_RECORD_FD_PATH}" "${RESULT_FILE}"; then
+        if [[ -e ${RESULT_FILE} || -L ${RESULT_FILE} ]]; then
+            error 'the result file appeared during publication; refusing to overwrite it.'
+            exit 13
+        fi
+        # shellcheck disable=SC2310 # Recheck the parent after the failed link.
+        if ! private_directory_chain_is_safe "${RESULT_FILE_PARENT}" \
+            || ! get_path_identity current_parent_identity "${RESULT_FILE_PARENT}" directory \
+            || [[ ${current_parent_identity} != "${RESULT_FILE_PARENT_IDENTITY}" ]]; then
+            error 'the result-file directory changed before fallback publication.'
+            exit 13
+        fi
+        # shellcheck disable=SC2310 # A changed pathname forbids fallback publication.
+        if ! path_record_temp_identity_matches "${PATH_RECORD_TMP}"; then
+            error 'the private result-path pathname changed during publication.'
+            exit 13
+        fi
+        if ! mv -nT -- "${PATH_RECORD_TMP}" "${RESULT_FILE}" \
+            || [[ -e ${PATH_RECORD_TMP} || -L ${PATH_RECORD_TMP} ]]; then
+            error 'unable to publish the result file without overwriting an existing path.'
+            exit 13
+        fi
+    fi
+    # shellcheck disable=SC2310 # Failure rejects a changed publication.
+    if ! get_path_identity \
+        published_record_identity "${RESULT_FILE}" regular-file \
+        || [[ ${published_record_identity} != "${opened_record_identity}" ]]; then
+        error 'the published result-file identity changed during publication.'
+        exit 13
+    fi
+}
+
+# Validate the final media and atomically publish or discard its path record.
+validate_and_publish_result() {
+    local final_media_path=''
     local current_source_identity=''
     local validation_status
 
@@ -5495,38 +5506,7 @@ validate_and_publish_result() {
 
     if ((validation_status != 0)); then
         emit_machine_postprocess error MediaValidation
-        error "the final media file failed validation: ${final_media_path}"
-        engine_stderr "Media validation reason: ${FINAL_MEDIA_VALIDATION_REASON:-unknown}"
-        case ${FINAL_MEDIA_VALIDATION_REASON:-unknown} in
-            missing-or-empty-file)
-                engine_stderr '[MEDIA_VALIDATION] Final media validation failed: the file is missing or empty. Inspect the reported media location before retrying.'
-                ;;
-            missing-audio)
-                engine_stderr '[MEDIA_VALIDATION] Final media validation found no audio stream. Inspect the reported media location and selected format before retrying.'
-                ;;
-            missing-content-video)
-                engine_stderr '[MEDIA_VALIDATION] Final media validation found no content video stream. Inspect the reported media location and selected video format before retrying.'
-                ;;
-            unexpected-content-video)
-                engine_stderr '[MEDIA_VALIDATION] Final audio validation found a content video stream. Inspect the reported media location and selected audio format before retrying.'
-                ;;
-            probe-timeout)
-                engine_stderr '[MEDIA_VALIDATION] FFprobe validation stopped. A timeout or an early process exit is possible. Inspect the reported media location and storage availability before retrying.'
-                ;;
-            probe-error | probe-tail-error)
-                engine_stderr '[MEDIA_VALIDATION] FFprobe could not validate the media contents. Inspect the reported media location before retrying.'
-                ;;
-            tail-inconsistent)
-                engine_stderr '[MEDIA_VALIDATION] Final media validation could not confirm the declared end of the media. Inspect the reported media location before retrying.'
-                ;;
-            *)
-                engine_stderr '[MEDIA_VALIDATION] Final media validation could not confirm a usable result. Inspect the reported media location and diagnostic output before retrying.'
-                ;;
-        esac
-        engine_stderr 'Validation did not confirm a usable media result. Inspect the media location and any remaining files; no successful result was published.'
-        if [[ -n ${HLS_SOURCE_TO_CLEAN} ]]; then
-            engine_stderr "Last known remux source path (verify before use): ${HLS_SOURCE_TO_CLEAN}"
-        fi
+        report_final_media_refusal "${final_media_path}"
         exit 65
     fi
     if [[ -z ${MEDIA_WORKSPACE} ]]; then
@@ -5550,7 +5530,7 @@ validate_and_publish_result() {
         fi
         emit_machine_postprocess started MediaPublication
         # shellcheck disable=SC2310 # Refuse the copy before admitting a worker.
-        if ! open_publication_record "${publication_record}" 2>/dev/null; then
+        if ! open_publication_record "${publication_record}"; then
             emit_machine_postprocess error MediaPublication
             error 'unable to open the private media publication record.'
             engine_stderr "Media passed validation before publication. Recheck the local recovery location before use: ${MEDIA_RETAINED_PATH}"
@@ -5590,8 +5570,8 @@ validate_and_publish_result() {
         MEDIA_RETAINED_IDENTITY=''
         MEDIA_RETAINED_PATHS=()
         MEDIA_RETAINED_IDENTITIES=()
-        emit_machine_postprocess finished MediaPublication
         RESOURCE_COMPLETED_PATH=${final_media_path}
+        emit_machine_postprocess finished MediaPublication
     else
         local share_status=0
         if [[ -n ${current_source_identity} ]]; then
@@ -5607,55 +5587,7 @@ validate_and_publish_result() {
     fi
 
     if [[ -n ${RESULT_FILE} ]]; then
-        # Reauthenticate both endpoints immediately before publication. The
-        # hard link is sourced from the open descriptor so a pathname swap
-        # after validation cannot select a different result-record inode.
-        # shellcheck disable=SC2310 # Failure rejects an unstable parent.
-        if ! get_path_identity \
-            current_parent_identity "${RESULT_FILE_PARENT}" directory \
-            || [[ ${current_parent_identity} != "${RESULT_FILE_PARENT_IDENTITY}" ]]; then
-            error 'the result-file directory changed before publication.'
-            exit 13
-        fi
-        opened_record_identity=$(LC_ALL=C stat -Lc '%d:%i' -- \
-            "${PATH_RECORD_FD_PATH}" 2>/dev/null) || {
-            error 'unable to reauthenticate the private result-path file.'
-            exit 13
-        }
-        if [[ ${opened_record_identity} != "${PATH_RECORD_IDENTITY}" ]]; then
-            error 'the private result-path identity changed before publication.'
-            exit 13
-        fi
-        if ! ln -LT -- "${PATH_RECORD_FD_PATH}" "${RESULT_FILE}"; then
-            if [[ -e ${RESULT_FILE} || -L ${RESULT_FILE} ]]; then
-                error 'the result file appeared during publication; refusing to overwrite it.'
-                exit 13
-            fi
-            # shellcheck disable=SC2310 # Recheck the parent after the failed link.
-            if ! private_directory_chain_is_safe "${RESULT_FILE_PARENT}" \
-                || ! get_path_identity current_parent_identity "${RESULT_FILE_PARENT}" directory \
-                || [[ ${current_parent_identity} != "${RESULT_FILE_PARENT_IDENTITY}" ]]; then
-                error 'the result-file directory changed before fallback publication.'
-                exit 13
-            fi
-            # shellcheck disable=SC2310 # A changed pathname forbids fallback publication.
-            if ! path_record_temp_identity_matches "${PATH_RECORD_TMP}"; then
-                error 'the private result-path pathname changed during publication.'
-                exit 13
-            fi
-            if ! mv -nT -- "${PATH_RECORD_TMP}" "${RESULT_FILE}" \
-                || [[ -e ${PATH_RECORD_TMP} || -L ${PATH_RECORD_TMP} ]]; then
-                error 'unable to publish the result file without overwriting an existing path.'
-                exit 13
-            fi
-        fi
-        # shellcheck disable=SC2310 # Failure rejects a changed publication.
-        if ! get_path_identity \
-            published_record_identity "${RESULT_FILE}" regular-file \
-            || [[ ${published_record_identity} != "${opened_record_identity}" ]]; then
-            error 'the published result-file identity changed during publication.'
-            exit 13
-        fi
+        publish_result_receipt
     fi
 
     # The authenticated descriptor, rather than this mutable pathname, owns
@@ -5711,8 +5643,20 @@ finalize_download() {
         fi
         ARTE_MEDIA_VALIDATION_PENDING=false
     fi
-    print_human_line ''
-    print_human_line 'Download completed successfully.'
+    if [[ ${VIDEO_TAIL_USES_AUDIO:-false} == true ]]; then
+        engine_stderr 'Warning: Audio reached the expected end, but the last video frames could not be verified. Check the end of the file.'
+    fi
+    local notice=$'\nDownload completed successfully.'
+    if [[ ${MACHINE_PROGRESS} == true ]]; then
+        engine_stderr "${notice}"
+    else
+        # No worker remains to escalate. Let CONT resume the write, and
+        # keep a failed printf from blocking again on a shared stderr.
+        trap - CONT
+        trap ':' PIPE
+        printf '%s\n' "${notice}" 2>/dev/null || :
+        trap - PIPE
+    fi
 }
 
 main() {
@@ -5738,11 +5682,12 @@ main() {
     plan_selected_transport
     acquire_resource_reservations
     if [[ -n ${MEDIA_WORKSPACE} ]]; then
-        if ! python3 -I -B "${PRIVATE_ARIA2_HELPER}" check-space \
-            --plan "${PRIVATE_ARIA2_PLAN}" --output-dir "${OUTPUT_DIR}"; then
-            error 'the private local media disk cannot accommodate this download.'
+        python3 -I -B "${PRIVATE_ARIA2_HELPER}" check-space \
+            --plan "${PRIVATE_ARIA2_PLAN}" --output-dir "${OUTPUT_DIR}" || {
+            preserve_validation_interrupt "$?"
+            error 'unable to confirm available space for the local media workspace.'
             exit 73
-        fi
+        }
     fi
     if [[ ${ARTE_ENABLED} == true ]]; then
         prepare_arte_subtitles

@@ -3978,6 +3978,85 @@ print(f"Mock dispatch: {len(expected_all) - 2} directly routed scenario function
 PY_MOCK_DISPATCH
 }
 
+test_private_plan_dispatch() {
+    python3 -I -B - "${SCRIPT_DIR}" <<'PY_PLAN_DISPATCH'
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+tests = Path(sys.argv[1])
+suite = tests / "private-aria2-plan-integration.sh"
+source = suite.read_text(encoding="utf-8")
+declared = re.findall(r"^(test_[a-z0-9_]+)\(\) \{$", source, re.MULTILINE)
+assert len(declared) == len(set(declared)) == 26
+entry = 'main "$@"\n'
+assert source.endswith(entry)
+# Keep the real parser, dispatch and cleanup. Record every scenario, including
+# the Python suite, without repeating a single integration fixture.
+stubs = r'''
+mktemp() {
+    printf 'workspace\n' >&2
+    command mktemp "$@"
+}
+plan_step() {
+    printf '%s\n' "$1"
+    if [[ $1 == "${PLAN_FAIL}" ]]; then
+        # A conditional call would suppress errexit inside a scenario.
+        (exit 23)
+        printf 'continued after failure\n'
+    fi
+}
+python3() {
+    [[ $# == 3 && $1 == -I && $2 == -B && $3 == "${SCRIPT_DIR}/coordination-integration.py" ]] || exit 91
+    plan_step coordination
+}
+'''
+stubs += "".join(f"{name}() {{ plan_step {name}; }}\n" for name in declared)
+
+with tempfile.TemporaryDirectory(prefix="plan-dispatch-") as directory:
+    root = Path(directory)
+    (root / "tests/lib").mkdir(parents=True)
+    (root / "private-aria2-plan.py").touch()
+    shutil.copyfile(tests / "lib/assert.sh", root / "tests/lib/assert.sh")
+    specimen = root / "tests" / suite.name
+    specimen.write_text(source.removesuffix(entry) + stubs + entry, encoding="utf-8")
+    tmp = root / "tmp"
+    tmp.mkdir()
+
+    def run(*args, status=0, fail=""):
+        result = subprocess.run(["bash", str(specimen), *args], timeout=8, capture_output=True,
+                                env=dict(os.environ, TMPDIR=str(tmp), PLAN_FAIL=fail))
+        assert result.returncode == status and not any(tmp.iterdir()), (args, result)
+        if status == 64:
+            assert b"Usage:" in result.stderr and b"workspace\n" not in result.stderr, result
+        else:
+            assert result.stderr == (b"" if args == ("--list",) else b"workspace\n"), result
+        return result.stdout
+
+    listing = run("--list")
+    names = listing.decode("ascii").splitlines()
+    assert sorted(names) == sorted(declared), names
+    assert listing == "".join(f"{name}\n" for name in names).encode("ascii")
+    order = names[:5] + ["coordination"] + names[5:]
+    full = "".join(f"{step}\n" for step in order).encode("ascii")
+    assert run() == full + b"Private aria2 plan integration tests passed.\n"
+    for name in names:
+        assert run("--case", name) == f"{name}\nPrivate aria2 plan scenario passed: {name}\n".encode("ascii"), name
+    for args in (("--case",), ("--list", names[0]), ("--case", names[0], names[1]), (names[0],)):
+        assert run(*args, status=64) == b"", args
+    for invalid in ("", "test_error", "coordination", "test_unknown", "test_*", names[0].upper()):
+        assert run("--case", invalid, status=64) == b"", invalid
+    first = names[0]
+    for args in ((), ("--case", first)):
+        assert run(*args, status=23, fail=first) == f"{first}\n".encode("ascii"), args
+    assert run(status=23, fail="coordination") == b"".join(full.splitlines(True)[:6])
+PY_PLAN_DISPATCH
+}
+
 test_runtime_hardening_group_dispatch() {
     python3 -I -B - "${SCRIPT_DIR}" <<'PY_HARDENING_DISPATCH'
 from collections import Counter
@@ -3996,12 +4075,14 @@ tests = Path(sys.argv[1])
 source = (tests / "runtime-manager-hardening-integration.sh").read_text()
 initial = [
     "test_runtime_setting_bounds", "test_runtime_command_and_lock_errors",
-    "test_xdg_data_home_hardening", "test_bounded_runtime_probes",
-    "test_oversized_deno_versions", "test_invalid_runtime_path",
+    "test_runtime_lock_verification",
+    "test_xdg_data_home_hardening", "test_probe_shell_options",
+    "test_bounded_runtime_probes",
+    "test_deno_version_bounds", "test_invalid_runtime_path",
     "test_mismatched_ytdlp_candidate", "test_mismatched_deno_candidate",
     "test_release_location_and_archive_hardening", "test_symlinked_managed_data_root",
-    "test_signature_failure_bootstrap", "test_fresh_runtime_bootstrap",
-    "test_no_network_require",
+    "test_missing_empty_gpg_capture", "test_signature_failure_bootstrap",
+    "test_fresh_runtime_bootstrap", "test_no_network_require",
 ]
 admission = ["test_exact_active_runtime_admission", "test_deno_checksum_before_extraction"]
 rollback = ["test_runtime_link_exact_targets", "test_rollback_candidate_admission"]
@@ -4016,7 +4097,7 @@ expected_all = (initial + admission + rollback + recovery + invalid_active
 groups = {"validation": initial + admission + invalid_active,
           "rollback-admission": rollback, "recovery": recovery,
           "cache-identity": identity, "transactions": transactions}
-assert len(expected_all) == len(set(expected_all)) == 26
+assert len(expected_all) == len(set(expected_all)) == 29
 assert source.endswith('main "$@"\n')
 # Replace only test bodies at the final call site. Execute the real argument
 # parser, private initialization, dispatch and cleanup, with inert phases.
@@ -5416,6 +5497,7 @@ main() {
     test_mock_child_subreaping
     test_mock_process_scan_contract
     test_mock_group_dispatch
+    test_private_plan_dispatch
     test_runtime_hardening_group_dispatch
     test_run_all_manifest_execution
     test_run_all_doctor_contract

@@ -15,7 +15,7 @@ source "${PROJECT_DIR}/tests/lib/assert.sh"
 # shellcheck disable=SC1090 # Use the project-owned child absence check before wait.
 source "${PROJECT_DIR}/private-process-signals.sh"
 
-for required_command in awk bash cmp grep head mkdir mkfifo mktemp python3 rm sed sleep stat tail timeout tr wc; do
+for required_command in awk bash cmp grep head mkdir mkfifo mktemp mv python3 rm sed sleep stat tail timeout tr wc; do
     require_test_command "${required_command}"
 done
 
@@ -866,6 +866,55 @@ test_monitor_reader_lifecycle() {
         'valid progress after oversized record is preserved'
     finish_success '/tmp/oversized-record-recovery.webm'
 
+    # Render once after the drain. A repeated event must replace the warning
+    # whether the record ends in the block crossing the limit or in the next.
+    local event='YTDLP_PROGRESS_V2|media|251|downloading|250|1000|0|0|0|25.0%|500KiB/s|00:06'
+    local oversized_log="${TEST_ROOT}/oversized.log"
+    sed '$d' "${MONITOR}" >"${probe}"
+    cat >>"${probe}" <<'EOF_OVERSIZED'
+process_is_running() { return 1; }
+main "$@" >"$5/drain-capture"
+EOF_OVERSIZED
+    for scenario in same-block next-block; do
+        {
+            if [[ ${scenario} == next-block ]]; then
+                # Start the oversized record one byte before a 64 KiB boundary.
+                printf '%*s\n' "$((65536 - 3 - ${#event}))" ''
+            fi
+            printf '%s\n' "${event}"
+            head -c 1048577 /dev/zero | tr '\0' 'X'
+            printf '\n%s\n' "${event}"
+        } >"${oversized_log}"
+        assert_status_split 0 "oversized event ${scenario}" \
+            timeout 5s bash "${probe}" "${oversized_log}" 1 "${TEST_ROOT}/absent" audio "${TEST_ROOT}"
+        assert_equals '' "${ASSERT_STDERR}" "oversized event diagnostic ${scenario}"
+        assert_terminal_progress incomplete 0 0 3<"${capture}"
+        assert_file_contains "${capture}" 'Downloading the audio track - 25%' \
+            "repeated event after oversized record ${scenario}"
+    done
+
+    # A legacy plan falls back to the next incomplete slot for an unknown
+    # ID. Restoring a repeated message must not finish the second slot.
+    event='YTDLP_PROGRESS_V2|m|x|finished|0|0|0|0|0|100%||'
+    expected=$(map_download_to_zenity "${VIDEO_FALLBACK_WEIGHT_VALUE}")
+    for scenario in oversized diagnostic; do
+        {
+            printf '%s\n' 'YTDLP_PLAN|m|v+a|v|a' "${event}"
+            if [[ ${scenario} == oversized ]]; then
+                head -c 1048577 /dev/zero | tr '\0' 'X'
+            fi
+            printf 'diagnostic\n%s\n' "${event}"
+        } >"${oversized_log}"
+        assert_status_split 0 "repeated completion ${scenario}" \
+            timeout 5s bash "${probe}" "${oversized_log}" 1 "${TEST_ROOT}/absent" video "${TEST_ROOT}"
+        assert_equals '' "${ASSERT_STDERR}" "repeated completion diagnostic ${scenario}"
+        assert_terminal_progress incomplete 0 0 3<"${capture}"
+        assert_file_has_line "${capture}" '# Downloading item 1/2 - 100%' \
+            "repeated completion retained its slot after ${scenario}"
+        maximum=$(max_percentage "${capture}")
+        assert_equals "${expected}" "${maximum}" "repeated completion did not advance the other slot after ${scenario}"
+    done
+
     # Removing the log path while the worker is alive must not create a busy loop.
     # The already-open descriptor remains safe, but no new records can arrive.
     start_scenario reader-unavailable video "${MONITOR}"
@@ -880,6 +929,24 @@ test_monitor_reader_lifecycle() {
     ((reader_value_count <= 8)) \
         || fail "missing progress log produced an unbounded loop: ${reader_value_count} values"
     finish_failure
+
+    # The open descriptor survives a temporary rename. Require the first
+    # advanced percentage to recover the remux caption after repeated warnings.
+    start_scenario reader-restored video
+    printf '%s\n' 'FFMPEG_PROGRESS_DURATION|1000' 'out_time_us=250' >>"${LOG_FILE}"
+    wait_for_numeric_occurrences "${CAPTURE_FILE}" 93 1 'initial remux time'
+    mv -- "${LOG_FILE}" "${LOG_FILE}.held"
+    wait_for_text "${CAPTURE_FILE}" 'Progress information is unavailable' 'missing log during remux'
+    count_progress_lines reader_value_count -Fxc 93 "${CAPTURE_FILE}"
+    wait_for_numeric_occurrences "${CAPTURE_FILE}" 93 "$((reader_value_count + 1))" 'second missing log poll'
+    mv -- "${LOG_FILE}.held" "${LOG_FILE}"
+    printf '%s\n' 'out_time_us=900' >>"${LOG_FILE}"
+    wait_for_numeric_occurrences "${CAPTURE_FILE}" 97 1 'remux time after log recovery'
+    finish_failure
+    local recovered_message
+    recovered_message=$(sed -n '/^97$/{n;p;q;}' "${CAPTURE_FILE}") || test_error 'Cannot read the resumed progress caption.'
+    assert_equals '# Remuxing the media into an MKV container...' "${recovered_message}" \
+        'the first new remux time clears the missing log warning'
 
     # Records appended immediately before worker exit must be drained from the
     # regular log file before the monitor performs final result verification.
@@ -898,15 +965,26 @@ test_monitor_reader_lifecycle() {
     sed '$d' "${MONITOR}" >"${probe}"
     cat >>"${probe}" <<'EOF_FINAL_DRAIN'
 scenario=$1
+diagnostic=${3:-none}
 prefix='YTDLP_POSTPROCESS|started|FFmpeg'
 stage=prefix
 exec 4>&1
 process_is_running() {
-    if [[ ${stage} == prefix ]]; then
+    # A confirmed presence separates two failed probes before exit.
+    if [[ ${stage} == empty ]]; then
+        printf '%sMetadata\n%s' "${prefix}" "${prefix}" >>"${LOG_FILE}" || exit 80
+        stage=prefix
+        return 2
+    elif [[ ${stage} == prefix ]]; then
         [[ ${pending_data} == "${prefix}" ]] || exit 81
         printf '%s' Metadata >>"${LOG_FILE}" || exit 82
         stage=suffix
-        if [[ ${scenario} == active || ${scenario} == recover ]]; then return 0; fi
+        if [[ ${scenario} == active || ${scenario%-full} == recover ]]; then return 0; fi
+    elif [[ ${scenario} == recover-full && ${stage} == observed ]]; then
+        # A full read succeeds and must clear the previous read error.
+        printf '%-65536s' $'suffix\n'"${prefix}"$'Metadata\n' >>"${LOG_FILE}" || exit 85
+        stage=resumed
+        return 2
     elif [[ ${scenario} == recover && ${stage} == observed ]]; then
         printf 'suffix\n%sMetadata\n' "${prefix}" >>"${LOG_FILE}" || exit 85
         stage=resumed
@@ -923,25 +1001,31 @@ read() {
         if [[ ${FUNCNAME[*]} == *drain_progress_log* ]]; then route=drain; fi
         if [[ ${scenario} == drain ]]; then chunk=''; fi
         if [[ ${scenario} != complete ]]; then status=74; fi
+        if [[ ${diagnostic} == write ]]; then
+            printf '%s\n' 'fixture read error' >&2 || :
+        fi
         printf '%s %s\n' "${route}" "${status}" >&4 || exit 84
         return "${status}"
     fi
     builtin read "$@"
 }
-if [[ ${scenario} == recover ]]; then
+if [[ ${scenario} == recover-full ]]; then
+    stage=empty
+    : >"$2/drain-log"
+elif [[ ${scenario} == recover ]]; then
     printf '%sMetadata\n%s' "${prefix}" "${prefix}" >"$2/drain-log"
 else
     printf '%s' "${prefix}" >"$2/drain-log"
 fi
 main "$2/drain-log" 1 "$2/no-result" video "$2" >"$2/drain-capture"
 EOF_FINAL_DRAIN
-    for scenario in complete drain active recover; do
+    for scenario in complete drain active recover recover-full; do
         assert_status_split 0 "progress fragment ${scenario}" \
             timeout 5s bash "${probe}" "${scenario}" "${TEST_ROOT}"
         expected="${scenario} 74"
         if [[ ${scenario} == complete ]]; then
             expected='drain 1'
-        elif [[ ${scenario} == recover ]]; then
+        elif [[ ${scenario%-full} == recover ]]; then
             expected='active 74'
         fi
         assert_equals "${expected}" "${ASSERT_STDOUT}" "progress read witness ${scenario}"
@@ -953,7 +1037,7 @@ EOF_FINAL_DRAIN
         if [[ ${scenario} == complete ]]; then
             assert_equals 92 "${maximum}" 'complete unterminated record reaches postprocessing'
             assert_file_has_line "${capture}" '# Writing media metadata...' 'final drain joined both fragments'
-        elif [[ ${scenario} == recover ]]; then
+        elif [[ ${scenario%-full} == recover ]]; then
             assert_file_has_line "${capture}" '# Progress information is unavailable; the download continues...' \
                 'interrupted fragment was discarded before recovery'
             count_progress_lines reader_value_count -Fc '# Writing media metadata...' "${capture}"
@@ -964,6 +1048,28 @@ EOF_FINAL_DRAIN
                 "failed ${scenario} read reports unavailable progress"
         fi
     done
+    # Close only the diagnostic reader. Progress output is still writable.
+    python3 -I -B - "${probe}" "${TEST_ROOT}" <<'PY_READ_DIAGNOSTIC'
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+probe, directory = sys.argv[1:]
+capture = Path(directory) / "drain-capture"
+for route in ("active", "drain"):
+    command = ["bash", probe, route, directory, "write"]
+    control = subprocess.run(command, capture_output=True, timeout=5, check=True)
+    assert control.stdout == f"{route} 74\n".encode() and control.stderr == b"fixture read error\n"
+    expected = capture.read_bytes()
+    assert b"# Progress information is unavailable; the download continues...\n" in expected
+    assert expected.endswith(b"# Download ended before the final file was confirmed.\n")
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, "wb") as broken:
+        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=broken, timeout=5, check=True)
+    assert result.stdout == control.stdout and capture.read_bytes() == expected, route
+PY_READ_DIAGNOSTIC
 }
 
 test_monitor_planning_progress() {
@@ -1541,10 +1647,25 @@ ESTIMATES
     timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/absent" video "${dir}" >"${dir}/out"
     assert_file_has_line "${dir}/out" '95' 'exact midpoint of the remux phase'
 
+    # After a rejected record, a new time should clear the warning. An invalid
+    # timestamp in between must not replace the last usable remux update.
+    {
+        printf '%s\n' 'FFMPEG_PROGRESS_DURATION|1000' 'out_time_us=250'
+        head -c 1048577 /dev/zero | tr '\0' 'X'
+        printf '\n%s\n' 'out_time_us=invalid'
+    } >"${dir}/log"
+    timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/absent" video "${dir}" >"${dir}/out"
+    assert_file_contains "${dir}/out" 'oversized record' 'invalid time retained the warning'
+    printf '%s\n' 'out_time_us=500' >>"${dir}/log"
+    timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/absent" video "${dir}" >"${dir}/out"
+    assert_file_has_line "${dir}/out" '95' 'remux time advanced after the rejected record'
+    assert_file_has_line "${dir}/out" '# Remuxing the media into an MKV container...' \
+        'remux text recovered with its time'
+
     # Keep one component at zero. The other can contribute at most its
     # own size, including after size revisions and counterless completion.
     for variant in revised finished percent native-overrun aria-overrun \
-        aria-unplanned aria-partial aria-late-plan aria-unplanned-pair; do
+        aria-unplanned aria-partial aria-late-plan aria-unplanned-pair aria-next-block; do
         caption='# Downloading item 1/2 - 100%'
         case ${variant} in
             revised | finished | percent)
@@ -1591,6 +1712,12 @@ ESTIMATES
                 caption+=' (aria2c)'
                 printf '%s\n' '[#a 99B/100B(99%)]' 'ARIA2_PLAN|2' '[#a 100B/100B(100%)]' >"${dir}/log"
                 ;;
+            aria-next-block)
+                # A following GID cannot supply a missing percentage for this item.
+                expected=0
+                caption='# Downloading item 1/2 - size unknown (aria2c) - 1MiB'
+                printf '%s\n' '[#a 4MiB/0B CN:8 DL:1MiB] [#b (98%) DL:9B]' >"${dir}/log"
+                ;;
             aria-unplanned-pair)
                 expected=10
                 caption='# Downloading item 2/2 - 100% (aria2c)'
@@ -1607,7 +1734,7 @@ ESTIMATES
         fi
         ((weighted_cases += 1))
     done
-    assert_equals 9 "${weighted_cases}" 'all byte-weighting variants are exercised'
+    assert_equals 10 "${weighted_cases}" 'all byte-weighting variants are exercised'
     ((${#mismatches[@]} == 0)) || fail "byte weighting (actual/expected): ${mismatches[*]}"
 }
 
@@ -1636,6 +1763,8 @@ test_monitor_display_fields() {
             printf '[#abc 1B/4B(25%%) DL:2.50MiB ETA:%s]\n%s - 2.50MiB - %s remaining\n' \
                 "${eta}" "${aria}" "${eta}" || exit
         done
+        # A later size pair cannot override the first GID's explicit percentage.
+        printf '[#abc (25%%) DL:2MiB ETA:4s] [#def 3B/4B(75%%) DL:9B]\n%s - 2MiB - 4s remaining\n' "${aria}" || exit
         printf '[#abc 1B/4B(25%%) SPD:0B]\n%s - 0B\n' "${aria}" || exit
         for suffix in 'SYNTH_PRIVATE' 'https://example.invalid/private' 'arbitrary text' \
             $'\t' $'\033[31m' "${oversized}" ']private' ' private'; do
@@ -1663,7 +1792,7 @@ test_monitor_display_fields() {
         cmp -- "${dir}/expected" "${dir}/out" || fail 'unexpected public progress fields'
         [[ ! -s ${dir}/err ]] || fail 'a rejected progress field generated a diagnostic'
     done <"${dir}/matrix"
-    assert_equals 52 "${cases}" 'all display-field input/output pairs are exercised'
+    assert_equals 53 "${cases}" 'all display-field input/output pairs are exercised'
 }
 
 test_monitor_failure_and_input_hardening() {
@@ -1792,6 +1921,66 @@ test_monitor_late_plans() {
     finish_failure
 }
 
+assert_monitor_plan() {
+    local worker=$1 label=$2 percent=$3 caption=$4
+    local dir="${TEST_ROOT}/plan-limits" bar expected
+    shift 4
+
+    printf '%s\n' "$@" >"${dir}/log"
+    timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/absent" video "${dir}" \
+        >"${dir}/out" 2>"${dir}/err"
+    bar=$(map_download_to_zenity "${percent}")
+    printf -v expected '%s\n# Downloading %s\n%s\n# Download ended before the final file was confirmed.' \
+        "${bar}" "${caption}" "${bar}"
+    assert_file_text_lf "${dir}/out" "${expected}" \
+        "${label}: expected ${caption} with bar ${bar}" "${label}: cannot compare monitor output"
+    [[ ! -s ${dir}/err ]] || fail "${label}: unexpected progress diagnostic"
+}
+
+test_monitor_plan_limits() {
+    local worker plan
+    local ids='a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p'
+    local overflow="YTDLP_PLAN_V2|17|${ids}|q"
+    local finished='YTDLP_PROGRESS_V2|m|q|finished|0|0|0|0|0|100%||'
+    local aria='[#a 1B/1B(100%)]'
+
+    # Each fresh monitor drains one log after the worker exits. A previous
+    # exact plan could otherwise hide acceptance of a seventeenth format.
+    mkdir -- "${TEST_ROOT}/plan-limits"
+    true &
+    worker=$!
+    wait "${worker}"
+    assert_monitor_plan "${worker}" v2-one 50 'the media - 50%' \
+        'YTDLP_PLAN_V2|1|a' "${finished}" 'YTDLP_PROGRESS_V2|m|a|downloading|0|0|0|0|0|50%||'
+    assert_monitor_plan "${worker}" v2-sixteen 6 'item 16/16 - 100%' \
+        "YTDLP_PLAN_V2|16|${ids}" 'YTDLP_PROGRESS_V2|m|p|finished|0|0|0|0|0|100%||'
+    assert_monitor_plan "${worker}" v2-seventeen 100 'the media - 100%' "${overflow}" "${finished}"
+    for plan in '0' '0|a' '01|a' '2|a' '1|a|b' '2|a|a'; do
+        assert_monitor_plan "${worker}" "v2-invalid-${plan}" 100 'the media - 100%' \
+            "YTDLP_PLAN_V2|${plan}" "${finished}"
+    done
+    assert_monitor_plan "${worker}" v2-retained 50 'item 2/2 - 100%' \
+        'YTDLP_PLAN_V2|2|a|q' "${overflow}" "${finished}"
+
+    # Repeated legacy IDs fill both slots, then fall back to the first completed one.
+    assert_monitor_plan "${worker}" native-repeated 100 'item 1/2 - 100%' \
+        'YTDLP_PLAN|m|q+q|q|q' "${finished}" "${finished}00:00" "${finished}"
+
+    # Without a valid aria2 plan the video profile reserves two slots.
+    assert_monitor_plan "${worker}" aria-one 100 'the media - 100% (aria2c)' 'ARIA2_PLAN|1' "${aria}"
+    assert_monitor_plan "${worker}" aria-sixteen 6 'item 1/16 - 100% (aria2c)' 'ARIA2_PLAN|16' "${aria}"
+    for plan in '17' '0' '01' '1|extra'; do
+        assert_monitor_plan "${worker}" "aria-invalid-${plan}" 50 'item 1/2 - 100% (aria2c)' \
+            "ARIA2_PLAN|${plan}" "${aria}"
+    done
+    assert_monitor_plan "${worker}" aria-retained 6 'item 1/16 - 100% (aria2c)' \
+        'ARIA2_PLAN|16' 'ARIA2_PLAN|17' "${aria}"
+
+    # A legacy percentage changes the caption but supplies no missing bytes.
+    assert_monitor_plan "${worker}" legacy-no-bytes 10 'the media - 100%' \
+        'ARIA2_PLAN|1' '[#a 10B/100B(10%)]' 'YTDLP_PROGRESS|finished|100%||'
+}
+
 test_monitor_multistream_unicode_plan() {
     local completed_video_expected maximum_percent complete_expected
     local dir="${TEST_ROOT}/literal-ids" worker option variant item comparison checks=0
@@ -1913,6 +2102,7 @@ main() {
     test_monitor_failure_and_input_hardening
     test_monitor_display_fields
     test_monitor_byte_estimates
+    test_monitor_plan_limits
     test_monitor_multistream_unicode_plan
     test_monitor_late_plans
     printf '%s\n' 'Progress-monitor integration tests passed.'

@@ -3890,15 +3890,16 @@ test_static_release_contracts() {
         'exec_zenity() {' \
         'exec "${ZENITY_COMMAND[@]}" "$@"' \
         'run_zenity_capture() {' \
+        $'    local status=0\n' \
         'error_snapshot="${ZENITY_CAPTURE_DIR}/stderr-snapshot"' \
         'begin_signal_registration' \
         'exec 2>/dev/null || exit 70' \
         'exec >"${output_file}" 2>"${error_file}" || exit 70' \
         'exec_zenity "$@"' \
         $') &\n    ZENITY_PID=$!\n' \
-        'gui_child_is_running "${ZENITY_PID}" ZENITY_START_TIME' \
+        'gui_child_is_confirmed_running "${ZENITY_PID}" ZENITY_START_TIME' \
         'finish_signal_registration' \
-        $'wait "${ZENITY_PID}"\n    status=$?\n' \
+        $'    wait "${ZENITY_PID}" || status=$?\n' \
         'resolve_script_dir() {'
     assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
         "mkfifo -m 600 -- \"\${PROGRESS_PIPE}\"" \
@@ -5243,14 +5244,20 @@ test_static_runtime_regression_contracts() {
     assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
         'parse_deno_version "${candidate}" version' \
         'managed Deno strips --version metadata before version-directory naming'
-    # shellcheck disable=SC2016 # Literal shell-source assertion.
-    assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
-        '--verify "${work}/SHA2-256SUMS.sig"' \
-        'yt-dlp checksum signature is passed to GPG'
-    # shellcheck disable=SC2016 # Literal shell-source assertion.
-    assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
-        '"${work}/SHA2-256SUMS" 2>&1); then' \
-        'yt-dlp signed SHA-256 manifest is verified with diagnostics preserved'
+    # shellcheck disable=SC2016 # Literal shell-source assertions.
+    assert_file_fragments_ordered "${SCRIPT_DIR}/runtime-manager.sh" \
+        'yt-dlp verifies the signed manifest with bounded GnuPG diagnostics' \
+        'capture_bounded_timed_output_impl() {' \
+        'exec_timed "${seconds}" "$@" 2>&1' \
+        'bootstrap_ytdlp_version() {' \
+        "capture_bounded_timed_output gpg_output 'GnuPG key import'" \
+        '--import "${YTDLP_PUBLIC_KEY}"; then' \
+        'print_probe_diagnostic "${gpg_output}"' \
+        "gpg_output=''" \
+        "capture_bounded_timed_output gpg_output 'GnuPG signature verification'" \
+        '--verify "${work}/SHA2-256SUMS.sig" "${work}/SHA2-256SUMS"; then' \
+        'print_probe_diagnostic "${gpg_output}"' \
+        'select_runtime_checksum "${work}/SHA2-256SUMS"'
     assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
         'dnf swap --assumeyes --allowerasing ffmpeg-free ffmpeg' \
         'Fedora bootstrap replaces ffmpeg-free'
@@ -5300,12 +5307,14 @@ test_static_runtime_regression_contracts() {
 
     # Executable staging must not depend on an executable /tmp, while the
     # separate GnuPG homedir stays short enough for Unix-domain socket paths.
-    # shellcheck disable=SC2016
     assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
-        'work=$(mktemp -d --tmpdir="${RUNTIME_ROOT}"' \
+        "work=\$(create_runtime_temporary -d --tmpdir=\"\${RUNTIME_ROOT}\" '.yt-dlp-bootstrap.XXXXXXXX')" \
         'yt-dlp executable bootstrap staging stays below RUNTIME_ROOT'
     assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
-        "gpg_home=\$(mktemp -d --tmpdir=/tmp '.yt-dlp-gpg.XXXXXXXX')" \
+        "work=\$(create_runtime_temporary -d --tmpdir=\"\${RUNTIME_ROOT}\" '.deno-bootstrap.XXXXXXXX')" \
+        'Deno executable bootstrap staging stays below RUNTIME_ROOT'
+    assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
+        "gpg_home=\$(create_runtime_temporary -d --tmpdir=/tmp '.yt-dlp-gpg.XXXXXXXX')" \
         'yt-dlp bootstrap keeps the GnuPG socket path short'
     assert_file_contains "${SCRIPT_DIR}/runtime-manager.sh" \
         'require)' 'runtime manager exposes strict no-network require mode'
@@ -5327,7 +5336,7 @@ test_static_runtime_regression_contracts() {
         write_runtime_hardening_mocks \
         initialize_runtime_hardening_fixtures \
         test_runtime_setting_bounds \
-        test_oversized_deno_versions \
+        test_deno_version_bounds \
         test_invalid_runtime_path \
         test_mismatched_ytdlp_candidate \
         test_mismatched_deno_candidate \

@@ -11,7 +11,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 import copy
-from decimal import Decimal, localcontext
+from decimal import Decimal, FloatOperation, localcontext
 import errno
 import functools
 import hashlib
@@ -92,7 +92,7 @@ def fixture_probe(path: Path, *replies: tuple[int | None, str | None, dict]) -> 
     """Supply each synthetic response for its declared query and require all expected reads."""
     pending = list(replies)
 
-    def answer(arguments: list[str]) -> dict:
+    def answer(arguments: list[str], *, timeout: int = 15) -> dict:
         if not pending:
             raise AssertionError("Unexpected additional FFprobe fixture request")
         index, interval, payload = pending[0]
@@ -106,6 +106,10 @@ def fixture_probe(path: Path, *replies: tuple[int | None, str | None, dict]) -> 
             valid_window = len(windows) == 1 and re.fullmatch(interval, windows[0]) is not None
         if not valid_window:
             raise AssertionError("FFprobe fixture received a different time window")
+        first_packet = windows and re.fullmatch(r"%\+#0*1", windows[0])
+        expected_timeout = min(1800, 60 + path.stat().st_size // (4 * 1024 * 1024)) if first_packet else 15
+        if timeout != expected_timeout:
+            raise AssertionError("FFprobe fixture received a different deadline")
         section = "stream" if index is None else "packet"
         check_fixture_probe_fields(options, section, payload[section + "s"])
         pending.pop(0)
@@ -186,6 +190,23 @@ class DecimalValueTests(unittest.TestCase):
                 self.assertEqual(MEDIA.duration_from_stream({"duration": "3", "tags": {"DURATION": value}}),
                                  Decimal(3))
 
+    def test_duration_tag_precedence_and_start_validation(self) -> None:
+        duration = MEDIA.duration_from_stream
+        self.assertEqual(duration({"tags": {"duration": "00:01:00"}}), Decimal(60))
+        self.assertEqual(duration({"tags": {"DURATION": "00:00:02", "duration": "00:00:03"}}), Decimal(2))
+        for value in (None, "00::02"):
+            stream = {"tags": {"DURATION": value, "duration": "00:01:02"}, "start_time": "invalid"}
+            with self.subTest(value=value):
+                self.assertIsNone(duration(stream))
+                self.assertEqual(duration(dict(stream, duration="3")), Decimal(3))
+        # A well-formed endpoint needs a start before the duration limit can be checked.
+        with self.assertRaisesRegex(MEDIA.MediaError, r"^Stream start time is invalid\Z"):
+            duration({"tags": {"DURATION": "99999999999:00:00"}, "start_time": "invalid"})
+        self.assertIsNone(duration({"tags": {"DURATION": "00:00:20"}, "start_time": "21"}))
+        limit = "00:00:02".zfill(32)
+        self.assertEqual(duration({"tags": {"DURATION": limit}}), Decimal(2))
+        self.assertIsNone(duration({"tags": {"DURATION": "0" + limit}}))
+
     def test_time_base_decimal_fields_and_controlled_errors(self) -> None:
         ordinary = {"time_base": "1/1000"}
         for value in ("1/1000", "١/١٠٠٠", "１/１０００"):
@@ -196,6 +217,12 @@ class DecimalValueTests(unittest.TestCase):
                 with self.subTest(value=value, first=first):
                     with self.assertRaisesRegex(MEDIA.MediaError, r"^Stream time base is (?:unavailable|too coarse for millisecond verification)$"):
                         MEDIA.clock_tolerance(first, second)
+        self.assertEqual(MEDIA.clock_tolerance({"time_base": "1/90000"}, {"time_base": "1/000000002000"}),
+                         Decimal("0.0005"))
+        with self.assertRaisesRegex(MEDIA.MediaError, r"^Stream time base is too coarse for millisecond verification\Z"):
+            MEDIA.clock_tolerance({"time_base": "1/0"}, {})
+        with self.assertRaisesRegex(MEDIA.MediaError, r"^Stream time base is unavailable\Z"):
+            MEDIA.clock_tolerance({}, {"time_base": "1/0"})
 
     def test_extreme_exponents_are_controlled_refusals(self) -> None:
         for value in ("1e999999999", "-1e999999999", "NaN", "sNaN", "Infinity", "-Infinity"):
@@ -222,6 +249,14 @@ class DecimalValueTests(unittest.TestCase):
             context.clear_flags()
             value = "1.234567890123456789"
             self.assertEqual(MEDIA.decimal_value(value), Decimal(value))
+            context.prec = 1
+            context.traps[FloatOperation] = True
+            limit = Decimal("9000000000")
+            for clock in ("9000000000", 9000000000, 9000000000.0, limit):
+                self.assertEqual(MEDIA.packet_dts({"dts_time": clock}), limit)
+            for clock in ("9000000000.5", 9000000001, 9000000000.5, Decimal("9000000000.5")):
+                with self.assertRaisesRegex(MEDIA.MediaError, r"^Invalid packet decode timestamp\Z"):
+                    MEDIA.packet_dts({"dts_time": clock})
             self.assertFalse(any(context.flags.values()))
 
     def test_long_numeric_inputs_remain_bounded_or_refused(self) -> None:
@@ -239,19 +274,19 @@ class SubtitleReferenceTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.path = self.root / "reference.json"
         self.expected = expected_fixture()
-        self.expected.update(selection_digest="selection", plan_digest="plan")
-        self.expected["subtitles"][0]["source_identity"] = "source"
+        self.expected.update(selection_digest="a" * 64, plan_digest="b" * 64)
+        self.expected["subtitles"][0]["source_identity"] = "c" * 64
         payload = b"1\n00:00:01,000 --> 00:00:02,000\nSynthetic dialogue\n\n"
         subtitle = self.root / "prepared.fr.srt"
         subtitle.write_bytes(payload)
         subtitle.chmod(0o600)
-        self.entry = {"id": "fr", "source_identity": "source", "path": str(subtitle),
+        self.entry = {"id": "fr", "source_identity": "c" * 64, "path": str(subtitle),
                       "sha256": hashlib.sha256(payload).hexdigest(),
                       "cues": MEDIA.subtitle_parser().parse_srt(payload)}
 
     def write_reference(self, tracks: list, *, version: object = 1) -> None:
-        self.path.write_text(json.dumps({"version": version, "selection_digest": "selection",
-                                         "plan_digest": "plan", "tracks": tracks}))
+        self.path.write_text(json.dumps({"version": version, "selection_digest": "a" * 64,
+                                         "plan_digest": "b" * 64, "tracks": tracks}))
         self.path.chmod(0o600)
 
     def test_only_integer_versions_authorize_media_state(self) -> None:
@@ -271,7 +306,7 @@ class SubtitleReferenceTests(unittest.TestCase):
                 track["source_identity"] = path.name
                 files.append({"path": str(path), "source_identity": path.name,
                               "identity": MEDIA.file_identity(path.stat()), "parent_identity": [parent.st_dev, parent.st_ino]})
-            records = {"version": version, "selection_digest": "selection", "plan_digest": "plan",
+            records = {"version": version, "selection_digest": "a" * 64, "plan_digest": "b" * 64,
                        "files": files, "streams": probe_fixture()["streams"][:2]}
             # Supply two disposable component paths; the admission and cleanup are real.
             with self.subTest(document="components", version=version), mock.patch.object(MEDIA, "component_paths", return_value=paths):
@@ -310,6 +345,62 @@ class SubtitleReferenceTests(unittest.TestCase):
         self.write_reference([])
         self.assertEqual(MEDIA.read_subtitle_reference(self.path, self.expected)["tracks"], [])
 
+    def test_subtitle_keys_are_distinct_text_before_probe_and_reference_reads(self) -> None:
+        self.write_reference(self.two_subtitle_tracks())
+        MEDIA.checked_expected(self.expected)
+        original = json.loads(self.path.read_bytes())
+        self.assertEqual(MEDIA.read_subtitle_reference(self.path, self.expected), original)
+        absent = object()
+        reason = "Selection contains an invalid or repeated subtitle identifier"
+        for pair in ((absent, absent), (None, None), ("fr", None), (1, 0), (True, False),
+                     ("fr", "fr"), ("fr", []), ("fr", "bad/id"), ("fr", "en\n"), ("fr", "e" * 97)):
+            expected = copy.deepcopy(self.expected)
+            reference = copy.deepcopy(original)
+            for track, entry, key in zip(expected["subtitles"], reference["tracks"], pair, strict=True):
+                if key is absent:
+                    del track["id"], entry["id"]
+                else:
+                    track["id"] = entry["id"] = key
+            self.path.write_text(json.dumps(reference), encoding="utf-8")
+            with (self.subTest(pair=pair, stage="probe"),
+                  mock.patch.object(MEDIA, "run_probe", side_effect=AssertionError("unexpected probe")) as probe):
+                with self.assertRaises(MEDIA.MediaError) as caught:
+                    MEDIA.probe_media(self.path, expected, reference=self.path)
+                self.assertEqual(str(caught.exception), reason)
+                probe.assert_not_called()
+            with (self.subTest(pair=pair, stage="reader"),
+                  mock.patch.object(MEDIA, "private_media_stream", wraps=MEDIA.private_media_stream) as opened):
+                with self.assertRaises(MEDIA.MediaError) as caught:
+                    MEDIA.read_subtitle_reference(self.path, expected)
+                self.assertEqual(str(caught.exception), reason)
+                opened.assert_not_called()
+
+    def test_reference_requires_present_matching_digests_before_reading_any_srt(self) -> None:
+        self.write_reference(self.two_subtitle_tracks())
+        original = json.loads(self.path.read_bytes())
+        self.assertEqual(MEDIA.read_subtitle_reference(self.path, self.expected), original)
+        reason = "Subtitle reference does not match the executed selection"
+        for field in ("selection_digest", "plan_digest", "source_identity"):
+            for value in (None, False, [], "", "a" * 63, "A" * 64, "g" * 64, "absent", "mismatch"):
+                with self.subTest(field=field, value=value):
+                    expected = copy.deepcopy(self.expected)
+                    reference = copy.deepcopy(original)
+                    left, right = expected, reference
+                    if field == "source_identity":
+                        left, right = expected["subtitles"][1], reference["tracks"][1]
+                    if value == "absent":
+                        del left[field], right[field]
+                    elif value == "mismatch":
+                        right[field] = "f" * 64
+                    else:
+                        left[field] = right[field] = value
+                    self.path.write_text(json.dumps(reference), encoding="utf-8")
+                    with mock.patch.object(MEDIA, "private_media_stream", wraps=MEDIA.private_media_stream) as opened:
+                        with self.assertRaises(MEDIA.MediaError) as caught:
+                            MEDIA.read_subtitle_reference(self.path, expected)
+                    self.assertEqual(str(caught.exception), reason)
+                    self.assertEqual([Path(call.args[0]) for call in opened.call_args_list], [self.path])
+
     def test_subtitle_parser_failure_stays_inside_media_boundary(self) -> None:
         self.write_reference([self.entry])
         source = self.root / "private-art-subtitle.py"
@@ -335,6 +426,240 @@ class SubtitleReferenceTests(unittest.TestCase):
             with self.assertRaisesRegex(MEDIA.MediaError, failure) as result:
                 MEDIA.read_subtitle_reference(self.path, self.expected)
             self.assertIsNone(result.exception.__cause__)
+
+    def test_multiplexed_audio_tail_and_sparse_subtitle_deadlines(self) -> None:
+        self.write_reference([self.entry])
+        media = self.root / "fixture.mkv"
+        media.write_bytes(b"synthetic")
+        payload = Path(self.entry["path"]).read_bytes()
+        streams = probe_fixture()["streams"]
+        streams[2]["codec_name"] = "subrip"
+        metadata = mock.Mock(wraps=media)
+        metadata.lstat.return_value = mock.Mock(st_mode=media.stat().st_mode, st_dev=1, st_ino=2, st_mtime_ns=3)
+        packet = {"pts_time": "19.9", "dts_time": "19.9", "duration_time": "0.1", "size": "10"}
+        for source, size_mib, seconds in ((False, 1, 60), (False, 1149, 347), (False, 8192, 1800), (True, 1149, 347)):
+            metadata.lstat.return_value.st_size = size_mib * 1024 * 1024
+            deadlines = []
+
+            def tool(binary, arguments, *, timeout=15, **options):
+                if binary == "ffmpeg":
+                    deadlines.append(("extract", timeout))
+                    options["watched_outputs"][0].write_bytes(payload)
+                    return b""
+                self.assertEqual(binary, "ffprobe")
+                if "-show_streams" in arguments:
+                    fields = arguments[arguments.index("-show_entries") + 1].split(":")
+                    self.assertEqual("chapter=id" in fields, not source)
+                    self.assertIn("initial_padding", fields[0].removeprefix("stream=").split(","))
+                    deadlines.append(("streams", timeout))
+                    return json.dumps({"streams": streams[:2] if source else streams}).encode()
+                index = arguments[arguments.index("-select_streams") + 1]
+                interval = arguments[arguments.index("-read_intervals") + 1]
+                if index == "2":
+                    self.assertRegex(interval, r"^%\+#0*1\Z")
+                    deadlines.append(("subtitle", timeout))
+                else:
+                    deadlines.append((index, "head" if interval.startswith("%+") else "tail", timeout))
+                return json.dumps({"packets": [packet]}).encode()
+
+            with self.subTest(source=source, size_mib=size_mib), mock.patch.object(MEDIA, "run_media_tool", side_effect=tool):
+                result = MEDIA.probe_media(metadata, self.expected, source=source, reference=None if source else self.path)
+                self.assertEqual(result["media_identity"], [1, 2, size_mib * 1024 * 1024, 3])
+                expected = [("streams", 15), ("0", "tail", 15), ("0", "head", 15),
+                            ("1", "tail", seconds), ("1", "head", 15)]
+                if not source:
+                    expected.extend([("subtitle", seconds), ("extract", seconds)])
+                    count = result["packet_evidence"]["2"]["count"]
+                    self.assertIs(type(count), int)
+                    self.assertEqual(count, 1)
+                    self.assertEqual(result["subtitle_cues"]["fr"], self.entry["cues"])
+                self.assertEqual(deadlines, expected)
+
+    def test_final_probe_checks_reference_even_without_subtitles(self) -> None:
+        media = self.root / "fixture.mkv"
+        media.write_bytes(b"synthetic")
+        self.expected["subtitles"] = []
+        streams = [{"index": 0, "codec_type": "video"}, {"index": 1, "codec_type": "audio"}]
+        with (mock.patch.object(MEDIA, "stream_evidence", return_value={}),
+              mock.patch.object(MEDIA, "run_media_tool") as extractor):
+            for tracks in (None, [], [7]):
+                if tracks is not None:
+                    self.write_reference(tracks)
+                with self.subTest(tracks=tracks), fixture_probe(media, (None, None, {"streams": streams})):
+                    if tracks:
+                        with self.assertRaisesRegex(MEDIA.MediaError, r"^Subtitle reference does not match the executed selection\Z"):
+                            MEDIA.probe_media(media, self.expected, reference=self.path)
+                    else:
+                        reference = None if tracks is None else self.path
+                        result = MEDIA.probe_media(media, self.expected, reference=reference)
+                        self.assertEqual(result["subtitle_cues"], {})
+            extractor.assert_not_called()
+
+    def test_final_probe_keeps_subtitle_order_and_first_refusal(self) -> None:
+        media = self.root / "fixture.mkv"
+        media.write_bytes(b"synthetic")
+        entries = self.two_subtitle_tracks()
+        payload = Path(entries[0]["path"]).read_bytes()
+        second = payload.replace(b"Synthetic dialogue", b"Another line")
+        Path(entries[1]["path"]).write_bytes(second)
+        entries[1].update(sha256=hashlib.sha256(second).hexdigest(), cues=MEDIA.subtitle_parser().parse_srt(second))
+        streams = [{"index": 0, "codec_type": "video"}, {"index": 1, "codec_type": "audio"},
+                   {"index": 2, "codec_type": "subtitle", "codec_name": "subrip"},
+                   {"index": 3, "codec_type": "subtitle", "codec_name": "subrip"}]
+        invalid = b"1\ninvalid timing\nText\n"
+        for tracks, codec, output, reason in (
+            (entries[::-1], "webvtt", invalid, "Subtitle reference does not match the executed selection"),
+            (entries, "webvtt", invalid, "Final subtitle is not the verified SubRip stream"),
+            (entries, "subrip", invalid, "SRT cue timing is malformed"),
+            (entries, "subrip", second, None),
+        ):
+            self.write_reference(tracks)
+            streams[3]["codec_name"] = codec
+
+            def extract(binary, arguments, *, watched_outputs, **options):
+                self.assertEqual(binary, "ffmpeg")
+                self.assertEqual([arguments[i + 1] for i, a in enumerate(arguments) if a == "-map"], ["0:s:0", "0:s:1"])
+                first_path, second_path = watched_outputs
+                first_path.write_bytes(payload)
+                second_path.write_bytes(output)
+                return b""
+
+            with (self.subTest(reason=reason),
+                  fixture_probe(media, (None, None, {"streams": streams}),
+                                (2, r"%\+#0*1", {"packets": [{"size": 1}]}),
+                                (3, r"%\+#0*1", {"packets": [{"size": 1}]})),
+                  mock.patch.object(MEDIA, "stream_evidence", return_value={}),
+                  mock.patch.object(MEDIA, "run_media_tool", side_effect=extract) as extractor):
+                if reason:
+                    with self.assertRaisesRegex(MEDIA.MediaError, "^" + reason + r"\Z"):
+                        MEDIA.probe_media(media, self.expected, reference=self.path)
+                else:
+                    result = MEDIA.probe_media(media, self.expected, reference=self.path)
+                    self.assertEqual(list(result["subtitle_cues"].items()), [(e["id"], e["cues"]) for e in entries])
+                self.assertEqual(extractor.call_count, int(codec == "subrip"))
+
+    def test_media_identity_is_rechecked_after_subtitle_extraction(self) -> None:
+        self.write_reference([self.entry])
+        media = self.root / "fixture.mkv"
+        media.write_bytes(b"synthetic")
+        payload = Path(self.entry["path"]).read_bytes()
+        streams = [{"index": 0, "codec_type": "video"},
+                   {"index": 1, "codec_type": "audio"},
+                   {"index": 2, "codec_type": "subtitle", "codec_name": "subrip"}]
+        for field in ("st_dev", "st_ino", "st_size", "st_mtime_ns", None):
+            path = mock.Mock(wraps=media)
+            path.lstat.return_value = mock.Mock(st_mode=media.stat().st_mode, st_dev=1, st_ino=2,
+                                                st_size=9, st_mtime_ns=3)
+
+            def extract(binary, arguments, **options):
+                self.assertEqual(binary, "ffmpeg")
+                path.lstat.assert_called_once_with()
+                output = options["watched_outputs"][0]
+                output.write_bytes(payload)
+                final = copy.copy(path.lstat.return_value)
+                if field:
+                    setattr(final, field, getattr(final, field) + 1)
+
+                def observed():
+                    self.assertFalse(output.parent.exists())
+                    return final
+
+                path.lstat.side_effect = observed
+                return b""
+
+            with (self.subTest(field=field),
+                  fixture_probe(path, (None, None, {"streams": streams}), (2, r"%\+#0*1", {"packets": [{"size": 1}]})),
+                  mock.patch.object(MEDIA, "stream_evidence", return_value={}),
+                  mock.patch.object(MEDIA, "run_media_tool", side_effect=extract) as extraction):
+                if field is None:
+                    MEDIA.probe_media(path, self.expected, reference=self.path)
+                else:
+                    with self.assertRaisesRegex(MEDIA.MediaError, r"^Output changed during validation\Z"):
+                        MEDIA.probe_media(path, self.expected, reference=self.path)
+                extraction.assert_called_once()
+                self.assertEqual(path.lstat.call_count, 2)
+
+    @contextmanager
+    def media_replies(self, chunks: list[bytes]) -> Iterator[tuple[mock.Mock, mock.Mock, mock.Mock]]:
+        child = mock.Mock(returncode=0)
+        child.wait.return_value = 0
+        selector = mock.Mock()
+        selector.get_map.side_effect = lambda: bool(chunks)
+        selector.select.return_value = [(mock.Mock(fd=7), MEDIA.selectors.EVENT_READ)]
+        with (mock.patch.object(MEDIA, "time") as clock,
+              mock.patch.object(MEDIA.subprocess, "Popen", return_value=child),
+              mock.patch.object(MEDIA.selectors, "DefaultSelector", return_value=selector),
+              mock.patch.object(MEDIA, "os") as system):
+            clock.monotonic.return_value = 0
+            system.read.side_effect = lambda fd, size: chunks.pop(0)
+            yield clock, selector, child
+        child.stdout.close.assert_called_once_with()
+
+    def test_media_tool_output_does_not_restart_the_deadline(self) -> None:
+        for seconds in (1, 15):
+            chunks = [b"x", b"y", b"z", b""]
+            # Every response arrives in less than a second. Only the total exceeds one second.
+            with self.subTest(seconds=seconds), self.media_replies(chunks) as (clock, _, _):
+                clock.monotonic.side_effect = lambda: (4 - len(chunks)) * 0.4
+                if seconds == 1:
+                    with self.assertRaisesRegex(MEDIA.MediaError, r"^Media probe timed out\Z"):
+                        MEDIA.run_media_tool("ffprobe", [], timeout=seconds)
+                else:
+                    self.assertEqual(MEDIA.run_media_tool("ffprobe", [], timeout=seconds), b"xyz")
+
+    def test_media_tool_limits_precede_more_reads(self) -> None:
+        with self.media_replies([b"x", b"y", b""]):
+            self.assertEqual(MEDIA.run_media_tool("ffprobe", [], limit=2), b"xy")
+        chunks = [b"x", b"yz", b""]
+        with self.media_replies(chunks), self.assertRaisesRegex(MEDIA.MediaError, r"^Media probe exceeds the size limit\Z"):
+            MEDIA.run_media_tool("ffprobe", [], limit=2)
+        self.assertEqual(chunks, [b""])
+
+        for early in (True, False):
+            chunks = [b"x", b""]
+            with self.subTest(early=early), self.media_replies(chunks) as (clock, selector, child):
+                # Eight full files fit. One byte in a ninth file crosses the budget at the deadline or after collection.
+                def metadata(index):
+                    size = 8 * 1024 * 1024 if index < 8 else int(early or child.wait.called)
+                    return mock.Mock(st_mode=MEDIA.stat.S_IFREG, st_size=0 if early and len(chunks) == 2 else size)
+
+                outputs = [mock.Mock(lstat=functools.partial(metadata, i)) for i in range(9)]
+                clock.monotonic.side_effect = lambda: int(early and len(chunks) < 2)
+                if early:
+                    selector.close.side_effect = OSError(errno.EIO, "fixture")
+                refusal = r"^Extracted subtitles exceed the total size limit\Z"
+                with self.assertRaisesRegex(MEDIA.MediaError, refusal) as caught:
+                    MEDIA.run_media_tool("ffmpeg", [], timeout=1, watched_outputs=outputs)
+                self.assertEqual(chunks, [b""] if early else [])
+                note = f"Media probe cleanup also failed during selector-close (errno {errno.EIO})."
+                self.assertEqual(getattr(caught.exception, "__notes__", []), [note] if early else [])
+
+    def test_extraction_workspace_follows_launch_ownership(self) -> None:
+        self.write_reference([self.entry])
+        media = self.root / "source.mkv"
+        media.write_bytes(b"synthetic")
+        streams = [{"index": 0, "codec_type": "video"},
+                   {"index": 1, "codec_type": "audio"},
+                   {"index": 2, "codec_type": "subtitle", "codec_name": "subrip"}]
+        for fault, error, retain in ((KeyboardInterrupt(), KeyboardInterrupt, True),
+                                     (subprocess.SubprocessError("preexec_fn"), MEDIA.MediaError, False)):
+            with (self.subTest(fault=type(fault).__name__),
+                  fixture_probe(media, (None, None, {"streams": streams}),
+                                (2, r"%\+#0*1", {"packets": [{"size": 1}]})),
+                  mock.patch.object(MEDIA, "stream_evidence", return_value={}),
+                  mock.patch.object(MEDIA.subprocess, "Popen", side_effect=fault) as spawn):
+                with self.assertRaises(error) as failure:
+                    MEDIA.probe_media(media, self.expected, reference=self.path)
+                self.assertIs(failure.exception if retain else failure.exception.__cause__, fault)
+                notes = [f"Media subtitle workspace cleanup also failed (errno {errno.EBUSY})."] if retain else []
+                self.assertEqual(getattr(failure.exception, "__notes__", []), notes)
+                spawn.assert_called_once()
+                command = spawn.call_args.args[0]
+                self.assertEqual(command[0], "ffmpeg")
+                output = Path(command[-1])
+                self.assertEqual(output.parent.parent, self.root)
+                self.assertEqual(output.parent.exists(), retain)
+                self.assertEqual(output.is_file(), retain)
 
     def test_subtitle_extraction_preserves_primary_when_workspace_cleanup_fails(self) -> None:
         self.write_reference([self.entry])
@@ -402,6 +727,8 @@ class SubtitleReferenceTests(unittest.TestCase):
                     self.assertEqual(watched_outputs, [output])
                     self.assertEqual(output.parent.parent, self.root)
                     self.assertTrue(output.is_file())
+                    if cleanup_error and not corrupt:
+                        source.write_bytes(b"size changed during extraction")
                     outputs.append(output)
                     output.write_bytes(b"1\ninvalid timing\nText\n" if corrupt else valid)
                     return b""
@@ -435,14 +762,17 @@ class SubtitleReferenceTests(unittest.TestCase):
                 self.assertEqual(outputs[0].parent.exists(), cleanup_error)
 
 
-    def test_non_object_tracks_are_refused_before_reading_subtitles(self) -> None:
+    def two_subtitle_tracks(self) -> list[dict]:
         second_path = self.root / "prepared.en.srt"
         second_path.write_bytes(Path(self.entry["path"]).read_bytes())
         second_path.chmod(0o600)
-        second = dict(self.entry, id="en", source_identity="source-en", path=str(second_path))
+        second = dict(self.entry, id="en", source_identity="d" * 64, path=str(second_path))
         self.expected["subtitles"].append(dict(self.expected["subtitles"][0], id="en", language="en",
-                                               source_identity="source-en"))
-        valid_tracks = [self.entry, second]
+                                               default=False, source_identity="d" * 64))
+        return [self.entry, second]
+
+    def test_non_object_tracks_are_refused_before_reading_subtitles(self) -> None:
+        valid_tracks = self.two_subtitle_tracks()
         self.write_reference(valid_tracks)
         self.assertEqual(MEDIA.read_subtitle_reference(self.path, self.expected)["tracks"], valid_tracks)
         for invalid in (None, 7, "track", [], True):
@@ -614,6 +944,20 @@ class MediaValidationTests(unittest.TestCase):
         self.expected = expected_fixture()
         self.probe = probe_fixture()
 
+    def remove_fixture_subtitle(self, probe: dict) -> None:
+        removed = probe["streams"].pop()
+        self.assertEqual(removed["codec_type"], "subtitle")
+        del probe["packet_evidence"][str(removed["index"])], probe["subtitle_cues"]
+
+    @staticmethod
+    def add_fixture_clocks(*probes: dict) -> None:
+        for probe in probes:
+            for index in (0, 1):
+                probe["streams"][index].update(time_base="1/1000", codec_name=("h264", "aac")[index])
+                probe["packet_evidence"][str(index)].update(
+                    first_pts_time="0", terminal_packet={"pts": "19.98", "dts": "19.98"},
+                    head_timestamps=[{"pts": "0", "dts": "0"}])
+
     def test_complete_selected_streams_accept_long_subtitle_container(self) -> None:
         MEDIA.validate_media(self.probe, self.expected, {})
         for field in ("format", "format tags", "video tags"):
@@ -630,14 +974,79 @@ class MediaValidationTests(unittest.TestCase):
                     with self.assertRaisesRegex(MEDIA.MediaError, f"^Output retains unexpected {category} metadata$"):
                         MEDIA.validate_media(probe, self.expected, {})
         self.expected["subtitles"] = []
-        self.probe["streams"].pop()
-        del self.probe["packet_evidence"]["2"], self.probe["subtitle_cues"]
+        self.remove_fixture_subtitle(self.probe)
         MEDIA.validate_media(self.probe, self.expected, {})
         for value in (None, False, []):
             with self.subTest(empty_cues=value):
                 self.probe["subtitle_cues"] = value
                 with self.assertRaisesRegex(MEDIA.MediaError, "^Final subtitle reference inventory changed$"):
                     MEDIA.validate_media(self.probe, self.expected, {})
+
+    def test_final_tags_are_unique_text_even_across_key_variants(self) -> None:
+        self.probe["streams"][0]["tags"] = {"DURATION": "00:00:20.000"}
+        MEDIA.validate_media(self.probe, self.expected, {})
+        for index, key in ((None, "ENCODER"), (0, "DURATION"), (1, "title"), (2, "title")):
+            category = "extraction" if index is None else "stream"
+            for variant in ("same", "other", "object", "null"):
+                probe = copy.deepcopy(self.probe)
+                tags = (probe["format"] if index is None else probe["streams"][index])["tags"]
+                if variant in ("same", "other"):
+                    tags[key.swapcase()] = tags[key] if variant == "same" else "different"
+                else:
+                    # An optional field must still be text if present.
+                    tags["encoder"] = {} if variant == "object" else None
+                    tags.pop("ENCODER", None)
+                with self.subTest(index=index, variant=variant):
+                    with self.assertRaisesRegex(MEDIA.MediaError, f"^Output retains unexpected {category} metadata$"):
+                        MEDIA.validate_media(probe, self.expected, {})
+
+    def test_primary_language_aliases_match_selected_tracks_and_remux(self) -> None:
+        for selected, reported, primary in (
+                ("bg-BG", "bul", "bul"), ("sk", "slo", "slk"), ("SLK", "sk-SK", "slk"),
+                ("hr", "hrv", "hrv"), ("et", "est", "est"), ("ca", "cat", "cat"),
+                ("sr-Latn", "srp", "srp"), ("vi", "vie", "vie"), ("cym", "wel", "cym"),
+                ("ast", "ast", "ast"), ("qaa", "qaa", "qaa")):
+            with self.subTest(selected=selected, reported=reported):
+                for kind, index in (("audio", 1), ("subtitles", 2)):
+                    self.expected[kind][0]["language"] = TRACKS.language(selected)
+                    self.probe["streams"][index]["tags"]["language"] = reported
+                source = copy.deepcopy(self.probe)
+                self.remove_fixture_subtitle(source)
+                MEDIA.validate_media(source, self.expected, {}, source=True)
+                MEDIA.validate_media(self.probe, self.expected, {})
+                arguments = MEDIA.remux_arguments(self.expected, {})
+                self.assertEqual(arguments.count(f"language={primary}"), 2)
+                self.probe["streams"][1]["tags"]["language"] = "fra"
+                with self.assertRaisesRegex(MEDIA.MediaError, "language differs"):
+                    MEDIA.validate_media(self.probe, self.expected, {})
+
+    def test_final_inventory_matches_remux_metadata_and_dispositions(self) -> None:
+        self.probe["chapters"] = []
+        for stream in self.probe["streams"]:
+            stream.setdefault("tags", {}).update({"DURATION": "00:00:20.000", "ENCODER": "Lavc"})
+            stream["disposition"]["comment"] = 0
+        MEDIA.validate_media(self.probe, self.expected, {})
+        for key in ("title", "LANGUAGE"):
+            probe = copy.deepcopy(self.probe)
+            probe["streams"][0]["tags"] = {key: "eng"}
+            with self.subTest(key=key), self.assertRaisesRegex(MEDIA.MediaError, "unexpected stream metadata"):
+                MEDIA.validate_media(probe, self.expected, {})
+        for index, key in ((0, "forced"), (0, "comment"), (1, "original"), (2, "comment")):
+            for value in (1, False, 0.0, None):
+                probe = copy.deepcopy(self.probe)
+                probe["streams"][index]["disposition"][key] = value
+                with (self.subTest(index=index, key=key, value=value),
+                      self.assertRaisesRegex(MEDIA.MediaError, "unexpected stream disposition")):
+                    MEDIA.validate_media(probe, self.expected, {})
+        for chapters in ([{"id": 1}], None, {}, False):
+            with self.subTest(chapters=chapters), self.assertRaisesRegex(MEDIA.MediaError, "chapters"):
+                MEDIA.validate_media(dict(self.probe, chapters=chapters), self.expected, {})
+        # Source streams can carry metadata that the remux explicitly removes.
+        self.remove_fixture_subtitle(self.probe)
+        self.probe["chapters"] = [{"id": 1}]
+        self.probe["streams"][0]["tags"]["title"] = "Source"
+        self.probe["streams"][1]["disposition"]["original"] = 1
+        MEDIA.validate_media(self.probe, self.expected, {}, source=True)
 
     def test_identified_languages_validate_the_complete_tag_before_normalization(self) -> None:
         for kind, index in (("audio", 1), ("subtitles", 2)):
@@ -757,10 +1166,71 @@ class MediaValidationTests(unittest.TestCase):
     def test_each_audio_tail_is_required(self) -> None:
         self.expected["audio"].append(dict(self.expected["audio"][0], id="fr", default=False, language="fr"))
         self.probe["streams"].insert(2, {"index": 3, "codec_type": "audio", "tags": {"language": "fra"}})
-        self.probe["streams"].pop()
+        self.remove_fixture_subtitle(self.probe)
         self.probe["packet_evidence"]["3"] = dict(self.probe["packet_evidence"]["1"], end="2")
         with self.assertRaisesRegex(MEDIA.MediaError, "packets end"):
             MEDIA.validate_media(self.probe, self.expected, {}, source=True)
+
+    def component_fixture(self, source: dict) -> list[Path]:
+        self.expected.update(plan_digest="1" * 64, selection_digest="2" * 64)
+        source.update(version=1, plan_digest=self.expected["plan_digest"],
+                      selection_digest=self.expected["selection_digest"], files=[])
+        paths = [Path("/private/video"), Path("/private/audio")]
+        tracks = [self.expected["video"], *self.expected["audio"]]
+        for index, (path, track) in enumerate(zip(paths, tracks, strict=True), 3):
+            track["source_identity"] = str(index) * 64
+            source["files"].append({"path": str(path), "source_identity": track["source_identity"]})
+        return paths
+
+    def test_retained_streams_are_checked_once_before_clock_comparison(self) -> None:
+        source = copy.deepcopy(self.probe)
+        self.remove_fixture_subtitle(source)
+        self.add_fixture_clocks(source, self.probe)
+        paths = self.component_fixture(source)
+        with (mock.patch.object(MEDIA, "component_paths", return_value=paths),
+              mock.patch.object(MEDIA, "check_counts", wraps=MEDIA.check_counts) as counts):
+            MEDIA.validate_media(self.probe, self.expected, {}, components=source)
+            self.assertEqual(sum(call.args[0] is source for call in counts.call_args_list), 1)
+            source["streams"][1]["tags"]["language"] = "deu"
+            with mock.patch.object(MEDIA, "compare_clocks") as compare:
+                with self.assertRaisesRegex(MEDIA.MediaError, "language differs"):
+                    MEDIA.validate_media(self.probe, self.expected, {}, components=source)
+                compare.assert_not_called()
+
+    def test_packet_inventory_matches_every_stream_before_comparing_clocks(self) -> None:
+        source = copy.deepcopy(self.probe)
+        self.remove_fixture_subtitle(source)
+        self.add_fixture_clocks(source, self.probe)
+        MEDIA.validate_media(self.probe, self.expected, {}, baseline=source)
+        duplicate = copy.deepcopy(self.probe)
+        duplicate["streams"][1]["index"] = 0
+        del duplicate["packet_evidence"]["1"]
+        with self.assertRaisesRegex(MEDIA.MediaError, r"^Output contains duplicate or invalid stream indices\Z"):
+            MEDIA.validate_media(duplicate, self.expected, {})
+        paths = self.component_fixture(source)
+        for phase in ("output", "source", "baseline", "components"):
+            original = self.probe if phase == "output" else source
+            for index in original["packet_evidence"]:
+                for fault in ("missing", "extra", "renamed", None, [], False, "text"):
+                    probe = copy.deepcopy(original)
+                    evidence = probe["packet_evidence"]
+                    if fault == "missing":
+                        del evidence[index]
+                    elif fault == "extra":
+                        evidence["9"] = evidence[index]
+                    elif fault == "renamed":
+                        evidence["9"] = evidence.pop(index)
+                    else:
+                        evidence[index] = fault
+                    with (self.subTest(phase=phase, index=index, fault=fault),
+                          self.assertRaisesRegex(MEDIA.MediaError, "^Packet evidence does not match the stream inventory$")):
+                        if phase == "components":
+                            with mock.patch.object(MEDIA, "component_paths", return_value=paths):
+                                MEDIA.validate_media(self.probe, self.expected, {}, components=probe)
+                        elif phase == "baseline":
+                            MEDIA.validate_media(self.probe, self.expected, {}, baseline=probe)
+                        else:
+                            MEDIA.validate_media(probe, self.expected, {}, source=phase == "source")
 
     def test_video_truncation_is_not_masked_by_subtitle_duration(self) -> None:
         self.probe["packet_evidence"]["0"]["end"] = "2"
@@ -768,8 +1238,16 @@ class MediaValidationTests(unittest.TestCase):
             MEDIA.validate_media(self.probe, self.expected, {})
 
     def test_audio_duration_must_match_selected_source(self) -> None:
-        self.probe["packet_evidence"]["1"]["duration"] = "4"
-        with self.assertRaisesRegex(MEDIA.MediaError, "duration differs"):
+        for duration in ("4", "18.999"):
+            self.probe["packet_evidence"]["1"]["duration"] = duration
+            with self.subTest(duration=duration), self.assertRaisesRegex(
+                    MEDIA.MediaError, r"^Video or audio duration differs from its selected source\Z"):
+                MEDIA.validate_media(self.probe, self.expected, {})
+
+        # Exactly 1 s from the selected audio, but 1.5 s from the video.
+        self.expected["audio"][0]["duration"] = 20.5
+        self.probe["packet_evidence"]["1"].update(duration="21.5", target="20.5", end="21.5")
+        with self.assertRaisesRegex(MEDIA.MediaError, r"^Audio and video durations are inconsistent\Z"):
             MEDIA.validate_media(self.probe, self.expected, {})
 
         # A missing requested duration falls back to the measured video.
@@ -795,6 +1273,34 @@ class MediaValidationTests(unittest.TestCase):
                 with self.assertRaisesRegex(MEDIA.MediaError, "^Video or audio packets end before the required duration$"):
                     MEDIA.validate_media(self.probe, self.expected, {})
 
+    def test_packet_tail_uses_the_longer_duration_and_caps_the_allowance(self) -> None:
+        path = Path("fixture")
+        stream = self.probe["streams"][1]
+        track = self.expected["audio"][0]
+        # Independent literal thresholds for a 2% allowance and the five-second cap.
+        for duration, requested, video_target, seek, target, wrong in (
+                (100, 99, "98", "95", "103", "102.02"),
+                (99, 100, "97.02", "95", "103", "103.001"),
+                (98, 100, "96.04", "95", "103", "103.001"),
+                (400, 400, "395", "395", "400", "397")):
+            with self.subTest(duration=duration):
+                self.expected["video"]["duration"] = duration
+                self.probe["packet_evidence"]["0"].update(duration=str(duration), target=video_target, end=str(duration))
+                stream.update(start_time="5", duration=str(duration))
+                track["duration"] = requested
+                with fixture_probe(path, (1, seek + r"(?:\.0+)?%9223372036854", {"packets": [{"pts_time": target, "size": "40"}]}),
+                                   (1, r"%\+5", {"packets": [{"pts_time": "5", "size": "40"}]})):
+                    packet = MEDIA.stream_evidence(path, stream, track, Decimal(duration))
+                self.assertEqual(Decimal(packet["target"]), Decimal(target))
+                self.probe["packet_evidence"]["1"] = packet
+                MEDIA.validate_media(self.probe, self.expected, {})
+                packet["end"] = str(Decimal(target) - Decimal("0.001"))
+                with self.assertRaisesRegex(MEDIA.MediaError, r"^Video or audio packets end before the required duration\Z"):
+                    MEDIA.validate_media(self.probe, self.expected, {})
+                packet["target"] = wrong
+                with self.assertRaisesRegex(MEDIA.MediaError, r"^Packet evidence does not match the requested stream duration\Z"):
+                    MEDIA.validate_media(self.probe, self.expected, {})
+
     def test_track_count_prevents_silent_loss_and_extra_streams(self) -> None:
         for change in ("missing", "extra"):
             with self.subTest(change=change):
@@ -805,6 +1311,50 @@ class MediaValidationTests(unittest.TestCase):
                     probe["streams"].append(dict(probe["streams"][-1], index=3))
                 with self.assertRaisesRegex(MEDIA.MediaError, "Output track count differs"):
                     MEDIA.validate_media(probe, self.expected, {})
+
+    def test_final_track_failures_preserve_order_before_reference_and_clocks(self) -> None:
+        source = copy.deepcopy(self.probe)
+        self.remove_fixture_subtitle(source)
+        self.add_fixture_clocks(source, self.probe)
+        video, audio, subtitle = self.probe["streams"]
+        # Deliberately store streams out of validation order.
+        self.probe["streams"].reverse()
+        # Start with every fault present and repair the first one after each refusal.
+        missing = object()
+        repairs = []
+        for record, key, value, reason in (
+            (audio["tags"], "title", "wrong", "Output track title differs from the selection"),
+            (subtitle["tags"], "language", "deu", "Output language differs from the selected source"),
+            (self.probe["packet_evidence"]["2"], "count", 0, "Selected subtitle contains no packets"),
+            (subtitle["tags"], "title", "wrong", "Output track title differs from the selection"),
+            (subtitle["disposition"], "default", 0, "Output default track disposition differs from the selection"),
+            (subtitle["disposition"], "forced", 1, "Output forced subtitle disposition differs from the selection"),
+            (self.probe, "subtitle_cues", {}, "Final subtitle reference inventory changed"),
+            (video["disposition"], "default", 0, "Output video default disposition is invalid"),
+            (self.probe["format"]["tags"], "comment", "wrong", "Output retains unexpected extraction metadata"),
+            (self.probe, "chapters", [{"id": 1}], "Output retains chapters or has an invalid chapter inventory"),
+            (video, "tags", {"title": "wrong"}, "Output retains unexpected stream metadata"),
+            (video["disposition"], "comment", 1, "Output retains an unexpected stream disposition"),
+            (audio["tags"], "comment", "wrong", "Output retains unexpected stream metadata"),
+            (subtitle["disposition"], "comment", 1, "Output retains an unexpected stream disposition"),
+        ):
+            repairs.append((record, key, record.get(key, missing), reason))
+            record[key] = value
+        for index, (record, key, original, reason) in enumerate(repairs, 1):
+            with (self.subTest(index=index, reason=reason),
+                  mock.patch.object(MEDIA, "read_subtitle_reference", wraps=MEDIA.read_subtitle_reference) as reference,
+                  mock.patch.object(MEDIA, "compare_clocks", wraps=MEDIA.compare_clocks) as clocks):
+                with self.assertRaises(MEDIA.MediaError) as failure:
+                    MEDIA.validate_media(self.probe, self.expected, {}, baseline=source)
+                self.assertEqual(str(failure.exception), reason)
+                # Step 7 reaches the subtitle reference and step 8 reaches the baseline clocks.
+                self.assertEqual(reference.call_count, int(index >= 7))
+                self.assertEqual(clocks.call_count, int(index >= 8))
+            if original is missing:
+                del record[key]
+            else:
+                record[key] = original
+        MEDIA.validate_media(self.probe, self.expected, {}, baseline=source)
 
     def test_language_default_forced_and_title_are_checked(self) -> None:
         for field, value, reason in (("language", "deu", "language differs from the selected source"), ("title", "wrong", "track title differs")):
@@ -844,8 +1394,32 @@ class MediaValidationTests(unittest.TestCase):
             with self.subTest(audio_forced=value), self.assertRaisesRegex(MEDIA.MediaError, "^Forced audio disposition is invalid$"):
                 MEDIA.validate_media(self.probe, self.expected, {})
 
+    def test_attachment_disposition_requires_integer_zero_when_present(self) -> None:
+        MEDIA.validate_media(self.probe, self.expected, {})
+        for stream in self.probe["streams"]:
+            stream["disposition"]["attached_pic"] = 0
+        MEDIA.validate_media(self.probe, self.expected, {})
+        for stream in self.probe["streams"]:
+            for value in (1, -1, False, 0.0, None, "", [], {}):
+                with self.subTest(index=stream["index"], value=value):
+                    stream["disposition"]["attached_pic"] = value
+                    with self.assertRaisesRegex(MEDIA.MediaError, "^Output contains an unexpected stream or attachment$"):
+                        MEDIA.validate_media(self.probe, self.expected, {})
+            stream["disposition"]["attached_pic"] = 0
+
+    def test_unexpected_stream_types_use_the_same_media_refusal(self) -> None:
+        reason = "Output contains an unexpected stream or attachment"
+        for index in range(len(self.probe["streams"])):
+            for kind in ("data", None, True, 1, [], {"type": "audio"}):
+                probe = copy.deepcopy(self.probe)
+                probe["streams"][index]["codec_type"] = kind
+                with self.subTest(index=index, kind=kind):
+                    with self.assertRaises(MEDIA.MediaError) as caught:
+                        MEDIA.content_streams(probe)
+                    self.assertEqual(str(caught.exception), reason)
+
     def test_source_disposition_can_be_absent_but_must_be_an_object_if_present(self) -> None:
-        self.probe["streams"].pop()
+        self.remove_fixture_subtitle(self.probe)
         video = self.probe["streams"][0]
         del video["disposition"]
         MEDIA.validate_media(self.probe, self.expected, {}, source=True)
@@ -855,14 +1429,18 @@ class MediaValidationTests(unittest.TestCase):
                 MEDIA.validate_media(self.probe, self.expected, {}, source=True)
 
     def test_source_language_mismatch_cannot_be_relabelled(self) -> None:
-        self.probe["streams"].pop()
+        self.remove_fixture_subtitle(self.probe)
         audio = self.probe["streams"][1]
-        for tags in ({}, {"language": "und"}, {"LANGUAGE": "jpn"}, {"Language": "ja-JP"}):
+        for tags in ({}, {"language": "und"}, {"LANGUAGE": "UND"}, {"Language": "Und"},
+                     {"LANGUAGE": "jpn"}, {"Language": "ja-JP"}):
             with self.subTest(accepted=tags):
                 audio["tags"] = tags
                 MEDIA.validate_media(self.probe, self.expected, {}, source=True)
         for tags, reason in (({"language": "deu"}, "language differs"),
                              ({"LANGUAGE": "deu"}, "language differs"),
+                             ({"language": "und-Latn"}, "language differs"),
+                             ({"language": "UND-!"}, "Track language is invalid"),
+                             ({"language": "und", "Language": "UND"}, "duplicate language"),
                              ({"language": "jpn", "Language": "deu"}, "duplicate language"),
                              ({"language": None}, "Track language is missing"),
                              ([], "invalid track metadata")):
@@ -870,17 +1448,78 @@ class MediaValidationTests(unittest.TestCase):
                 audio["tags"] = tags
                 MEDIA.validate_media(self.probe, self.expected, {}, source=True)
         final = probe_fixture()
-        for probe in (self.probe, final):
-            for index in (0, 1):
-                probe["streams"][index].update(time_base="1/1000", codec_name=("h264", "aac")[index])
-                probe["packet_evidence"][str(index)].update(
-                    first_pts_time="0", terminal_packet={"pts": "19.98", "dts": "19.98"},
-                    head_timestamps=[{"pts": "0", "dts": "0"}])
+        self.add_fixture_clocks(self.probe, final)
         audio["tags"] = {"LANGUAGE": "jpn"}
         MEDIA.validate_media(final, self.expected, {}, baseline=self.probe)
         audio["tags"] = {"LANGUAGE": "deu"}
         with self.assertRaisesRegex(MEDIA.MediaError, "language differs"):
             MEDIA.validate_media(final, self.expected, {}, baseline=self.probe)
+        audio["tags"] = {"LANGUAGE": "UND"}
+        MEDIA.validate_media(final, self.expected, {}, baseline=self.probe)
+        final["streams"][1]["tags"]["language"] = "UND"
+        with self.assertRaisesRegex(MEDIA.MediaError, "language differs"):
+            MEDIA.validate_media(final, self.expected, {}, baseline=self.probe)
+
+    def test_expected_track_errors_precede_identifiers_and_default_counts(self) -> None:
+        audio = self.expected["audio"][0]
+        subtitles = self.expected["subtitles"]
+        second = subtitles[0].copy()
+        audio.update(language=None, title="", default=1, role="full", forced=0)
+        subtitles[0].update(role="main", forced=True)
+        subtitles.append(None)
+        role_error = "Selection contains an excluded or unknown track role; select the tracks again"
+        # Repair only the first fault after each refusal.
+        for record, key, value, reason in (
+                (audio, "language", "ja", "Track language is missing or invalid"),
+                (audio, "title", "Japanese", "Track title is invalid"),
+                (audio, "default", False, "Default disposition is invalid"),
+                (audio, "role", "main", role_error),
+                (audio, "forced", False, "Forced audio disposition is invalid"),
+                (subtitles[0], "role", "full", role_error),
+                (subtitles[0], "forced", 0, "Forced subtitle disposition is invalid"),
+                (subtitles[0], "forced", False, "Forced subtitle disposition is invalid"),
+                (subtitles, 1, second, "Expected track is invalid"),
+                (second, "id", "fr-alt", "Selection contains an invalid or repeated subtitle identifier"),
+                (audio, "default", True, "Selection requires exactly one default audio"),
+                (second, "default", False, "Selection contains several default subtitles")):
+            with self.subTest(key=key, repair=value, reason=reason):
+                with self.assertRaises(MEDIA.MediaError) as caught:
+                    MEDIA.checked_expected(self.expected)
+                self.assertEqual(str(caught.exception), reason)
+            record[key] = value
+        MEDIA.checked_expected(self.expected)
+
+    def test_expected_titles_exclude_ascii_controls(self) -> None:
+        audio = self.expected["audio"][0]
+        for title in (..., None, "x\x00", "x\x1f", "x\x7f", "x" * 257):
+            with self.subTest(title=title), self.assertRaisesRegex(MEDIA.MediaError, "^Track title is invalid$"):
+                if title is ...:
+                    del audio["title"]
+                else:
+                    audio["title"] = title
+                MEDIA.checked_expected(self.expected)
+        audio["title"] = "é" * 254 + " \x80"
+        MEDIA.checked_expected(self.expected)
+
+    def test_track_role_containers_receive_the_standard_refusal(self) -> None:
+        reason = "Selection contains an excluded or unknown track role; select the tracks again"
+        for kind in ("audio", "subtitles"):
+            for role in (["main"], {"private-sentinel": "full"}):
+                expected = expected_fixture()
+                expected[kind][0]["role"] = role
+                with self.subTest(kind=kind, role=role, level="helper"):
+                    with self.assertRaises(MEDIA.MediaError) as caught:
+                        MEDIA.checked_expected(expected)
+                    self.assertEqual(str(caught.exception), reason)
+                with self.subTest(kind=kind, role=role, level="command"), tempfile.TemporaryDirectory() as directory:
+                    plan, tracks = Path(directory) / "plan.json", Path(directory) / "tracks.json"
+                    write_json(plan, {})
+                    write_json(tracks, expected)
+                    result = subprocess.run([sys.executable, "-IB", PROJECT / "private-art-media.py",
+                                             "remux-arguments", "--expected", tracks, "--plan", plan],
+                                            capture_output=True, timeout=10)
+                    self.assertEqual((result.returncode, result.stdout), (65, b""))
+                    self.assertEqual(result.stderr, f"Error [MEDIA_VALIDATION]: {reason}.\n".encode())
 
     def test_excluded_role_and_hearing_disposition_are_rejected(self) -> None:
         self.expected["audio"][0]["role"] = "hearing_impaired"
@@ -967,10 +1606,15 @@ class MediaValidationTests(unittest.TestCase):
     def test_audio_only_dispositions_and_titles_are_checked_before_publication(self) -> None:
         ordinary = {"codec_type": "audio", "disposition": {"visual_impaired": 0}, "tags": {"language": "fr-CA"}}
         MEDIA.check_audio_only({"streams": [ordinary]})
-        for extra in ({"disposition": {"visual_impaired": 1}}, {"tags": {"title": "Audiodescripción"}},
-                      {"tags": {"handler_name": "Klare Sprache"}}):
-            with self.subTest(extra=extra), self.assertRaisesRegex(MEDIA.MediaError, "excluded accessibility"):
-                MEDIA.check_audio_only({"streams": [{**ordinary, **extra}]})
+        for flag in ("hearing_impaired", "visual_impaired", "descriptions", "captions"):
+            for value in (1, False, 0.0, None):
+                with (self.subTest(flag=flag, value=value),
+                      self.assertRaisesRegex(MEDIA.MediaError, r"^Output contains an excluded accessibility disposition\Z")):
+                    MEDIA.check_audio_only({"streams": [dict(ordinary, disposition={flag: value})]})
+        for tags in ({"title": "Audiodescripción"}, {"handler_name": "Klare Sprache"}):
+            with (self.subTest(tags=tags),
+                  self.assertRaisesRegex(MEDIA.MediaError, r"^Output contains excluded accessibility metadata\Z")):
+                MEDIA.check_audio_only({"streams": [dict(ordinary, tags=tags)]})
         for streams in ([], [ordinary, ordinary], [{"codec_type": "audio"}]):
             with self.assertRaisesRegex(MEDIA.MediaError, "one independently identified audio"):
                 MEDIA.check_audio_only({"streams": streams})
@@ -1025,6 +1669,20 @@ class MediaValidationTests(unittest.TestCase):
         self.assertIn("language=jpn", arguments)
         self.assertIn("language=fra", arguments)
         self.assertNotIn("-vf", arguments)
+
+        self.expected["audio"].append(dict(self.expected["audio"][0], id="de", language="de",
+                                           format_id="audio-de", title="German audio", default=False))
+        full, forced = self.expected["subtitles"]
+        forced.update(id="es-forced", title="Spanish forced", role="forced", forced=True)
+        for full_default, first, second in ((True, "default", "forced"), (False, "0", "default+forced")):
+            full["default"], forced["default"] = full_default, not full_default
+            arguments = MEDIA.remux_arguments(self.expected, {})
+            dispositions = [arguments[index:index + 2] for index, option in enumerate(arguments)
+                            if option.split(":", 1)[0] == "-disposition"]
+            self.assertCountEqual(dispositions, [
+                ["-disposition:v:0", "default"], ["-disposition:a:0", "default"], ["-disposition:a:1", "0"],
+                ["-disposition:s:0", first], ["-disposition:s:1", second],
+            ])
 
     def test_subtitle_final_cues_require_exact_count_text_and_milliseconds(self) -> None:
         cue = {"start_ms": 0, "end_ms": 1, "text": "Complete dialogue"}
@@ -1148,14 +1806,32 @@ class MediaValidationTests(unittest.TestCase):
         repeated = [(0, 0), (1000, 950), (1000, 975), (2000, 2000)]
         border = [(0, 0), (2, 2), (10, 10)]
         extra = [(0, 0), (1, 1), (2, 2), (10, 10)]
+        # No exact PTS in the first segment. Matching inner packets displaces two pairs.
+        shifted = [(0, 0), (2, 5), (3, 6), (10, 10)]
+        surplus = [(0.5, 0), (1.25, 20), (2.5, 5), (3.5, 6), (10, 10)]
         cases = (
             ("adjacent ticks", common, common, None),
             ("ordered equal PTS with distinct DTS", repeated, repeated, None),
+            ("swapped decode clocks at equal PTS", repeated,
+             [repeated[0], repeated[2], repeated[1], repeated[3]], "Packet decode timestamps"),
+            ("same packets in a different read order", [(0, 0), (120, 40), (40, 80), (80, 120)],
+             [(0, 0), (40, 80), (80, 120), (120, 40)], None),
             ("missing source occurrence", repeated, [repeated[0], repeated[1], repeated[-1]], "Source packet timestamps"),
             ("unmatched output occurrence", [repeated[0], repeated[1], repeated[-1]], repeated, "Presentation timestamps"),
             ("changed comparable DTS", common, [*common[:2], (1001, 1100), common[3]], "Packet decode timestamps"),
             ("missing MKV DTS", repeated, [repeated[0], (1000, None), repeated[2], repeated[3]], None),
+            ("known DTS on different packets", [(0, 0), (10, None)], [(0, None), (10, 10)],
+             "Known decode timestamps could not be compared"),
+            ("known DTS only outside the matched window", [(0, 0)], [(0, None), (40, 40)],
+             "Known decode timestamps could not be compared"),
+            ("last DTS unavailable", [(0, 0), (40, 40)], [(0, 0), (40, None)], None),
+            ("no output DTS", [(0, 0), (40, 40)], [(0, None), (40, None)], None),
+            ("no source DTS", [(0, None), (40, None)], [(0, 0), (40, 40)], None),
             ("optional leading output", border, extra, None),
+            ("complete shifted group before a distant surplus", [(0, -4), (1, 0), (10, 10)],
+             [(1, -4), (2, 0), (10, 10), (10, 10)], None),
+            ("displaced output pairs", shifted, surplus, None),
+            ("displaced source pairs", surplus, shifted, None),
             ("optional leading source", extra, border, None),
             ("optional trailing output", [(0, 0), (8, 8), (10, 10)], [(0, 0), (8, 8), (9, 9), (10, 10)], None),
             ("optional pair needed for inner coverage", [(0, 0), (2, 2), (3, 3), (10, 10)],
@@ -1172,6 +1848,12 @@ class MediaValidationTests(unittest.TestCase):
              [(0, 0), (1, 5), (2, 2), (5, 5)], "cannot be attributed"),
             ("distant forced DTS independent of the edge", [(0, 0), (1, 1), (5, 5), (10, 5), (11, 9), (20, 20)],
              [(0, 0), (1, 1), (2, 2), (5, 5), (10, 5), (11, 9), (20, 20)], None),
+            ("upper ambiguity boundary", [(0, 0), (1, 2), (5, 5)],
+             [(0, 0), (1, 1), (2, 2), (5, 5)], "cannot be attributed"),
+            ("lower ambiguity boundary", [(0, 0), (1, 1), (5, 5)],
+             [(0, 0), (1, 2), (2, 2), (5, 5)], "cannot be attributed"),
+            ("expired maximum decode timestamp", [(0, 2), (1, 1), (5, 5)],
+             [(0, 1), (1, 1), (2, 0), (5, 5)], None),
             ("no shared packet", [(0, 0)], [(3, 3)], "Source packet timestamps"),
         )
 
@@ -1190,18 +1872,125 @@ class MediaValidationTests(unittest.TestCase):
                         MEDIA.compare_clocks([stream], evidence(final), [stream], evidence(original))
 
 
+    def test_exact_pts_with_a_surplus_on_either_edge(self) -> None:
+        # An exact match can use the second occurrence. Choosing the first
+        # would strand the preceding, shifted packet on the other side.
+        stream = {"index": 0, "codec_name": "h264", "time_base": "1/1000"}
+
+        def evidence(rows):
+            return {"0": {"first_pts_time": rows[0][0], "end": "9", "tail_complete": True,
+                          "terminal_packet": {"pts": "9", "dts": "9"},
+                          "head_timestamps": [{"pts": p, "dts": d} for p, d in rows]}}
+
+        short = [("0.001", "0"), ("0.001", "0")]
+        long = [("0", "-0.001"), ("0", "0"), ("0.001", "0")]
+        missing = [("0", None), ("0", None), ("0.001", "0")]
+        for left, right in ((short, long), (long, short), (short, missing), (missing, short)):
+            for changed in (False, True):
+                with self.subTest(first=left, changed=changed):
+                    before, after = evidence(left), evidence(right)
+                    if changed:
+                        after["0"]["head_timestamps"][-1]["dts"] = "-0.003"
+                        with self.assertRaisesRegex(MEDIA.MediaError, "Packet decode timestamps"):
+                            MEDIA.compare_clocks([stream], after, [stream], before)
+                    else:
+                        MEDIA.compare_clocks([stream], after, [stream], before)
+
+        # Both 0 ms packets are eligible for the shifted pair. Choosing the
+        # first would hide the conflicting second decode timestamp.
+        conflict = [("0", "-0.003"), ("0", "-0.001"), ("0.001", "0")]
+        tied = [("0.001", "-0.003"), ("0.001", "0")]
+        for left, right in ((conflict, tied), (tied, conflict)):
+            with self.subTest(first=left), self.assertRaisesRegex(MEDIA.MediaError, "cannot be attributed"):
+                MEDIA.compare_clocks([stream], evidence(right), [stream], evidence(left))
+
+    def test_shorter_initial_packet_read_cannot_hide_a_lost_suffix(self) -> None:
+        stream = {"index": 0, "codec_name": "aac", "codec_type": "audio", "time_base": "1/1000"}
+
+        def evidence(points):
+            return {"0": {"first_pts_time": points[0], "end": "20", "tail_complete": True,
+                          "terminal_packet": {"pts": "19.98", "dts": "19.98"},
+                          "head_timestamps": [{"pts": p, "dts": p} for p in points]}}
+
+        for shorter, longer, valid in (
+                (["0"], ["0", "2", "4"], False),
+                (["0", "0.02", "0.04"], ["0", "0.02", "0.04", "0.06", "4.999"], False),
+                (["1", "3"], ["1", "3", "5.997"], False),
+                (["1", "3"], ["1", "3", "5.998"], True),
+                (["0", "4.98"], ["0", "4.98", "4.999"], True),
+                (["0", "4.9"], ["0", "4.9", "4.999", "4.95"], True),
+                (["0.001", "3"], ["0", "3", "4.998"], True),
+                (["0", "2.5"], ["0", "2.5", "2.501", "4.999"], True),
+                (["0", "2.5"], ["0", "2.5", "2.502", "4.999"], False),
+                (["0", "2.5"], ["0", "2.5", "2.501"], True)):
+            for before, after in ((shorter, longer), (longer, shorter)):
+                with self.subTest(before=before, after=after):
+                    if valid:
+                        MEDIA.compare_clocks([stream], evidence(after), [stream], evidence(before))
+                    else:
+                        with self.assertRaisesRegex(MEDIA.MediaError, "initial packet window ends early"):
+                            MEDIA.compare_clocks([stream], evidence(after), [stream], evidence(before))
+
     def test_saved_packet_window_rejects_invalid_pts_and_present_dts(self) -> None:
         stream = {"index": 0, "codec_name": "aac", "time_base": "1/1000"}
         good = {"0": {"first_pts_time": "5", "end": "9", "tail_complete": True,
                       "terminal_packet": {"pts": "9"}, "head_timestamps": [{"pts": "5", "dts": None}]}}
         for field in ("pts", "dts"):
-            for value in ("invalid", "NaN", "1e999999", True):
+            for value in ("invalid", "NaN", "1e999999", True, "", False):
                 for side in (0, 1):
                     with self.subTest(field=field, value=value, side=side):
                         samples = [copy.deepcopy(good), copy.deepcopy(good)]
                         samples[side]["0"]["head_timestamps"][0][field] = value
                         with self.assertRaisesRegex(MEDIA.MediaError, "initial packet clock"):
                             MEDIA.compare_clocks([stream], samples[0], [stream], samples[1])
+
+    def test_terminal_clock_failures_precede_boundary_exceptions(self) -> None:
+        source = {"index": 0, "codec_type": "video", "codec_name": "h264", "time_base": "1/1000"}
+        output = dict(source, codec_name="hevc", time_base="1/500")
+        before = {"first_pts_time": "0", "end": "10", "tail_complete": True,
+                  "terminal_packet": {"pts": "9", "dts": "NaN"}, "head_timestamps": [{"pts": "0"}]}
+        after = dict(before, first_pts_time=None, end=None, tail_complete=False,
+                     terminal_packet={"pts": "9.002", "dts": "9.002"})
+        # Repair one fault at a time. Fixing the invalid source DTS exposes the output DTS shift.
+        for record, key, value, reason in (
+                (output, "codec_name", "h264", "Codec changed during the copy-only assembly"),
+                (after, "tail_complete", True, "Source or output has no complete end-of-stream packet evidence"),
+                (output, "time_base", "1/1000", "Stream time base is too coarse for millisecond verification"),
+                (after["terminal_packet"], "pts", "9", "The terminal packet presentation timestamps changed or are unavailable"),
+                (before["terminal_packet"], "dts", "9", "Invalid terminal packet decode timestamp"),
+                (after["terminal_packet"], "dts", "9", "The terminal packet decode timestamps changed"),
+                (after, "first_pts_time", "0.002", "Output video beginning timestamp is unavailable"),
+                (after, "first_pts_time", "0", "Output video timestamps changed at the beginning (2.000 ms difference from the source clock)"),
+                (after, "end", "10.003", "Output video end timestamp is unavailable"),
+                (after, "end", "10", "Output video timestamps changed at the end (3.000 ms difference from the source clock)")):
+            with (self.subTest(reason=reason),
+                  mock.patch.object(MEDIA, "rounded_video_end", wraps=MEDIA.rounded_video_end) as video,
+                  mock.patch.object(MEDIA, "aac_partial_terminal_frame", wraps=MEDIA.aac_partial_terminal_frame) as aac):
+                variants = [after]
+                if key != "end":
+                    start = after[key] if key == "first_pts_time" else "0.002"
+                    variants.append(dict(after, first_pts_time=start, end="10.003"))
+                for candidate in variants:
+                    with self.assertRaises(MEDIA.MediaError) as failure:
+                        MEDIA.compare_clocks([output], {"0": candidate}, [source], {"0": before})
+                    self.assertEqual(str(failure.exception), reason)
+                expected_calls = int(key == "end" and after["end"] is not None)
+                self.assertEqual((video.call_count, aac.call_count), (expected_calls, expected_calls))
+            record[key] = value
+        MEDIA.compare_clocks([output], {"0": after}, [source], {"0": before})
+
+    def test_terminal_packet_must_be_an_object_on_both_sides(self) -> None:
+        stream = {"index": 0, "codec_name": "aac", "time_base": "1/1000"}
+        good = {"0": {"first_pts_time": "5", "end": "9", "tail_complete": True,
+                      "terminal_packet": {"pts": "9"}, "head_timestamps": [{"pts": "5"}]}}
+        MEDIA.compare_clocks([stream], good, [stream], good)
+        for side in (0, 1):
+            for value in (None, {}, [], [{}], "packet", True, 1):
+                with self.subTest(side=side, packet=value):
+                    samples = [copy.deepcopy(good), copy.deepcopy(good)]
+                    samples[side]["0"]["terminal_packet"] = value
+                    with self.assertRaisesRegex(MEDIA.MediaError, "terminal packet presentation timestamps"):
+                        MEDIA.compare_clocks([stream], samples[0], [stream], samples[1])
 
     def test_terminal_dts_may_be_absent_but_must_be_valid_when_present(self) -> None:
         stream = {"index": 0, "codec_name": "aac", "time_base": "1/1000"}
@@ -1214,11 +2003,56 @@ class MediaValidationTests(unittest.TestCase):
             MEDIA.compare_clocks([stream], samples[0], [stream], samples[1])
             terminal["dts"] = None
             MEDIA.compare_clocks([stream], samples[0], [stream], samples[1])
-            for value in ("NaN", True, "1e999999"):
+            for value in ("NaN", True, "1e999999", "", False):
                 with self.subTest(side=side, value=value):
                     terminal["dts"] = value
                     with self.assertRaisesRegex(MEDIA.MediaError, "terminal packet decode timestamp"):
                         MEDIA.compare_clocks([stream], samples[0], [stream], samples[1])
+
+    def test_fractional_video_end_needs_the_same_packet_and_exact_tick_rounding(self) -> None:
+        source = {"index": 0, "codec_type": "video", "codec_name": "h264", "time_base": "1/24000"}
+        output = dict(source, time_base="1/1000")
+        before = {"first_pts_time": "0", "head_timestamps": [{"pts": "0", "dts": "0"}],
+                  "tail_complete": True, "end": "2.711041", "declared_end": "2.711042",
+                  "terminal_packet": {"pts": "2.669333", "dts": "2.544208", "duration": "0.041708",
+                                      "size": "591", "data_hash": "SHA256:" + "b" * 64}}
+        after = copy.deepcopy(before)
+        after.update(end="2.710000", declared_end="2.711000")
+        after["terminal_packet"].update(pts="2.669000", dts="2.544000", duration="0.041000")
+        with self.subTest(case="rounded PTS and truncated duration"):
+            MEDIA.compare_clocks([output], {"0": after}, [source], {"0": before})
+        with (mock.patch.dict(before["terminal_packet"], tied_pts=False),
+              mock.patch.dict(after["terminal_packet"], tied_pts=False)):
+            MEDIA.compare_clocks([output], {"0": after}, [source], {"0": before})
+        for side in (0, 1):
+            for field, value in (("tied_pts", True), ("tied_pts", None), ("tied_pts", 0), ("size", 7),
+                                 ("data_hash", "SHA256:" + "c" * 64), ("duration", None), ("dts", None)):
+                with self.subTest(side=side, field=field, value=value):
+                    old, new = copy.deepcopy(before), copy.deepcopy(after)
+                    (old, new)[side]["terminal_packet"][field] = value
+                    with self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
+                        MEDIA.compare_clocks([output], {"0": new}, [source], {"0": old})
+        # Missing packet durations are recorded as zero, not a measured truncation.
+        old = dict(before, end="2.670233", declared_end="2.670",
+                   terminal_packet=dict(before["terminal_packet"], duration="0.0009"))
+        new = dict(after, end="2.669", declared_end="2.6695",
+                   terminal_packet=dict(after["terminal_packet"], duration="0"))
+        with self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
+            MEDIA.compare_clocks([output], {"0": new}, [source], {"0": old})
+        for field, value in (("end", "2.709041"), ("declared_end", "2.714"), ("declared_end", None)):
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
+                MEDIA.compare_clocks([output], {"0": dict(after, **{field: value})}, [source], {"0": before})
+        for pts, duration in (("2.6688", "0.041"), ("2.669", "0.0407"), ("2.669", "0.04099"),
+                              ("2.66898", "0.041")):
+            new = copy.deepcopy(after)
+            new["terminal_packet"].update(pts=pts, duration=duration)
+            new["end"] = str(Decimal(pts) + Decimal(duration))
+            with self.subTest(pts=pts, duration=duration), self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
+                MEDIA.compare_clocks([output], {"0": new}, [source], {"0": before})
+        for kind in ("audio", "video"):
+            stream = dict(output, codec_type=kind, time_base="1/2000" if kind == "video" else "1/1000")
+            with self.subTest(kind=kind), self.assertRaises(MEDIA.MediaError):
+                MEDIA.compare_clocks([stream], {"0": after}, [dict(source, codec_type=kind)], {"0": before})
 
     def test_incomplete_tail_observation_cannot_prove_eof(self) -> None:
         self.probe["packet_evidence"]["0"]["tail_complete"] = False
@@ -1229,11 +2063,15 @@ class MediaValidationTests(unittest.TestCase):
         stream = {"index": 0, "codec_type": "audio", "codec_name": "aac", "time_base": "1/1000"}
         before = {"0": {"first_pts_time": "5", "end": "96", "tail_complete": True,
                         "terminal_packet": {"pts": "95.98", "dts": "95.98"}}}
-        after = {"0": dict(before["0"], end="84.7")}
-        with self.assertRaises(MEDIA.MediaError) as failure:
-            MEDIA.compare_clocks([stream], after, [stream], before)
-        self.assertEqual(str(failure.exception),
-                         "Output audio timestamps changed at the end (11300.000 ms difference from the source clock)")
+        for kind, end, label, difference in (
+                ("audio", "84.7", "audio", "11300.000"),
+                (None, "1096", "media", "1000000.000"),
+                ([], "1096.0000001", "media", "more than 1000000")):
+            after = {"0": dict(before["0"], end=end)}
+            with self.subTest(end=end), self.assertRaises(MEDIA.MediaError) as failure:
+                MEDIA.compare_clocks([dict(stream, codec_type=kind)], after, [stream], before)
+            self.assertEqual(str(failure.exception),
+                             f"Output {label} timestamps changed at the end ({difference} ms difference from the source clock)")
 
     def test_terminal_presentation_clock_requires_measured_pts(self) -> None:
         original = dict(index=0, codec_type="audio", codec_name="aac", sample_rate="48000", time_base="1/48000")
@@ -1267,6 +2105,44 @@ class MediaValidationTests(unittest.TestCase):
         self.assertEqual(reference["terminal_packet"]["pts"], "5")
         self.assertTrue(MEDIA.aac_partial_terminal_frame(original, current, reference, remux, tick))
         MEDIA.compare_clocks([current], {"0": remux}, [original], {"0": reference})
+
+        for side, sample in (("source", reference), ("output", remux)):
+            for count in (2, "3", 3.0):
+                with self.subTest(side=side, count=count), mock.patch.dict(sample, duration_packet_count=count):
+                    with self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
+                        MEDIA.compare_clocks([current], {"0": remux}, [original], {"0": reference})
+
+        # A preceding packet can end later than the packet with the last PTS.
+        for previous, pts, duration, boundary, outside in (
+                ("4.978", "4.999", "0.0005", "4.999", "4.998999"),
+                ("5.0005", "5.001", "0.0195", "5.021", "5.021001")):
+            with self.subTest(declared_end=boundary):
+                packets = [dict(tail[0], pts_time=t, dts_time=t, duration_time="0.021") for t in ("4.96", previous)]
+                packets.append(dict(tail[-1], pts_time=pts, dts_time=pts, duration_time=duration))
+                source = observe(original, packets, boundary)
+                MEDIA.compare_clocks([current], {"0": remux}, [original], {"0": source})
+                source["declared_end"] = outside
+                with self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
+                    MEDIA.compare_clocks([current], {"0": remux}, [original], {"0": source})
+
+        # A partial frame must be uniquely identifiable. An earlier tie
+        # disappears when a later maximum arrives, even in decode order.
+        earlier = observe(original, [old[0], old[0], old[2], old[1]], "5.005")
+        self.assertTrue(MEDIA.aac_partial_terminal_frame(original, current, earlier, remux, tick))
+        for side, stream, packets, duration in (("source", original, old, "5.005"),
+                                                ("output", current, tail, "5.020")):
+            for other_hash in (digest, "SHA256:" + "b" * 64):
+                extra = dict(packets[-1], data_hash=other_hash, pts_time="5.000")
+                for first in (False, True):
+                    with self.subTest(side=side, identical=other_hash == digest, first=first):
+                        sample = [extra, *packets] if first else [*packets, extra]
+                        tied = observe(stream, sample, duration)
+                        before = tied if side == "source" else reference
+                        after = tied if side == "output" else remux
+                        self.assertFalse(MEDIA.aac_partial_terminal_frame(original, current, before, after, tick))
+                        with self.assertRaisesRegex(MEDIA.MediaError, "audio timestamps changed at the end"):
+                            MEDIA.compare_clocks([current], {"0": after}, [original], {"0": before})
+                        MEDIA.compare_clocks([stream], {"0": tied}, [stream], {"0": tied})
         for position in (0, -1):
             for missing in (None, "N/A"):
                 with self.subTest(position=position, missing=missing):
@@ -1295,6 +2171,45 @@ class MediaValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(MEDIA.MediaError, "presentation timestamps"):
             MEDIA.compare_clocks([video], {"0": good_video}, [video], {"0": uncertain_video})
 
+    def test_aac_short_last_frame_can_include_matching_codec_padding(self) -> None:
+        source = {"index": 0, "codec_type": "audio", "codec_name": "aac", "sample_rate": "48000",
+                  "initial_padding": 1024, "time_base": "1/48000"}
+        output = dict(source, time_base="1/1000")
+        before = {"first_pts_time": "-0.021333", "tail_complete": True,
+                  "head_timestamps": [{"pts": "-0.021333", "dts": "-0.021333"}],
+                  "end": "2.005375", "declared_end": "2.005375", "duration_packet_count": 95,
+                  "nominal_packet_duration": "0.021333", "terminal_packet": {
+                      "pts": "2.005333", "dts": "2.005333", "duration": "0.000042",
+                      "size": 4, "data_hash": "SHA256:" + "f" * 64}}
+        after = copy.deepcopy(before)
+        after.update(first_pts_time="-0.021", end="2.026", declared_end="2.047",
+                     nominal_packet_duration="0.021", head_timestamps=[{"pts": "-0.021", "dts": "-0.021"}])
+        after["terminal_packet"].update(pts="2.005", dts="2.005", duration="0.021")
+        for start in (None, "-0.513", "0.979"):
+            with self.subTest(start=start):
+                left, right = copy.deepcopy(before), copy.deepcopy(after)
+                if start is not None:
+                    for side in (left, right):
+                        side.update(first_pts_time=start, head_timestamps=[{"pts": start, "dts": start}])
+                MEDIA.compare_clocks([output], {"0": right}, [source], {"0": left})
+
+        # At 48 kHz, 24 samples are half a Matroska tick. A 25th precludes the extra delay.
+        def frame(duration, end):
+            packet = dict(before["terminal_packet"], duration=duration)
+            return {"0": dict(before, terminal_packet=packet, end=end, declared_end=end)}
+
+        MEDIA.compare_clocks([output], {"0": after}, [source], frame("0.000500", "2.005833"))
+        with self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
+            MEDIA.compare_clocks([output], {"0": after}, [source], frame("0.000521", "2.005854"))
+
+        for padding in (None, 0, 1023, 43200, True, 1024.0, "N/A"):
+            with self.subTest(padding=padding), self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
+                MEDIA.compare_clocks([dict(output, initial_padding=padding)], {"0": after}, [source], {"0": before})
+        for padding, end in ((1024, "2.050"), (43200, "2.926"), (0, "2.047")):
+            with self.subTest(padding=padding, end=end), self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
+                MEDIA.compare_clocks([dict(output, initial_padding=padding)], {"0": dict(after, declared_end=end)},
+                                     [dict(source, initial_padding=padding)], {"0": before})
+
     def test_aac_partial_terminal_frame_requires_identity_and_bounded_duration(self) -> None:
         original = {"index": 0, "codec_type": "audio", "codec_name": "aac", "sample_rate": "44100", "time_base": "1/44100"}
         current = dict(original, time_base="1/1000")
@@ -1312,12 +2227,24 @@ class MediaValidationTests(unittest.TestCase):
             self.assertTrue(MEDIA.aac_partial_terminal_frame(original, current, before["0"], after["0"],
                                                             MEDIA.clock_tolerance(current, original)))
             MEDIA.compare_clocks([current], after, [original], before)
-        for field, value in (("pts", "1.000458"), ("dts", "1.000458"), ("dts", None), ("size", "49"),
+        unknown = dict(before["0"], end="0.998458", declared_end="0.999",
+                       terminal_packet=dict(before["0"]["terminal_packet"], duration="0"))
+        with self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
+            MEDIA.compare_clocks([current], after, [original], {"0": unknown})
+        old = dict(before["0"], end="0.002", declared_end="0.002",
+                   terminal_packet=dict(before["0"]["terminal_packet"], pts="0.000458", dts="0.000458"))
+        new = dict(after["0"], end="0.023", declared_end="0.023",
+                   terminal_packet=dict(after["0"]["terminal_packet"], pts="0", dts="0"))
+        MEDIA.compare_clocks([current], {"0": new}, [original], {"0": old})
+        for field, value in (("pts", "1.000458"), ("pts", "0.997"), ("dts", "1.000458"), ("dts", None), ("size", "49"),
                              ("data_hash", "SHA256:" + "b" * 64), ("duration", "1")):
             candidate = copy.deepcopy(after)
             candidate["0"]["terminal_packet"][field] = value
-            with self.subTest(field=field), self.assertRaises(MEDIA.MediaError):
-                MEDIA.compare_clocks([current], candidate, [original], before)
+            with self.subTest(field=field, value=value):
+                self.assertFalse(MEDIA.aac_partial_terminal_frame(original, current, before["0"], candidate["0"],
+                                                                  MEDIA.clock_tolerance(current, original)))
+                with self.assertRaises(MEDIA.MediaError):
+                    MEDIA.compare_clocks([current], candidate, [original], before)
         candidate = copy.deepcopy(after)
         candidate["0"]["declared_end"] = "1.010"
         with self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
@@ -1335,6 +2262,31 @@ class MediaValidationTests(unittest.TestCase):
                 with self.subTest(source=source, result=result), self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
                     MEDIA.compare_clocks([current], right, [original], left)
 
+    def test_packet_sections_are_optional_arrays_in_both_windows(self) -> None:
+        packet = {"pts_time": "1", "dts_time": "1", "size": "40"}
+        valid = json.dumps({"packets": [packet]}).encode()
+        stream = {"index": 7, "duration": "1"}
+
+        def observe():
+            return MEDIA.stream_evidence(Path("fixture"), stream, {}, Decimal("1"))
+
+        for value in (None, 1, False, "", {}, {"size": "40"}):
+            malformed = json.dumps({"packets": value}).encode()
+            for window, replies in (("tail", [malformed, valid]), ("head", [valid, malformed])):
+                with (self.subTest(value=value, window=window),
+                      mock.patch.object(MEDIA, "run_media_tool", side_effect=replies) as tool):
+                    with self.assertRaisesRegex(MEDIA.MediaError, "^Media probe returned an invalid packet array$"):
+                        observe()
+                    self.assertEqual(tool.call_count, 1 if window == "tail" else 2)
+        with mock.patch.object(MEDIA, "run_media_tool", return_value=b"[]"):
+            with self.assertRaisesRegex(MEDIA.MediaError, r"^Media probe returned an invalid object\Z"):
+                observe()
+        for empty in (b"{}", b"\xef\xbb\xbf{}", b'{"packets":[]}'):
+            with self.subTest(empty=empty), mock.patch.object(MEDIA, "run_media_tool", side_effect=[empty, valid]):
+                evidence = observe()
+                self.assertEqual(evidence["count"], 0)
+                self.assertIsNone(evidence["terminal_packet"])
+
     def test_packet_clock_evidence_requires_whole_bytes(self) -> None:
         valid = {"pts_time": "1", "dts_time": "1", "size": "40"}
         empty = dict(valid, pts_time="0", size="0")
@@ -1346,13 +2298,48 @@ class MediaValidationTests(unittest.TestCase):
                 replies.append((stream["index"], r"%\+0*5(?:\.0+)?", {"packets": head}))
             return fixture_probe(Path("fixture"), *replies)
 
-        with samples([empty, valid], [empty, valid]):
+        dts_only = {"dts_time": "0.00", "size": "40"}
+        head = [empty, valid, dts_only, dict(valid, pts_time="0.0", dts_time="0"), dict(valid, pts_time="0")]
+        with samples([empty, valid], head):
             evidence = MEDIA.stream_evidence(Path("fixture"), stream, {}, Decimal("1"))
         self.assertEqual(evidence["count"], 1)
-        self.assertEqual(evidence["first_pts_time"], "1")
-        self.assertEqual(evidence["head_timestamps"], [{"pts": "1", "dts": "1"}])
+        self.assertEqual((evidence["first_pts_time"], evidence["first_dts_time"]), ("0.0", "0.00"))
+        self.assertEqual(evidence["head_timestamps"], [{"pts": "1", "dts": "1"}, {"pts": "0.0", "dts": "0"},
+                                                       {"pts": "0", "dts": "1"}])
         self.assertEqual(evidence["terminal_packet"]["size"], "40")
-        for invalid in (True, "0.5", None, "2147483648"):
+        self.assertEqual((evidence["nominal_packet_duration"], evidence["duration_packet_count"]), (None, 0))
+
+        for dts, refusal in (("0", "no initial packet timestamp"), ("invalid", "Invalid packet decode timestamp")):
+            with (self.subTest(dts=dts), samples([valid], [dict(dts_only, dts_time=dts)]),
+                  self.assertRaisesRegex(MEDIA.MediaError, refusal)):
+                MEDIA.stream_evidence(Path("fixture"), stream, {}, Decimal("1"))
+
+        zero = dict(valid, pts_time="0", dts_time="-0.04", duration_time="0.04")
+        with samples([zero], [empty, valid]):
+            packet = MEDIA.stream_evidence(Path("fixture"), stream, {}, Decimal("1"))
+        self.assertEqual((packet["end"], packet["count"], packet["duration_packet_count"]), ("0.04", 1, 1))
+        self.assertEqual(packet["first_pts_time"], "1")
+        self.assertEqual(packet["head_timestamps"], [{"pts": "1", "dts": "1"}])
+
+        # Only timed payloads with positive durations contribute to the upper median.
+        tail = [dict(valid, duration_time="0.020"), dict(empty, duration_time="5"),
+                dict(valid, duration_time="0.01"), dict(valid, duration_time="0"),
+                dict(valid, duration_time="0.005"), valid,
+                dict(valid, duration_time="0.02"), {"size": "40", "duration_time": "5"}]
+        with samples(tail, [valid]):
+            packet = MEDIA.stream_evidence(Path("fixture"), stream, {}, Decimal("1"))
+        self.assertEqual((packet["nominal_packet_duration"], packet["duration_packet_count"]), ("0.020", 4))
+        self.assertEqual(packet["count"], 6)
+        self.assertIsNone(packet["terminal_packet"])
+
+        # Reject a malformed nonterminal decode time before reading the initial window.
+        malformed = dict(valid, pts_time="0", dts_time="invalid")
+        with samples([malformed, valid], None):
+            with self.assertRaisesRegex(MEDIA.MediaError, r"^Invalid packet decode timestamp\Z"):
+                MEDIA.stream_evidence(Path("fixture"), stream, {}, Decimal("1"))
+        for size in ("0000000040", 2147483647, "2147483647"):
+            self.assertEqual(MEDIA.packet_bytes({"size": size}), int(size))
+        for invalid in (True, "0.5", None, "2147483648", -1, 1.0, "", "４０", "4_0", "00000000040", "40\n", "+40"):
             malformed = dict(valid, size=invalid)
             for tail, head in (([valid, malformed], None), ([valid], [valid, malformed])):
                 with (self.subTest(value=invalid, bad_tail=head is None), samples(tail, head),
@@ -1393,8 +2380,8 @@ class MediaValidationTests(unittest.TestCase):
             self.assertFalse(aac_declared_end_matches_packets(before, dict(after, declared_end=declared_end), timestamps, allowance))
         self.assertFalse(aac_declared_end_matches_packets(before, after, [], allowance))
         self.assertFalse(aac_declared_end_matches_packets(before, after, [MEDIA.Decimal("0"), timestamps[1]], allowance))
-        # The nominal-frame exception permits only its original or new end;
-        # a changed packet end cannot borrow the preserved-frame span rule.
+        # Without measured codec padding a changed packet end cannot
+        # borrow the preserved-frame span rule.
         normalized = dict(after, end="1.021", declared_end="1.044")
         self.assertFalse(aac_declared_end_matches_packets(before, normalized, timestamps, allowance))
         for declared_end in ("1", "1.021"):
@@ -1518,6 +2505,33 @@ class MediaValidationTests(unittest.TestCase):
                         for descriptor, acquired in claimed:
                             close_test_media_residue(descriptor, acquired)
 
+    def test_private_json_checks_growth_after_close(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "data.json"
+            path.write_bytes(b"{}")
+            path.chmod(0o600)
+            real_fstat, real_close = os.fstat, os.close
+            failure = OSError(errno.EIO, "fixture")
+
+            def grow_after_stat(fd):
+                metadata = real_fstat(fd)
+                with path.open("ab") as extra:
+                    extra.write(b" ")
+                return metadata
+
+            def fail_close(fd):
+                real_close(fd)
+                raise failure
+
+            with mock.patch.object(MEDIA, "MAX_JSON_BYTES", 2), \
+                    mock.patch.object(MEDIA.os, "fstat", side_effect=grow_after_stat):
+                with self.assertRaisesRegex(MEDIA.MediaError, r"^Validation input exceeds the size limit\Z"):
+                    MEDIA.read_private_json(path)
+                path.write_bytes(b"{}")
+                with mock.patch.object(MEDIA.os, "close", side_effect=fail_close), self.assertRaises(OSError) as caught:
+                    MEDIA.read_private_json(path)
+                self.assertIs(caught.exception, failure)
+
     def test_private_json_refuses_symlinks_and_public_files(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1528,9 +2542,17 @@ class MediaValidationTests(unittest.TestCase):
                 MEDIA.read_private_json(data)
             data.chmod(0o600)
             self.assertEqual(MEDIA.read_private_json(data), {})
+            for payload in (b"[]", b"null"):
+                data.write_bytes(payload)
+                with self.subTest(payload=payload), self.assertRaisesRegex(
+                    MEDIA.MediaError, r"^Validation input must be a JSON object\Z"
+                ):
+                    MEDIA.read_private_json(data)
             arguments = ["-show_streams", "fixture.mkv"]
             for key, duplicated in (
+                ("array", b'[{"a":1,"a":2}]'),
                 ("language", b'{"streams":[{"tags":{"language":"deu","language":"jpn"}}]}'),
+                ("truncated", b'{"streams":[{"a":1,"a":2}'),
                 ("tags", b'{"streams":[{"tags":{"language":"deu"},"tags":{"language":"jpn"}}]}'),
             ):
                 data.write_bytes(duplicated)
@@ -1539,7 +2561,7 @@ class MediaValidationTests(unittest.TestCase):
                 with mock.patch.object(MEDIA, "run_media_tool", return_value=duplicated) as tool:
                     with self.subTest(origin="probe", key=key), self.assertRaisesRegex(MEDIA.MediaError, "duplicate JSON"):
                         MEDIA.run_probe(arguments)
-                    tool.assert_called_once_with("ffprobe", [*arguments, "-of", "json"])
+                    tool.assert_called_once_with("ffprobe", [*arguments, "-of", "json"], timeout=15)
             alias = root / "alias.json"
             alias.symlink_to(data)
             with self.assertRaises(OSError) as caught:
@@ -1604,7 +2626,7 @@ class MediaValidationTests(unittest.TestCase):
                                           "parent_identity": [parent.st_dev, parent.st_ino]})
             paths[1].unlink()
             paths[1].symlink_to(paths[0])
-            with mock.patch.object(MEDIA, "validate_component_records", return_value=paths):
+            with mock.patch.object(MEDIA, "validate_component_records", return_value=(paths, [])):
                 with self.assertRaisesRegex(MEDIA.MediaError, "identity changed"):
                     MEDIA.cleanup_components(records, self.expected, {})
             self.assertTrue(paths[0].is_file())
@@ -1620,7 +2642,7 @@ class MediaValidationTests(unittest.TestCase):
             parent = root.stat()
             records = {"files": [{"identity": MEDIA.file_identity(selected.stat()),
                                     "parent_identity": [parent.st_dev, parent.st_ino]}]}
-            with mock.patch.object(MEDIA, "validate_component_records", return_value=[selected]):
+            with mock.patch.object(MEDIA, "validate_component_records", return_value=([selected], [])):
                 for key, index, changed in (("identity", 2, True), ("identity", 2, 1.0),
                                             ("parent_identity", 0, float(parent.st_dev))):
                     with self.subTest(key=key, index=index, changed=changed):
@@ -1652,7 +2674,7 @@ class MediaValidationTests(unittest.TestCase):
                     def late_close(fd):
                         real_close(fd)
                         raise secondary
-                    with (mock.patch.object(MEDIA, "validate_component_records", return_value=[path]),
+                    with (mock.patch.object(MEDIA, "validate_component_records", return_value=([path], [])),
                           mock.patch.object(os, "close", side_effect=late_close) as closed,
                           mock.patch.object(os, "unlink", side_effect=primary if fault == "unlink" else os.unlink),
                           self.assertRaises((MEDIA.MediaError, OSError)) as caught):
@@ -1764,6 +2786,13 @@ URL_HOST=arte.tv
 validate_mode_selection
 printf '%s|%s|%s\n' "${ARTE_PRESET}" "${ARTE_NO_SUBTITLES}" "${ARTE_ENABLED}"
 if [[ ${MODE} == audio ]]; then [[ ${ARTE_AUDIO_ONLY} == true ]]; fi
+if [[ ${ARTE_ENABLED} == true ]]; then
+    PRIVATE_ARIA2_METADATA='test metadata' PROCESS_SUPERVISOR=supervisor ARTE_TRACKS_HELPER=tracks
+    print_human_line() { :; }
+    run_supervised_command() { [[ ${14} == catalogue ]] || exit 99; DOWNLOAD_STATUS=0; }
+    python3() { printf '%s\0' "$@"; exit 0; }
+    prepare_arte_selection
+fi
 '''
         cases = [
             (["--tracks-auto"], 0, "auto|false|true"),
@@ -1779,12 +2808,24 @@ if [[ ${MODE} == audio ]]; then [[ ${ARTE_AUDIO_ONLY} == true ]]; fi
             (["--mode", "audio"], 0, "|false|false"),
             ([], 0, "auto|true|true"),
         ]
+        selections = {
+            "auto|false|true": ["--audio-mode", "auto", "--subtitle-mode", "auto"],
+            "auto|true|true": ["--audio-mode", "auto", "--subtitle-mode", "none"],
+            "all|true|true": ["--audio-mode", "all", "--subtitle-mode", "none"],
+            "all|false|true": ["--audio-mode", "all", "--subtitle-mode", "all"],
+            "original-fr|false|true": ["--preset", "original-fr"],
+        }
         for arguments, status, output in cases:
             with self.subTest(arguments=arguments):
                 result = subprocess.run(["bash", "-s", "--", *arguments, "https://www.arte.tv/video"],
                                         input=source + program, text=True, capture_output=True, timeout=5)
                 self.assertEqual(result.returncode, status, result.stderr)
-                self.assertEqual(result.stdout.strip(), output)
+                expected = output + "\n" if output else ""
+                if output in selections:
+                    expected += "\0".join(["-I", "-B", "tracks", "select", "--catalogue",
+                                          "test metadata/arte-catalogue.json", *selections[output],
+                                          "--output", "test metadata/arte-selection.json", ""])
+                self.assertEqual(result.stdout, expected)
 
 
 def command(arguments: list[str], *, timeout: int = 30, **kwargs) -> subprocess.CompletedProcess:
@@ -2535,6 +3576,47 @@ if REAL_TOOLS:
             self.assertEqual(MEDIA.Decimal(after["target"]), MEDIA.Decimal("301"))
             self.assertEqual(MEDIA.Decimal(after["tail_seek"]), MEDIA.Decimal("296"))
             MEDIA.compare_clocks([current], {str(current["index"]): after}, [original], {str(original["index"]): before})
+
+        def test_fractional_frame_rates_survive_a_copy_remux(self) -> None:
+            for rate, frames, seconds in (("24000/1001", 65, 3), ("60000/1001", 63, 1)):
+                with self.subTest(rate=rate):
+                    source = self.root / f"fractional-{frames}.mp4"
+                    final = source.with_suffix(".mkv")
+                    command(["ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i",
+                             f"testsrc2=size=128x72:rate={rate}", "-frames:v", str(frames), "-an",
+                             "-c:v", "libx264", "-threads", "1", "-bf", "2", str(source)])
+                    command(["ffmpeg", "-v", "error", "-nostdin", "-copyts", "-i", str(source),
+                             "-map", "0", "-c", "copy", "-avoid_negative_ts", "disabled", str(final)])
+                    original, before = self.video_observation(source, seconds)
+                    current, after = self.video_observation(final, seconds)
+                    self.assertEqual(MEDIA.Decimal(before["end"]), self.full_video_end(source))
+                    self.assertEqual(MEDIA.Decimal(after["end"]), self.full_video_end(final))
+                    self.assertEqual(before["count"], frames)
+                    self.assertEqual(after["count"], frames)
+                    for key in ("size", "data_hash"):
+                        self.assertEqual(before["terminal_packet"][key], after["terminal_packet"][key])
+                    MEDIA.compare_clocks([current], {"0": after}, [original], {"0": before})
+
+        def test_aac_final_two_samples_survive_a_copy_remux(self) -> None:
+            source = self.root / "last-two.m4a"
+            final = self.root / "last-two.mkv"
+            command(["ffmpeg", "-v", "error", "-nostdin", "-f", "s16le", "-ar", "48000", "-ac", "1",
+                     "-i", "pipe:0", "-c:a", "aac", "-b:a", "64k", "-movie_timescale", "48000", str(source)],
+                    input=bytes(2 * (94 * 1024 + 2)))
+            command(["ffmpeg", "-v", "error", "-nostdin", "-copyts", "-i", str(source), "-map", "0",
+                     "-c", "copy", "-avoid_negative_ts", "disabled", "-map_metadata", "-1", str(final)])
+
+            def read(path):
+                probe = command(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(path)])
+                stream, = json.loads(probe.stdout)["streams"]
+                return stream, MEDIA.stream_evidence(path, stream, {"duration": 2}, Decimal(2))
+
+            original, before = read(source)
+            current, after = read(final)
+            self.assertLess(Decimal(before["terminal_packet"]["duration"]), Decimal("0.0005"))
+            self.assertEqual(before["count"], after["count"])
+            self.assertEqual(before["terminal_packet"]["data_hash"], after["terminal_packet"]["data_hash"])
+            MEDIA.compare_clocks([current], {"0": after}, [original], {"0": before})
 
         def test_partial_terminal_aac_frame_survives_two_copy_remuxes(self) -> None:
             source = self.root / "partial-frame.m4a"

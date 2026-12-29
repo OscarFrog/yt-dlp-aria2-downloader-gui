@@ -71,6 +71,10 @@ NO_REPLACE_UNSUPPORTED = frozenset(
 )
 
 
+class MachineOutputError(OSError):
+    """The helper could not deliver its reply to the calling process."""
+
+
 class PlanError(Exception):
     """Expected failure whose message contains only controlled diagnostic data."""
 
@@ -82,6 +86,10 @@ class PlanError(Exception):
         if diagnostic_id is not None:
             self.diagnostic_id = diagnostic_id
         self.errno_number = errno_number
+
+
+class LocalStorageRefused(PlanError):
+    """The inspected location is unsuitable for local processing."""
 
 
 class PublicationInterrupted(PlanError):
@@ -125,7 +133,7 @@ DIAGNOSTIC_ACTIONS = {
     "PUB_UNCERTAIN": "Inspect the destination and local recovery files before starting another download; do not delete uncertain files.",
     "PUB_INTERRUPTED": "Inspect any remaining media before deciding whether to start another download.",
     "PUB_UNSUPPORTED": "Choose a destination that supports atomic no-overwrite publication.",
-    "TEMPORARY_PRESERVED": "Inspect the destination temporary after consumers have stopped; do not remove an uncertain file automatically.",
+    "TEMPORARY_PRESERVED": "After consumers stop, inspect .yt-dlp-publish.*.partial in the destination before retrying.",
 }
 PUBLICATION_OPERATIONS = {
     "source-directory": "opening the local source directory",
@@ -148,6 +156,7 @@ PUBLICATION_OPERATIONS = {
     "close-temporary": "closing the destination copy",
     "close-source": "closing the local source",
     "directory-sync": "saving the published name in the destination directory",
+    "directory-close": "closing the publication directories",
     "handler-restoration": "restoring publication signal handlers",
 }
 
@@ -159,7 +168,7 @@ def diagnostic_errno(number: object) -> int | str:
 
 def render_diagnostic(identifier: str, message: str, *, severity: str = "Error",
                       errno_number: object = None, io_failure: bool = False,
-                      publication: tuple | None = None) -> None:
+                      publication: tuple | None = None, output_failure: bool = False) -> None:
     """Render controlled stderr data only; never select status or perform recovery."""
     if sys.stderr is None or getattr(sys.stderr, "closed", False) is True:
         return
@@ -177,7 +186,9 @@ def render_diagnostic(identifier: str, message: str, *, severity: str = "Error",
         fields.append("code=" + errno.errorcode.get(number, "UNKNOWN"))
     details = " (" + ", ".join(fields) + ")" if fields else ""
     print(f"{severity}: [{identifier}] {message}{details}", file=sys.stderr)
-    if io_failure or errno_number is not None:
+    if output_failure:
+        print("Cause: The helper could not write the result to standard output.", file=sys.stderr)
+    elif io_failure or errno_number is not None:
         causes = {
             errno.EIO: "The storage operation reported an input/output error.",
             errno.ESTALE: "The filesystem reported a stale handle; its visible state needs rechecking.",
@@ -191,7 +202,9 @@ def render_diagnostic(identifier: str, message: str, *, severity: str = "Error",
         }
         print("Cause: " + causes.get(number, "The cause of the operating-system failure is unknown."), file=sys.stderr)
     action = DIAGNOSTIC_ACTIONS[identifier]
-    if identifier in {"IO_ERROR", "PUB_IO"}:
+    if output_failure:
+        action = "Check the result channel and inspect existing files before retrying."
+    elif identifier in {"IO_ERROR", "PUB_IO"}:
         action = {
             errno.ENOSPC: "Check available space and quotas on the storage involved; use a location with sufficient capacity.",
             errno.EDQUOT: "Check the storage quota with its owner or choose another authorized location.",
@@ -220,9 +233,14 @@ def report_error(error: PlanError | OSError, command: str) -> None:
     """Keep useful controlled validation reasons, never raw OS exception data."""
     publication = getattr(error, "publication_diagnostic", None)
     uncertain = publication is not None and (publication[2] or publication[3])
+    output_failure = isinstance(error, MachineOutputError) and publication is None
     if isinstance(error, OSError):
         identifier = "PUB_UNCERTAIN" if uncertain else "PUB_IO" if publication is not None else "IO_ERROR"
-        message = "media publication failed" if publication is not None else "operating-system failure"
+        if output_failure:
+            message = ("components already published, result delivery failed"
+                       if command == "commit" else "result delivery failed")
+        else:
+            message = "media publication failed" if publication is not None else "operating-system failure"
         number = error.errno
     else:
         identifier = error.diagnostic_id
@@ -236,7 +254,7 @@ def report_error(error: PlanError | OSError, command: str) -> None:
     try:
         render_diagnostic(identifier, message, errno_number=number, io_failure=isinstance(error, OSError),
                           severity="Interrupted" if isinstance(error, PublicationInterrupted) else "Error",
-                          publication=publication)
+                          publication=publication, output_failure=output_failure)
     except OSError as secondary:
         error.add_note(f"Reporting this failure also failed (errno {diagnostic_errno(secondary.errno)}).")
 
@@ -258,7 +276,7 @@ def require_local_filesystem(descriptor: int, *, disk: bool = False) -> None:
     if not disk:
         allowed = allowed | LOCAL_MEMORY_FILESYSTEMS
     if filesystem_type(descriptor) not in allowed:
-        raise PlanError("directory is not on a supported local filesystem")
+        raise LocalStorageRefused("directory is not on a supported local filesystem")
 
 
 def descriptor_mount_id(descriptor: int) -> int:
@@ -301,9 +319,9 @@ def directory_descriptor(path: Path, *, trusted_chain: bool = False):
             if trusted_chain:
                 metadata = os.fstat(descriptor)
                 if metadata.st_uid not in {0, os.geteuid()}:
-                    raise PlanError("directory chain has an untrusted owner")
+                    raise LocalStorageRefused("directory chain has an untrusted owner")
                 if metadata.st_mode & 0o022 and not metadata.st_mode & stat.S_ISVTX:
-                    raise PlanError("directory chain is writable without sticky protection")
+                    raise LocalStorageRefused("directory chain is writable without sticky protection")
         yield descriptor
     except BaseException as primary:
         try:
@@ -421,15 +439,18 @@ def select_private_root(*, disk: bool = False, no_runtime: bool = False) -> Path
 
 def write_machine_output(payload: bytes) -> None:
     """Deliver the complete byte protocol or fail before reporting success."""
-    if sys.stdout is None:
-        raise OSError(errno.EBADF, "machine output is unavailable")
-    descriptor = sys.stdout.fileno()
+    if sys.stdout is None or sys.stdout.closed:
+        raise MachineOutputError(errno.EBADF, "machine output is unavailable")
     remaining = memoryview(payload)
-    while remaining:
-        written = os.write(descriptor, remaining)
-        if written <= 0:
-            raise OSError(errno.EIO, "machine output made no write progress")
-        remaining = remaining[written:]
+    try:
+        descriptor = sys.stdout.fileno()
+        while remaining:
+            written = os.write(descriptor, remaining)
+            if written <= 0:
+                raise OSError(errno.EIO, "machine output made no write progress")
+            remaining = remaining[written:]
+    except OSError as exc:
+        raise MachineOutputError(exc.errno, "result delivery failed") from exc
 
 
 def write_path_records(paths: Sequence[Path | str]) -> None:
@@ -460,11 +481,22 @@ def coordination_roots(_args: argparse.Namespace) -> int:
 
 
 def media_local_safe(args: argparse.Namespace) -> int:
+    explicit = getattr(args, "print_verdict", False)
     try:
         with directory_descriptor(Path(args.output_dir), trusted_chain=True) as descriptor:
             require_local_filesystem(descriptor)
-    except (OSError, PlanError):
-        return 1
+    except (OSError, PlanError) as exc:
+        if not explicit:
+            return 1
+        # Invalid paths and failed inspections give no storage verdict.
+        if not isinstance(exc, LocalStorageRefused):
+            raise
+        verdict = b"workspace\n"
+    else:
+        if not explicit:
+            return 0
+        verdict = b"local\n"
+    write_machine_output(verdict)
     return 0
 
 
@@ -559,7 +591,7 @@ def entry_present(path: Path) -> bool:
     return True
 
 
-def resolve_private_output_path(raw_path: str, staging_dir: Path, label: str) -> Path:
+def resolve_private_output_path(raw_path: str, private_dir: Path, label: str) -> Path:
     path = Path(raw_path)
 
     if not path.is_absolute():
@@ -573,8 +605,8 @@ def resolve_private_output_path(raw_path: str, staging_dir: Path, label: str) ->
     except OSError as exc:
         raise PlanError(f"unable to resolve parent directory for {label}") from exc
 
-    if resolved_parent != staging_dir:
-        raise PlanError(f"{label} must be created inside the staging directory")
+    if resolved_parent != private_dir:
+        raise PlanError(f"{label} must be created inside the private metadata directory")
 
     resolved = resolved_parent / path.name
 
@@ -611,7 +643,11 @@ def read_json(path: Path, label: str) -> object:
                         raise
                     except (ValueError, RecursionError) as exc:
                         raise PlanError(f"unable to read valid JSON from {label}") from exc
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+    except OSError as exc:
+        raise PlanError(
+            f"unable to read {label}", diagnostic_id="PRIVATE_STORAGE", errno_number=exc.errno
+        ) from exc
+    except (UnicodeError, json.JSONDecodeError) as exc:
         raise PlanError(f"unable to read valid JSON from {label}") from exc
 
 
@@ -685,23 +721,19 @@ def validate_headers(value: object) -> dict[str, str]:
         if not isinstance(raw_value, str):
             raise PlanError("HTTP header value must be a string")
 
-        header_value = raw_value
         reject_controls(
-            header_value,
+            raw_value,
             "HTTP header value",
             reject_whitespace=False,
         )
-        headers[raw_name] = header_value
+        headers[raw_name] = raw_value
 
     return headers
 
 
 def direct_headers_are_replay_safe(headers: dict[str, str]) -> bool:
-    normalized_names = [header_name.lower() for header_name in headers]
-    return len(normalized_names) == len(set(normalized_names)) and all(
-        header_name in DIRECT_REPLAY_SAFE_HEADERS
-        for header_name in normalized_names
-    )
+    normalized_names = {header_name.lower() for header_name in headers}
+    return len(normalized_names) == len(headers) and normalized_names <= DIRECT_REPLAY_SAFE_HEADERS
 
 
 def format_id_is_representable(value: object) -> TypeGuard[str]:
@@ -758,26 +790,22 @@ def private_output(path: Path, payload: str, *, hold_identity: bool):
                 descriptor = os.open(path.name, flags, 0o600, dir_fd=parent_fd)
                 created = os.fstat(descriptor)
         except OSError as exc:
-            raise PlanError("unable to create private file", diagnostic_id="PRIVATE_STORAGE", errno_number=exc.errno) from exc
+            message = "unable to create private file"
+            if descriptor is not None and created is None:
+                # The name alone cannot authorize rollback of this empty file.
+                message = "private file created but its identity could not be confirmed"
+            raise PlanError(message, diagnostic_id="PRIVATE_STORAGE", errno_number=exc.errno) from exc
 
         if (not stat.S_ISREG(created.st_mode) or created.st_uid != os.geteuid()
                 or stat.S_IMODE(created.st_mode) != 0o600):
             raise PlanError("new private file does not enforce owner-only permissions")
         try:
             handle = os.fdopen(descriptor, "w", encoding="utf-8", newline="\n", closefd=False)
-            try:
+            # TextIOWrapper.close may retry a failed buffered write.
+            with release_private_resource("Private stream cleanup", handle.close):
                 handle.write(payload)
                 handle.flush()
                 os.fsync(descriptor)
-            except BaseException as first:
-                # TextIOWrapper.close may retry a failed buffered write.
-                try:
-                    handle.close()
-                except OSError as secondary:
-                    first.add_note(f"Private stream cleanup also failed (errno {secondary.errno}).")
-                raise
-            else:
-                handle.close()
         except UnicodeError as exc:
             raise PlanError("unable to write private file", diagnostic_id="PRIVATE_STORAGE") from exc
         if hold_identity:
@@ -818,6 +846,24 @@ def write_private_new(path: Path, payload: str) -> None:
         pass
 
 
+def require_available_final_destination(
+    final_output: Path, final_name: str, expected_identity: tuple[int, int],
+) -> None:
+    """Check the final name in the recorded directory without reserving it."""
+    with directory_descriptor(final_output) as final_fd:
+        metadata = os.fstat(final_fd)
+        if (metadata.st_dev, metadata.st_ino) != expected_identity:
+            raise PlanError("final media destination changed before transfer")
+        try:
+            os.stat(final_name, dir_fd=final_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise DestinationExistsError("final media destination already exists")
+        if directory_identity(final_output) != expected_identity:
+            raise PlanError("final media destination changed during preflight")
+
+
 def build_plan(args: argparse.Namespace) -> int:
     output_dir = resolve_output_directory(args.output_dir)
     staging_dir = resolve_staging_directory(args.staging_dir, output_dir)
@@ -849,18 +895,7 @@ def build_plan(args: argparse.Namespace) -> int:
         # destination may differ from this plan's private processing workspace.
         final_name = root_destination.with_suffix(f".{final_extension}").name
         final_output = Path(final_output_dir)
-        with directory_descriptor(final_output) as final_fd:
-            final_metadata = os.fstat(final_fd)
-            if (final_metadata.st_dev, final_metadata.st_ino) != expected_identity:
-                raise PlanError("final media destination changed before transfer")
-            try:
-                os.stat(final_name, dir_fd=final_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                pass
-            else:
-                raise DestinationExistsError("final media destination already exists")
-            if directory_identity(final_output) != expected_identity:
-                raise PlanError("final media destination changed during preflight")
+        require_available_final_destination(final_output, final_name, expected_identity)
 
     requested_formats = root.get("requested_formats")
 
@@ -868,23 +903,10 @@ def build_plan(args: argparse.Namespace) -> int:
         transfers: list[dict[str, object]] = [root]
         destinations = [root_destination]
     else:
-        if not isinstance(requested_formats, list) or not requested_formats:
-            raise PlanError("requested_formats must be a non-empty JSON array")
-
-        if len(requested_formats) > 16:
-            raise PlanError("too many requested formats")
-
-        transfers = []
-        destinations = []
-
-        for raw_format in requested_formats:
-            if not isinstance(raw_format, dict):
-                raise PlanError("requested format is not a JSON object")
-
-            transfers.append(raw_format)
-            destinations.append(
-                component_destination(root_destination, raw_format)
-            )
+        transfers = requested_formats
+        destinations = [
+            component_destination(root_destination, item) for item in transfers
+        ]
 
     if len(set(destinations)) != len(destinations):
         raise PlanError("multiple requested formats resolve to the same destination")
@@ -1061,6 +1083,41 @@ def resource_record_name(state: dict) -> str:
     return key + '.resume.json'
 
 
+def component_passes_hls_check(plan: dict, selected: dict, item: dict) -> bool:
+    """Require evidence of a recording for HLS, independently for each component."""
+    protocol = item.get('protocol')
+    if isinstance(protocol, str) and protocol:
+        if not {'m3u8', 'm3u8_native'}.intersection(protocol.split('+')):
+            return True
+        hls = True
+    else:
+        # Without a protocol even a URL without a manifest suffix needs the live check.
+        url = item.get('url')
+        try:
+            hls = isinstance(url, str) and urlsplit(url).path.lower().endswith('.m3u8')
+        except ValueError:
+            hls = False
+
+    # Replay keeps the root as well as the selected fields. An override must
+    # never hide a live or malformed flag elsewhere. JSON 0 is not false.
+    non_live = False
+    for metadata in (plan, selected, item):
+        live = metadata.get('is_live')
+        status = metadata.get('live_status')
+        if live is not None and live is not False:
+            return False
+        if status is not None and status not in ('not_live', 'was_live', 'post_live'):
+            return False
+        if live is False or status is not None:
+            non_live = True
+
+    if not hls or non_live:
+        return True
+    # Generic VOD extraction may report only a finite duration.
+    duration = item.get('duration', selected.get('duration', plan.get('duration')))
+    return type(duration) in (int, float) and 0 < duration < math.inf
+
+
 def require_private_hls_transport(plan: dict, selected: dict) -> None:
     """Refuse live HLS before yt-dlp can delegate its private URLs to FFmpeg."""
     requested_formats = selected.get('requested_formats')
@@ -1076,39 +1133,8 @@ def require_private_hls_transport(plan: dict, selected: dict) -> None:
                                      item.get('requested_downloads') is not None)
             for item in formats):
         raise PlanError('selected components must not contain nested downloads or formats')
-    # The replay keeps the original root and copies selected format fields.
-    # Inspect both representations: an override in requested_downloads must not
-    # hide live state that yt-dlp restores from the root or a selected component.
     for item in formats:
-        unsafe_live = False
-        non_live = False
-        for metadata in (plan, selected, item):
-            live = metadata.get('is_live')
-            status = metadata.get('live_status')
-            if live is not None and type(live) is not bool:
-                unsafe_live = True
-            if live is True or (status is not None and status not in
-                                ('not_live', 'was_live', 'post_live')):
-                unsafe_live = True
-            if live is False or status in ('not_live', 'was_live', 'post_live'):
-                non_live = True
-        protocol = item.get('protocol')
-        unknown_protocol = not isinstance(protocol, str) or not protocol
-        hls = (not unknown_protocol and
-               bool({'m3u8', 'm3u8_native'} & set(protocol.split('+'))))
-        if unknown_protocol:
-            url = item.get('url')
-            if isinstance(url, str):
-                try:
-                    hls = urlsplit(url).path.lower().endswith('.m3u8')
-                except ValueError:
-                    pass
-        # Generic VOD extraction can omit both live flags but supply its finite
-        # duration. This compatibility case never overrides a live/invalid flag,
-        # and a sibling format's non-live flag cannot authorize this component.
-        duration = item.get('duration', selected.get('duration', plan.get('duration')))
-        finite_vod = (type(duration) in (int, float) and 0 < duration < math.inf)
-        if (unsafe_live and (hls or unknown_protocol)) or (hls and not (non_live or finite_vod)):
+        if not component_passes_hls_check(plan, selected, item):
             raise PlanError(
                 'Live or uncertain HLS cannot be transferred privately; '
                 'FFmpeg may expose URLs or authentication in process arguments. '
@@ -1124,9 +1150,9 @@ def require_private_transfer_tools(plan: dict, selected: dict) -> None:
     formats = selected.get('requested_formats') or [selected]
     for item in formats:
         protocols = item.get('protocol')
-        names = protocols.split('+') if isinstance(protocols, str) else []
+        names = protocols.split('+') if isinstance(protocols, str) and protocols else []
         url = item.get('url')
-        # yt-dlp derives a missing protocol from the URL scheme.
+        # An empty protocol, like a missing one, leaves the URL scheme to check.
         if any(name.startswith('rtmp') for name in names) or (
                 not names and isinstance(url, str) and url.lower().startswith('rtmp')):
             raise PlanError(
@@ -1144,7 +1170,11 @@ def require_private_transfer_tools(plan: dict, selected: dict) -> None:
 
 
 def selected_download(plan: object) -> dict:
-    """Restore inherited fields omitted from yt-dlp's selected download delta."""
+    """Restore inherited fields omitted from yt-dlp's selected download delta.
+
+    requested_formats is absent, None, or a list of 1 to 16 dictionaries.
+    Callers must still check the fields and uniqueness they require.
+    """
     if (not isinstance(plan, dict) or not isinstance(downloads := plan.get('requested_downloads'), list)
             or len(downloads) != 1 or not isinstance(downloads[0], dict)):
         raise PlanError('resource planning requires exactly one download')
@@ -1168,6 +1198,23 @@ def planned_final_name(destination: Path, root: dict, mode: str, hls: bool) -> s
     return destination.with_suffix('.mkv').name if mode == 'video' else destination.name
 
 
+def serialize_replay(plan: dict, selected: dict, formats: list[dict]) -> str:
+    # load-info-json can retry a failed plan by extracting webpage_url again.
+    # Remove that fallback from the replay only, preserving the original plan
+    # for classification and ownership. Names and selected formats stay frozen.
+    replay = dict(plan)
+    replay.pop('webpage_url', None)
+    replay.pop('original_url', None)
+    replay['formats'] = [{key: value for key, value in item.items()
+                          if key not in ('webpage_url', 'original_url')}
+                         for item in formats]
+    # The track reader enforces a byte limit. Keep the compact UTF-8 form
+    # used by the selection writer, including for the audio-only replay.
+    if selected.get('arte_selection') is not None or selected.get('arte_audio_selection') is not None:
+        return json.dumps(replay, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(replay)
+
+
 def resource_plan(args: argparse.Namespace) -> int:
     output = resolve_output_directory(args.output_dir)
     final = resolve_output_directory(args.final_output_dir)
@@ -1180,14 +1227,11 @@ def resource_plan(args: argparse.Namespace) -> int:
     # selected_download validated the original object as well as its selected delta.
     assert isinstance(plan, dict)
     destination = resolve_destination(root.get('filename') or root.get('_filename'), output, 'planned filename')
-    formats = root.get('requested_formats') or [root]
-    if not isinstance(formats, list) or not 1 <= len(formats) <= 16:
-        raise PlanError('resource planning requires bounded formats')
+    requested_formats = root.get('requested_formats')
+    formats = requested_formats or [root]
     names = [destination.name]
-    if root.get('requested_formats'):
-        for item in formats:
-            if not isinstance(item, dict):
-                raise PlanError('invalid planned component')
+    if requested_formats:
+        for item in requested_formats:
             names.append(component_destination(destination, item).name)
     # yt-dlp sanitizes the planned basename before this boundary. Reject a
     # component whose derived fragment/metadata suffix could force a further
@@ -1195,16 +1239,22 @@ def resource_plan(args: argparse.Namespace) -> int:
     name_limit = min(os.pathconf(output, 'PC_NAME_MAX'), os.pathconf(final, 'PC_NAME_MAX'))
     if any(len(os.fsencode(name)) + 24 > name_limit for name in names):
         raise PlanError('planned component filename is too long for safe resource reservation', diagnostic_id="NAME_TOO_LONG")
+    # The alias is comparison data, never a path. NFKC can turn a literal
+    # ellipsis into leading dots or a fullwidth solidus into a slash.
     family = normalized_resource_name(destination.stem)
-    if not family or family.startswith('.') or '/' in family:
+    if not family:
         raise PlanError('invalid resource family')
     # Hierarchical intention locks: foo is exclusive, ancestors shared. Thus
     # foo and foo.f137 conflict even with different final extensions, while
     # foo.a and foo.b can overlap. All acquisitions are nonblocking and sorted.
-    families = ['.'.join(family.split('.')[:i]) for i in range(1, len(family.split('.')) + 1)]
+    key_base = str(expected) + '\0'
     keys = []
-    for prefix in families:
-        key = hashlib.sha256((str(expected) + '\0' + prefix).encode()).hexdigest()
+    prefix = None
+    for part in family.split('.'):
+        prefix = part if prefix is None else f'{prefix}.{part}'
+        if not prefix:
+            continue  # A leading dot has no empty parent family.
+        key = hashlib.sha256((key_base + prefix).encode()).hexdigest()
         keys.append(('exclusive' if prefix == family else 'shared', key))
     request = Path(args.url_file)
     require_private_regular_file(request, 'private request')
@@ -1246,25 +1296,11 @@ def resource_plan(args: argparse.Namespace) -> int:
              'transaction': secrets.token_hex(32),
              'output': str(output), 'final': str(final), 'identity': expected,
              'final_name': final_name, 'key': keys[-1][1], 'owned': {}}
-    # load-info-json can retry a failed plan by extracting webpage_url again.
-    # Remove that fallback from the replay only, preserving the original plan
-    # for classification and ownership. Names and selected formats stay frozen.
-    replay = dict(plan)
-    replay.pop('webpage_url', None)
-    replay.pop('original_url', None)
-    replay['formats'] = [{key: value for key, value in item.items()
-                          if key not in ('webpage_url', 'original_url')}
-                         for item in formats]
     # Keep both exclusive creations reversible until the reservation records
     # are delivered. The engine must not adopt a later occupant of either name.
     state_path = Path(args.state)
     replay_path = state_path.with_name('transfer-plan.json')
-    # The track reader enforces a byte limit. Keep the compact UTF-8 form
-    # used by the selection writer, including for the audio-only replay.
-    if root.get('arte_selection') is not None or root.get('arte_audio_selection') is not None:
-        replay_payload = json.dumps(replay, ensure_ascii=False, separators=(",", ":"))
-    else:
-        replay_payload = json.dumps(replay)
+    replay_payload = serialize_replay(plan, root, formats)
     # Release the signed replay last so a late state close failure unwinds it.
     with (
         private_output(replay_path, replay_payload, hold_identity=True) as owned_replay,
@@ -1282,11 +1318,9 @@ def progress_plan(args: argparse.Namespace) -> int:
     """Emit every frozen media component without leaking extraction metadata."""
     root = selected_download(read_json(Path(args.plan), 'yt-dlp plan'))
     formats = root.get('requested_formats') or [root]
-    if not isinstance(formats, list) or not 1 <= len(formats) <= 16:
-        raise PlanError('progress planning requires bounded formats')
     identifiers = []
     for item in formats:
-        identifier = item.get('format_id') if isinstance(item, dict) else None
+        identifier = item.get('format_id')
         if (not format_id_is_representable(identifier)
                 or len(identifier) > 128):
             raise PlanError('progress format identifier is unsafe')
@@ -1305,7 +1339,13 @@ def in_resource_family(name: str, family: str) -> bool:
     return alias == family or alias.startswith(family + '.')
 
 
-def resource_snapshot(state: dict) -> dict:
+def resource_file_metadata(info: os.stat_result) -> list[int]:
+    """Keep the five checkpoint fields in wire order for ownership and copy checks."""
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def resource_snapshot(state: dict, *, published_name: str | None = None) -> dict:
+    """List a family, allowing a published name only for a veto-only save."""
     final = Path(state['final'])
     expected = tuple(state['identity'])
     result = {}
@@ -1319,9 +1359,11 @@ def resource_snapshot(state: dict) -> dict:
             if not in_resource_family(name, state['family']):
                 continue
             info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+            # A separate destination can map the UID of a published file.
+            # Only the exact receipt name may be observed solely as a veto.
+            if not stat.S_ISREG(info.st_mode) or (info.st_uid != os.geteuid() and name != published_name):
                 raise DestinationExistsError('ambiguous pre-existing resource; preserved for inspection')
-            result[name] = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+            result[name] = resource_file_metadata(info)
         if directory_identity(final) != expected:
             raise PlanError('resource destination identity changed')
     return result
@@ -1381,7 +1423,7 @@ def checked_resource_location(state: object) -> dict:
         except UnicodeError as exc:
             raise PlanError('invalid resource plan directory encoding') from exc
     family = state.get('family')
-    if not isinstance(family, str) or not family or family.startswith('.') or '/' in family:
+    if not isinstance(family, str) or not family:
         raise PlanError('invalid resource family')
     name = state.get('final_name')
     if not isinstance(name, str) or not name or name in ('.', '..') or '/' in name:
@@ -1468,6 +1510,102 @@ def resource_state(args: argparse.Namespace) -> int:
     return 0
 
 
+def matches_resume_checkpoint(previous: dict, state: dict, snapshot: dict) -> bool:
+    """Check one passive record. Other records can still veto resumption."""
+    version = previous.get('version')
+    if type(version) is not int or version not in (1, 2):
+        return False
+    if (previous.get('active') is not False or
+            previous.get('identity') != state['identity'] or
+            previous.get('family') != state['family']):
+        return False
+
+    recorded = previous.get('incarnation')
+    if recorded is None:
+        # Without a directory incarnation, the record must match the original
+        # media binding. Newer plans keep that value in a separate field.
+        expected = state.get('legacy_binding') if state.get('incarnation') is not None else state['binding']
+    elif version == 2 and valid_directory_incarnation(recorded) and recorded == state.get('incarnation'):
+        expected = state['binding']
+    else:
+        return False
+
+    if expected is None or previous.get('binding') != expected:
+        return False
+    owned = previous.get('owned')
+    return valid_resource_inventory(owned) and owned == snapshot
+
+
+def check_reservation_inventory(
+    state: dict, registries: list[tuple[Path, Path]], incarnation: DirectoryIncarnation | None,
+) -> set[str]:
+    """Reject conflicting reservations and collect names that veto resumption."""
+    # An unconfirmed stop may leave an active reservation after lock release.
+    # Read every registry before reporting a conflict. An unreadable
+    # inventory must not be mistaken for an ordinary busy resource.
+    checkpoints = []
+    for registry, _ in registries:
+        with directory_descriptor(registry, trusted_chain=True) as descriptor:
+            require_private_directory_descriptor(descriptor)
+            names = os.listdir(descriptor)
+        checkpoints.extend(read_resource_record(registry / name, missing_ok=False)
+                           for name in names if name.endswith('.resume.json'))
+
+    completed_names: set[str] = set()
+    target = state['family']
+    for other in checkpoints:
+        if other.get('identity') != state['identity']:
+            continue
+        if (incarnation == state.get('incarnation') and
+                different_directory_incarnations(other.get('incarnation'), incarnation)):
+            continue
+        # Any applicable history can veto a positive match in another record.
+        completed = other.get('completed')
+        if isinstance(completed, str):
+            completed_names.add(completed)
+        if not other.get('active'):
+            continue
+        family = other.get('family', '')
+        if family == target or family.startswith(target + '.') or target.startswith(family + '.'):
+            raise ResourceBusyError(RESOURCE_BUSY_MESSAGE)
+    return completed_names
+
+
+def check_resource_admission(
+    state: dict, registries: list[tuple[Path, Path]], snapshot: dict, completed_names: set[str],
+) -> None:
+    """Check exact records and extend the set of vetoes before accepting a resume."""
+    # A matching record cannot rule out a later conflict or a completed name.
+    resumable = False
+    for registry, record in registries:
+        previous = read_resource_record(record)
+        # The inventory can legitimately exclude independent families
+        # and older generations at other names. None of those claims
+        # authorizes overwriting an active record at this exact path.
+        if previous.get('active'):
+            raise ResourceBusyError(RESOURCE_BUSY_MESSAGE)
+        # Migration writes a separate current record and keeps the old one.
+        legacy_record = registry / (state['key'] + '.resume.json')
+        if not previous and legacy_record != record:
+            previous = read_resource_record(legacy_record)
+        completed_name = previous.get('completed')
+        if isinstance(completed_name, str):
+            completed_names.add(completed_name)
+        if matches_resume_checkpoint(previous, state, snapshot):
+            resumable = True
+    # A .part name is no proof. Only this protocol's previous quiescent
+    # checkpoint, media/request/format binding and unchanged file identities can
+    # authorize a local native resumption. Network workspaces still restart.
+    final_alias = normalized_resource_name(state['final_name'])
+    for name in snapshot:
+        if (normalized_resource_name(name) == final_alias or
+                name in completed_names):
+            raise DestinationExistsError('final media destination already exists; refusing to overwrite it')
+    if snapshot and (not state['binding'] or state['output'] != state['final'] or
+                     not resumable):
+        raise DestinationExistsError('pre-existing or ambiguous media resources; preserved, not an authorized resume')
+
+
 def checkpoint_resources(
     args: argparse.Namespace, state_path: Path, state: dict,
     registries: list[tuple[Path, Path]],
@@ -1483,107 +1621,42 @@ def checkpoint_resources(
                 not stat.S_ISDIR(pinned.st_mode)):
             raise PlanError('resource destination changed before checkpoint decision')
         incarnation = directory_incarnation(Path(state['final']), tuple(state['identity']))
-        completed_names: set[str] = set()
         if args.action == 'admit':
-            # A failed/uncertain stop must retain protection even if a consumer
-            # closed inherited lock descriptors. These are per-resource ownership
-            # checkpoints, never a PID registry or an authority to signal anyone.
-            checkpoints = []
-            for registry, _ in registries:
-                with directory_descriptor(registry, trusted_chain=True) as descriptor:
-                    require_private_directory_descriptor(descriptor)
-                    names = os.listdir(descriptor)
-                # Unlike glob's best-effort iteration, an unreadable inventory
-                # must fail before any activation can replace an old checkpoint.
-                checkpoints.extend(read_resource_record(registry / name, missing_ok=False)
-                                   for name in names if name.endswith('.resume.json'))
-            for other in checkpoints:
-                if other.get('identity') != state['identity']:
-                    continue
-                if (incarnation == state.get('incarnation') and
-                        different_directory_incarnations(other.get('incarnation'), incarnation)):
-                    continue
-                # All applicable histories can veto, even if a different
-                # record takes precedence for positive resume evidence.
-                if isinstance(other.get('completed'), str):
-                    completed_names.add(other['completed'])
-                if other.get('active'):
-                    family = other.get('family', '')
-                    if (family == state['family'] or family.startswith(state['family'] + '.')
-                            or state['family'].startswith(family + '.')):
-                        raise ResourceBusyError(RESOURCE_BUSY_MESSAGE)
+            completed_names = check_reservation_inventory(state, registries, incarnation)
+        else:
+            completed_names = set()
         if state.get('incarnation') is not None and incarnation != state['incarnation']:
             raise PlanError('destination incarnation could not be revalidated; preserving its checkpoint')
-        snapshot = resource_snapshot(state)
         completed = getattr(args, 'completed_path', '')
-        binding = state['binding']
+        workspace_save = args.action == 'save' and state['output'] != state['final']
+        if workspace_save and completed:
+            # Observe this name only to veto it. Validate the full path after
+            # the inventory, before writing either record, as for local media.
+            snapshot = resource_snapshot(state, published_name=Path(completed).name)
+        else:
+            snapshot = resource_snapshot(state)
+        # A later local run must not adopt a workspace publication, even
+        # when shutdown interrupted receipt processing after the copy.
+        binding = None if workspace_save else state['binding']
+        # A failed preflight may not even have written its revocation.
+        # Only the inventory already accepted at admission can still resume.
+        if args.action == 'save' and getattr(args, 'preflight_pending', False) and snapshot != state['owned']:
+            binding = None
         if completed:
             completed = resolve_destination(completed, Path(state['final']), 'completed media').name
-            if completed not in snapshot:
-                if (args.action != 'save' or state['output'] != state['final']
-                        or not in_resource_family(completed, state['family'])):
-                    raise PlanError('completed media escaped its reserved family')
-                # The local file vanished after validation. Retire our active
-                # nonce with a name veto only, never positive resume evidence.
-                binding = None
-                failure = PlanError('completed media disappeared before checkpoint')
-        checkpoint = {'version': 2, 'binding': binding, 'owned': snapshot, 'completed': completed,
+        if completed and completed not in snapshot:
+            if args.action != 'save' or not in_resource_family(completed, state['family']):
+                raise PlanError('completed media escaped its reserved family')
+            # Only a successfully listed, revalidated destination proves absence.
+            binding = None
+            failure = PlanError('completed media disappeared before checkpoint')
+        checkpoint = {'version': 2, 'binding': binding, 'owned': {} if workspace_save else snapshot,
+                      'completed': completed,
                       'incarnation': state.get('incarnation'),
                       'transaction': state['transaction'],
                       'identity': state['identity'], 'family': state['family'], 'active': False}
         if args.action == 'admit':
-            previous_records = []
-            for registry, record in registries:
-                previous = read_resource_record(record)
-                # The inventory can legitimately exclude independent families
-                # and older generations at other names. None of those claims
-                # authorizes overwriting an active record at this exact path.
-                if previous.get('active'):
-                    raise ResourceBusyError(RESOURCE_BUSY_MESSAGE)
-                legacy_record = registry / (state['key'] + '.resume.json')
-                if not previous and legacy_record != record:
-                    previous = read_resource_record(legacy_record)
-                previous_records.append(previous)
-            # A legacy passive checkpoint still proves ownership only through its
-            # complete original request/media/format binding and unchanged files.
-            # Migration writes a separate current record; it never deletes the old
-            # record or uses legacy metadata to dismiss an uncertain active owner.
-            resumable = False
-            for previous in previous_records:
-                version = previous.get('version')
-                if type(version) is not int or version not in (1, 2):
-                    continue
-                if (previous.get('active') is not False or
-                        previous.get('identity') != state['identity'] or
-                        previous.get('family') != state['family']):
-                    continue
-                recorded = previous.get('incarnation')
-                if recorded is None:
-                    # Only a plan without an incarnation already has the
-                    # original binding in its current binding field.
-                    expected_binding = (state.get('legacy_binding') if state.get('incarnation') is not None
-                                        else state['binding'])
-                elif version == 2 and valid_directory_incarnation(recorded) and recorded == state.get('incarnation'):
-                    expected_binding = state['binding']
-                else:
-                    continue
-                if (expected_binding is not None and previous.get('binding') == expected_binding and
-                        valid_resource_inventory(previous.get('owned')) and
-                        previous.get('owned') == snapshot):
-                    resumable = True
-            # A .part name is no proof. Only this protocol's previous quiescent
-            # checkpoint, media/request/format binding and unchanged file identities can
-            # authorize a local native resumption. Network workspaces still restart.
-            final_alias = normalized_resource_name(state['final_name'])
-            completed_names.update(item['completed'] for item in previous_records
-                                   if isinstance(item.get('completed'), str))
-            for name in snapshot:
-                if (normalized_resource_name(name) == final_alias or
-                        name in completed_names):
-                    raise DestinationExistsError('final media destination already exists; refusing to overwrite it')
-            if snapshot and (not state['binding'] or state['output'] != state['final'] or
-                             not resumable):
-                raise DestinationExistsError('pre-existing or ambiguous media resources; preserved, not an authorized resume')
+            check_resource_admission(state, registries, snapshot, completed_names)
             state['owned'] = snapshot
             replace_private_json(state_path, state)
             # Invalidate the previous checkpoint before tools run. A crash cannot
@@ -1609,7 +1682,7 @@ def owned_native_input(path: Path, ownership: str | None) -> bool:
             or not isinstance(state.get('output'), str) or not isinstance(state.get('final'), str)):
         raise PlanError('resource admission contains invalid native ownership evidence')
     info = path.stat(follow_symlinks=False)
-    observed = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    observed = resource_file_metadata(info)
     return (str(path.parent) == state['output'] == state['final'] and
             state['owned'].get(path.name) == observed and stat.S_ISREG(info.st_mode))
 
@@ -1657,8 +1730,9 @@ def native_final_template(args: argparse.Namespace) -> str:
         or state['final_name'] != final_name
     ):
         raise PlanError('resource admission does not match the native destination')
-    if state is not None and (root.get('arte_selection') is not None or root.get('arte_audio_selection') is not None):
-        # check_native_final revoked the binding before entering this preflight.
+    if state is not None:
+        # A partial or sidecar can appear after admission without changing
+        # any of the input or final names inspected below.
         if resource_snapshot(state) != state.get('owned'):
             raise DestinationExistsError('Resource family changed after admission; preserved')
         if state['output'] != state['final']:
@@ -1675,18 +1749,7 @@ def native_final_template(args: argparse.Namespace) -> str:
     for candidate in inputs:
         if entry_present(candidate) and not owned_native_input(candidate, getattr(args, 'ownership', None)):
             raise DestinationExistsError('native input already exists without authorized ownership; preserved')
-    with directory_descriptor(final_output) as final_fd:
-        metadata = os.fstat(final_fd)
-        if (metadata.st_dev, metadata.st_ino) != expected_identity:
-            raise PlanError("final media destination changed before transfer")
-        try:
-            os.stat(final_name, dir_fd=final_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            pass
-        else:
-            raise DestinationExistsError("final media destination already exists")
-        if directory_identity(final_output) != expected_identity:
-            raise PlanError("final media destination changed during preflight")
+    require_available_final_destination(final_output, final_name, expected_identity)
 
     # Native extraction can refresh titles/IDs, including a live title's time.
     # Keep its basename bound to the checked plan. Video may choose component
@@ -1729,6 +1792,23 @@ def arte_track_policy() -> str:
     return policy
 
 
+def supports_direct_transfer(transfer: dict[str, object], args: argparse.Namespace) -> bool:
+    """Check one component. The fallback transport depends on the entire selection."""
+    protocol = transfer.get("protocol")
+    if not isinstance(protocol, str) or protocol not in {"http", "https"}:
+        return False
+
+    _url, url_scheme, has_userinfo = validate_url(transfer.get("url"))
+    if has_userinfo:
+        return False
+    if url_scheme == "https" and not args.allow_https_direct:
+        return False
+    headers = validate_headers(transfer.get("http_headers"))
+    if not direct_headers_are_replay_safe(headers):
+        return False
+    return True
+
+
 def classify_plan(args: argparse.Namespace) -> int:
     plan = read_json(Path(args.plan), "yt-dlp plan")
     root = selected_download(plan)
@@ -1742,50 +1822,16 @@ def classify_plan(args: argparse.Namespace) -> int:
             raise PlanError("track filtering is required; analyse the programme using its direct page")
 
     requested_formats = root.get("requested_formats")
-
-    if requested_formats is None:
-        transfers: list[dict[str, object]] = [root]
-    else:
-        if not isinstance(requested_formats, list) or not requested_formats:
-            raise PlanError(
-                "requested_formats must be a non-empty JSON array"
-            )
-
-        if len(requested_formats) > 16:
-            raise PlanError("too many requested formats")
-
-        transfers = []
-
-        for raw_format in requested_formats:
-            if not isinstance(raw_format, dict):
-                raise PlanError(
-                    "requested format is not a JSON object"
-                )
-
-            if (
-                not format_id_is_representable(raw_format.get("format_id"))
-                or not extension_is_representable(raw_format.get("ext"))
-            ):
-                return write_classification(native_transport(requested_formats), len(requested_formats))
-
-            transfers.append(raw_format)
-
-    for transfer in transfers:
-        protocol = transfer.get("protocol")
-
-        if not isinstance(protocol, str) or protocol not in {"http", "https"}:
-            return write_classification(native_transport(transfers), len(transfers))
-
-        _url, url_scheme, has_userinfo = validate_url(transfer.get("url"))
-        if has_userinfo:
-            return write_classification(native_transport(transfers), len(transfers))
-        if url_scheme == "https" and not args.allow_https_direct:
-            return write_classification(native_transport(transfers), len(transfers))
-        headers = validate_headers(transfer.get("http_headers"))
-        if not direct_headers_are_replay_safe(headers):
-            return write_classification(native_transport(transfers), len(transfers))
-
-    return write_classification("direct", len(transfers))
+    transfers: list[dict[str, object]] = requested_formats or [root]
+    # Check all component names before inspecting the first direct URL.
+    names_supported = requested_formats is None or all(
+        format_id_is_representable(item.get("format_id"))
+        and extension_is_representable(item.get("ext"))
+        for item in transfers
+    )
+    direct = names_supported and all(supports_direct_transfer(item, args) for item in transfers)
+    transport = "direct" if direct else native_transport(transfers)
+    return write_classification(transport, len(transfers))
 
 
 def load_manifest(path: Path) -> dict[str, object]:
@@ -1806,11 +1852,7 @@ def path_matches_identity(path: Path, identity: tuple[int, int]) -> bool:
         path_stat = path.lstat()
     except FileNotFoundError:
         return False
-
-    return (
-        stat.S_ISREG(path_stat.st_mode)
-        and (path_stat.st_dev, path_stat.st_ino) == identity
-    )
+    return same_inode(path_stat, identity)
 
 
 def directory_identity(path: Path) -> tuple[int, int]:
@@ -1962,6 +2004,7 @@ def publish_media(args: argparse.Namespace) -> int:
     source_state = "unverified"
     publication_attempted = False
     published = False
+    directory_sync_returned = False
 
     def publication_error(error):
         # Diagnostic observations never authorize publication, retry or cleanup.
@@ -1990,8 +2033,16 @@ def publish_media(args: argparse.Namespace) -> int:
         return True
 
     def warn_temporary(primary: BaseException | None) -> None:
+        # A failed operation may have consumed the name before reporting
+        # an error. Only confirmed absence rules out a leftover alias.
         try:
-            render_diagnostic("TEMPORARY_PRESERVED", "preserving unconfirmed media publication temporary file", severity="Warning")
+            os.stat(temporary_name, dir_fd=output_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        except OSError:
+            pass
+        try:
+            render_diagnostic("TEMPORARY_PRESERVED", "a media publication temporary file may remain", severity="Warning")
         except OSError as report_error:
             if primary is None:
                 raise
@@ -2064,12 +2115,7 @@ def publish_media(args: argparse.Namespace) -> int:
                         os.fsync(temporary_fd)
                         stage = "copy-validation"
                         current = os.fstat(source_fd)
-                        if (
-                            (current.st_dev, current.st_ino, current.st_size,
-                             current.st_mtime_ns, current.st_ctime_ns)
-                            != (original.st_dev, original.st_ino, original.st_size,
-                                original.st_mtime_ns, original.st_ctime_ns)
-                        ):
+                        if resource_file_metadata(current) != resource_file_metadata(original):
                             source_state = "changed"
                             raise PlanError("local media changed during publication")
                         if os.fstat(temporary_fd).st_size != original.st_size:
@@ -2136,7 +2182,12 @@ def publish_media(args: argparse.Namespace) -> int:
                         temporary_error = error
                         raise
                     finally:
-                        closed = close_media_descriptor(temporary_fd, "close-temporary", temporary_error)
+                        try:
+                            closed = close_media_descriptor(temporary_fd, "close-temporary", temporary_error)
+                        except OSError as close_error:
+                            if linked:
+                                warn_temporary(close_error)
+                            raise
                         # An ambiguous network publication may have completed.
                         # An uncertain close also precludes removal of the temporary.
                         if not closed or temporary_identity is None:
@@ -2147,11 +2198,14 @@ def publish_media(args: argparse.Namespace) -> int:
                             try:
                                 if anchored_file_matches(output_fd, temporary_name, temporary_identity):
                                     os.unlink(temporary_name, dir_fd=output_fd)
-                            except OSError:
+                            except OSError as cleanup_error:
                                 if temporary_error is None:
                                     stage = "temporary-cleanup"
+                                    warn_temporary(cleanup_error)
                                     raise
                                 warn_temporary(temporary_error)
+                        elif not published and temporary_error is not None:
+                            warn_temporary(temporary_error)
                 except BaseException as error:
                     source_error = error
                     raise
@@ -2167,9 +2221,14 @@ def publish_media(args: argparse.Namespace) -> int:
                 grant_media_read_access(output_fd, output / source.name, temporary_identity, local=False)
                 stage = "directory-sync"
                 sync_directory(output_fd)
+                directory_sync_returned = True
     except OSError as exc:
         # Exception text and filenames may contain private upstream data.
         # Preserve the errno/status contract while emitting only our stage.
+        # Only the two directory closes remain after sync. A deferred
+        # interruption alone does not mean that either close failed.
+        if directory_sync_returned:
+            stage = "directory-close"
         publication_failure = OSError(exc.errno, "media publication failed")
         raise publication_error(publication_failure) from exc
     except BaseException as exc:
@@ -2203,13 +2262,9 @@ def check_space(args: argparse.Namespace) -> int:
         raise PlanError("yt-dlp plan must contain exactly one requested download")
     download = selected_download(plan)
     selected = download.get("requested_formats") or [download]
-    if not isinstance(selected, list):
-        raise PlanError("requested_formats must be an array")
     estimate = 0
     complete = True
     for item in selected:
-        if not isinstance(item, dict):
-            raise PlanError("requested format is not a JSON object")
         size = item.get("filesize") or item.get("filesize_approx")
         if isinstance(size, (int, float)) and not isinstance(size, bool) and 0 < size < 2**63:
             estimate += int(size)
@@ -2381,9 +2436,12 @@ def publish_without_overwrite(
                 "destination already exists"
             ) from collision
         except OSError as rename_error:
-            raise PlanError(
+            reason = (
                 "component filesystem does not support safe no-overwrite publication"
-            ) from rename_error
+                if rename_error.errno in (errno.EOPNOTSUPP, errno.ENOTSUP)
+                else "unable to publish downloaded component"
+            )
+            raise PlanError(reason, errno_number=rename_error.errno) from rename_error
 
     # From this point the helper has created a final-directory name. Record it
     # before verification so every later exception participates in rollback.
@@ -2400,9 +2458,11 @@ def publish_without_overwrite(
                 raise PlanError("staging source changed after publication")
             source.unlink()
     except OSError as primary:
-        # Never remove a path that another process replaced after publication.
+        # A failed unlink may already have removed the staging name.
+        # Keep the published copy for rollback unless both names still match.
         try:
-            if path_matches_identity(destination, source_identity):
+            if (path_matches_identity(source, source_identity)
+                    and path_matches_identity(destination, source_identity)):
                 destination.unlink(missing_ok=True)
         except OSError as cleanup:
             primary.add_note(f"Component cleanup also failed (errno {diagnostic_errno(cleanup.errno)}).")
@@ -2414,82 +2474,55 @@ def publish_without_overwrite(
 def rollback_publication(
     moved: list[tuple[Path, Path, tuple[int, int]]],
 ) -> list[str]:
+    """Restore published components to staging in reverse order and report unrestored names."""
     failures: list[str] = []
 
-    for source, destination, identity in reversed(moved):
+    for staged, published, identity in reversed(moved):
         try:
-            destination_is_ours = path_matches_identity(destination, identity)
-            source_is_ours = path_matches_identity(source, identity)
+            published_is_ours = path_matches_identity(published, identity)
+            staged_is_ours = path_matches_identity(staged, identity)
         except OSError:
-            failures.append(destination.name)
+            failures.append(published.name)
             continue
 
-        if not destination_is_ours:
-            if not source_is_ours:
-                failures.append(destination.name)
+        if not published_is_ours:
+            if not staged_is_ours:
+                failures.append(published.name)
             continue
 
         try:
-            if source_is_ours:
-                # A post-link step failed before source unlink. Removing only our
-                # matching destination restores the original staging-only state.
-                destination.unlink()
+            if staged_is_ours:
+                # The staging link survived publication. Remove only the
+                # matching published link to restore the staging-only state.
+                published.unlink()
                 continue
 
-            if os.path.lexists(source):
+            if os.path.lexists(staged):
                 # Never overwrite a path another process created in staging.
-                failures.append(destination.name)
+                failures.append(published.name)
                 continue
 
             try:
-                os.link(destination, source, follow_symlinks=False)
+                os.link(published, staged, follow_symlinks=False)
             except OSError as exc:
                 if exc.errno not in NO_REPLACE_UNSUPPORTED | {errno.EPERM}:
                     raise
-                rename_without_overwrite(destination, source)
+                rename_without_overwrite(published, staged)
                 continue
-            if path_matches_identity(destination, identity):
-                destination.unlink()
+            if path_matches_identity(published, identity):
+                published.unlink()
             else:
-                failures.append(destination.name)
+                failures.append(published.name)
         except OSError:
-            failures.append(destination.name)
+            failures.append(published.name)
 
     return failures
 
 
-def commit_plan(args: argparse.Namespace) -> int:
-    manifest_path = Path(args.manifest)
-    manifest = load_manifest(manifest_path)
-
-    raw_output_dir = manifest.get("output_dir")
-    raw_staging_dir = manifest.get("staging_dir")
-    raw_items = manifest.get("items")
-
-    if not isinstance(raw_output_dir, str):
-        raise PlanError("manifest output_dir is invalid")
-
-    if not isinstance(raw_staging_dir, str):
-        raise PlanError("manifest staging_dir is invalid")
-
-    # JSON escapes can represent NUL or unencodable surrogates. Preserve
-    # filesystem bytes accepted by surrogateescape when checking the paths.
-    try:
-        if b"\x00" in os.fsencode(raw_output_dir) or b"\x00" in os.fsencode(raw_staging_dir):
-            raise PlanError("invalid transfer manifest directory")
-    except UnicodeEncodeError as exc:
-        raise PlanError("invalid transfer manifest directory") from exc
-
-    output_dir = resolve_output_directory(raw_output_dir)
-    staging_dir = resolve_staging_directory(raw_staging_dir, output_dir)
-    if (
-        not valid_resource_identity(manifest.get("output_identity"))
-        or not valid_resource_identity(manifest.get("staging_identity"))
-        or manifest["output_identity"] != list(directory_identity(output_dir))
-        or manifest.get("staging_identity") != list(directory_identity(staging_dir))
-    ):
-        raise PlanError("download output or staging directory identity changed")
-
+def validated_transfer_items(
+    raw_items: object, output_dir: Path, staging_dir: Path,
+) -> list[tuple[Path, Path]]:
+    """Check all manifest items in order before publishing any component."""
     if not isinstance(raw_items, list) or not raw_items:
         raise PlanError("manifest contains no transfer items")
 
@@ -2558,6 +2591,42 @@ def commit_plan(args: argparse.Namespace) -> int:
             )
 
         publications.append((source, destination))
+    return publications
+
+
+def commit_plan(args: argparse.Namespace) -> int:
+    manifest_path = Path(args.manifest)
+    manifest = load_manifest(manifest_path)
+
+    raw_output_dir = manifest.get("output_dir")
+    raw_staging_dir = manifest.get("staging_dir")
+    raw_items = manifest.get("items")
+
+    if not isinstance(raw_output_dir, str):
+        raise PlanError("manifest output_dir is invalid")
+
+    if not isinstance(raw_staging_dir, str):
+        raise PlanError("manifest staging_dir is invalid")
+
+    # JSON escapes can represent NUL or unencodable surrogates. Preserve
+    # filesystem bytes accepted by surrogateescape when checking the paths.
+    try:
+        if b"\x00" in os.fsencode(raw_output_dir) or b"\x00" in os.fsencode(raw_staging_dir):
+            raise PlanError("invalid transfer manifest directory")
+    except UnicodeEncodeError as exc:
+        raise PlanError("invalid transfer manifest directory") from exc
+
+    output_dir = resolve_output_directory(raw_output_dir)
+    staging_dir = resolve_staging_directory(raw_staging_dir, output_dir)
+    if (
+        not valid_resource_identity(manifest.get("output_identity"))
+        or not valid_resource_identity(manifest.get("staging_identity"))
+        or manifest["output_identity"] != list(directory_identity(output_dir))
+        or manifest.get("staging_identity") != list(directory_identity(staging_dir))
+    ):
+        raise PlanError("download output or staging directory identity changed")
+
+    publications = validated_transfer_items(raw_items, output_dir, staging_dir)
 
     moved: list[tuple[Path, Path, tuple[int, int]]] = []
     requested_signal = 0
@@ -2607,8 +2676,26 @@ def commit_plan(args: argparse.Namespace) -> int:
     return 0
 
 
+class PlanArgumentParser(argparse.ArgumentParser):
+    """Report a failed CLI help write before argparse can return success."""
+
+    def print_help(self, file=None) -> None:
+        stream = sys.stdout
+        if file is not None or (stream is not None and stream is not sys.__stdout__):
+            super().print_help(file)
+            return
+        # argparse can silently discard write errors or send help to stderr
+        # when stdout is absent. A buffered failure can also surface at exit.
+        try:
+            if stream is None or stream.closed:
+                raise OSError(errno.EBADF, "standard output is unavailable")
+            write_machine_output(self.format_help().encode(stream.encoding, stream.errors or "strict"))
+        except OSError:
+            self.exit(EXIT_IO, "Error: cannot write help to standard output.\n")
+
+
 def create_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = PlanArgumentParser(
         description="Build or publish a private aria2 direct-transfer plan."
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -2623,6 +2710,7 @@ def create_parser() -> argparse.ArgumentParser:
 
     local = subparsers.add_parser("media-local-safe", help="check whether media may stay in the selected directory")
     local.add_argument("--output-dir", required=True)
+    local.add_argument("--print-verdict", action="store_true", help="write local or workspace on successful inspection")
     local.set_defaults(handler=media_local_safe)
 
     publish = subparsers.add_parser("publish-media", help="copy and atomically publish one completed local media file")
@@ -2665,6 +2753,8 @@ def create_parser() -> argparse.ArgumentParser:
     ownership.add_argument('--state', required=True)
     ownership.add_argument('--registry', required=True, action='append')
     ownership.add_argument('--completed-path', default='')
+    ownership.add_argument('--preflight-pending', action='store_true',
+                           help='do not grant resume rights to changes observed during preflight')
     ownership.set_defaults(handler=resource_state)
 
     classify = subparsers.add_parser(

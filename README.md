@@ -244,10 +244,19 @@ From a ZIP or Git directory instead:
    reports a recognized value for each. **Cancel** requests a stop. If the file
    has already been saved and the result is confirmed, the GUI can still show
    completion. In that case, any reported publication error takes precedence.
-   After success, use
-   **Open folder**, **New download** or **Close**. Opening the folder requires
-   `xdg-open` from `xdg-utils` and a configured file manager. If the folder
-   does not open, the downloaded file stays in the selected directory.
+   If progress tracking fails or the app cannot confirm the download
+   result, check the destination folder before retrying. The file may
+   already be there.
+   After success, use **Open folder**, **New download** or **Close**.
+   Opening the folder requires `xdg-open` from `xdg-utils` and a configured
+   file manager. If the folder does not open, cleanup fails or the app is
+   no longer available for **New download**, the saved file remains in
+   the destination folder.
+
+If the completion dialog or terminal warns that the audio reached the
+expected end but the last video frames could not be verified, the file
+has been kept. Check the end of the video. The audio may intentionally
+run longer. In the terminal, the warning appears on standard error.
 
 ### Authenticated YouTube HLS video
 
@@ -269,6 +278,7 @@ On-demand HLS is transferred while FFmpeg is unavailable to yt-dlp, then merged
 or converted from the local files. A stream that only FFmpeg can open is refused
 with `YTDLP_FFMPEG_REFUSED`. Clips, partial media and RTMP are refused with
 `TRANSPORT_UNSAFE`, because an external program would receive the private URL.
+RTMP URLs are also refused when the protocol field is missing, null or empty.
 If a required HLS or DASH fragment remains unavailable after retries, the
 download fails instead of publishing an incomplete result.
 
@@ -310,17 +320,38 @@ distinguished. Availability depends on the programme, territory and rights.
 
 The MKV contains exactly the chosen tracks, without re-encoding video or audio.
 When assembling the selected tracks, the downloader compares packet timestamps with the source.
+For fractional frame rates, it also checks the last video packet before accepting a small rounding difference in the end time.
+For a very short final AAC frame, it can also verify the encoder delay reported by both files.
 Conflicting decode times that prevent a reliable match stop publication of the MKV.
+The source audio can omit the language or mark it as unknown with `und` in any letter case.
 Duplicate language tags or a reported language that conflicts with the selection also stop publication.
+Final track and container tags must contain text and have unique names, even when capitalization differs.
+Equivalent ISO language codes such as `bg` and `bul` identify the same language.
+The final MKV must have no chapters, video title, video language tag or extra track flags.
 For audio selected as **Undetermined language**, the MKV may omit the language tag. The track title and default disposition are still verified.
+
+If the terminal cannot display the track summary, the download can still
+proceed with the verified tracks. Invalid transfer options still stop it.
+
+Track discovery can follow redirects between public metadata servers.
+Each server receives its own hostname. An explicit `Host` header still
+restricts redirects to the same origin (scheme, host and port).
+
 If a selected subtitle needs private HTTP headers, choose another subtitle or **No subtitles**. The native downloader cannot guarantee that a redirect stays within the permitted origin. Resume a selection saved under the previous catalogue policy by analysing the programme again and confirming your tracks.
 
 Subtitles use UTF-8 SRT with text, line breaks and timing preserved.
 Extra blank lines between subtitle blocks do not change which cues are kept.
+If two cues run together across empty fragments, the downloader can restore
+the missing separator after checking both cues against the source.
 If FFmpeg drops repeated cues with identical timing during the subtitle check, the downloader stops
 before transferring audio or video. Choose another subtitle track or **No subtitles**.
 Source positioning is not retained; appearance depends on your player.
 Unsupported formatting/timing or missing tracks causes an explicit error.
+If subtitle verification cannot finish, check that FFmpeg is available
+and the temporary directory has enough free space before retrying.
+If the subtitle reference was saved but the summary could not be written,
+check the terminal or log destination. The engine reports incomplete
+subtitle preparation. The media transfer has not started.
 
 ## Command-line usage
 
@@ -377,6 +408,14 @@ For packaged help:
 yt-dlp-aria2-downloader --help
 ```
 
+Once the file and any requested result record are saved, losing the final
+success message does not change the download status. For scripts, use
+`--result-file` to get the saved path.
+
+Separate a short option from its value with a space, as in `-m audio`.
+The engine rejects `-maudio` with status 2 and reports an unsupported
+form of `-m`. The diagnostic omits the attached value.
+
 A positional URL can appear in process arguments. Use the GUI or `--url-file FILE`
 with a private, user-owned file when that matters. URLs containing
 `user:password@host` are rejected. Use lowercase `http://` or `https://`
@@ -401,16 +440,38 @@ and plugins are disabled.
   Local processing has a late-collision window with unrelated external writers;
   it is not an atomic no-overwrite guarantee. Network/private-workspace publication
   refuses late collisions. [Details](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/ARCHITECTURE.md#shared-destination-reservations).
+- Before starting a transfer, the engine checks the reservation records
+  and opens and verifies each resource lock. It reports a reservation
+  failure if any of these steps fails.
+- If the helper is interrupted while locating metadata or lock directories,
+  choosing the workspace or transport,
+  checking free space, building the aria2 plan or checking the native
+  destination, the transfer does not start. The command exits with 129 for
+  HUP, 130 for INT or 143 for TERM.
+- If you cancel during track selection, subtitle preparation or component
+  timing checks, the engine keeps the interruption status and omits the
+  generic error for that step.
+- Titles such as `… et la suite` and `Chanson／Artiste` keep their original
+  characters when the download reserves a name. On Linux, a filename
+  starting with a literal dot can be hidden in your file manager.
+- If a partial file or subtitle appears or changes before the native transfer
+  starts, the final check can stop the download. Inspect the existing files
+  before trying again.
 - Native interrupted downloads can resume only when the site and saved ownership
   checks permit it. Cancelled wrapper-managed aria2 transfers and isolated network
   sessions discard partial state after confirmed shutdown; the next run starts afresh.
+- If the storage check fails to return a valid result, the download stops
+  before selecting a workspace. Check that the destination is accessible
+  and try again.
 - Network shares may need a private **local disk workspace**, with space for streams
   and merged/remuxed media as well as destination space. Unsupported storage is refused.
   If the final transfer succeeds but the engine cannot identify the file, check
   the workspace reported in the log. Its contents are unvalidated and will
   not be published automatically.
   If copying fails or its outcome is uncertain, inspect the reported retained source
-  and destination before retrying. Do not remove uncertain temporary files or locks.
+  and destination before retrying. A `TEMPORARY_PRESERVED` warning means a hidden
+  file matching `.yt-dlp-publish.*.partial` may remain in the destination.
+  Wait for transfers to stop and inspect it. Do not remove uncertain files or locks.
   If a share creates the final hard link but fails to remove the temporary link,
   the download reports failure and keeps the local source even if the final name is visible.
 - Verified per-user runtimes update by default. A failed update check keeps the last
@@ -426,6 +487,9 @@ Default locations (XDG overrides are supported):
 
 Successful-run logs are normally removed. Retained logs are private, URL-redacted,
 limited to 8 MiB and removed after 15 days when a new GUI session is prepared.
+If the completion dialog times out or cannot open after the file has been
+saved, the file stays in the destination folder. The GUI may keep a log
+for the dialog error.
 During metadata discovery and downloads, yt-dlp stderr is replaced by controlled
 diagnostics: unsupported URL, selected HTTP errors, unavailable format, or a
 generic privacy notice. These categories report what yt-dlp says; they do not
@@ -443,15 +507,22 @@ Include the application version and diagnostic identifier when reporting a probl
 
 | Problem | First check |
 | --- | --- |
+| **Open folder** does nothing | Your file is saved. Use the path shown in the completion dialog to open the folder in your file manager. The button uses `xdg-open` from `xdg-utils`. |
 | Missing dependency | System requirements and the reported tool version; on Fedora use the bootstrap with full RPM Fusion FFmpeg. |
 | YouTube HLS unavailable | Firefox login, the selected profile and current availability for that session. |
 | `HLS_LIVE_UNSAFE` | Live or uncertain HLS is refused before media transfer. Use a validated on-demand recording; changing cookies does not bypass this protection. |
 | `TRANSPORT_UNSAFE` / `YTDLP_FFMPEG_REFUSED` | An external program would need the private URL. Choose the complete video, another format or another source. |
 | `ENOSPC` / `EDQUOT` | Free space and quota on both the local workspace and destination. |
+| `cannot write help` from `private-aria2-plan.py` | The helper could not write its help text (exit 70). Check the output file or pipe, or run `--help` in a terminal. |
+| `PRIVATE_STORAGE` after file creation | If the log says the file identity could not be confirmed, an empty private file may remain. Check local storage before retrying. |
 | Access or mount error | Permissions, mount availability and credentials; keep private workspace permissions private. |
-| Existing file or reserved media | Preserve the file; wait for the other download to stop. Never delete locks to bypass a refusal. |
-| `probe-timeout` | FFprobe may have timed out or exited early. Check the reported media location and available storage before retrying. |
-| Validation or uncertain copy | Read the specific diagnostic. A remux source path is its last known location. Check what remains there before retrying. |
+| Existing file or reserved media | Keep the file. If another download is running, wait for it to stop. If saving the checkpoint failed, this media may remain reserved in this folder (exit 75), even without a `.part` file. Resuming may fail. Check the log. If no transfer is active, you can choose a different folder. Never delete locks to bypass a refusal. |
+| `probe-timeout` | FFprobe or the track verification process may have timed out or exited early. Check the reported media location and available storage before retrying. |
+| Selected tracks could not be verified | Check the preceding media diagnostic. A probe may have stopped before it could compare the tracks. No final file was published. |
+| `probe-error` / `probe-tail-error` | The media check could not verify the file. Check the reported media location and the preceding diagnostic. The check can fail before the probe starts. |
+| MKV remux failure | Check the last known source path. The status covers the whole step, including startup. |
+| `Remux interrupted` | The engine received a stop request. Check the last known source path before retrying. The exit status belongs to the engine. |
+| Validation or uncertain copy | Read the specific diagnostic. Check the last known source path. If the remux location is uncertain, look in the same directory for a renamed MKV before retrying. |
 
 For storage recovery, cancellation limits and diagnostic interpretation, see
 [engine details](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/ARCHITECTURE.md#engine-pipeline)
@@ -469,11 +540,25 @@ A slow runtime download can take up to 30 minutes per file, but stops after
 30 seconds without real progress. Set `YTDLP_ARIA2_RUNTIME_MAX_TIME_SECONDS`
 between 10 and 1800 to allow less time.
 
+During yt-dlp installation, the manager checks GnuPG output when importing
+the key and verifying the signature. Installation stops if either command
+fails, its output exceeds 262,144 bytes or contains a NUL byte, or the
+reader is still waiting six seconds after the validation interval.
+
 From a ZIP/Git directory, explicitly download and prepare missing runtimes with:
 
 ```bash
 ./runtime-manager.sh ensure
 ```
+
+If the manager takes the update lock but cannot verify it, it stops with
+status 73. Check access to the runtime directory before retrying. Leave the
+lock file in place.
+
+If automatic recovery cannot read a version link, it retries the read
+once while the link exists. If reading still fails, check access to the
+runtime directory and run `./runtime-manager.sh versions` before retrying.
+A new version may already be active.
 
 After a system restart, `ensure` or `update` can reclaim older yt-dlp and
 Deno versions on supported local storage. Both active links must be unchanged
@@ -488,8 +573,34 @@ If a verified previous version is available, roll back the affected component:
 ./runtime-manager.sh rollback deno
 ```
 
-Updates keep the version you chose until a release newer than the one you left
-is available. Run the same command again to return to the version you left.
+If rollback cannot use the `previous` link, check the preceding diagnostic.
+A regular file at that location prevents rollback. Leave it in place and
+check which version is active with `./runtime-manager.sh versions`.
+
+After a successful rollback, updates on the channel you left skip releases
+up to and including the version you left. You can switch yt-dlp channels.
+If you switch back while that limit still applies, the other channel's build
+can stay active until a newer release is available on the selected channel.
+If the active runtime fails validation, even because a probe times out,
+automatic recovery can restore the version you left. If another process
+keeps the probe output open, the reader stops waiting six seconds after
+the configured probe interval and the check fails.
+When you cancel a check, the manager keeps the interruption status.
+A matching interruption of the output reader no longer reports a separate
+capture error.
+Running the command again selects the previous verified version, which may
+have changed after an update. If rollback reports an error, check
+`./runtime-manager.sh versions` before retrying. The active version may
+already have changed.
+
+If the manager cannot tell whether a previous version is available,
+automatic recovery stops before requesting a fresh installation.
+If a previous version fails validation, recovery can continue with a fresh
+installation. Wait for the final result before retrying.
+If activating a verified version fails, the manager can retry with the local
+file. It will not download that same version again during the command.
+If recovery fails, run `./runtime-manager.sh ensure` again. A new command
+can download a missing or invalid runtime.
 
 </details>
 

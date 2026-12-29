@@ -335,11 +335,14 @@ def check(args, status, marker):
     command = ["/usr/bin/bash", str(installer), *args]
     target = root / (env.get("XDG_DATA_HOME") or f"{env['HOME']}/.local/share")
     # Prove which rejection is reached before making the diagnostic unreadable.
-    for sink in ("capture", "closed", "broken"):
+    for sink in ("capture", "closed", "full", "broken"):
         writer = subprocess.PIPE
         argv = command
         if sink == "closed":
-            argv = ["/usr/bin/bash", "-c", 'exec 2>&-; exec "$@"', "close-stderr", *command]
+            argv = ["/usr/bin/bash", "--noprofile", "--norc", "-c",
+                     'exec 2>&-; exec "$@"', "close-stderr", *command]
+        elif sink == "full":
+            writer = os.open("/dev/full", os.O_WRONLY)
         elif sink == "broken":
             reader, writer = os.pipe()
             os.close(reader)
@@ -349,32 +352,32 @@ def check(args, status, marker):
                 timeout=10, check=False,
             )
         finally:
-            if sink == "broken":
+            if sink in ("full", "broken"):
                 os.close(writer)
         if os.path.lexists(target):
             raise RuntimeError(f"{marker!r} with {sink} stderr created the refused data path")
         if result.returncode != status or result.stdout:
             raise RuntimeError(f"{marker!r} with {sink} stderr returned {result.returncode}")
-        if sink == "capture" and marker not in result.stderr:
-            raise RuntimeError(f"did not reach the expected diagnostic {marker!r}")
+        if sink == "capture" and result.stderr != marker:
+            raise RuntimeError(f"expected {marker!r}, got {result.stderr!r}")
 
 
-(bin_dir / "cat").symlink_to("/usr/bin/cat")
-check(["install"], 127, b'required command "python3"')
+usage = b"Usage:\n  install-gui.sh install\n  install-gui.sh uninstall\n"
+check(["install"], 127, b'Error: required command "python3" was not found.\n')
 for tool in ("python3", "realpath", "grep", "rpm"):
     (bin_dir / tool).symlink_to(Path("/usr/bin", tool))
 (bin_dir / "uname").symlink_to("/usr/bin/false")
-check([], 2, b"Usage:")
-check(["unknown"], 2, b"Usage:")
+check([], 2, usage)
+check(["unknown"], 2, usage)
 env["BASHOPTS"] = "nocasematch"
-check(["UNINSTALL"], 2, b"Usage:")
+check(["UNINSTALL"], 2, usage)
 del env["BASHOPTS"]
-check(["install"], 69, b"requires Fedora 45")
+check(["install"], 69, b"Error: launcher installation requires Fedora 45 x86_64.\n")
 env["XDG_DATA_HOME"] = "relative"
-check(["uninstall"], 1, b"must resolve to an absolute path: relative")
+check(["uninstall"], 1, b"Error: the XDG data path must resolve to an absolute path: relative\n")
 env["HOME"] = "relative-home"
 del env["XDG_DATA_HOME"]
-fallback = b"the XDG data path must resolve to an absolute path: relative-home/.local/share"
+fallback = b"Error: the XDG data path must resolve to an absolute path: relative-home/.local/share\n"
 check(["install"], 1, fallback)
 env["XDG_DATA_HOME"] = ""
 check(["uninstall"], 1, fallback)
@@ -453,7 +456,7 @@ PYTHON_INSTALLER_STDERR
     # The validator is optional at runtime, but skipping it must be explicit.
     no_validator_bin="${TEST_ROOT}/no-validator-bin"
     mkdir -p -- "${no_validator_bin}"
-    for required_command in bash cat dirname grep python3 realpath rpm uname; do
+    for required_command in bash dirname grep python3 realpath rpm uname; do
         required_command_path=$(command -v "${required_command}") \
             || fail "Required host command was not found: ${required_command}"
         ln -s -- "${required_command_path}" \

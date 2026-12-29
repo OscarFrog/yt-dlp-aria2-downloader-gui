@@ -1735,6 +1735,25 @@ except OSError:
 PY_STAGING_FINGERPRINT
 }
 
+# The direct transfer uses one inline --dir and a generated name.
+assert_aria2_staging_argument() {
+    local LC_ALL=C
+    local argument count=0 prefix="--dir=$1/.yt-dlp-aria2."
+    shift
+    for argument in "$@"; do
+        case ${argument} in
+            --dir=*)
+                ((count += 1))
+                [[ ${argument} =~ ^"${prefix}"[A-Za-z0-9]{8}$ ]] \
+                    || fail 'Unexpected aria2 staging path.'
+                ;;
+            --dir | -d*) fail 'Unexpected alternate aria2 directory option.' ;;
+            *) ;;
+        esac
+    done
+    ((count == 1)) || fail 'Expected exactly one aria2 staging directory.'
+}
+
 test_mock_engine_private_staging() {
     local active_file_log active_file_pid active_file_plan active_file_replacement
     local active_file_result active_file_staging active_file_started
@@ -1755,7 +1774,10 @@ test_mock_engine_private_staging() {
     local replacement_identities replacement_status_code
     local successful_mutation_staging successful_mutation_variable
     local -a successful_mutation_cases=(input manifest)
-    local sticky_output_dir sticky_output_parent sticky_staging_leftover
+    local -a setgid_arguments sticky_arguments
+    local setgid_output_dir setgid_protocol setgid_directory setgid_template
+    local literal_dollar='%(id&$|$)s'
+    local sticky_directory sticky_output_dir sticky_output_parent sticky_staging_leftover
     local staging_symlink_target symlink_candidate symlink_text
     local successful_mode successful_media
 
@@ -1773,12 +1795,67 @@ test_mock_engine_private_staging() {
         --output-dir "${sticky_output_dir}" \
         --mode audio \
         -- 'https://example.com/watch?v=sticky-output-parent'
+    sticky_directory=$(realpath -e -- "${sticky_output_dir}") \
+        || test_error 'Cannot resolve the destination below the sticky parent.'
+    read_arguments "${MOCK_ARIA2_ARG_LOG}" sticky_arguments
+    assert_no_http_url_in_argv "${sticky_arguments[@]}"
+    assert_aria2_staging_argument "${sticky_directory}" "${sticky_arguments[@]}"
     sticky_staging_leftover=$(find "${sticky_output_dir}" \
-        -mindepth 1 -maxdepth 1 -type d \
-        -name '.yt-dlp-aria2.????????' -print -quit 2>/dev/null)
+        -mindepth 1 -maxdepth 1 -name '.yt-dlp-aria2.*' -print -quit) \
+        || test_error 'Cannot check for staging below the sticky parent.'
     [[ -z ${sticky_staging_leftover} ]] \
         || fail 'Sticky shared output ancestor retained private staging.'
     rm -rf -- "${sticky_output_parent}"
+
+    # A local setgid destination must keep its own mode while the private
+    # transfer directory beneath it must be exactly 0700, including on cleanup.
+    for setgid_protocol in http http_dash_segments; do
+        setgid_output_dir="${TEST_ROOT}/setgid-${setgid_protocol}"
+        mkdir -- "${setgid_output_dir}"
+        chmod -- 2755 "${setgid_output_dir}"
+        assert_path_mode "${setgid_output_dir}" 2755 'setgid destination fixture'
+        if [[ ${setgid_protocol} == http ]]; then
+            prepare_argument_log 'private-staging-setgid-output'
+        else
+            prepare_argument_log 'private-staging-setgid-native'
+            prepared_logs=$(capture_empty_mock_logs "${MOCK_ARIA2_ARG_LOG}") || exit "$?"
+        fi
+        assert_status 0 "setgid destination permits ${setgid_protocol} staging" \
+            env MOCK_OUTPUT_DIR="${setgid_output_dir}" MOCK_PLAN_PROTOCOL="${setgid_protocol}" \
+            "${PROJECT_DIR}/download-video.sh" \
+            --output-dir "${setgid_output_dir}" --mode audio \
+            -- 'https://example.com/watch?v=setgid-output'
+        # Both routes must exercise the local directory with the setgid bit.
+        setgid_directory=$(realpath -e -- "${setgid_output_dir}") \
+            || test_error 'Cannot resolve the setgid destination.'
+        if [[ ${setgid_protocol} == http ]]; then
+            read_arguments "${MOCK_ARIA2_ARG_LOG}" setgid_arguments
+            assert_no_http_url_in_argv "${setgid_arguments[@]}"
+            assert_array_contains_prefix setgid_arguments '--input-file=' \
+                'direct transfer used the private aria2 input'
+            assert_aria2_staging_argument "${setgid_directory}" "${setgid_arguments[@]}"
+        else
+            assert_mock_logs_stayed_empty "${prepared_logs}" \
+                'Native transfer unexpectedly used aria2.' "${MOCK_ARIA2_ARG_LOG}"
+            read_arguments "${MOCK_ARG_LOG}" setgid_arguments
+            setgid_template=${setgid_directory//%/%%}
+            setgid_template=${setgid_template//\$/"${literal_dollar}"}
+            assert_ytdlp_option_value setgid_arguments '--output' \
+                "${setgid_template}/Mock media [abc123].webm" 'native transfer used the setgid destination'
+        fi
+        successful_media="${setgid_output_dir}/Mock media [abc123].webm"
+        [[ ! -L ${successful_media} && -f ${successful_media} && -s ${successful_media} ]] \
+            || fail "No completed media for ${setgid_protocol} in the setgid destination."
+        assert_text_not_contains "${ASSERT_OUTPUT}" 'requires local disk staging' \
+            'setgid alone does not redirect the transfer'
+        assert_text_not_contains "${ASSERT_OUTPUT}" 'preserving ambiguous active private aria2 staging' \
+            'successful transfer cleans its staging directory'
+        assert_path_mode "${setgid_output_dir}" 2755 'unchanged setgid destination'
+        owned_staging_leftover=$(find "${setgid_output_dir}" \
+            -mindepth 1 -maxdepth 1 -name '.yt-dlp-aria2.*' -print -quit)
+        [[ -z ${owned_staging_leftover} ]] \
+            || fail 'Setgid destination retained private staging.'
+    done
 
     # Regression guard: active private staging cleanup must not follow a
     # pathname that has been replaced by a different filesystem object.
@@ -2660,7 +2737,7 @@ PROCESS_SUPERVISOR=fixture-supervisor
 ARTE_ENABLED=true
 MODE=video
 MACHINE_PROGRESS=false
-if [[ ${fixture_case} == remux-ffmpeg ]]; then MACHINE_PROGRESS=true; fi
+if [[ ${fixture_case} == remux-ffmpeg* ]]; then MACHINE_PROGRESS=true; fi
 YOUTUBE_HLS_FIREFOX=false
 REUSE_CURRENT_SESSION=false
 PRIVATE_TRANSPORT=native
@@ -2764,7 +2841,7 @@ run_supervised_command() {
             fi
             ;;
         *' ffprobe '*)
-            [[ ${fixture_case} == remux-ffmpeg && $# == 17 && $1 == python3 &&
+            [[ ${fixture_case} == remux-ffmpeg* && $# == 17 && $1 == python3 &&
                 $2 == -I && $3 == -B && $4 == fixture-supervisor &&
                 $5 == --timeout && $6 == 15 && $7 == --grace && $8 == 2 && $9 == -- &&
                 ${10} == ffprobe && ${11} == -v && ${12} == error &&
@@ -2773,12 +2850,21 @@ run_supervised_command() {
             printf '4.000000\n'
             ;;
         *' ffmpeg '*)
-            [[ ${fixture_case} == remux-ffmpeg && $# == 16 && $1 == ffmpeg &&
+            [[ ${fixture_case} == remux-ffmpeg* && $# == 16 && $1 == ffmpeg &&
                 ${11} == -i && ${12} == "${MEDIA_WORKSPACE}/Ring.mkv" &&
                 ${13} == -c && ${14} == copy && ${15} == -y &&
                 -n ${HLS_REMUX_TMP} && ${16} == "${HLS_REMUX_TMP}" && -f ${16} ]] || exit 90
             printf 'injected remux failure\n' >&2
-            DOWNLOAD_STATUS=9
+            case ${fixture_case} in
+                remux-ffmpeg) DOWNLOAD_STATUS=9 ;;
+                remux-ffmpeg-130) DOWNLOAD_STATUS=130 ;;
+                remux-ffmpeg-cancel)
+                    SHUTDOWN_REQUESTED=true
+                    REQUESTED_EXIT_STATUS=130
+                    DOWNLOAD_STATUS=130
+                    ;;
+                *) exit 89 ;;
+            esac
             ;;
         *) exit 96 ;;
     esac
@@ -2814,6 +2900,7 @@ def snapshot(directory):
 cases = {'components': 65, 'source': 65, 'components-cancel': 130, 'source-cancel': 143,
          'collision': 13, 'symlink': 13, 'remux-partial': 65, 'remux-empty': 65, 'remux-prefix': 65,
          'reaped-signal': 143, 'stale-planning-status': 143, 'remux-ffmpeg': 9,
+         'remux-ffmpeg-130': 130, 'remux-ffmpeg-cancel': 130,
          'partial-cancel': 130, 'success': 0, 'cleanup-refused': 0}
 for name, status in cases.items():
     case = root / name
@@ -2863,16 +2950,23 @@ for name, status in cases.items():
     else:
         result = subprocess.run(command, input=source + program, text=True, capture_output=True, timeout=10)
     assert result.returncode == status, (name, result.returncode, result.stderr)
+    if name in ('components', 'components-cancel'):
+        message = 'Error: Source component timing could not be verified; refusing publication.'
+        assert result.stderr.splitlines().count(message) == int(name == 'components'), name
     if name in ('collision', 'remux-partial', 'remux-empty', 'remux-prefix'):
         assert result.stderr.splitlines().count('remux reply ' + name) == 1, name
         assert result.stderr.splitlines().count('Error: invalid remux arguments.') == int(name != 'collision'), name
-    if name == 'remux-ffmpeg':
+    if name.startswith('remux-ffmpeg'):
         assert result.stderr.splitlines().count('injected remux failure') == 1, name
         assert result.stdout.splitlines() == ['YTDLP_POSTPROCESS|started|FFmpegVideoRemuxer',
                                              'FFMPEG_PROGRESS_DURATION|4000000',
                                              'YTDLP_POSTPROCESS|error|FFmpegVideoRemuxer'], name
-        assert 'Error: unable to remux the intermediate file into MKV (FFmpeg status 9).' in result.stderr, name
-        assert f'Last known remux source path (verify before use): {media}/Ring.mkv\n' in result.stderr
+        cancelled = name == 'remux-ffmpeg-cancel'
+        lines = result.stderr.splitlines()
+        failure = f'Error: unable to remux the intermediate file into MKV (status {status}).'
+        assert lines.count(failure) == int(not cancelled), name
+        assert lines.count('Remux interrupted (exit status 130).') == int(cancelled), name
+        assert lines.count(f'Last known remux source path (verify before use): {media}/Ring.mkv') == 1, name
     if name == 'symlink':
         assert 'Error: the remux source is missing or unsafe.' in result.stderr, name
     assert not any(' HLS ' in line.split(': /', 1)[0] for line in result.stderr.splitlines()), name
@@ -2886,12 +2980,16 @@ for name, status in cases.items():
     if name in ('success', 'cleanup-refused'):
         assert (destination / 'Ring.tracks.mkv').read_bytes() == b'complete source Ring.mkv', name
         assert 'Download completed successfully.' in result.stdout, name
-        assert 'not a validated final result' not in result.stderr, name
+        assert 'preserving local media for inspection' not in result.stderr, name
+        assert 'Check the destination for a completed download.' not in result.stderr, name
+        warning = 'Warning: the validated MKV was published. Source component cleanup could not be confirmed.'
+        assert result.stderr.splitlines().count(warning) == int(name == 'cleanup-refused'), name
     else:
         assert not list(destination.iterdir()), (name, 'refused media was published')
         assert all('Download completed successfully.' not in stream for stream in (result.stdout, result.stderr)), name
         if name not in ('partial-cancel', 'stale-planning-status'):
             assert 'preserving local media for inspection' in result.stderr, name
+            assert 'Check the destination for a completed download.' in result.stderr, name
             assert 'will not be resumed or published automatically' in result.stderr, name
         else:
             assert 'preserving local media for inspection' not in result.stderr, name
@@ -3315,7 +3413,7 @@ def snapshot(path):
             metadata.st_mtime_ns, metadata.st_ctime_ns,
             hashlib.sha256(path.read_bytes()).hexdigest())
 
-# Exercise framing without invoking any removal path.
+# Check framing before exercising metadata fallback in the same fixture.
 for ending, expected in (("terminated", "0 1"), ("unterminated", "1 0")):
     with tempfile.TemporaryDirectory(dir=test_root) as raw:
         root = Path(raw)
@@ -3348,6 +3446,48 @@ printf '%s %s\n' "${status}" "${#entries[@]}"
         assert result.stdout == expected + "\n" and not result.stderr, (ending, result)
         marker, = staging.iterdir()
         assert marker.read_bytes() == b"yt-dlp-aria2-private-staging-v1\n", ending
+        # Admit complete values only after a successful stat. A failed
+        # inventory returns no entries, but fallback names are independent.
+        if ending != "terminated":
+            continue
+        plan, cookies = staging / "plan.json", staging / "cookies.txt"
+        for fault in ("stat", "mode", "marker"):
+            plan.write_bytes(b"synthetic plan\n")
+            plan.chmod(0o644 if fault == "mode" else 0o600)
+            cookies.write_bytes(b"synthetic cookies\n")
+            cookies.chmod(0o600)
+            if fault == "marker":
+                marker.write_bytes(marker.read_bytes() + b"x")
+            before = snapshot(plan), snapshot(marker), snapshot(cookies)
+            harness = source + r'''
+OUTPUT_DIR=$1 OUTPUT_LOCK_ROOT=$1 PRIVATE_ARIA2_METADATA=$2 fault=$3
+stat() {
+    command stat "$@" || exit 98
+    if [[ $fault == stat && ${!#} == "$PRIVATE_ARIA2_METADATA/plan.json" ]]; then
+        : >"$OUTPUT_DIR/$phase.injected"
+        printf 'synthetic diagnostic\n' >&2
+        return 23
+    fi
+}
+entries=(stale)
+phase=inventory status=0
+private_aria2_staging_candidate_is_safe "$2" entries || status=$?
+printf 'inventory %s %s\n' "$status" "${#entries[@]}"
+phase=fallback status=0
+remove_marked_private_aria2_sensitive_metadata "$2" plan.json cookies.txt || status=$?
+printf 'fallback %s\n' "$status"
+'''
+            checked = subprocess.run(["bash", "-s", "--", str(root), str(staging), fault],
+                                     input=harness, text=True, capture_output=True, timeout=10)
+            assert checked.returncode == 0 and not checked.stderr, (fault, checked)
+            assert checked.stdout == "inventory 1 0\nfallback 1\n", (fault, checked.stdout)
+            assert (snapshot(plan), snapshot(marker)) == before[:2], fault
+            if fault == "stat":
+                assert all((root / f"{step}.injected").is_file() for step in ("inventory", "fallback"))
+            if fault == "marker":
+                assert snapshot(cookies) == before[2]
+            else:
+                assert not cookies.exists(follow_symlinks=False), fault
 
 for fault in ("nominal", "unknown", "empty-error", "partial-error", "divergence"):
     with tempfile.TemporaryDirectory(dir=test_root) as raw:
@@ -3373,7 +3513,7 @@ inventory_fault=$3
 inventory_once=$4
 printf '%s\n' "${PRIVATE_ARIA2_STAGING_MARKER_VALUE}" >"$2/${PRIVATE_ARIA2_STAGING_MARKER}"
 chmod 600 "$2/${PRIVATE_ARIA2_STAGING_MARKER}"
-printf '%s\n' 'owned media' >"$2/item-000.download"
+printf '%s\n' 'owned media exceeds marker length' >"$2/item-000.download"
 chmod 600 "$2/item-000.download"
 find() {
     if [[ $# != 6 || $1 != "${PRIVATE_ARIA2_STAGING}" || $2 != -mindepth ||
@@ -3415,7 +3555,7 @@ exit 42
             owner_marker = staging / ".yt-dlp-aria2-owner-v1"
             assert owner_marker.is_file() and owner_marker.read_bytes() == b"yt-dlp-aria2-private-staging-v1\n", (fault, "owner marker changed")
             owned_media = staging / "item-000.download"
-            assert owned_media.is_file() and owned_media.read_bytes() == b"owned media\n", (fault, "owned media changed")
+            assert owned_media.is_file() and owned_media.read_bytes() == b"owned media exceeds marker length\n", (fault, "owned media changed")
         if fault == "nominal":
             assert not staging.exists(), completed.stderr
         else:
@@ -3490,6 +3630,11 @@ with tempfile.TemporaryDirectory(dir=test_root) as temporary:
     run("download-video.sh", r'''
 compare_versions '2026.06.09' '2026.06.09'
 [[ $VERSION_PARSE_VALID == true && $VERSION_AT_LEAST == true ]]
+# The suffix begins after the reported triplet, including all leading zeros.
+compare_versions '0002.03.0000-RC.1+build' '2.3.0'
+[[ $VERSION_PARSE_VALID == true && $VERSION_AT_LEAST == false ]]
+compare_versions '0002.03.0000+build' '2.3.0'
+[[ $VERSION_PARSE_VALID == true && $VERSION_AT_LEAST == true ]]
 for value in '١.2.3' '１.2.3' '2026.０６.09'; do
     compare_versions "$value" '2.0.0'
     [[ $VERSION_PARSE_VALID == false && $VERSION_AT_LEAST == false ]]
@@ -3509,10 +3654,15 @@ for host in 'WWW.YOUTUBE-NOCOOKIE.COM.' 'YOUTUBE.COM.example.invalid' 'YOUTUBE-N
 done
 PROBE_OUTPUT_FILE="$1/durée.txt"
 capture_media_probe() { return 0; }
-for value in '12.5' '12,5' '١.5' '１.5'; do
+for value in '12.5' '0000.000000' '0007.000001' '12,5' '١.5' '１.5'; do
     printf '%s\n' "$value" >"$PROBE_OUTPUT_FILE"
     probe_duration_microseconds actual 'synthetic media'
-    if [[ $value == 12.5 ]]; then [[ $actual == 12500000 ]]; else [[ -z $actual ]]; fi
+    case $value in
+        12.5) [[ $actual == 12500000 ]] ;;
+        0000.000000) [[ $actual == 0 ]] ;;
+        0007.000001) [[ $actual == 7000001 ]] ;;
+        *) [[ -z $actual ]] ;;
+    esac
 done
 (
     # Observe the real decimal comparison. Empty output alone also follows a

@@ -25,11 +25,7 @@ installer_stderr() {
 }
 
 usage() {
-    cat >&2 <<EOF_USAGE || :
-Usage:
-  ${SCRIPT_NAME} install
-  ${SCRIPT_NAME} uninstall
-EOF_USAGE
+    installer_stderr 'Usage:' "  ${SCRIPT_NAME} install" "  ${SCRIPT_NAME} uninstall"
 }
 
 resolve_script_dir() {
@@ -68,7 +64,7 @@ validate_install_environment() {
 require_installer_commands() {
     local command_name=''
 
-    for command_name in cat python3 realpath; do
+    for command_name in python3 realpath; do
         if ! command -v "${command_name}" >/dev/null 2>&1; then
             installer_stderr "Error: required command \"${command_name}\" was not found."
             exit 127

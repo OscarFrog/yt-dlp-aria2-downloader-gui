@@ -31,6 +31,7 @@ import unicodedata
 import unittest
 from unittest import mock
 import urllib.request
+import urllib.response
 from pathlib import Path
 
 
@@ -109,6 +110,7 @@ class CatalogueTests(unittest.TestCase):
         return ARTE.apply_selection(self.plan, catalogue, selection, fetch=self.fetch)
 
     def test_master_header_must_be_a_complete_first_line(self):
+        self.plan["formats"][1]["manifest_url"] = MASTER + "?unavailable"
         master = self.resources[MASTER]
         for header, first_separator in ((b"#EXTM3U-suffix", b"\n"), (b"#EXTM3U:x", b"\n"),
                                         (b"#EXTM3U ", b"\n"), (b"#EXTM3U", b"\r")):
@@ -193,6 +195,22 @@ class CatalogueTests(unittest.TestCase):
         self.assertEqual((choice["audio_mode"], choice["subtitle_mode"]), ("auto", "auto"))
         self.assertEqual((choice["audio"], choice["subtitles"]), (["ja"], ["fr"]))
         self.assertEqual(choice["messages"], [])
+
+    def test_regional_full_french_is_shared_by_preset_and_automatic_selection(self):
+        catalogue = self.catalogue()
+        full = next(item for item in catalogue["subtitles"] if item["id"] == "fr")
+        full.update(language="fr-ca", id="regional")
+        for preset in (None, "original-fr"):
+            with self.subTest(preset=preset):
+                choice = ARTE.choose(catalogue, preset)
+                self.assertEqual(choice["subtitles"], ["regional"])
+                self.assertEqual(choice["default_subtitle"], "regional")
+        catalogue["subtitles"].append(dict(full, language="fr", id="other"))
+        choice = ARTE.choose(catalogue)
+        self.assertEqual(choice["subtitles"], [])
+        self.assertIn("french_full_ambiguous", choice["messages"])
+        with self.assertRaisesRegex(ARTE.ArteError, "^Original audio and full French subtitles are unavailable or ambiguous"):
+            ARTE.choose(catalogue, "original-fr")
 
     def test_automatic_french_original_needs_no_subtitles(self):
         catalogue = self.catalogue()
@@ -292,6 +310,15 @@ class CatalogueTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(ARTE.role_of({"resource_path": path}, "subtitle"), ("full", False))
 
+    def test_subtitle_language_checks_the_complete_code_before_comparing_bases(self):
+        with self.assertRaisesRegex(ARTE.ArteError, r"^Track language is invalid\Z"):
+            ARTE.subtitle_language_issue({"language": "fra-C"})
+        for raw, declared, issue in (("FRA_ca", "fre-CA", None), ("fr-CA", "de-CA", "conflicting_language"),
+                                     ("fr-CA", "und", None), ("und-latn", "fr", "unidentified_language")):
+            with self.subTest(raw=raw, declared=declared):
+                entry = {"language": raw, "evidence": {"language": declared}}
+                self.assertEqual(ARTE.subtitle_language_issue(entry), issue)
+
     def test_spoken_language_aliases_preserve_automatic_subtitle_choice(self):
         families = (("nl", ("nld", "dut")), ("ru", ("rus",)), ("zh", ("chi",)),
                     ("tr", ("tur",)), ("uk", ("ukr",)), ("sv", ("swe",)),
@@ -358,6 +385,42 @@ class CatalogueTests(unittest.TestCase):
         self.assertEqual(first["audio"], ["fr"])
         self.assertIn("original_audio_ambiguous", first["messages"])
 
+    def test_only_selected_originals_can_override_the_requested_default(self):
+        catalogue = self.catalogue()
+        for item in catalogue["audio"]:
+            item["original"] = item["language"] in ("ja", "de")
+        for tracks, requested, expected in ((["de", "fr"], "fr", "de"),
+                                            (["ja", "de", "fr"], "fr", "fr"),
+                                            (["ja", "de", "fr"], "de", "de")):
+            with self.subTest(tracks=tracks, requested=requested):
+                choice = ARTE.choose(catalogue, audio_mode="custom", audios=tracks, default_audio=requested)
+                self.assertEqual(choice["default_audio"], expected)
+
+    def test_original_french_preset_refuses_ambiguous_audio(self):
+        catalogue = self.catalogue()
+        self.assertEqual(ARTE.choose(catalogue, "original-fr")["audio"], ["ja"])
+        for item in catalogue["audio"]:
+            item["original"] = item["language"] in ("ja", "de")
+        with self.assertRaisesRegex(ARTE.ArteError, "^Original audio and full French subtitles are unavailable or ambiguous"):
+            ARTE.choose(catalogue, "original-fr")
+
+    def test_ambiguous_original_tie_break_ignores_display_order(self):
+        formats = [
+            {"format_id": lang, "vcodec": "none", "url": BASE + lang, "language": lang,
+             "role": "main" if lang == "de" else "original", "default": False}
+            for lang in ("de", "ja", "nl")
+        ]
+        for order in (formats, formats[::-1]):
+            with self.subTest(first=order[0]["language"]):
+                plan = {"extractor_key": "ArteTV", "formats": order}
+                catalogue = ARTE.public_catalogue(ARTE.build_catalogue(plan, self.fetch))
+                self.assertEqual([row["id"] for row in catalogue["audio"]], ["ja", "nl", "de"])
+                proposal = ARTE.choose(catalogue)
+                self.assertEqual(proposal["audio"], ["de"])
+                self.assertIn("original_audio_ambiguous", proposal["messages"])
+                ARTE.validate_selection(catalogue, proposal)
+        self.assertEqual(self.fetch.calls, [])
+
     def test_automatic_translation_missing_never_uses_forced(self):
         catalogue = self.catalogue()
         catalogue["subtitles"] = [item for item in catalogue["subtitles"] if item["id"] != "fr"]
@@ -375,10 +438,13 @@ class CatalogueTests(unittest.TestCase):
     def test_unknown_spoken_language_does_not_imply_foreign_translation(self):
         catalogue = self.catalogue()
         japanese = next(item for item in catalogue["audio"] if item["id"] == "ja")
-        japanese["language"] = "und"
-        choice = ARTE.choose(catalogue)
-        self.assertEqual(choice["subtitles"], [])
-        self.assertIn("audio_language_unknown", choice["messages"])
+        for lang, reliable in (("und", True), ("und-latn", True), ("fr", False)):
+            with self.subTest(language=lang, reliable=reliable):
+                japanese.update(language=lang, language_reliable=reliable)
+                choice = ARTE.choose(catalogue)
+                self.assertEqual(choice["audio"], ["ja"])
+                self.assertEqual(choice["subtitles"], [])
+                self.assertEqual(choice["messages"], ["audio_language_unknown"])
 
     def test_multiple_spoken_languages_do_not_imply_foreign_translation(self):
         catalogue = self.catalogue()
@@ -436,6 +502,13 @@ class CatalogueTests(unittest.TestCase):
         self.assertEqual(choice["default_subtitle"], "de-forced")
         ARTE.validate_selection(catalogue, choice)
 
+    def test_implicit_subtitle_default_uses_catalogue_then_request_order(self):
+        catalogue = self.catalogue()
+        for requested, default in ((["fr", "de"], "de"), (["fr-forced", "de-forced"], "fr-forced")):
+            with self.subTest(requested=requested):
+                choice = ARTE.choose(catalogue, subtitle_mode="custom", subtitles=requested)
+                self.assertEqual(choice["default_subtitle"], default)
+
     def test_multiple_custom_audio_defaults_to_original_not_first_item(self):
         choice = ARTE.choose(self.catalogue(), audio_mode="custom", audios=["fr", "ja"], subtitle_mode="auto")
         self.assertEqual(choice["default_audio"], "ja")
@@ -463,6 +536,23 @@ class CatalogueTests(unittest.TestCase):
         with self.assertRaisesRegex(ARTE.ArteError, "disabled subtitles"):
             ARTE.validate_selection(catalogue, choice)
 
+    def test_inconsistent_intent_stops_before_subtitle_resolution(self):
+        catalogue = self.catalogue()
+        initial = ARTE.choose(catalogue)
+        for changes in (
+            {"audio_mode": "all"},
+            {"subtitle_mode": "all"},
+            {"audio": ["ja", "de"]},
+            {"audio": ["de"], "default_audio": "de"},
+            {"subtitles": ["fr-forced"], "default_subtitle": "fr-forced"},
+            {"messages": ["original_audio_unknown"]},
+        ):
+            with self.subTest(changes=changes):
+                fetch = FakeFetch(self.resources)
+                with self.assertRaisesRegex(ARTE.ArteError, "selection modes"):
+                    ARTE.apply_selection(self.plan, catalogue, dict(initial, **changes), fetch=fetch)
+                self.assertEqual(fetch.calls, [])
+
     def test_ring_all_exact_admissible_inventory(self):
         catalogue = self.catalogue()
         selection = ARTE.choose(catalogue, "all")
@@ -487,6 +577,48 @@ class CatalogueTests(unittest.TestCase):
     def test_full_and_forced_are_distinct(self):
         catalogue = self.catalogue()
         self.assertEqual({item["role"] for item in catalogue["subtitles"] if item["language"] == "fr"}, {"full", "forced"})
+
+    def test_forced_metadata_without_an_hls_rendition(self):
+        source = {"url": BASE + "translation.vtt", "ext": "vtt", "protocol": "https"}
+        self.resources[MASTER] = b"\n".join(line for line in self.resources[MASTER].split(b"\n")
+                                             if b"TYPE=SUBTITLES" not in line)
+        for key, flag, role in (("fr-forced", None, "forced"), ("fr_forced", 1, "forced"),
+                                ("fr", 1.0, "forced"), ("fr", "true", "forced"),
+                                ("fr-forced", False, "full"), ("fr", "false", "full")):
+            with self.subTest(key=key, flag=flag):
+                self.plan["subtitles"] = {key: [dict(source, forced=flag)]}
+                catalogue = self.catalogue()
+                self.assertEqual([row["role"] for row in catalogue["subtitles"]], [role])
+                selection = ARTE.choose(catalogue)
+                self.assertEqual(selection["subtitles"], ["fr"] if role == "full" else [])
+                selected, expected, _options = self.apply(catalogue, selection)
+                ARTE.validate_plan_provenance(selected, expected)
+        self.plan["subtitles"] = {"fr-forced": [dict(source, forced=None)],
+                                  "fr": [dict(source, url=BASE + "full.vtt")]}
+        self.assertEqual(ARTE.choose(self.catalogue())["subtitles"], ["fr"])
+
+        # The full language tag and the forced suffix can generate the same key.
+        self.plan["subtitles"] = {"fr": [dict(source, forced=True),
+                                         dict(source, url=BASE + "full.vtt", language="fr-forced", forced=False)]}
+        tracks = self.catalogue()["_private"]["subtitles"]
+        self.assertEqual(len(tracks), 2)
+        for key, item in tracks.items():
+            self.assertEqual(key, "fr-forced-" + item["source_identity"][:10])
+            self.assertNotIn("base", item)
+
+    def test_numeric_accessibility_flags_exclude_only_the_marked_resources(self):
+        original = next(row for row in self.plan["formats"] if row.get("language") == "ja")
+        translation = self.plan["subtitles"]["fr"][0]
+        for flag, exclude in ((0.0, False), (0.5, False), (1, True), (1.0, True)):
+            with self.subTest(flag=flag):
+                original["isAudioDescription"] = flag
+                translation["metadata"] = {"hearing_impaired": flag}
+                catalogue = self.catalogue()
+                self.assertEqual({row["id"] for row in catalogue["audio"]},
+                                 {"fr", "de"} if exclude else {"ja", "fr", "de"})
+                ordinary = {"fr-forced", "de", "de-forced"}
+                self.assertEqual({row["id"] for row in catalogue["subtitles"]},
+                                 ordinary if exclude else ordinary | {"fr"})
 
     def test_missing_audio_fails_without_fallback(self):
         with self.assertRaisesRegex(ARTE.ArteError, "unavailable or excluded"):
@@ -533,12 +665,13 @@ class CatalogueTests(unittest.TestCase):
                 main = runpy.run_path(str(ROOT / helper))["main"]
                 output = mock.Mock(spec=io.TextIOWrapper)
                 output.fileno.return_value = 1
-                for stream in (output, None):
+                prefix = payload.rindex(b"\0", 0, -1) + 1
+                for stream, written in ((output, 1), (output, prefix), (None, None)):
                     errors = io.StringIO()
-                    with (self.subTest(helper=helper, sink="short" if stream is not None else "absent"),
+                    with (self.subTest(helper=helper, written=written),
                           mock.patch.object(sys, "argv", list(map(os.fspath, cmd[2:]))),
                           contextlib.redirect_stdout(stream), contextlib.redirect_stderr(errors),
-                          mock.patch.object(os, "write", return_value=1) as writer):
+                          mock.patch.object(os, "write", return_value=written) as writer):
                         previous = os.umask(0o077)
                         try:
                             self.assertEqual(main(), 65)
@@ -582,6 +715,34 @@ class CatalogueTests(unittest.TestCase):
         self.assertNotIn("de-acc", [item["id"] for item in catalogue["subtitles"]])
         _plan, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
         self.assertEqual(len(expected["subtitles"]), 4)
+
+    def test_subtitle_language_characteristic_edges(self):
+        ordinary = b"public.accessibility.transcribes-spoken-dialog"
+        french = b"tv.arte.subtitle.version.vo-fra"
+        german = b"tv.arte.subtitle.version.vo-all"
+        marker = french + b"," + ordinary
+        cases = (
+            (ordinary + b", " + german, []),
+            (german + b" ," + ordinary, []),
+            (b"  " + german + b"  ", []),
+            (ordinary + b", " + french, ["fr"]),
+            (b"x" + german, ["fr"]),
+            (german + b"x", ["fr"]),
+            (b"tv.arte.subtitle.version.vo -all", ["fr"]),
+        )
+        for value, expected in cases:
+            with self.subTest(value=value):
+                plan, resources = raw_fixture()
+                self.assertEqual(resources[MASTER].count(marker), 1)
+                resources[MASTER] = resources[MASTER].replace(marker, value)
+                fetch = FakeFetch(resources)
+                catalogue = ARTE.build_catalogue(plan, fetch)
+                choice = ARTE.choose(ARTE.public_catalogue(catalogue))
+                selected, target, _ = ARTE.apply_selection(plan, catalogue, choice, fetch=fetch)
+                ARTE.validate_plan_provenance(selected, target)
+                self.assertEqual(choice["subtitles"], expected)
+                self.assertEqual([row["id"] for row in target["subtitles"]], expected)
+                self.assertEqual(BASE + "film_st_VO-FRA_id.m3u8" in fetch.calls, bool(expected))
 
     def test_alias_requires_content_proof(self):
         self.resources[OTHER + "text.vtt"] = b"WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nDifferent Japanese text\n"
@@ -644,6 +805,56 @@ class CatalogueTests(unittest.TestCase):
         self.assertIn("fr", [item["id"] for item in catalogue["subtitles"]])
         self.assertEqual(ARTE.choose(catalogue)["subtitles"], ["fr"])
 
+        # A rendition can supply a source absent from the extractor inventory.
+        original = self.plan["subtitles"].pop("und")[0]
+        sources = self.catalogue()["_private"]["subtitles"]
+        self.assertIn("fr", sources)
+        source = sources["fr"]["source"]
+        self.assertEqual((source["url"], source["protocol"]), (original["url"], "m3u8_native"))
+
+    def test_subtitle_matching_preserves_the_first_refusal(self):
+        first = {"url": BASE + "one.vtt"}
+        invalid = dict(first, http_headers=[])
+        other = {"url": BASE + "two.vtt", "http_headers": {"bad key": "x"}}
+        self.plan["subtitles"] = {"fr": [first, other, invalid]}
+        with self.assertRaisesRegex(ARTE.ArteError, "^Request header name is invalid$"):
+            self.catalogue()
+
+        self.plan["subtitles"] = {"fr": [invalid], "de": [{"url": "ftp://example.invalid/bad"}]}
+        with self.assertRaisesRegex(ARTE.ArteError, r"^Source requires an HTTP\(S\) URL"):
+            self.catalogue()
+        self.resources[MASTER] = b"#EXTM3U\n"
+        with self.assertRaisesRegex(ARTE.ArteError, "^Request headers are invalid$"):
+            self.catalogue()
+
+        # Do not consume a later exclusion before checking the first admitted language.
+        excluded = {"url": BASE + "two.vtt", "hearing_impaired": True, "language": "x" * 33}
+        admitted = dict(first, language="?")
+        for entries, error in (([admitted, excluded], "Track language is invalid"),
+                               ([excluded, admitted], "Track metadata contains invalid text")):
+            with self.subTest(error=error):
+                self.plan["subtitles"] = {"fr": entries}
+                with self.assertRaisesRegex(ARTE.ArteError, f"^{error}$"):
+                    self.catalogue()
+
+    def test_subtitle_matching_counts_only_rendition_matches(self):
+        self.resources[MASTER] = b"#EXTM3U\n" + b"".join(
+            f'#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="{n}",URI="one.vtt"\n'.encode() for n in range(127))
+        self.resources[MASTER] += b'#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="last",URI="two.vtt"\n'
+        one = [{"url": BASE + "one.vtt"} for _ in range(16)]
+        two = [{"url": BASE + "two.vtt"} for _ in range(16)]
+        one[0]["http_headers"] = []
+        # 127 x 16 + 16 matches and one extra source without a rendition.
+        self.plan["subtitles"] = {"fr": one, "de": two, "it": [{"url": BASE + "other.vtt"}]}
+        with self.assertRaisesRegex(ARTE.ArteError, "^Request headers are invalid$"):
+            self.catalogue()
+        two.append(two[0].copy())
+        with self.assertRaisesRegex(ARTE.ArteError, "^Subtitle matching exceeds its limit$"):
+            self.catalogue()
+        two.append({"url": "ftp://example.invalid/bad"})
+        with self.assertRaisesRegex(ARTE.ArteError, r"^Source requires an HTTP\(S\) URL"):
+            self.catalogue()
+
     def test_exact_subtitle_keys_are_resolved_before_deduplication(self):
         self.resources[MASTER] = b"\n".join(line for line in self.resources[MASTER].split(b"\n")
                                              if b"TYPE=SUBTITLES" not in line)
@@ -702,9 +913,10 @@ class CatalogueTests(unittest.TestCase):
             finally:
                 os.umask(previous_umask)
             self.assertEqual(len(ARTE.read_json(output_path)["_private"]["quarantined"]), 2)
-        self.assertIn("[TRACK_CATALOGUE]", diagnostic.getvalue())
-        self.assertIn("Withheld 2 subtitle source(s)", diagnostic.getvalue())
-        self.assertIn("conflicting_language=1; unidentified_language=1", diagnostic.getvalue())
+        self.assertEqual(diagnostic.getvalue(),
+                         "[TRACK_FILTER] Excluded resources: hearing_impaired=1, audio_comfort=0, audio_description=0\n"
+                         "[TRACK_CATALOGUE] Withheld 2 subtitle source(s): conflicting_language=1; "
+                         "unidentified_language=1; details retained in private session state.\n")
         self.assertLess(len(diagnostic.getvalue()), 256)
         self.assertNotIn("https:", diagnostic.getvalue())
         self.assertNotIn("film_st", diagnostic.getvalue())
@@ -713,11 +925,12 @@ class CatalogueTests(unittest.TestCase):
         self.assertEqual(self.fetch.calls, [MASTER])
 
     def test_quarantine_diagnostic_accepts_only_bounded_reason_counts(self):
-        entries = [{"quarantine_reason": reason, "source": {"url": "private-source"}} for reason in ARTE.QUARANTINE_REASONS]
+        entries = [{"quarantine_reason": reason, "source": {"url": "private-source"}}
+                   for reason in reversed(ARTE.QUARANTINE_REASONS)]
         diagnostic = ARTE.quarantine_diagnostic(entries)
-        self.assertIn("Withheld 3 subtitle source(s)", diagnostic)
-        for reason in ARTE.QUARANTINE_REASONS:
-            self.assertIn(reason + "=1", diagnostic)
+        self.assertEqual(diagnostic,
+                         "[TRACK_CATALOGUE] Withheld 3 subtitle source(s): conflicting_language=1; "
+                         "unidentified_language=1; unreliable_language=1; details retained in private session state.")
         self.assertNotIn("private-source", diagnostic)
         self.assertLess(len(diagnostic), 256)
         with self.assertRaisesRegex(ARTE.ArteError, "invalid reason") as failure:
@@ -801,9 +1014,90 @@ class CatalogueTests(unittest.TestCase):
         self.assertCountEqual([row["id"] for row in expected["subtitles"]], selection["subtitles"])
         ARTE.validate_plan_provenance(selected, expected)
 
+    def test_apply_freezes_selected_tracks_before_fetch(self):
+        catalogue = self.coherent_alias_catalogue()
+        request = ARTE.choose(catalogue, "all")
+        before = copy.deepcopy((self.plan, catalogue, request))
+        expected = self.apply(catalogue, request)
+        self.assertEqual((self.plan, catalogue, request), before)
+        self.fetch.calls.clear()
+
+        def fetch(*args):
+            if not self.fetch.calls:
+                audio = catalogue["_private"]["audio"]
+                for key in ("source", "evidence", "source_identity"):
+                    audio["ja"][key], audio["de"][key] = audio["de"][key], audio["ja"][key]
+                catalogue["_private"]["subtitles"]["fr"]["label"] = "Changed"
+            return self.fetch(*args)
+
+        self.assertEqual(ARTE.apply_selection(self.plan, catalogue, request, fetch), expected)
+        self.assertTrue(self.fetch.calls)
+
+    def test_apply_freezes_requested_audio_before_fetch(self):
+        catalogue = self.catalogue()
+        request = ARTE.choose(catalogue, "original-fr")
+
+        def fetch(*args):
+            request["audio"].append("de")
+            return self.fetch(*args)
+
+        selected, expected, _options = ARTE.apply_selection(self.plan, catalogue, request, fetch)
+        self.assertEqual(request["audio"], ["ja", "de"])
+        self.assertEqual([row["id"] for row in expected["audio"]], ["ja"])
+        ARTE.validate_plan_provenance(selected, expected)
+
+    def test_alias_proof_preserves_the_first_refusal(self):
+        catalogue = self.coherent_alias_catalogue()
+        selected, expected, _ = self.apply(catalogue, ARTE.choose(catalogue, "all"))
+        # Replay reads independent objects even when the producer shared a track.
+        plan = json.loads(json.dumps(selected))
+        selection = plan["arte_selection"]["selection"]
+        removed, = plan["_arte_sources"]["subtitle_aliases"]
+        retained = plan["_arte_sources"]["subtitles"][0]
+        other = next(key for key in selection["subtitles"] if key != selection["default_subtitle"])
+        changes = (
+            (removed["source"], "http_headers", {"X-Test-Scope": "fixture"},
+             "Native subtitle transfer cannot confine private request headers; select another track"),
+            (selection, "audio_mode", "auto", "Resolved selection changed the requested audio or intent"),
+            (selection, "default_subtitle", other, "The resolved subtitles differ from the requested selection"),
+            (removed, "id", "other", "Subtitle aliases lack exact removed-source evidence"),
+            (removed, "language", "und", "Subtitle alias language is not reliably identified; analyse and select again"),
+            (removed["evidence"], "hearing_impaired", True, "An accessibility track is forbidden by engine policy"),
+            (removed, "content_identity", "0" * 64, "Subtitle alias identity proof changed"),
+            (retained, "quarantine_reason", "conflicting_language",
+             "Catalogue contains obsolete or unreliable subtitle choices; analyse again"),
+        )
+        absent = object()
+        originals = [row.get(key, absent) for row, key, _, _ in changes]
+        for row, key, value, _ in changes:
+            row[key] = value
+        for (row, key, _, message), original in zip(changes, originals, strict=True):
+            with self.subTest(message=message):
+                changed = dict(expected, selection_digest=ARTE.canonical_digest(selection),
+                               plan_digest=ARTE.canonical_digest(plan))
+                with self.assertRaises(ARTE.ArteError) as caught:
+                    ARTE.validate_plan_provenance(plan, changed)
+                self.assertEqual(str(caught.exception), message)
+            if original is absent:
+                del row[key]
+            else:
+                row[key] = original
+        self.assertEqual(plan, selected)
+        ARTE.validate_plan_provenance(plan, expected)
+
     def test_alias_proof_and_original_intent_are_bound(self):
         catalogue = self.coherent_alias_catalogue()
-        selected, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
+        request = ARTE.choose(catalogue, "all")
+        selected, expected, _options = self.apply(catalogue, request)
+        self.assertEqual(len(request["subtitles"]), 5)
+        self.assertEqual(len(expected["subtitles"]), 4)
+        ARTE.validate_plan_provenance(selected, expected)
+        aliases = selected["arte_selection"]["subtitle_aliases"]
+        removed_id, = aliases
+        with mock.patch.dict(aliases, {removed_id: removed_id}):
+            updated = dict(expected, plan_digest=ARTE.canonical_digest(selected))
+            with self.assertRaisesRegex(ARTE.ArteError, "^Subtitle alias identity proof changed$"):
+                ARTE.validate_plan_provenance(selected, updated)
         selected["_arte_sources"]["subtitle_aliases"][0]["content_identity"] = "0" * 64
         expected["plan_digest"] = ARTE.canonical_digest(selected)
         with self.assertRaisesRegex(ARTE.ArteError, "identity proof changed"):
@@ -870,7 +1164,8 @@ class CatalogueTests(unittest.TestCase):
         selected, expected, _options = self.apply(catalogue, selection)
         for previous in (None, "track-local-accessibility-v3", "track-local-accessibility-v4",
                          "track-local-accessibility-v5", "track-local-accessibility-v6",
-                         "track-local-accessibility-v7", "track-local-accessibility-v8"):
+                         "track-local-accessibility-v7", "track-local-accessibility-v8",
+                         "track-local-accessibility-v9"):
             with self.subTest(previous=previous):
                 for record in (catalogue["_private"], selected["arte_selection"]):
                     if previous is None:
@@ -1081,6 +1376,31 @@ class CatalogueTests(unittest.TestCase):
         with self.assertRaisesRegex(ARTE.ArteError, "cannot confine private request headers"):
             ARTE.validate_plan_provenance(plan, expected)
 
+    def test_master_admission_finishes_before_the_first_fetch(self):
+        formats = [{"manifest_url": f"{MASTER}?{n}#first"} for n in range(17)]
+        self.plan["formats"] = formats
+        invalid = {"manifest_url": "ftp://example.invalid/bad", "http_headers": {"bad key": "x"}}
+        self.plan["subtitles"] = {"fr": [invalid]}
+        duplicate = {"manifest_url": MASTER + "?0", "url": OTHER + "clip"}
+        formats.append(duplicate)
+        for header, reason in (("bad key", "Request header name is invalid"),
+                               ("X-Test-Scope", "Refused a change of origin"),
+                               ("Accept", "Master manifest has conflicting request header scopes")):
+            duplicate["http_headers"] = {header: "text/vtt"}
+            with self.subTest(header=header), self.assertRaisesRegex(ARTE.ArteError, "^" + reason):
+                self.catalogue()
+        formats.pop()
+        with self.assertRaisesRegex(ARTE.ArteError, r"^Source requires an HTTP\(S\) URL"):
+            self.catalogue()
+        self.plan["subtitles"] = {}
+        with self.assertRaisesRegex(ARTE.ArteError, "^The track inventory contains too many master manifests$"):
+            self.catalogue()
+        self.assertEqual(self.fetch.calls, [])
+        formats[-1] = {"manifest_url": MASTER + "?0"}
+        with self.assertRaises(ARTE.ArteError):
+            self.catalogue()
+        self.assertEqual(self.fetch.calls, [MASTER + "?0#first"])
+
     def test_master_request_uses_agreed_resource_scopes(self):
         self.plan["formats"][0]["http_headers"] = {"X-Test-Scope": "fixture"}
         upper = MASTER.replace("https:", "HTTPS:")
@@ -1227,6 +1547,55 @@ class CatalogueTests(unittest.TestCase):
                                  ["Could not close the private track response"] if close_fails else [])
                 self.assertFalse(fetch.cache)
                 self.assertEqual(fetch.total, 0)
+
+    def test_metadata_redirect_uses_the_destination_host(self):
+        # Keep urllib preprocessing and redirect handling. Only the two
+        # transport responses are synthetic, so no network is involved.
+        remote = OTHER + "master.m3u8"
+        local = MASTER + "?version=2"
+        host = "first.example.invalid"
+        for target, supplied, allowed in (
+            (remote, {}, True),
+            (remote, {"Accept": "text/plain"}, True),
+            (remote, {"Host": host}, False),
+            (remote, {"X-Track": "fixture"}, False),
+            (local, {"X-Track": "fixture"}, True),
+            (local, {"Host": host}, True),
+        ):
+            with self.subTest(target=target, fields=sorted(supplied)):
+                seen = []
+                bodies = []
+
+                def respond(_handler, request):
+                    url = request.full_url
+                    seen.append((url, request.get_header("Host"), request.get_header("Accept")))
+                    self.assertEqual(request.get_header("X-track"), supplied.get("X-Track"))
+                    self.assertLessEqual(len(seen), 2)
+                    self.assertIn(url, (MASTER, target))
+                    body = io.BytesIO(b"" if url == MASTER else b"ok")
+                    bodies.append(body)
+                    reply = urllib.response.addinfourl(
+                        body, {"location": target} if url == MASTER else {},
+                        url, 302 if url == MASTER else 200,
+                    )
+                    reply.msg = "Found" if url == MASTER else "OK"
+                    return reply
+
+                with (mock.patch("urllib.request.getproxies", return_value={}),
+                      mock.patch.object(urllib.request.HTTPSHandler, "https_open", respond)):
+                    fetch = ARTE.Fetcher()
+                    expected = [(MASTER, host, supplied.get("Accept"))]
+                    if allowed:
+                        self.assertEqual(fetch(MASTER, supplied, 32), b"ok")
+                        self.assertEqual(fetch(MASTER, supplied, 32), b"ok")
+                        destination = host if target == local else "second.example.invalid"
+                        expected.append((target, destination, supplied.get("Accept")))
+                    else:
+                        with self.assertRaisesRegex(ARTE.ArteError, "private headers"):
+                            fetch(MASTER, supplied, 32)
+                        self.assertEqual(fetch.cache, {})
+                    self.assertEqual(seen, expected)
+                    self.assertTrue(all(body.closed for body in bodies))
 
     def test_redirect_admission_releases_only_the_response_it_refuses(self):
         for mode in ("reject", "reject-close", "accept", "stdlib-http-error"):
@@ -1377,6 +1746,23 @@ class CatalogueTests(unittest.TestCase):
         self.assertEqual(fetch.total, 3)
         opened.assert_called_once()
 
+    def test_verified_summary_diagnostic_failure_keeps_the_native_handoff(self):
+        catalogue = self.catalogue()
+        selected, expected, options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
+        payload = ("\0".join(options["argv"]) + "\0").encode("utf-8")
+        with tempfile.TemporaryDirectory() as work, open("/dev/full", "wb", buffering=0) as full:
+            root = Path(work)
+            ARTE.write_json(root / "plan", selected)
+            ARTE.write_json(root / "expected", expected)
+            command = [sys.executable, "-IB", ROOT / "private-art-tracks.py", "verified-summary",
+                       "--plan", root / "plan", "--expectation", root / "expected", "--options"]
+            changed = dict(options, argv=["--format", "video+unselected", *options["argv"][2:]])
+            for name, vector, status, output in (("matching", options, 0, payload), ("changed", changed, 65, b"")):
+                with self.subTest(selector=name):
+                    ARTE.write_json(root / name, vector)
+                    result = subprocess.run([*command, root / name], stdout=subprocess.PIPE, stderr=full, timeout=5)
+                    self.assertEqual((result.returncode, result.stdout), (status, output))
+
     def test_verified_summary_reports_resolved_counts_without_private_sources(self):
         catalogue = self.catalogue()
         selected, expected, options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
@@ -1402,7 +1788,8 @@ class CatalogueTests(unittest.TestCase):
                     ARTE.write_json(changed, dict(options, argv=["--format", selector, *options["argv"][2:]]))
                     refused = subprocess.run([*command, changed], capture_output=True)
                     self.assertEqual((refused.returncode, refused.stdout), (65, b""))
-                    self.assertIn(b"[TRACK_SELECTION] Native format options differ from the selected tracks\n", refused.stderr)
+                    self.assertEqual(refused.stderr, media.stderr +
+                                     b"[TRACK_SELECTION] Native format options differ from the selected tracks\n")
                     self.assertNotIn(b"https:", refused.stderr)
             reordered = dict(selected, requested_formats=selected["requested_formats"][::-1])
             with mock.patch.object(ARTE.os, "write") as writer:
@@ -1460,6 +1847,72 @@ class CatalogueTests(unittest.TestCase):
                 self.assertEqual(self.fetch.calls, [])
                 self.assertEqual({p.name for p in root.iterdir()}, {"plan", "catalogue", "selection"})
 
+    def test_audio_change_blocks_every_subtitle_manifest(self):
+        for field, value, diagnostic in (
+            ("protocol", "https", "^Selected source is excluded or changed;"),
+            ("visual_impaired", True, "^An accessibility track is forbidden by engine policy$"),
+        ):
+            with self.subTest(field=field):
+                catalogue = self.catalogue()
+                selection = ARTE.choose(catalogue, "all")
+                catalogue["_private"]["audio"]["ja"]["source"][field] = value
+                self.fetch.calls.clear()
+                with self.assertRaisesRegex(ARTE.ArteError, diagnostic):
+                    self.apply(catalogue, selection)
+                self.assertEqual(self.fetch.calls, [])
+
+    def test_each_subtitle_is_checked_before_its_manifest(self):
+        catalogue = self.catalogue()
+        selection = ARTE.choose(catalogue, "all")
+        first, second = selection["subtitles"][:2]
+        private = catalogue["_private"]
+        private["subtitles"][second]["source"]["protocol"] = "m3u8"
+        self.fetch.calls.clear()
+        with self.assertRaisesRegex(ARTE.ArteError, "^Selected source is excluded or changed;"):
+            ARTE.resolve_subtitles(private, selection, self.fetch)
+        self.assertEqual(self.fetch.calls, [private["subtitles"][first]["source"]["url"]])
+
+    def test_apply_rechecks_sources_after_resolving_subtitles(self):
+        catalogue = self.catalogue()
+        selection = ARTE.choose(catalogue, "all")
+        received = []
+
+        def fetch(url, headers, limit):
+            if len(received) == 1:
+                received[0]["Accept"] = "text/vtt"
+            received.append(headers)
+            return self.fetch(url, headers, limit)
+
+        self.fetch.calls.clear()
+        with self.assertRaisesRegex(ARTE.ArteError, "^Selected source is excluded or changed;"):
+            ARTE.apply_selection(self.plan, catalogue, selection, fetch=fetch)
+        subtitles = catalogue["_private"]["subtitles"]
+        self.assertEqual(self.fetch.calls, [subtitles[key]["source"]["url"] for key in selection["subtitles"]])
+
+    def test_matching_source_identity_does_not_override_role(self):
+        catalogue = self.catalogue()
+        private = catalogue["_private"]
+        entry = private["subtitles"]["fr"]
+        entry["evidence"]["forced"] = True
+        entry["source_identity"] = ARTE.source_identity(entry["source"], entry["evidence"])
+        catalogue["id"] = ARTE.catalogue_identity(self.plan, catalogue, private)
+        selection = ARTE.choose(catalogue, "original-fr")
+        self.fetch.calls.clear()
+        with self.assertRaisesRegex(ARTE.ArteError, "^Selected source is excluded or changed;"):
+            self.apply(catalogue, selection)
+        self.assertEqual(self.fetch.calls, [])
+
+    def test_subtitle_language_refusal_precedes_changed_source(self):
+        catalogue = self.catalogue()
+        selection = ARTE.choose(catalogue, "original-fr")
+        entry = catalogue["_private"]["subtitles"]["fr"]
+        entry["language_uncertain"] = True
+        entry["source"]["protocol"] = "https"
+        self.fetch.calls.clear()
+        with self.assertRaisesRegex(ARTE.ArteError, "^Subtitle language is not reliably identified;"):
+            self.apply(catalogue, selection)
+        self.assertEqual(self.fetch.calls, [])
+
     def test_apply_binds_the_subtitle_protocol_before_fetch(self):
         catalogue = self.catalogue()
         selection = ARTE.choose(catalogue, audio_mode="auto", subtitle_mode="custom", subtitles=["fr"])
@@ -1474,6 +1927,36 @@ class CatalogueTests(unittest.TestCase):
                 with self.assertRaisesRegex(ARTE.ArteError, "^Selected source is excluded or changed;"):
                     self.apply(changed, selection)
                 self.assertEqual(self.fetch.calls, [])
+
+    def test_single_native_playlist_checked_before_handoff_and_replay(self):
+        catalogue = self.catalogue()
+        choice = ARTE.choose(catalogue)
+        url = BASE + "film_st_VO-FRA_id.m3u8"
+        for count in (1, 129, 4096):
+            with self.subTest(count=count):
+                self.resources[url] = b"#EXTM3U\n" + b"text.vtt\n" * count + b"#EXT-X-ENDLIST\n"
+                self.fetch.calls.clear()
+                plan, expected, _ = self.apply(catalogue, choice)
+                ARTE.validate_plan_provenance(plan, expected)
+                self.assertEqual(self.fetch.calls, [url])
+
+        for fragment in (b"#EXT-X-GAP\ntext.vtt\n", b"#EXT-X-KEY:METHOD=NONE\ntext.vtt\n",
+                         b"#EXT-X-MAP:URI=init\ntext.vtt\n", b"#EXT-X-BYTERANGE:1\ntext.vtt\n",
+                         b"", b"text.vtt\n" * 4097):
+            with self.subTest(tag=fragment[:20], length=len(fragment)):
+                self.resources[url] = b"#EXTM3U\n" + fragment + b"#EXT-X-ENDLIST\n"
+                self.fetch.calls.clear()
+                with self.assertRaisesRegex(ARTE.ArteError, "unsupported"):
+                    self.apply(catalogue, choice)
+                self.assertEqual(self.fetch.calls, [url])
+
+        # Reproduce an older, internally consistent checkpoint written before
+        # single-playlist handoff used the shared segment parser.
+        self.resources[url] = b"#EXTM3U\n#EXT-X-GAP\ntext.vtt\n#EXT-X-ENDLIST\n"
+        with mock.patch.object(ARTE, "subtitle_segments", return_value=[("text.vtt", False)]):
+            checkpoint, expected, _ = self.apply(catalogue, choice)
+        with self.assertRaisesRegex(ARTE.ArteError, "^Subtitle playlist uses an unsupported"):
+            ARTE.validate_plan_provenance(checkpoint, expected)
 
     def test_resume_binds_the_delivered_subtitle_protocol(self):
         catalogue = self.catalogue()
@@ -1561,9 +2044,8 @@ class CatalogueTests(unittest.TestCase):
     def test_technical_audio_variants_collapse_by_own_track_identity(self):
         original = next(item for item in self.plan["formats"] if item.get("language") == "ja")
         self.plan["formats"].append(dict(original, format_id="VO-japonais-haut", abr=256))
-        for suffix in ("", "#alternate"):
-            with self.subTest(suffix=suffix):
-                url = original["url"] + suffix
+        for url in (original["url"], original["url"] + "#alternate", original["url"].replace("https:", "HTTPS:") + "#alt"):
+            with self.subTest(url=url):
                 self.plan["formats"][-1]["url"] = url
                 catalogue = self.catalogue()
                 self.assertEqual(len(catalogue["audio"]), 3)
@@ -1573,11 +2055,74 @@ class CatalogueTests(unittest.TestCase):
                 self.assertEqual(chosen["url"], url)
         # A query selects a different request, even with identical labels.
         original["name"] = self.plan["formats"][-1]["name"] = "japonais (VO)"
-        self.plan["formats"][-1]["url"] = original["url"] + "?edition=2#alternate"
-        catalogue = self.catalogue()
-        japanese = [row["source"]["format_id"] for row in catalogue["_private"]["audio"].values()
-                    if row["language"] == "ja"]
-        self.assertCountEqual(japanese, [original["format_id"], "VO-japonais-haut"])
+        for suffix in ("?edition=2#alternate", "?"):
+            with self.subTest(suffix=suffix):
+                url = original["url"] + suffix
+                self.plan["formats"][-1]["url"] = url
+                catalogue = self.catalogue()
+                japanese = [(row["source"]["format_id"], row["source"]["url"])
+                            for row in catalogue["_private"]["audio"].values() if row["language"] == "ja"]
+                self.assertCountEqual(japanese, [(original["format_id"], original["url"]), ("VO-japonais-haut", url)])
+
+    def test_audio_groups_retain_the_first_position_and_last_variant(self):
+        plan = {"extractor_key": "ArteTV", "formats": [
+            {"format_id": key, "url": BASE + "mix", "vcodec": "none", "language": "fr",
+             "http_headers": {"Accept": value}} for key, value in (("one", "a"), ("two", "b"), ("three", "a"))]}
+        for track_id, expected in ((None, ["three", "two"]), (1, ["three"])):
+            with self.subTest(track_id=track_id):
+                if track_id is not None:
+                    for item in plan["formats"]:
+                        item["audio_track"] = {"id": track_id}
+                rows = ARTE.build_catalogue(plan, FakeFetch({}), audio_only=True)["audio"]
+                self.assertEqual([row["source"]["format_id"] for row in rows], expected)
+
+    def test_dash_audio_groups_keep_format_ids_on_a_shared_media_url(self):
+        manifest = BASE + "movie.mpd"
+        plan = {"extractor_key": "ArteTV", "formats": [
+            {"format_id": key, "manifest_url": manifest, "url": BASE + "mix", "vcodec": "none",
+             "language": "fr"} for key in ("a", "b")]}
+        body = (b'<MPD><Period><AdaptationSet><Representation id="a"/><Representation id="b"/>'
+                b'</AdaptationSet></Period></MPD>')
+        rows = ARTE.build_catalogue(plan, FakeFetch({manifest: body}), audio_only=True)["audio"]
+        self.assertEqual([row["source"]["format_id"] for row in rows], ["a", "b"])
+
+    def test_audio_preparation_precedes_grouping_in_source_order(self):
+        first, second, third = ({"format_id": key, "url": BASE + key, "vcodec": "none", "language": "fr"}
+                                for key in ("one", "a+b", "three"))
+        first["audio_track"] = {"id": True}
+        third["http_headers"] = []
+        plan = {"extractor_key": "ArteTV", "formats": [first, second, third]}
+        for item, key, message in ((third, "http_headers", "Request headers are invalid"),
+                                   (first, "audio_track", "Audio track grouping metadata is invalid"),
+                                   (second, "format_id", "Audio format identifier is not representable")):
+            with self.subTest(message=message), self.assertRaisesRegex(ARTE.ArteError, "^" + message + "$"):
+                ARTE.build_catalogue(plan, FakeFetch({}), audio_only=True)
+            del item[key]
+
+    def test_audio_exclusion_checks_every_rendition_for_one_uri(self):
+        manifest = self.resources[MASTER]
+        extra = (b'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="other",LANGUAGE="fr",'
+                 b'CHARACTERISTICS="public.accessibility.describes-video",URI="audio-fr.m3u8"\n')
+        for first in (False, True):
+            with self.subTest(first=first):
+                self.resources[MASTER] = (manifest.replace(b"#EXTM3U\n", b"#EXTM3U\n" + extra)
+                                          if first else manifest + extra)
+                catalogue = self.catalogue()
+                self.assertEqual(ARTE.choose(catalogue, "all")["audio"], ["ja", "de"])
+                self.assertIn("audio_description", {row["role"] for row in catalogue["_private"]["excluded"]})
+
+    def test_audio_matching_limit_precedes_the_next_format(self):
+        source = next(item for item in self.plan["formats"] if item.get("language") == "fr")
+        self.resources[MASTER] = b"#EXTM3U\n" + b"".join(
+            f'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="{n}",URI="audio-fr.m3u8"\n'.encode() for n in range(128))
+        self.plan["formats"] = [dict(source, format_id=str(i)) for i in range(16)]
+        self.plan["formats"].append({"vcodec": "none", "url": "ftp://example.invalid/bad"})
+        with self.assertRaisesRegex(ARTE.ArteError, r"^Source requires an HTTP\(S\) URL"):
+            self.catalogue()
+        # One unmatched format adds exactly one entry after the 16 x 128 matches.
+        self.plan["formats"].insert(-1, dict(source, url=BASE + "extra.m3u8"))
+        with self.assertRaisesRegex(ARTE.ArteError, "^Audio matching exceeds its limit$"):
+            self.catalogue()
 
     def add_audio(self, name, characteristic, suffix):
         item = dict(next(item for item in self.plan["formats"] if item.get("language") == "fr"),
@@ -1656,6 +2201,18 @@ class CatalogueTests(unittest.TestCase):
         for code in ("VF-STMF", "VA-STMA"):
             self.assertEqual(ARTE.role_of({"format_id": code + "-audio_0-Français"}, "audio")[0], "main")
 
+    def test_role_markers_and_rendered_sdh_titles(self):
+        self.assertEqual(ARTE.role_of({"title": "« AD »"}, "audio"), ("audio_description", False))
+        self.assertEqual(ARTE.role_of({"roles": "main, original"}, "audio"), ("main", True))
+        for suffix, role in (("", "full"), (" (variant 0123456789)", "full"), (" SDH", "hearing_impaired")):
+            with self.subTest(suffix=suffix):
+                track = {"language": "sdh", "title": "sdh — full subtitles" + suffix}
+                self.assertEqual(ARTE.role_of(track, "subtitle"), (role, False))
+        for key, role in (("sdhé", "hearing_impaired"), ("ſDH", "hearing_impaired"), ("sdhx", "full")):
+            with self.subTest(key=key):
+                evidence = ARTE.own_evidence({"url": BASE + "document.vtt", key: True})
+                self.assertEqual(ARTE.role_of(evidence, "subtitle"), (role, False))
+
     def test_markers_are_scoped_to_their_technical_context(self):
         for marker in ("VF-STMF", "VA-STMA", "STSM", "STMF", "STMA", "SDH", "SME", "MAL", "VF-MAL", "VA-MAL"):
             with self.subTest(marker=marker):
@@ -1714,6 +2271,35 @@ class CatalogueTests(unittest.TestCase):
                     ARTE.choose(catalogue, "all")
                 with self.assertRaisesRegex(ARTE.ArteError, "does not match"):
                     ARTE.validate_plan_provenance(selected, expected)
+
+    def test_dash_shared_descriptors_are_read_once_and_copied_per_representation(self):
+        manifest = b"""<MPD><Period><AdaptationSet>
+          <Role value="main"/><Representation id="first"><Label>Local</Label></Representation>
+          <Label>Shared</Label><Representation id="second"/>
+        </AdaptationSet></Period></MPD>"""
+        with mock.patch.object(ARTE, "text_value", wraps=ARTE.text_value) as checked:
+            roles = ARTE.dash_roles(manifest)
+        self.assertEqual(checked.call_args_list.count(mock.call("Shared")), 1)
+        self.assertEqual(roles["first"], roles["second"] + [{"label": "Local"}])
+        roles["first"][0]["Role"]["value"] = "description"
+        self.assertEqual(roles["second"], [{"Role": {"schemeIdUri": "", "value": "main"}},
+                                           {"label": "Shared"}])
+
+    def test_dash_descriptor_limit_combines_both_scopes(self):
+        prefix = b"<MPD><Period><AdaptationSet>" + b"<Label>A</Label>" * ARTE.MAX_TRACKS
+        suffix = b"</AdaptationSet></Period></MPD>"
+        first = b'<Representation id="first"/>'
+        second = b'<Representation id="second"><Role value="main"/></Representation>'
+        self.assertEqual(len(ARTE.dash_roles(prefix + first + suffix)["first"]), ARTE.MAX_TRACKS)
+        with self.assertRaisesRegex(ARTE.ArteError, "Too many DASH descriptors"):
+            ARTE.dash_roles(prefix + first + second + suffix)
+        # Preserve identity checks before processing unused group descriptors.
+        excess = prefix + b"<Label>Too many</Label>"
+        self.assertEqual(ARTE.dash_roles(excess + suffix), {})
+        with self.assertRaisesRegex(ARTE.ArteError, "identity is ambiguous"):
+            ARTE.dash_roles(excess + b'<Representation id=""/>' + suffix)
+        with self.assertRaisesRegex(ARTE.ArteError, "invalid text"):
+            ARTE.dash_roles(excess + b"<Representation/>" + suffix)
 
     def test_dash_descriptors_inherit_only_within_their_adaptation_set(self):
         manifest = BASE + "movie.mpd"
@@ -1837,7 +2423,7 @@ class CatalogueTests(unittest.TestCase):
         ARTE.check_audio_replay(selected, replay)
         for previous in ("track-local-accessibility-v4", "track-local-accessibility-v5",
                          "track-local-accessibility-v6", "track-local-accessibility-v7",
-                         "track-local-accessibility-v8"):
+                         "track-local-accessibility-v8", "track-local-accessibility-v9"):
             with self.subTest(previous=previous):
                 outdated, old_replay = copy.deepcopy((selected, replay))
                 # Both views agree. Only the admission policy is obsolete.
@@ -1990,7 +2576,7 @@ class CatalogueTests(unittest.TestCase):
         self.assertTrue(source.endswith(entrypoint))
         self.assertEqual(source.count("arte_gui_catalogue() {"), 1)
         # Keep the actual validator, selection updates and final handoff.
-        # Cut only a successful receipt after the first valid two-byte ID.
+        # Truncate a successful response at a valid ID or a plausible row count.
         script = source[:-len(entrypoint)].replace("arte_gui_catalogue() {", "emit_catalogue() {") + r'''
 SCRIPT_DIR=$1
 TEMP_DIR=$2
@@ -2010,7 +2596,12 @@ run_zenity_capture() {
     ZENITY_STATUS=0
 }
 arte_gui_catalogue() {
-    if [[ $1 == choice && $3 == "$FAULT" ]]; then
+    local rows_fault=rows
+    [[ -z $selected_audio ]] || rows_fault=second-rows
+    if [[ $1 == rows && $FAULT == "$rows_fault" && ! -e $TEMP_DIR/sent ]]; then
+        emit_catalogue "$@" >"$TEMP_DIR/complete" || exit 73
+        head -z -n 10 -- "$TEMP_DIR/complete" | tee -- "$TEMP_DIR/sent" || exit 74
+    elif [[ $1 == choice && $3 == "$FAULT" ]]; then
         emit_catalogue "$@" >"$TEMP_DIR/complete" || exit 73
         head -c 9 -- "$TEMP_DIR/complete" | tee -- "$TEMP_DIR/sent" || exit 74
     else
@@ -2020,7 +2611,9 @@ arte_gui_catalogue() {
 select_arte_tracks
 '''
         catalogue = ARTE.public_catalogue(self.catalogue())
-        for fault, answer, label in (("none", b"", b""), ("audio", b"ja|fr", b"audio"),
+        for fault, answer, label in (("none", b"", b""), ("rows", b"ja", b"catalogue"),
+                                     ("second-rows", b"ja|fr", b"selection"),
+                                     ("audio", b"ja|fr", b"audio"),
                                      ("subtitles", b"fr|de-forced", b"subtitle")):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
                 work = Path(directory)
@@ -2034,6 +2627,14 @@ select_arte_tracks
                     selected = json.loads(handoff.read_bytes())
                     self.assertEqual((selected["audio"], selected["subtitles"]), (["ja", "fr"], ["fr", "de-forced"]))
                     self.assertEqual((selected["audio_mode"], selected["subtitle_mode"]), ("custom", "custom"))
+                elif fault in ("rows", "second-rows"):
+                    fields = (work / "complete").read_bytes().split(b"\0")
+                    # Without the marker check the second kind would be dropped, leaving 5 + 4 fields.
+                    self.assertEqual((fields[0], fields[9], fields[-1]), (answer, b"audio", b"\xff"))
+                    self.assertEqual((work / "sent").read_bytes(), b"\0".join(fields[:10]) + b"\0")
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (65, b"", b"The track " + label + b" is invalid. Analyze the programme again.\n"))
+                    self.assertRaises(FileNotFoundError, handoff.lstat)
                 else:
                     self.assertEqual((work / "complete").read_bytes(), b"custom\0" + answer + b"\0\xff")
                     self.assertEqual((work / "sent").read_bytes(), b"custom\0" + answer.split(b"|")[0])
@@ -2047,6 +2648,10 @@ select_arte_tracks
         self.assertEqual(source.count(start), 1)
         program, end, _ = source.split(start, 1)[1].partition("\nPY_ARTE_GUI\n")
         self.assertTrue(end)
+        labels, = [ast.literal_eval(node.value) for node in ast.parse(program).body
+                   if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+                   and node.targets[0].id == "messages"]
+        self.assertEqual(labels.keys(), ARTE.MESSAGE_TEXT.keys())
         catalogue = ARTE.public_catalogue(self.catalogue())
         selection = ARTE.choose(catalogue)
         self.assertEqual((selection["audio"], selection["subtitles"]), (["ja"], ["fr"]))
@@ -2058,6 +2663,10 @@ select_arte_tracks
             "fractional-version": (public, json.dumps(dict(selection, version=2.0))),
             "extra-field": (public, json.dumps(dict(selection, obsolete=True))),
             "unknown-message": (public, json.dumps(dict(selection, messages=["private-sentinel"]))),
+            "misleading-message": (public, json.dumps(dict(selection, messages=[notice]))),
+            "partial-all-audio": (public, json.dumps(dict(selection, audio_mode="all"))),
+            "forced-automatic": (public, json.dumps(dict(selection, subtitles=["fr-forced"],
+                                                        default_subtitle="fr-forced"))),
             "repeated-message": (public, json.dumps(dict(selection, messages=[notice, notice]))),
             "disabled-with-tracks": (public, json.dumps(dict(selection, subtitle_mode="none"))),
             "duplicate-mode": (public, '{"subtitle_mode":"none",' + initial[1:]),
@@ -2204,6 +2813,22 @@ select_arte_tracks
                 with self.assertRaisesRegex(ARTE.ArteError, "^Requested track provenance changed$"):
                     ARTE.validate_plan_provenance(selected, altered)
 
+    def test_replay_checks_executed_audio_before_subtitles(self):
+        catalogue = self.catalogue()
+        plan, expected, _ = self.apply(catalogue, ARTE.choose(catalogue, "all"))
+        expected["subtitles"][0]["title"] = "Changed subtitle"
+        for change, error in (({"visual_impaired": True}, "An accessibility track is forbidden"),
+                              ({"url": BASE + "changed.m3u8"}, "Requested track provenance changed"),
+                              ({"duration": 20}, "Expected component duration changed")):
+            with self.subTest(change=change):
+                frozen = json.loads(json.dumps(plan))
+                for table in (frozen["formats"], frozen["requested_formats"],
+                              frozen["requested_downloads"][0]["requested_formats"]):
+                    table[-1].update(change)
+                updated = dict(expected, plan_digest=ARTE.canonical_digest(frozen))
+                with self.assertRaisesRegex(ARTE.ArteError, "^" + error):
+                    ARTE.validate_plan_provenance(frozen, updated)
+
     def test_selected_durations_and_replay_use_the_same_source(self):
         for label, delta, seconds in (("inherit", {}, 18), ("override", {"duration": 12}, 12),
                                       ("unknown", {"duration": None}, None),
@@ -2218,6 +2843,10 @@ select_arte_tracks
                 self.assertEqual(expected["video"]["duration"], seconds)
                 self.assertEqual([row["duration"] for row in expected["audio"]], [seconds] * 3)
                 ARTE.validate_plan_provenance(selected, expected)
+                if seconds is None:
+                    del expected["video"]["duration"]
+                    with self.assertRaisesRegex(ARTE.ArteError, "^Expected component duration changed;"):
+                        ARTE.validate_plan_provenance(selected, expected)
 
         for seconds in (9_000_000_001, 9_000_000_000.5):
             with self.subTest(download=seconds):
@@ -2283,6 +2912,23 @@ select_arte_tracks
         with self.assertRaisesRegex(ARTE.ArteError, "does not match"):
             ARTE.validate_plan_provenance(selected, expected)
 
+    def test_selection_errors_precede_executed_component_errors(self):
+        catalogue = self.catalogue()
+        plan, expected, _ = self.apply(catalogue, ARTE.choose(catalogue, "all"))
+        for bad_message, missing_audio in ((True, False), (False, True), (True, True)):
+            with self.subTest(bad_message=bad_message, missing_audio=missing_audio):
+                changed = copy.deepcopy(plan)
+                selection = changed["arte_selection"]["selection"]
+                if bad_message:
+                    selection["messages"] = ["unknown"]
+                if missing_audio:
+                    changed["requested_downloads"][0]["requested_formats"].pop()
+                updated = dict(expected, selection_digest=ARTE.canonical_digest(selection),
+                               plan_digest=ARTE.canonical_digest(changed))
+                message = "Selection messages are invalid" if bad_message else "Executed component count changed"
+                with self.assertRaisesRegex(ARTE.ArteError, f"^{message}$"):
+                    ARTE.validate_plan_provenance(changed, updated)
+
     def test_expected_labels_cannot_relabel_frozen_sources(self):
         catalogue = self.catalogue()
         selected, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
@@ -2308,6 +2954,12 @@ select_arte_tracks
                 updated = dict(expected, plan_digest=ARTE.canonical_digest(changed))
                 with self.assertRaisesRegex(ARTE.ArteError, "^Requested track provenance changed$"):
                     ARTE.validate_plan_provenance(changed, updated)
+
+        one, reference, _ = self.apply(catalogue, ARTE.choose(catalogue, "custom", ["ja"], []))
+        one["_arte_sources"]["audio"].append(selected["_arte_sources"]["audio"][1])
+        reference["plan_digest"] = ARTE.canonical_digest(one)
+        with self.assertRaisesRegex(ARTE.ArteError, "^Track provenance count changed$"):
+            ARTE.validate_plan_provenance(one, reference)
 
     def test_consistent_digest_cannot_hide_missing_selected_subtitle(self):
         catalogue = self.catalogue()
@@ -2341,6 +2993,8 @@ select_arte_tracks
             self.catalogue()
 
     def test_resource_replay_has_exact_selected_sources(self):
+        self.plan["requested_downloads"][0]["requested_formats"][0].update(
+            webpage_url=BASE + "page", original_url=BASE + "original")
         catalogue = self.catalogue()
         plan, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
         replay = copy.deepcopy(plan)
@@ -2361,6 +3015,51 @@ select_arte_tracks
         replay["formats"][1]["url"] = BASE + "forbidden-comfort-audio.m3u8"
         with self.assertRaisesRegex(ARTE.ArteError, "inventory differs"):
             ARTE.check_replay(plan, replay, expected)
+
+    def test_native_replay_preserves_json_types(self):
+        self.plan.update(duration=1, is_live=False)
+        for row in self.plan["formats"]:
+            row.update(duration=1, is_live=False)
+        catalogue = self.catalogue()
+        video, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
+        audio = ARTE.audio_plan(self.plan, self.fetch)
+        for mode, plan in (("video", video), ("audio", audio)):
+            replay = {k: v for k, v in plan.items() if k not in ("webpage_url", "original_url")}
+            root = ARTE.selected_root(plan)
+            replay["formats"] = [{k: v for k, v in row.items() if k not in ("webpage_url", "original_url")}
+                                 for row in root.get("requested_formats", [root])]
+            replay = json.loads(json.dumps(replay))
+            if mode == "video":
+                ARTE.check_replay(plan, replay, expected)
+                paths = [("requested_formats", 0), ("formats", 0), ("requested_downloads", 0, "requested_formats", 0),
+                         ("_arte_sources", "video", "source"), ()]
+            else:
+                ARTE.check_audio_replay(plan, replay)
+                paths = [(), ("formats", 0)]
+            for path in paths:
+                for key, replacement in (("duration", True), ("duration", 1.0), ("is_live", 0)):
+                    with self.subTest(mode=mode, path=path, key=key, replacement=replacement):
+                        changed = copy.deepcopy(replay)
+                        target = changed
+                        for part in path:
+                            target = target[part]
+                        self.assertIs(type(target[key]), int if key == "duration" else bool)
+                        self.assertEqual(target[key], replacement)
+                        target[key] = replacement
+                        if mode == "video":
+                            with self.assertRaisesRegex(ARTE.ArteError, "Native replay"):
+                                ARTE.check_replay(plan, changed, expected)
+                        else:
+                            with self.assertRaisesRegex(ARTE.ArteError, "Audio replay"):
+                                ARTE.check_audio_replay(plan, changed)
+            if mode == "video":
+                for path in ((), ("requested_downloads", 0)):
+                    with self.subTest(live_flag=path):
+                        changed = copy.deepcopy(replay)
+                        target = changed if not path else changed["requested_downloads"][0]
+                        target["is_live"] = True
+                        with self.assertRaisesRegex(ARTE.ArteError, "Native replay"):
+                            ARTE.check_replay(plan, changed, expected)
 
     def test_resource_replay_preserves_bounded_unicode(self):
         # Exercise the actual resource writer with a scaled byte budget.

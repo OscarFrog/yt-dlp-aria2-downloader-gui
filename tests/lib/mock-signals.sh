@@ -138,6 +138,7 @@ done
 printf '%s\n' "${PRIVATE_ARIA2_STAGING_MARKER_VALUE}" \
     >"${PRIVATE_ARIA2_STAGING}/${PRIVATE_ARIA2_STAGING_MARKER}"
 open_private_path_record "${PATH_RECORD_TMP}"
+get_path_identity RUNTIME_ATTESTATION_IDENTITY "${RUNTIME_ATTESTATION_TMP}" regular-file
 get_path_identity YTDLP_BATCH_PARENT_IDENTITY "${YTDLP_BATCH_FILE_TMP%/*}" directory
 get_path_identity YTDLP_BATCH_FILE_IDENTITY "${YTDLP_BATCH_FILE_TMP}" regular-file
 get_path_identity HLS_REMUX_TMP_IDENTITY "${HLS_REMUX_TMP}" regular-file
@@ -257,7 +258,11 @@ python3() {
     [[ $# -ge 3 && $1 == -I && $2 == -B ]] || exit 98
     if [[ $3 == "${PRIVATE_ARIA2_HELPER}" ]]; then
         case ${4:-} in
-            media-local-safe) return 1 ;;
+            media-local-safe)
+                [[ $# == 7 && $5 == --output-dir && $7 == --print-verdict ]] || exit 98
+                printf 'workspace\n'
+                return 0
+                ;;
             private-root)
                 printf '%s\n' "${REGISTRATION_CASE_ROOT}/media-root"
                 return 0
@@ -495,7 +500,7 @@ inject_media_checkpoint() {
                 [[ -n ${PRIVATE_ARIA2_STAGING_IDENTITY} ]] && matched=true
                 ;;
             marker)
-                [[ ${command_under_test} == 'chmod 600 -- "${staging_marker_path}"' &&
+                [[ ${command_under_test} == 'chmod -- 600 "${staging_marker_path}"' &&
                     ${staging_marker_path:-} == "${PRIVATE_ARIA2_STAGING}/${PRIVATE_ARIA2_STAGING_MARKER}" ]] \
                     && matched=true
                 ;;
@@ -791,7 +796,8 @@ for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
 source = (project / "download-video.sh").read_text(encoding="utf-8")
 entrypoint = 'main "$@"\n'
 assert source.endswith(entrypoint)
-absence_probe = source.split("<<'PY_GROUP_ABSENT'\n", 1)[1].split("\nPY_GROUP_ABSENT", 1)[0]
+library = (project / "private-process-signals.sh").read_text(encoding="utf-8")
+absence_probe = library.split("<<'PY_GROUP_ABSENT'\n", 1)[1].split("\nPY_GROUP_ABSENT", 1)[0]
 for outcome, expected_status in (
     (None, 1),
     (ProcessLookupError(errno.ESRCH, "fixture missing group"), 0),
@@ -808,7 +814,7 @@ for outcome, expected_status in (
             raise AssertionError("group absence probe did not return its status")
         probe.assert_called_once_with(-424242, 0)
 source_copy = root / "lost-leader-engine-functions.sh"
-source_copy.write_text(source[:-len(entrypoint)] + (project / "private-process-signals.sh").read_text(), encoding="utf-8")
+source_copy.write_text(source[:-len(entrypoint)] + library, encoding="utf-8")
 source_copy.chmod(0o600)
 
 # Adopt the deliberately orphaned descendant so cleanup can reap it directly.
@@ -1693,7 +1699,7 @@ run_mock_pre_env_observer() {
     esac
     local start_ns budget_ns
     mock_pre_env_nanoseconds "$4" start_ns && mock_pre_env_nanoseconds "$5" budget_ns || return 65
-    python3 -I -B - "${observation}" "${pre_env_proc_fd:--1}" "${pre_env_identity:-}" "$1" "$2" "$3" "${start_ns}" "${budget_ns}" "${@:6}" 4<<<"${pre_env_query}" <<'PY_PRE_ENV_WAIT'
+    python3 -I -S -B - "${observation}" "${pre_env_proc_fd:--1}" "${pre_env_identity:-}" "$1" "$2" "$3" "${start_ns}" "${budget_ns}" "${@:6}" 4<<<"${pre_env_query}" <<'PY_PRE_ENV_WAIT'
 import array
 import errno
 import hmac
@@ -2015,7 +2021,30 @@ def excerpt(path, limit, tail=False):
         return f"unavailable ({type(error).__name__})"
 
 
-def report(reason, infos, limits=()):
+def diagnostic(message):
+    stream = sys.stderr
+    if stream is None:
+        return
+    try:
+        if stream is not sys.__stderr__:
+            print(message, file=stream, flush=True)
+            return
+        # A failed buffered flush at shutdown can replace the observation status with 120.
+        data = memoryview((message + "\n").encode("ascii"))
+        fd = stream.fileno()
+        ready = select.poll()
+        ready.register(fd, select.POLLOUT)
+        # A diagnostic must not wait for an already full pipe to drain.
+        while data and (fd, select.POLLOUT) in ready.poll(0):
+            written = os.write(fd, data[:select.PIPE_BUF])
+            if written <= 0:
+                break
+            data = data[written:]
+    except (OSError, ValueError):
+        pass
+
+
+def report(reason, infos, limits=(), *, check=None, checked_ns=None):
     details = []
     capture_deadline_ns = clock_ns() + 1_000_000_000
     limits = list(limits)
@@ -2063,7 +2092,8 @@ def report(reason, infos, limits=()):
     log = re.sub(r"https?://[^\s]+", "[REDACTED_URL]", log, flags=re.IGNORECASE)
     log = re.sub(r"(?im)^.*(?:authorization|cookie|password|secret|token|header).*$",
                  "[REDACTED_PRIVATE_DIAGNOSTIC]", log)
-    print("PRE_ENV_DIAGNOSTIC " + json.dumps(dict(
+    diagnostic("PRE_ENV_DIAGNOSTIC " + json.dumps(dict(
+        observation=observation, deadline_check=check, checked_ns=checked_ns, deadline_ns=deadline_ns,
         scenario=label, phase=reason, monotonic=clock_ns()/1_000_000_000, elapsed=(clock_ns()-started_ns)/1_000_000_000,
         deadline=deadline_ns/1_000_000_000, expected=dict(pid=pid, start=expected_start, ppid=parent),
         observer_uid=os.getuid(), kernel=os.uname().release,
@@ -2076,11 +2106,10 @@ def report(reason, infos, limits=()):
         markers=markers, log=log, engine_trace=trace, parameters={name: os.environ.get(name, "unset")[:32]
         for name in ("MOCK_CANCEL_JITTER_SECONDS", "MOCK_CANCEL_AFTER_EOF_JITTER_SECONDS",
                      "MOCK_PGID_PUBLISH_DELAY_SECONDS", "MOCK_WORKER_START_JITTER_SECONDS",
-                     "MOCK_FFMPEG_START_JITTER_SECONDS", "MOCK_SETSID_START_JITTER_SECONDS")})),
-        file=sys.stderr, flush=True)
+                     "MOCK_FFMPEG_START_JITTER_SECONDS", "MOCK_SETSID_START_JITTER_SECONDS")})))
 
 
-def expired_cleanup(group):
+def expired_cleanup(group, checked_ns):
     # Discovery has a separate one-second budget and a 32-identity cap.
     # /proc I/O itself cannot promise a hard deadline under kernel stalls.
     handles = []
@@ -2110,8 +2139,7 @@ def expired_cleanup(group):
             os.close(fd)
         except OSError as error:
             limits.append(f"cleanup-close:{error.errno}")
-            print("PRE_ENV_SECONDARY " + json.dumps(dict(operation="cleanup_close", errno=error.errno)),
-                  file=sys.stderr)
+            diagnostic("PRE_ENV_SECONDARY " + json.dumps(dict(operation="cleanup_close", errno=error.errno)))
 
     def pin(info):
         try:
@@ -2201,7 +2229,8 @@ def expired_cleanup(group):
         inventory = [info for _, info in handles] or (unknown_root if unknown_root and "error" in root else [root])
         reason = ("publication-deadline-expired" if observation == "marker"
                   else "functional-deadline-expired")
-        report(reason, inventory, [*discovery_notes, *limits])
+        report(reason, inventory, [*discovery_notes, *limits],
+               check="waiting", checked_ns=checked_ns)
 
     try:
         if missing(root):
@@ -2316,8 +2345,9 @@ def observe(group):
             raise EvidenceError("functional_signal_identity", "identity-rejected")
         if ready(group.fd):
             raise EvidenceError("functional_signal_identity", "group-already-exited")
-        if clock_ns() >= deadline_ns:
-            report("functional-deadline-expired-before-signal", [current])
+        if (checked_ns := clock_ns()) >= deadline_ns:
+            report("functional-deadline-expired-before-signal", [current],
+                   check="before-signal", checked_ns=checked_ns)
             raise SystemExit(124)
         checked("functional_signal", signal.pidfd_send_signal, group.anchor, signals[observation], None, 0)
         return
@@ -2363,8 +2393,9 @@ def observe(group):
             if observation == "marker":
                 report("engine-exited-before-marker", [current])
                 raise SystemExit(66)
-            if observation != "harvest" and clock_ns() >= deadline_ns:
-                report("functional-deadline-expired-after-exit", [current])
+            if observation != "harvest" and (checked_ns := clock_ns()) >= deadline_ns:
+                report("functional-deadline-expired-after-exit", [current],
+                       check="before-close", checked_ns=checked_ns)
                 raise SystemExit(124)
             return
         if observation in ("reap", "harvest"):
@@ -2375,8 +2406,8 @@ def observe(group):
             if not group.anchor_exists():
                 raise EvidenceError("marker_identity", "launch-handle-retired")
             return
-        if clock_ns() >= deadline_ns:
-            expired_cleanup(group)
+        if (checked_ns := clock_ns()) >= deadline_ns:
+            expired_cleanup(group, checked_ns)
         time.sleep(min(10_000_000, max(0, deadline_ns - clock_ns())) / 1_000_000_000)
 
 
@@ -2397,7 +2428,7 @@ try:
         try:
             group.close()
         except EvidenceError as later:
-            print("PRE_ENV_SECONDARY " + json.dumps(later.details), file=sys.stderr)
+            diagnostic("PRE_ENV_SECONDARY " + json.dumps(later.details))
         raise
     group.close()
 except EvidenceError as failure:
@@ -2408,7 +2439,7 @@ except EvidenceError as failure:
               else "process-record-unavailable-or-invalid")
     report(reason, [current])
     if "secondary_close" in failure.details:
-        print("PRE_ENV_SECONDARY " + json.dumps(failure.details["secondary_close"]), file=sys.stderr)
+        diagnostic("PRE_ENV_SECONDARY " + json.dumps(failure.details["secondary_close"]))
     raise SystemExit(65)
 
 finished_ns = clock_ns()
@@ -2416,7 +2447,7 @@ if observation != "capture" and observation != "harvest" and finished_ns >= dead
     phase = ("functional-deadline-expired-after-exit" if group_done else
              "functional-deadline-expired-after-signal" if observation.startswith("signal-") else
              "publication-deadline-expired")
-    report(phase, [current])
+    report(phase, [current], check="after-close", checked_ns=finished_ns)
     raise SystemExit(124)
 if observation == "capture":
     print(result)
@@ -2468,13 +2499,24 @@ reap_mock_pre_env_child() {
         local start_ns budget_ns
         mock_pre_env_nanoseconds "${started}" start_ns && mock_pre_env_nanoseconds "${budget}" budget_ns || return 65
         if measured_total=$(
-            mock_pre_env_receipt python3 -I -B - "${start_ns}" "${budget_ns}" <<'PY_PRE_ENV_TOTAL'
+            mock_pre_env_receipt python3 -I -S -B - "${start_ns}" "${budget_ns}" <<'PY_PRE_ENV_TOTAL'
 import sys
 import time
 
 started_ns, budget_ns = map(int, sys.argv[1:])
 finished_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
 if finished_ns >= started_ns + budget_ns:
+    # Preserve the exact decision even if the diagnostic descriptor has failed.
+    import os
+    import select
+    try:
+        ready = select.poll()
+        ready.register(2, select.POLLOUT)
+        if (2, select.POLLOUT) in ready.poll(0):
+            os.write(2, (f"PRE_ENV_DEADLINE phase=post-reap-total checked_ns={finished_ns} "
+                         f"deadline_ns={started_ns + budget_ns}\n").encode("ascii"))
+    except OSError:
+        pass
     raise SystemExit(124)
 print(finished_ns - started_ns)
 PY_PRE_ENV_TOTAL
@@ -3104,6 +3146,8 @@ def run_case(control, wanted, status=7, stat_steps=()):
                 real_close(fd)
                 if fd == observed_fd:
                     closes.append(fd)
+                    if control == 'reap-late-close':
+                        namespace['clock_ns'] = lambda: started_ns + duration_ns
                     if control in ('close-error', 'poll-and-close', 'expiry-and-close', 'cleanup-close-error'):
                         raise OSError(errno.EIO, 'controlled group close after consumption')
             duration_ns = 50_000_000 if control in ('expired-cleanup-130', 'capture-error',
@@ -3116,7 +3160,7 @@ def run_case(control, wanted, status=7, stat_steps=()):
                 receipt = receipt.replace(str(before) + ':', str(expected_start) + ':', 1)
             mode = {'marker-gap': 'marker', 'retiring-marker': 'marker', 'retiring-capture': 'capture',
                     'retiring-signal': 'signal-TERM', 'retiring-reap-late': 'reap',
-                    'retiring-harvest-late': 'harvest'}.get(control, 'exit')
+                    'reap-late-close': 'reap', 'retiring-harvest-late': 'harvest'}.get(control, 'exit')
             if control == 'retiring-marker':
                 (root/'absent').touch()
             arguments = ['observer', mode, str(anchor), receipt, str(worker.pid), str(expected_start), str(parent),
@@ -3287,6 +3331,10 @@ def run_case(control, wanted, status=7, stat_steps=()):
                     assert reports[0]['phase'] == 'identity-rejected' and initial['start'] != expected_start
                 if control == 'empty-then-bad-header':
                     assert initial['record_issue'] == 'malformed' and initial['initial_record_issue'] == 'empty'
+                if control in ('at-limit', 'retiring-reap-late', 'reap-late-close'):
+                    when = 'after-close' if control == 'reap-late-close' else 'before-close'
+                    assert reports[0]['observation'] == mode and reports[0]['deadline_check'] == when, control
+                    assert reports[0]['checked_ns'] == reports[0]['deadline_ns'] == started_ns + duration_ns, control
                 if control == 'exit-after-deadline':
                     assert reports[0]['phase'] == 'functional-deadline-expired-after-exit'
                 if control in ('dir-perm', 'dir-io', 'dir-io-reaped', 'dir-esrch', 'dir-notdir'):
@@ -3351,6 +3399,7 @@ def run_case(control, wanted, status=7, stat_steps=()):
                     assert any(isinstance(x, dict) and x.get('operation') == 'stat_open'
                                and x.get('errno') == errno.ENOENT for x in reports[-1]['limits'])
                 if control in ('expired-cleanup-130', 'capture-error', 'cleanup-root-missing'):
+                    assert reports[0]['deadline_check'] == 'waiting' and reports[0]['checked_ns'] >= started_ns + duration_ns
                     assert reports[-1]['phase'] == 'known-identities-stopped', (control, reports[-1]['phase'])
                 if control == 'read-close-failure':
                     assert (initial['operation'], initial['errno']) == ('stat_read', errno.ESRCH)
@@ -3566,13 +3615,21 @@ def check_deadline():
             args = ['-', str(origin), str(budget)]
             out = io.StringIO()
             with patch.object(sys, 'argv', args), contextlib.redirect_stdout(out), \
+                    patch.object(select, 'poll') as sink, patch.object(os, 'write') as write, \
                     patch.object(time, 'clock_gettime_ns', return_value=now), \
                     patch.object(time, 'clock_gettime', return_value=now / 1_000_000_000):
+                sink.return_value.poll.return_value = [(2, select.POLLOUT)]
                 try:
                     exec(end_program, {})
                     rc = 0
                 except SystemExit as error:
                     rc = error.code
+            if offset < 0:
+                write.assert_not_called()
+            else:
+                write.assert_called_once_with(2, (
+                    f'PRE_ENV_DEADLINE phase=post-reap-total checked_ns={now} deadline_ns={origin + budget}\n'
+                ).encode('ascii'))
             assert rc == (0 if offset < 0 else 124), ('deadline-ns', origin, budget, offset, rc)
             assert out.getvalue().strip() == (str(budget + offset) if offset < 0 else ''), ('deadline-ns', offset)
     print('PASS deadline-ns 4 origins and 4 boundaries')
@@ -3631,6 +3688,7 @@ try:
         ('retiring-late', 124, 143, ('retiring-late',)),
         ('retiring-hidden', 65, 143, ('retiring-hidden',)), ('retiring-foreign', 65, 143, ('retiring-foreign',)),
         ('retiring-capture', 65, 143, ('retiring-capture',)), ('retiring-signal', 65, 143, ('retiring-signal',)),
+        ('reap-late-close', 124, 130, ('terminal',)),
         ('retiring-reap-late', 124, 143, ('retiring-reap-late',)), ('retiring-harvest-late', 0, 143, ('retiring-harvest-late',)),
         ('thread-direct', 0, 130, ('valid', 'valid')), ('thread-gap', 0, 130, ('empty', 'valid', 'valid')),
         ('thread-late', 124, 130, ('valid', 'valid')),
@@ -3785,9 +3843,15 @@ PY_PRE_ENV_CONTROL
             fi
         fi
         if [[ ${control} == expired-before-wait ]]; then
+            # A buffered diagnostic failure must not turn expiration into interpreter status 120.
+            local lost_status=0
+            # shellcheck disable=SC2310 # Confirm the refusal independently of the subsequent harvest.
+            wait_for_mock_pre_env_exit --reap "${child_pid}" "${child_start}" "${parent_pid}" \
+                0 1 "${control}" /dev/null 2>/dev/full || lost_status=$?
             # The child is already waitable, but the functional permission has expired.
             reap_mock_pre_env_child "${child_pid}" "${child_start}" child_status \
                 "${control}" observed_status 0 1 elapsed >"${observer_log}"
+            assert_equals 124 "${lost_status}" 'a lost deadline diagnostic must preserve the timeout'
             assert_equals 124 "${observed_status}" 'a late parent wait remains diagnostic'
             assert_equals '' "${elapsed}" 'expired parent publishes no functional duration'
             assert_file_contains "${observer_log}" 'wait_attempted=true wait_role=harvest' \
@@ -3867,7 +3931,7 @@ test_mock_signal_cli_pre_env_registration() {
     local +x pre_env_ticket
     local cli_engine_pid cli_engine_start_time cli_engine_status continue_marker delay_marker
     local elapsed_milliseconds first_handler_returned_marker mode runtime_signal_log signal_finished_at
-    local observer_status _ signal_started_at kernel_version
+    local observed_ms observer_status _ signal_started_at kernel_version
     local parent_pid=${BASHPID}
     local registration_path
     local -a registration_leftovers=()
@@ -4004,9 +4068,10 @@ test_mock_signal_cli_pre_env_registration() {
         read -r signal_started_at signal_finished_at </proc/uptime
         send_mock_pre_env_signal INT "${cli_engine_pid}" "${cli_engine_start_time}" \
             "${signal_started_at}" 2 "pre-env-${mode}" "${runtime_signal_log}"
+        observed_ms=''
         observer_status=0
         # shellcheck disable=SC2310 # Failure is explicitly preserved by this predicate.
-        read_mock_pre_env_result elapsed_milliseconds \
+        read_mock_pre_env_result observed_ms \
             "${cli_engine_pid}" "${cli_engine_start_time}" "${parent_pid}" \
             "${signal_started_at}" 2 "pre-env-escalate-${mode}" "${runtime_signal_log}" \
             "${delay_marker}" "${continue_marker}" \
@@ -4015,6 +4080,10 @@ test_mock_signal_cli_pre_env_registration() {
             "${first_handler_returned_marker}" || observer_status=$?
         reap_mock_pre_env_child "${cli_engine_pid}" "${cli_engine_start_time}" \
             cli_engine_status "pre-env-escalate-${mode}" observer_status "${signal_started_at}" 2 elapsed_milliseconds
+        # Report only after the final timing check, without affecting its verdict.
+        (printf 'Pre-env escalation %s start_s=%s observed_ms=%s total_ms=%s\n' \
+            "${mode}" "${signal_started_at}" "${observed_ms:-unavailable}" \
+            "${elapsed_milliseconds:-unavailable}") 2>/dev/null || :
         if ((observer_status != 0)); then
             fail "pre-env-escalate ${mode} observation failed with status ${observer_status}; child=${cli_engine_status}."
         fi
@@ -4310,7 +4379,8 @@ test_mock_signal_cli_pgid_discovery_race() {
             readonly PRIVATE_ARIA2_HELPER=${MOCK_PRIVATE_ARIA2_HELPER}
             trap cleanup EXIT
             resolve_lock_root
-            wait_for_download_pgid() {
+            wait_for_download_registration() {
+                [[ $# == 1 && $1 == pgid ]] || exit 92
                 local attempt
                 for ((attempt = 0; attempt < 100; attempt++)); do
                     if recover_download_pgid; then

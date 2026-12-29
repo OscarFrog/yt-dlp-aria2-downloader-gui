@@ -10,7 +10,7 @@
 # their existing readonly/export/array attributes, including function sourcing.
 declare -g \
     TEST_ROOT OUTPUT_DIR MOCK_RUNTIME_MANAGER_LOG \
-    MANAGED_ENGINE_UNDER_TEST ASSERT_OUTPUT PROJECT_DIR \
+    MANAGED_ENGINE_UNDER_TEST ASSERT_OUTPUT ASSERT_STDOUT ASSERT_STDERR PROJECT_DIR \
     MOCK_ARIA2_ARG_LOG MOCK_ARG_LOG MOCK_POST_CALL_LOG MOCK_NO_DENO_BIN \
     MOCK_PLAN_ARG_LOG MOCK_PLAN_CALL_LOG \
     MOCK_BIN GUI_UNDER_TEST HOME_DIR \
@@ -248,7 +248,7 @@ PY_PLAN_REDACTION
         'Media validation reason: probe-error' \
         'FFprobe failure bounded reason'
     assert_text_contains "${ASSERT_OUTPUT}" \
-        '[MEDIA_VALIDATION] FFprobe could not validate the media contents.' \
+        '[MEDIA_VALIDATION] The media contents could not be verified.' \
         'FFprobe failure advice follows the verified reason'
     assert_text_contains "${ASSERT_OUTPUT}" 'Inspect the reported media location before retrying.' \
         'FFprobe failure preserves the need for inspection'
@@ -439,6 +439,10 @@ video = {"codec_type": "video", "disposition": {"attached_pic": 0}}
 cover = {"codec_type": "video", "disposition": {"attached_pic": 1}}
 for payload, status, expected in (
     ({"streams": [video, audio]}, 0, "true true - -"),
+    ({"streams": [video, audio], "format": {}}, 0, "true true - -"),
+    ({"streams": [video, audio], "format": {"duration": "N/A"}}, 0, "true true - -"),
+    *(({"streams": [video, audio], "format": value}, 1, "unchanged")
+      for value in ("invalid", "", None, False, 0, [], [{}])),
     ({"streams": [cover, audio]}, 0, "false true - -"),
     ({"streams": [video, cover, audio]}, 0, "true true - -"),
     ({"streams": [cover, video, audio]}, 0, "true true - -"),
@@ -473,7 +477,8 @@ probe_duration_microseconds value unused
 printf '<%s>\n' "$value"
 '''
 for record, expected in (
-    (b'0008.0000099\n', '8000009'),
+    # The unnormalized seconds alone exceed the digit count of the bound.
+    (b'00000000000000000008.0000099\n', '8000009'),
     (b'8999999999999.9999999\n', '8999999999999999999'),
     (b'9000000000000.0000000\n', '9000000000000000000'),
     (b'9000000000000.000001\n', ''), (b'9000000000000.0000001\n', ''),
@@ -510,10 +515,11 @@ case $operation in
     duration) probe_duration_microseconds value unused ;;
     *)
         set +e
+        VIDEO_TAIL_USES_AUDIO=true
         validate_media_tail_consistency unused video 0 6000000
         status=$?
         set -e
-        value=$MEDIA_TAIL_VALIDATION_REASON
+        value=$MEDIA_TAIL_VALIDATION_REASON/$VIDEO_TAIL_USES_AUDIO
         ;;
 esac
 printf '<%s>\n' "$value"
@@ -522,16 +528,22 @@ exit "$status"
 for operation, expected_status, expected_value, selectors in (
     ('summary', 1, 'previous', ['json']),
     ('duration', 0, '', ['default=noprint_wrappers=1:nokey=1']),
-    ('lost-video', 1, 'probe-tail-error', ['V:0']),
-    ('incomplete-video', 1, 'probe-tail-error', ['V:0']),
-    ('short-video', 0, '', ['V:0', 'a:0']),
+    ('lost-video', 1, 'probe-tail-error/false', ['V:0']),
+    ('incomplete-video', 1, 'probe-tail-error/false', ['V:0']),
+    ('short-video', 0, '/true', ['V:0', 'a:0']),
+    ('empty-video', 0, '/true', ['V:0', 'a:0']),
+    ('complete-video', 0, '/false', ['V:0']),
 ):
     directory = root / operation
     directory.mkdir(mode=0o700)
     if operation.endswith('-video'):
         (directory / 'audio').write_text('{"packets":[{"pts_time":"5"}]}', encoding='ascii')
     if operation == 'short-video':
-        (directory / 'video').write_text('{"packets":[{"pts_time":"4"}]}', encoding='ascii')
+        (directory / 'video').write_text('{"packets":[{"pts_time":"4.999999"}]}', encoding='ascii')
+    elif operation == 'empty-video':
+        (directory / 'video').write_text('{"packets":[]}', encoding='ascii')
+    elif operation == 'complete-video':
+        (directory / 'video').write_text('{"packets":[{"pts_time":"5"}]}', encoding='ascii')
     elif operation == 'incomplete-video':
         (directory / 'video').write_text('{}', encoding='ascii')
     result = run(lost_probe, operation)
@@ -592,6 +604,63 @@ for phase, identifier, legacy in (
             assert identifier not in result.stderr, 'cancellation received new failure advice'
         assert 'Download completed successfully.' not in result.stderr, 'failure claimed success'
 
+catalogue = r'''
+PRIVATE_ARIA2_METADATA=$1
+PRIVATE_ARIA2_PLAN=$1/plan.json
+PROCESS_SUPERVISOR=unused
+ARTE_TRACKS_HELPER=unused
+MACHINE_PROGRESS=false
+fixture_status=$2
+fixture_request=$3
+run_supervised_command() {
+    [[ ${14} == catalogue ]] || exit 98
+    printf 'called\n'
+    DOWNLOAD_STATUS=$fixture_status
+    if [[ -n $fixture_request ]]; then
+        SHUTDOWN_REQUESTED=true
+        REQUESTED_EXIT_STATUS=$fixture_request
+    fi
+}
+python3() { exit 97; }
+prepare_arte_selection
+exit 99
+'''
+for worker, request, expected in ((65, '', 65), (129, '', 129), (143, '', 143), (0, 130, 130), (65, 130, 130)):
+    result = run(catalogue, worker, request)
+    assert result.stdout.splitlines()[-1:] == ['called'], result
+    assert result.returncode == expected, result
+    assert result.stderr == ('Error: track analysis failed; no media was downloaded.\n' if expected == 65 else ''), result
+
+subtitle_summary = r'''
+PRIVATE_ARIA2_METADATA=$1
+PRIVATE_ARIA2_PLAN=$1/plan.json
+OUTPUT_DIR=$1 FINAL_OUTPUT_DIR=$1 FINAL_OUTPUT_IDENTITY=unused
+RESOURCE_STATE_FILE=unused MODE=video MACHINE_PROGRESS=false
+ARTE_EXPECTATION=unused ARTE_TRACKS_HELPER=tracks PRIVATE_ARIA2_HELPER=plan
+YT_DLP_OPTIONS=() YTDLP_BIN=unused PROCESS_SUPERVISOR=unused ARTE_SUBTITLES_HELPER=subtitles
+python3() {
+    case "$3 $4" in
+        'tracks check-replay' | 'plan check-native-final') return 0 ;;
+        'tracks subtitle-languages') printf 'fr\n' ;;
+        *) exit 98 ;;
+    esac
+}
+run_supervised_ytdlp() { DOWNLOAD_STATUS=0; }
+run_supervised_command() {
+    [[ ${13} == subtitles && ${14} == build ]] || exit 97
+    printf 'summary unavailable after saving reference\n' >&2
+    DOWNLOAD_STATUS=65
+}
+prepare_arte_subtitles
+exit 99
+'''
+result = run(subtitle_summary)
+assert result.returncode == 65, result
+assert result.stderr.splitlines() == [
+    'summary unavailable after saving reference',
+    'Error: subtitle preparation did not complete. No video or audio was downloaded.',
+], result
+
 media = root / 'retained.media'
 media.write_bytes(b'unchanged retained fixture')
 (root / 'path-record').write_text(str(media) + '\n')
@@ -614,19 +683,23 @@ run_supervised_command() {
     REQUESTED_EXIT_STATUS=${fixture_status}
 }
 validate_arte_media_file "$1/retained.media" "$3" || {
-    printf 'validation refusal\n' >&2
+    printf 'validation refusal %s\n' "${FINAL_MEDIA_VALIDATION_REASON}" >&2
     exit 65
 }
 exit 99
 '''
 for phase in ('source', 'remux', 'final'):
-    for status in (130, 143):
-        result = run(arte_cancellation, status, phase, 'true')
-        assert result.returncode == status, ('ARTE validation lost cancellation', phase, status, result.stderr)
-        assert not result.stdout and not result.stderr, 'ARTE cancellation became a media validation failure'
-        assert media.read_bytes() == b'unchanged retained fixture', 'ARTE cancellation changed retained media'
-    result = run(arte_cancellation, 23, phase, 'false')
-    assert result.returncode == 65 and result.stderr == 'validation refusal\n', 'ARTE non-signal failure no longer refuses validation'
+    for status in (129, 130, 143):
+        for requested in ('true', 'false'):
+            result = run(arte_cancellation, status, phase, requested)
+            assert result.returncode == status, ('ARTE validation lost cancellation', phase, status, result.stderr)
+            assert not result.stdout and not result.stderr, 'ARTE cancellation became a media validation failure'
+            assert media.read_bytes() == b'unchanged retained fixture', 'ARTE cancellation changed retained media'
+    for status, reason in ((23, 'track-validation'), (124, 'probe-timeout'), (137, 'probe-timeout')):
+        result = run(arte_cancellation, status, phase, 'false')
+        assert result.returncode == 65 and not result.stdout, (phase, status, result)
+        assert result.stderr == f'validation refusal {reason}\n', (phase, status, result.stderr)
+        assert media.read_bytes() == b'unchanged retained fixture'
 
 validation = r'''
 fixture_reason=$2
@@ -634,7 +707,19 @@ PATH_RECORD_FD_PATH=$1/path-record
 MODE=video
 MACHINE_PROGRESS=true
 HLS_SOURCE_TO_CLEAN=''
-if [[ ${fixture_reason} == probe-error ]]; then
+if [[ ${fixture_reason} == missing-audio ]]; then
+    HLS_SOURCE_TO_CLEAN=$1/source.mp4
+fi
+if [[ ${fixture_reason} == track-probe ]]; then
+    ARTE_ENABLED=true
+    ARTE_COMPONENT_RECORDS=$1/components
+    ARTE_EXPECTATION=$1/expected
+    PRIVATE_ARIA2_METADATA=$1
+    PROCESS_SUPERVISOR=unused
+    ARTE_MEDIA_HELPER=$1/must-not-run
+    fixture_status=$3
+    run_supervised_command() { DOWNLOAD_STATUS=$fixture_status; }
+elif [[ ${fixture_reason} == probe-error ]]; then
     PROBE_OUTPUT_FILE=$1/invalid-cover.json
     RESULT_FILE=$1/invalid-cover.result
     probe_media=$1/retained.media
@@ -658,12 +743,22 @@ for reason, explanation in (
     ('missing-content-video', 'no content video stream'),
     ('unexpected-content-video', 'audio validation found a content video stream'),
     ('probe-timeout', 'A timeout or an early process exit is possible.'),
-    ('probe-error', 'could not validate the media contents'),
-    ('probe-tail-error', 'could not validate the media contents'),
+    ('probe-error', '[MEDIA_VALIDATION] The media contents could not be verified.'),
+    ('probe-tail-error', '[MEDIA_VALIDATION] The media contents could not be verified.'),
     ('tail-inconsistent', 'could not confirm the declared end'),
     ('unknown', 'could not confirm a usable result'),
 ):
     result = run(validation, reason)
+    if reason == 'missing-audio':
+        assert result.stderr == (
+            f'Error: the final media file failed validation: {media}\n'
+            'Media validation reason: missing-audio\n'
+            '[MEDIA_VALIDATION] Final media validation found no audio stream. '
+            'Inspect the reported media location and selected format before retrying.\n'
+            'Validation did not confirm a usable media result. Inspect the media location and any remaining files; '
+            'no successful result was published.\n'
+            f'Last known remux source path (verify before use): {root}/source.mp4\n'
+        ), result.stderr
     if reason == 'probe-error':
         assert json.loads((root / 'invalid-cover.json').read_bytes()) == {
             "streams": [{"codec_type": "video", "disposition": {"attached_pic": "1"}}, audio]}
@@ -680,6 +775,66 @@ for reason, explanation in (
     assert '[MEDIA_VALIDATION]' in result.stderr and explanation in result.stderr
     assert 'Inspect the reported media location' in result.stderr, 'missing media inspection advice'
     assert media.read_bytes() == b'unchanged retained fixture', 'diagnostic changed retained media'
+
+for status in (124, 137):
+    result = run(validation, 'track-probe', status)
+    assert result.returncode == 65, result.stderr
+    assert result.stdout.splitlines() == ['YTDLP_POSTPROCESS|started|MediaValidation',
+                                        'YTDLP_POSTPROCESS|error|MediaValidation']
+    assert 'Media validation reason: probe-timeout\n' in result.stderr
+    assert '[MEDIA_VALIDATION] Track verification stopped.' in result.stderr
+    assert 'A timeout or an early process exit is possible.' in result.stderr
+    assert 'FFprobe' not in result.stderr and 'track-validation' not in result.stderr
+    assert media.read_bytes() == b'unchanged retained fixture'
+
+# The GUI can read the receipt immediately. Even a failed notice must be attempted first.
+tail_notice = r'''
+MODE=video
+MACHINE_PROGRESS=true
+REUSE_CURRENT_SESSION=true
+YTDLP_ARIA2_GUI_TAIL_NOTICE=true
+PRIVATE_ARIA2_HELPER=unused
+RESULT_FILE_PARENT=$1/notice
+RESULT_FILE=$RESULT_FILE_PARENT/result
+PATH_RECORD_TMP=$RESULT_FILE_PARENT/path-record
+get_path_identity RESULT_FILE_PARENT_IDENTITY "${RESULT_FILE_PARENT}" directory
+open_private_path_record "$PATH_RECORD_TMP"
+validate_final_media_file() { VIDEO_TAIL_USES_AUDIO=true; }
+python3() {
+    if [[ ${3-} == "${PRIVATE_ARIA2_HELPER}" && ${4-} == share-media ]]; then
+        return 0
+    fi
+    command python3 "$@"
+}
+notice_calls=()
+mkdir() {
+    [[ $# == 4 && $1 == -m && $2 == 700 && $3 == -- &&
+        $4 == "${RESULT_FILE}.audio-tail" ]] || exit 95
+    notice_calls+=(mkdir)
+    command mkdir "$@"
+}
+ln() {
+    notice_calls+=(ln)
+    command ln "$@"
+}
+validate_and_publish_result
+[[ ${notice_calls[*]} == 'mkdir ln' ]] || exit 96
+'''
+notice_dir = root / 'notice'
+notice_dir.mkdir(mode=0o700)
+notice_media = notice_dir / 'video.mkv'
+notice_media.write_bytes(b'validated media')
+expected_record = bytes(notice_media) + b'\n'
+(notice_dir / 'path-record').write_bytes(expected_record)
+notice = notice_dir / 'result.audio-tail'
+notice.write_bytes(b'occupied')
+result = run(tail_notice)
+assert result.returncode == 0, result
+assert result.stderr == 'Warning: unable to notify the interface about the video end.\n', result
+assert not notice.is_symlink() and notice.read_bytes() == b'occupied'
+assert notice_media.read_bytes() == b'validated media'
+receipt = notice_dir / 'result'
+assert not receipt.is_symlink() and receipt.read_bytes() == expected_record
 
 snapshot_code = '''
 def snapshot(directory):
@@ -839,6 +994,7 @@ test_mock_runtime_version_overflow() {
 }
 
 test_mock_runtime_media_validation() {
+    local warning='Warning: Audio reached the expected end, but the last video frames could not be verified. Check the end of the file.'
     local truncated_tail_result valid_tail_skew_result
     local tail_media="${OUTPUT_DIR}/Mock media [abc123].webm"
 
@@ -846,16 +1002,21 @@ test_mock_runtime_media_validation() {
     valid_tail_skew_result="${TEST_ROOT}/valid-tail-skew-result.txt"
     rm -f -- "${valid_tail_skew_result}" \
         "${OUTPUT_DIR}/Mock media [abc123].webm"
-    assert_status 0 \
-        'video remains valid when audio reaches the declared tail after content video ends' \
-        env MOCK_FFPROBE_VIDEO_TAIL_PTS='90.000000' \
+    assert_status_split 0 \
+        'video remains valid when only audio reaches the tail threshold' \
+        env MOCK_FFPROBE_VIDEO_TAIL_PTS='117.599999' \
         MOCK_FFPROBE_VIDEO_TAIL_DURATION='0.000000' \
-        MOCK_FFPROBE_AUDIO_TAIL_PTS='119.500000' \
+        MOCK_FFPROBE_AUDIO_TAIL_PTS='117.100000' \
         MOCK_FFPROBE_AUDIO_TAIL_DURATION='0.500000' \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode video \
         --result-file "${valid_tail_skew_result}" \
         -- 'https://example.com/watch?v=valid-av-tail-skew'
+    assert_text_contains "${ASSERT_STDERR}" "${warning}" 'A/V tail-skew warning'
+    assert_text_not_contains "${ASSERT_STDERR#*"${warning}"}" "${warning}" 'duplicate A/V tail-skew warning'
+    assert_text_not_contains "${ASSERT_STDOUT}" "${warning}" 'A/V tail-skew warning on stdout'
+    assert_mock_result_absent "${valid_tail_skew_result}.audio-tail" \
+        'A CLI result created a GUI notice.'
     [[ ! -L ${valid_tail_skew_result} ]] \
         || fail 'The A/V tail-skew result record is a symbolic link.'
     assert_mock_result_path "${valid_tail_skew_result}" \
@@ -877,6 +1038,7 @@ test_mock_runtime_media_validation() {
         --output-dir "${OUTPUT_DIR}" --mode video \
         --result-file "${truncated_tail_result}" \
         -- 'https://example.com/watch?v=truncated-tail'
+    assert_text_not_contains "${ASSERT_OUTPUT}" "${warning}" 'tail warning on rejected media'
     assert_mock_result_absent "${truncated_tail_result}" \
         'Tail-truncated media published a result file.'
     assert_text_contains "${ASSERT_OUTPUT}" \
@@ -939,16 +1101,18 @@ for version, backend, detector, status, expected in (
     ('1.38.0-PreView2', 'GnuTLS/fixture', 'ordinary', 0, 'false'),
     ('1.38.0-prefix', 'GnuTLS/fixture', 'ordinary', 0, 'true'),
     ('1.38.0-1.fc45', 'GnuTLS/fixture', 'ordinary', 0, 'true'),
-    ('1.37.0', 'GnuTLS/fixture', 'ordinary', 42, None),
+    ('1.37.0', 'GnuTLS/fixture', 'ordinary', 42, 'Error: unable to determine the aria2c version.'),
+    ('1.36.0', 'GnuTLS/fixture', 'ordinary', 0, 'Error: aria2c 1.37.0 or later is required; found 1.36.0.'),
+    ('invalid', 'GnuTLS/fixture', 'ordinary', 0, 'Error: unable to parse the aria2c version: invalid.'),
     ('1.37.0', 'GnuTLS/fixture', 'unavailable', 0, 'false'),
 ):
     result = subprocess.run(['bash', '-s', '--', version, backend, detector, str(status)],
                             input=script, capture_output=True, text=True, timeout=5)
     case = (version, backend, detector, status)
     assert result.stderr.count('version-probe\n') == 1, (case, result.stderr)
-    if expected is None:
+    if expected.startswith('Error:'):
         assert result.returncode == 1 and result.stdout == '', (case, result)
-        assert result.stderr == 'version-probe\nError: unable to determine the aria2c version.\n', (case, result.stderr)
+        assert result.stderr == f'version-probe\n{expected}\n', (case, result.stderr)
     else:
         assert (result.returncode, result.stdout) == (0, expected + '\n'), (case, result)
         permitted = {'version-probe\n'}
@@ -957,12 +1121,13 @@ for version, backend, detector, status, expected in (
         assert result.stderr in permitted, (case, result.stderr)
 
 # Use the fixture's real help and force a failed search only after finding
-# the optional switch. A missing feature and an unreadable probe differ.
+# the requested switch. A missing feature and an unreadable probe differ.
 capability = engine[:-len(entry)] + r"""
+probe_option=$1
 grep() {
-    if [[ ${3:-} == *--no-netrc* ]]; then
+    if [[ ${3:-} == *"$probe_option"* ]]; then
         command grep "$@" || return 98
-        printf '%s\n' netrc-probe >&2
+        printf '%s\n' "probe:$probe_option" >&2
         return 2
     fi
     command grep "$@"
@@ -970,11 +1135,12 @@ grep() {
 check_aria2_capabilities
 printf '%s\n' "continued:$ARIA2_SUPPORTS_NO_NETRC"
 """
-result = subprocess.run(['bash', '-s'], input=capability, capture_output=True, text=True, timeout=5)
-assert result.stderr.startswith('netrc-probe\n'), result
-assert (result.returncode, result.stdout, result.stderr) == (
-    1, '', 'netrc-probe\nError: unable to inspect the aria2c --no-netrc capability.\n'
-), result
+for option in ('--no-netrc', '--dir', '--stderr'):
+    result = subprocess.run(['bash', '-s', '--', option], input=capability, capture_output=True,
+                            text=True, timeout=5)
+    assert (result.returncode, result.stdout, result.stderr) == (
+        1, '', f'probe:{option}\nError: unable to inspect the aria2c {option} capability.\n'
+    ), (option, result)
 PY_ARIA2_VERSION_TEXT
 
     prepare_argument_log 'aria2-gnutls-https-native-fallback'
