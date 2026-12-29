@@ -3605,7 +3605,7 @@ select_arte_tracks() {
 
 # Start the isolated engine session and require a controllable process group.
 start_download_worker() {
-    local pgid_status
+    local pgid_status=0
     local worker_start_time=''
     local worker_exit_status=''
     local launched_pid='' published_pid='' record_size=''
@@ -3634,10 +3634,8 @@ start_download_worker() {
     fi
     finish_signal_registration
 
-    set +e
-    wait_for_worker_pgid "${PGID_FILE}" "${WORKER_PID}"
-    pgid_status=$?
-    set -e
+    # shellcheck disable=SC2310 # The startup path handles each publication status explicitly.
+    wait_for_worker_pgid "${PGID_FILE}" "${WORKER_PID}" || pgid_status=$?
     if ((pgid_status != 0)); then
         launched_pid=${WORKER_PID}
         # shellcheck disable=SC2310
