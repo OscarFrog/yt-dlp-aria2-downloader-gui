@@ -177,12 +177,13 @@ chmod +x test-static.sh tests/*.sh
 
 </details>
 
-Keep the source directory. The launcher points to the scripts in that directory.
-After updating a checkout that moves them into `src/`, run `./src/install-gui.sh install`
-again to update the desktop shortcut.
+**Updating the GNOME shortcut.** After moving to the `src/` layout or extracting
+a new ZIP, run `./src/install-gui.sh install` from the new copy. Otherwise the
+shortcut may disappear from the menu or launch the old version.
+Keep the source directory that the shortcut uses.
 
-Run the commands below from the project root. If your ZIP has the scripts
-at the top level, replace `./src/` with `./` in those commands.
+Run commands from the project root. If your ZIP has the scripts at the top
+level, replace `./src/` with `./`, including when updating the shortcut.
 
 If `install-gui.sh` reports helper status 129, 130, 137 or 143 during
 installation or removal, check the launcher files before retrying. The
@@ -514,7 +515,7 @@ Include the application version and diagnostic identifier when reporting a probl
 
 | Problem | First check |
 | --- | --- |
-| **Open folder** does nothing | Your file is saved. Use the path shown in the completion dialog to open the folder in your file manager. The button uses `xdg-open` from `xdg-utils`. |
+| The folder stays closed after you click **Open folder** | Your file was saved. Open the destination folder you selected in your file manager. The button requires `xdg-open` from `xdg-utils` and a configured file manager. |
 | Missing dependency | System requirements and the reported tool version; on Fedora use the bootstrap with full RPM Fusion FFmpeg. |
 | YouTube HLS unavailable | Firefox login, the selected profile and current availability for that session. |
 | `HLS_LIVE_UNSAFE` | Live or uncertain HLS is refused before media transfer. Use a validated on-demand recording; changing cookies does not bypass this protection. |

@@ -184,12 +184,13 @@ chmod +x test-static.sh tests/*.sh
 
 </details>
 
-Conservez le dossier source. Le lanceur pointe vers les scripts de ce dossier.
-Après une mise à jour qui les déplace dans `src/`, relancez `./src/install-gui.sh install`
-pour actualiser le raccourci du bureau.
+**Mise à jour du raccourci GNOME.** Après le passage à `src/` ou l’extraction
+d’un nouveau ZIP, lancez `./src/install-gui.sh install` depuis la nouvelle copie.
+Sinon, le raccourci peut disparaître du menu ou ouvrir l’ancienne version.
+Conservez le dossier source utilisé par le raccourci.
 
-Les commandes ci-dessous partent de la racine du projet. Si votre ZIP contient
-les scripts à la racine, remplacez `./src/` par `./` dans ces commandes.
+Lancez les commandes depuis la racine du projet. Si les scripts de votre ZIP
+sont à la racine, remplacez `./src/` par `./`, y compris pour le raccourci.
 
 Si `install-gui.sh` signale que son programme auxiliaire a renvoyé le code
 129, 130, 137 ou 143 pendant l’installation ou le retrait, vérifiez les fichiers
@@ -557,7 +558,7 @@ lorsque vous signalez un problème.
 
 | Problème | Première vérification |
 | --- | --- |
-| **Open folder** ne réagit pas | Votre fichier est enregistré. Utilisez le chemin affiché en fin de téléchargement pour ouvrir le dossier dans votre gestionnaire de fichiers. Le bouton utilise `xdg-open`, fourni par le paquet `xdg-utils`. |
+| Le dossier ne s’ouvre pas après un clic sur **Open folder** | Votre fichier a été enregistré. Dans votre gestionnaire de fichiers, ouvrez le dossier de destination choisi. Le bouton nécessite `xdg-open` du paquet `xdg-utils` et un gestionnaire de fichiers configuré. |
 | Dépendance manquante | Prérequis système et version de l'outil signalé ; sous Fedora, utilisez le bootstrap avec le FFmpeg complet de RPM Fusion. |
 | YouTube HLS indisponible | Connexion Firefox, profil sélectionné et disponibilité actuelle pour cette session. |
 | `HLS_LIVE_UNSAFE` | Le HLS en direct ou incertain est refusé avant le transfert du média. Utilisez un enregistrement à la demande validé ; changer les cookies ne contourne pas cette protection. |
