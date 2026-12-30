@@ -9223,7 +9223,8 @@ verdict=$3
 setsid() {
     case $case_name in
         absent|absent-both) : ;;
-        other) printf '0\n' >"$PGID_FILE" ;;
+        # A wrong PID of the right width must fail the content check alone.
+        other) printf '%0*d\n' "${#BASHPID}" 0 >"$PGID_FILE" ;;
         extra) printf '%s\nextra\n' "$BASHPID" >"$PGID_FILE" ;;
         *) printf '%s\n' "$BASHPID" >"$PGID_FILE" ;;
     esac
@@ -9240,7 +9241,8 @@ stop_worker() {
     wait -p child "$WORKER_PID" || result=$?
     [[ ${child:-} == "$WORKER_PID" ]] || exit 92
     [[ $case_name == missing ]] || WAITED_WORKER_STATUS=$result
-    [[ $case_name != uncertain ]]
+    [[ $case_name != uncertain ]] || return 1
+    WORKER_PID=''
 }
 gui_cleanup_warning() { :; }
 show_success_dialog() { printf 'ok %s\n' "$1"; }
@@ -10921,7 +10923,10 @@ mktemp() {
     printf '%s\n' "$2" >>trace
     [[ $scenario != empty ]] || return 0
     printf '%s\n' "$PWD/record"
-    [[ $scenario != failed ]] || return 23
+    if [[ $scenario == failed || $scenario == failed-cancel ]]; then
+        if [[ $scenario == failed-cancel ]]; then kill -TERM "$$"; fi
+        return 23
+    fi
     : >record
     if [[ $scenario == cancel ]]; then kill -TERM "$$"; fi
 }
@@ -10942,20 +10947,26 @@ unset -f rm
 [[ -z $DOWNLOAD_WORKER_PID && -z $DOWNLOAD_WORKER_PGID ]] || exit 92
 exit "$DOWNLOAD_STATUS"
 '''
-        for reuse, kind in (('false', 'pgid'), ('true', 'ready')):
-            for case in ('failed', 'empty', 'cancel', 'retry'):
+        for reuse, kind, message in (
+            ('false', 'pgid', b'Error: unable to create the command process-group file.\n'),
+            ('true', 'ready', b'Error: unable to create the command-readiness file.\n'),
+        ):
+            for case in ('failed', 'failed-cancel', 'empty', 'cancel', 'retry'):
                 with self.subTest(kind=kind, case=case):
                     work = self.root / f'{kind}-{case}'
                     work.mkdir()
                     record = work / 'record'
                     alias = work / 'record.tmp'
-                    if case == 'failed':
+                    if case in ('failed', 'failed-cancel'):
                         record.write_bytes(b'original')
                         alias.write_bytes(b'companion')
                     result = subprocess.run(
                         ['bash', '-c', script, 'bash', str(source), reuse, case],
                         cwd=work, start_new_session=True, capture_output=True, timeout=15)
-                    self.assertEqual(result.returncode, 143 if case == 'cancel' else 125, result.stderr)
+                    cancelled = case in ('cancel', 'failed-cancel')
+                    self.assertEqual(result.returncode, 143 if cancelled else 125, result.stderr)
+                    if case != 'retry':
+                        self.assertEqual(result.stderr, b'' if cancelled else message)
                     trace = (work / 'trace').read_text(encoding='ascii').splitlines()
                     self.assertEqual(trace[:1], [f'.worker-{kind}.XXXXXXXX'])
                     if case == 'retry':
@@ -10966,7 +10977,7 @@ exit "$DOWNLOAD_STATUS"
                     else:
                         self.assertEqual(len(trace), 1, trace)
                     self.assertFalse((work / 'unexpected').exists())
-                    if case == 'failed':
+                    if case in ('failed', 'failed-cancel'):
                         self.assertTrue(record.is_file() and alias.is_file(), 'unowned registration removed')
                         self.assertEqual(record.read_bytes(), b'original')
                         self.assertEqual(alias.read_bytes(), b'companion')

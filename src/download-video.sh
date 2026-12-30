@@ -1772,16 +1772,15 @@ run_supervised_command() {
         # A failed allocator can still emit a name. Defer shutdown until EXIT
         # owns a successful allocation, then honour cancellation before launch.
         begin_signal_registration
-        if ! pending_record=$(mktemp \
-            --tmpdir="${OUTPUT_LOCK_ROOT}" \
-            '.worker-ready.XXXXXXXX') || [[ -z ${pending_record} ]]; then
-            finish_signal_registration
-            error 'unable to create the command-readiness file.'
-            return 0
-        fi
+        pending_record=$(mktemp --tmpdir="${OUTPUT_LOCK_ROOT}" \
+            '.worker-ready.XXXXXXXX') || pending_record=''
         # The empty file cannot match a PID. The wrapper replaces it atomically.
         DOWNLOAD_READY_FILE=${pending_record}
         finish_signal_registration
+        if [[ -z ${pending_record} ]]; then
+            error 'unable to create the command-readiness file.'
+            return 0
+        fi
 
         # The GUI has already placed this engine and every descendant in one
         # dedicated session. Do not create a nested session that the GUI could
@@ -1808,15 +1807,14 @@ run_supervised_command() {
         DOWNLOAD_WORKER_PID=$!
     else
         begin_signal_registration
-        if ! pending_record=$(mktemp \
-            --tmpdir="${OUTPUT_LOCK_ROOT}" \
-            '.worker-pgid.XXXXXXXX') || [[ -z ${pending_record} ]]; then
-            finish_signal_registration
+        pending_record=$(mktemp --tmpdir="${OUTPUT_LOCK_ROOT}" \
+            '.worker-pgid.XXXXXXXX') || pending_record=''
+        DOWNLOAD_PGID_FILE=${pending_record}
+        finish_signal_registration
+        if [[ -z ${pending_record} ]]; then
             error 'unable to create the command process-group file.'
             return 0
         fi
-        DOWNLOAD_PGID_FILE=${pending_record}
-        finish_signal_registration
 
         # Standalone CLI mode needs its own session so signals sent only to the
         # wrapper PID can be relayed to the complete command tree. The outer env
@@ -4280,8 +4278,8 @@ plan_selected_transport() {
     plan_status=${DOWNLOAD_STATUS}
     if ((plan_status != 0)); then
         engine_stderr '' "Download failed during format planning with exit code ${plan_status}."
-        if [[ ${SHUTDOWN_REQUESTED} != true ]] \
-            && ((plan_status != 129 && plan_status != 130 && plan_status != 143)); then
+        preserve_validation_interrupt "${plan_status}"
+        if [[ ${SHUTDOWN_REQUESTED} != true ]]; then
             engine_stderr '[ENGINE_PLAN] Format planning failed. The exit status alone does not distinguish access, network or format-selection problems. Review the diagnostic output before retrying.'
         fi
         exit "${plan_status}"
@@ -4524,9 +4522,7 @@ execute_selected_transport() {
             if ((commit_status != 0)); then
                 # The foreground helper may be the only signal recipient.
                 # Preserve its interruption status through EXIT without replay.
-                if ((commit_status == 129 || commit_status == 130 || commit_status == 143)); then
-                    exit "${commit_status}"
-                fi
+                preserve_validation_interrupt "${commit_status}"
                 if ((commit_status == 1)); then
                     error 'final media destination already exists; refusing to overwrite it.'
                     exit "${commit_status}"
@@ -5497,8 +5493,8 @@ finalize_download() {
     if ((DOWNLOAD_STATUS != 0)); then
         status=${DOWNLOAD_STATUS}
         engine_stderr '' "Download failed with exit code ${status}."
-        if [[ ${SHUTDOWN_REQUESTED} != true ]] \
-            && ((status != 129 && status != 130 && status != 143)); then
+        preserve_validation_interrupt "${status}"
+        if [[ ${SHUTDOWN_REQUESTED} != true ]]; then
             engine_stderr '[ENGINE_DOWNLOAD] Media transfer failed. The exit status alone does not distinguish access, network or format-selection problems. Review the diagnostic output before retrying.'
         fi
         exit "${status}"

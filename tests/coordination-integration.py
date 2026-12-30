@@ -2354,7 +2354,7 @@ exit 85
                                      (1, b'stop\nUnable to open the progress channel.\n', b''))
 
     def test_gui_reaps_both_children_without_changing_errexit(self):
-        """Cleanup can run during a selection with errexit disabled."""
+        """Reaping must leave errexit off when the caller disabled it."""
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))
         actor = source.removesuffix('main "$@"\n') + r'''
