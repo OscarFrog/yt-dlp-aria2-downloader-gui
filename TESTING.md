@@ -5644,6 +5644,8 @@ on persistent faults. Exercise a progress event split across
 worker exit without a final newline. The complete event must render.
 A distinct read error during polling or final drain must drop the pending
 prefix and report unavailable progress without skipping result verification.
+Include a delimiter followed by a complete metadata event in the failed
+polling read. Neither the damaged prefix nor this event may advance progress.
 After a polling read error, check recovery on both a short read at EOF
 and a full 65,536-byte read. For the full read, separate two failed worker
 probes with a confirmed presence. Require both complete events to render

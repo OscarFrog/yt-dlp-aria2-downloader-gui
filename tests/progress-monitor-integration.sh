@@ -1000,6 +1000,7 @@ read() {
         [[ ${status} == 1 && ${chunk} == Metadata ]] || exit 83
         if [[ ${FUNCNAME[*]} == *drain_progress_log* ]]; then route=drain; fi
         if [[ ${scenario} == drain ]]; then chunk=''; fi
+        if [[ ${scenario} == active && ${diagnostic} == none ]]; then chunk+=$'\n'"${prefix}"$'Metadata\n'; fi
         if [[ ${scenario} != complete ]]; then status=74; fi
         if [[ ${diagnostic} == write ]]; then
             printf '%s\n' 'fixture read error' >&2 || :
