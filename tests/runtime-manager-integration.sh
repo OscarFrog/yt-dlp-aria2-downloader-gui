@@ -773,7 +773,7 @@ case $2 in
         acquire_runtime_lock_or_use_active() { printf -v "$1" true; }
         acquire_runtime_lock() { return 0; }
         run_child() { printf 'refused\n' >hit; return 91; }
-        ensure_runtime() { exit 94; }
+        recover_invalid_active_runtimes() { exit 94; }
         rollback_component() { exit 95; }
         if [[ $2 == ensure ]]; then ensure_runtime_locked; else rollback_runtime_locked deno; fi
         ;;
