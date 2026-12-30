@@ -2573,6 +2573,11 @@ sequential internally.
 
 The project pins the upstream `mvdan/sh` `shfmt` release and its Linux
 amd64 SHA-256 digest in `scripts/dev-tools/shfmt-pin.env`.
+The bootstrap and the local doctor require one assignment per key.
+They validate the entire value after the first `=`, including any trailing
+separator. Blank lines and lines starting with `#` are ignored. The last
+assignment can end at EOF without a newline. The Bash syntax collector also
+counts empty or malformed digest entries when checking for duplicates.
 
 Check formatting without modifying files:
 
@@ -2585,6 +2590,10 @@ Apply the canonical format:
 ```bash
 ./scripts/format-shell.sh
 ```
+
+Both commands apply to the entire shell inventory. They and the formatter
+bootstrap reject arguments with status 64 before reading inputs or fetching
+tools. This also prevents a filename or `--help` from starting a full rewrite.
 
 The project contract is `shfmt -i 4 -ci -bn`, with simplification disabled.
 `tests/run-all.sh` performs the non-mutating check automatically. If the

@@ -5224,6 +5224,24 @@ class BashSyntaxTests(unittest.TestCase):
                          [(owner["id"], "return", 2), (owner["id"], "exit", 3),
                           (owner["id"], "return", 4)])
 
+    def test_malformed_digest_cannot_hide_beside_a_valid_pin(self):
+        (self.root / "sample.sh").write_bytes(b":\n")
+        tools = self.root / "scripts/review"
+        tools.mkdir(parents=True)
+        for name in ("review-contracts.py", "review-bash.py"):
+            shutil.copyfile(PROJECT / "scripts/review" / name, tools / name)
+        pin = tools.parent / "dev-tools/shfmt-pin.env"
+        pin.parent.mkdir()
+        assignment = b"SHFMT_LINUX_AMD64_SHA256"
+        valid = assignment + b"=" + b"0" * 64
+        command = [sys.executable, "-IB", str(tools / "review-contracts.py"), "scan", "--", "sample.sh"]
+        for malformed in (assignment, assignment + b"=", valid + b"="):
+            with self.subTest(malformed=malformed):
+                pin.write_bytes(malformed + b"\n" + valid)
+                result = subprocess.run(command, cwd=self.root, capture_output=True, timeout=15)
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (65, b"", b"Error: invalid repository shfmt pin.\n"))
+
     def test_requires_the_pinned_executable_before_parsing(self):
         (self.root / "sample.sh").write_bytes(b":\n")
         candidate = self.root / "different-tool"

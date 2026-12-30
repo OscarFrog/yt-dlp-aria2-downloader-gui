@@ -577,6 +577,7 @@ doctor_check_shfmt_contract() {
     local cached_version=''
     local expected_sha=''
     local actual_sha=''
+    local line=''
     local key=''
     local value=''
     local pinned_version=''
@@ -593,7 +594,11 @@ doctor_check_shfmt_contract() {
         return 0
     fi
 
-    while IFS='=' read -r key value || [[ -n ${key} ]]; do
+    # IFS splitting drops a trailing '='. A bare key must still have an empty value.
+    while IFS= read -r line || [[ -n ${line} ]]; do
+        key=${line%%=*}
+        value=${line#"${key}"}
+        value=${value#=}
         case ${key} in
             '' | \#*) ;;
             SHFMT_VERSION)

@@ -81,15 +81,14 @@ jobs:
 
           latest_version=${latest_tag#v}
           current_version=$(
-            awk -F= \
-              '$1 == "SHFMT_VERSION" { print $2; found=1 }
-               END { if (!found) exit 1 }' \
+            LC_ALL=C awk -F= \
+              '$1 == "SHFMT_VERSION" { count++; if (NF == 2) value = $2 }
+               END { if (count == 1) print value }' \
               scripts/dev-tools/shfmt-pin.env
           )
 
           [[ ${current_version} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
-            printf 'Error: invalid current shfmt pin: %s\n' \
-              "${current_version}" >&2
+            printf 'Error: invalid current shfmt pin: expected one SHFMT_VERSION=x.y.z line.\n' >&2
             exit 65
           }
 

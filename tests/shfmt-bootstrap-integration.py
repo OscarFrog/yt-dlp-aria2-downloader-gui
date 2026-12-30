@@ -284,6 +284,16 @@ class ShfmtBootstrapTests(unittest.TestCase):
             self.addCleanup(os.close, descriptor)
         return pair
 
+    def test_formatter_tools_reject_arguments_before_loading_inputs(self):
+        for name in ("format-shell.sh", "check-shell-format.sh", "dev-tools/ensure-shfmt.sh"):
+            script = self.base / "scripts" / name
+            script.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / "scripts" / name, script)
+            for argument in ("--help", "one-file.sh", ""):
+                with self.subTest(script=name, argument=argument):
+                    child = self.start_process(["bash", "--", str(script), argument], env=self.env)
+                    self.assertEqual(self.finish(child, 64), ("", f"Usage: scripts/{name}\n"))
+
     def test_warm_cache_keeps_verified_inode_without_download(self):
         receipt = self.base / "curl-argv"
         self.finish(self.start({"BOOTSTRAP_TEST_RECORD_ARGV": "1"}))
@@ -295,6 +305,57 @@ class ShfmtBootstrapTests(unittest.TestCase):
         self.finish(self.start())
         self.assertEqual(self.binary.stat().st_ino, before.st_ino)
         self.assertEqual(self.download_count(), 1)
+
+    def test_empty_pin_field_cannot_be_replaced_by_a_second_occurrence(self):
+        pin = self.base / "shfmt-pin.env"
+        original = pin.read_text(encoding="ascii")
+        for key in ("SHFMT_VERSION", "SHFMT_LINUX_AMD64_SHA256"):
+            with self.subTest(key=key):
+                pin.write_text(f"{key}=\n{original}", encoding="ascii")
+                self.finish(self.start(), 65, refusal=f"Error: empty or duplicate {key} in shfmt pin file")
+                self.assertEqual(self.download_count(), 0)
+
+    def test_bootstrap_and_doctor_validate_the_whole_pin_value(self):
+        tools = self.base / "scripts/dev-tools"
+        tools.mkdir(parents=True)
+        self.script = tools / "ensure-shfmt.sh"
+        shutil.copyfile(ROOT / "scripts/dev-tools/ensure-shfmt.sh", self.script)
+        self.script.chmod(0o700)
+        version, digest = (self.base / "shfmt-pin.env").read_text(encoding="ascii").splitlines()
+        source = (ROOT / "tests/run-all.sh").read_text(encoding="utf-8")
+        start = source.index("doctor_check_shfmt_contract() {\n")
+        # Stop on the first contract verdict, before any cache checks.
+        doctor = source[start:source.index("\n}\n", start) + 3] + r"""
+set -eu
+PROJECT_DIR=$1
+record_doctor_check() {
+    [[ $1 == required && $2 == shfmt-contract ]] || exit 99
+    printf '%s\n' "$3" "$4"
+    exit 0
+}
+doctor_check_shfmt_contract
+"""
+        valid = f"{version}\n{digest}"
+        for case, fields, status in (
+                ("version", f"{version}=\n{digest}", 65), ("digest", valid + "=", 65),
+                ("bare-key", "SHFMT_VERSION\n" + valid, 65),
+                ("unknown", "EXTRA=withheld=value\n" + valid, 65), ("no-final-lf", valid, 0)):
+            with self.subTest(case=case):
+                (tools / "shfmt-pin.env").write_text("# comment=\n\n" + fields, encoding="ascii")
+                child = self.start_process(["bash", "-c", doctor, "doctor", self.base], env=self.env)
+                out, err = child.communicate(timeout=10)
+                self.assertEqual((child.returncode, out.partition("\n")[0], err), (0, "fail" if status else "pass", ""))
+                cache = self.base / f"cache-{case}"
+                receipt = self.base / f"downloads-{case}"
+                probe = self.start({"SHFMT_TOOL_ROOT": str(cache), "BOOTSTRAP_TEST_CALLS": str(receipt)})
+                stdout, stderr = self.finish(probe, status, binary=cache / self.binary.relative_to(self.cache))
+                if case == "bare-key":
+                    self.assertEqual(stderr, "Error: empty or duplicate SHFMT_VERSION in shfmt pin file\n")
+                    self.assertIn("absent, duplicated, or invalid", out)
+                if case == "unknown":
+                    self.assertEqual((stdout, stderr), ("", "Error: unknown key in shfmt pin file: EXTRA\n"))
+                    self.assertEqual(out, "fail\nunknown key in shfmt pin: EXTRA\n")
+                self.assertEqual(self.download_count(receipt), 0 if status else 1)
 
     def test_stale_cold_miss_rechecks_after_other_consumer_publishes(self):
         ready_read, ready_write = self.pipe()
