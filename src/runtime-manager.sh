@@ -2005,10 +2005,6 @@ validate_installed_runtime() {
     esac
 }
 
-ensure_runtime() {
-    recover_invalid_active_runtimes "$@"
-}
-
 validate_active_runtimes() {
     local active_ytdlp='' active_deno=''
 
@@ -2447,8 +2443,9 @@ ensure_runtime_locked() {
     [[ ${lock_acquired} == true ]] || return 0
 
     recover_all_activation_transactions collect_allowed || return 1
-    ensure_runtime collect_allowed collect_allowed || return 1
-
+    # Repair both components, then recheck the pair before retention.
+    # Either pass can revoke collection.
+    recover_invalid_active_runtimes collect_allowed collect_allowed || return 1
     recover_invalid_active_runtimes collect_allowed collect_allowed || return 1
     if [[ ${collect_allowed} == true ]]; then
         maintain_runtime_versions collect

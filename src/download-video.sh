@@ -2760,7 +2760,6 @@ validate_media_tail_consistency() {
     local tolerance_microseconds=0
     local target_microseconds=0
     local seek_microseconds=0
-    local max_positive_start=0
     local target_seconds=''
     local seek_seconds=''
     local tail_probe_status=0
@@ -2781,11 +2780,8 @@ validate_media_tail_consistency() {
 
     target_microseconds=$((duration_microseconds - tolerance_microseconds))
 
-    if ((start_microseconds > 0)); then
-        max_positive_start=$((9000000000000000000 - target_microseconds))
-        if ((start_microseconds > max_positive_start)); then
-            return 0
-        fi
+    if ((start_microseconds > 0 && start_microseconds > 9000000000000000000 - target_microseconds)); then
+        return 0
     fi
     target_microseconds=$((start_microseconds + target_microseconds))
     if ((target_microseconds <= 0)); then

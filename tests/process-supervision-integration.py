@@ -309,6 +309,59 @@ class ObservationFailureTests(unittest.TestCase):
                 self.assertIn('a bounded positive timeout, grace and command are required', errors.getvalue())
                 supervise.assert_not_called()
 
+    def test_supervisor_cont_escalates_only_after_a_shutdown_request(self):
+        module = ProcessTests.supervisor_module()
+        pid = 42000
+        hup, cont, kill = signal.SIGHUP, signal.SIGCONT, signal.SIGKILL
+
+        # All three polls precede the grace deadline. Only a CONT after
+        # the request forces KILL, even before the first delivery. Repeat
+        # it while the session is live, including after an accepted KILL.
+        # A timeout TERM alone does not turn CONT into a force request.
+        for phase, timeout, status, expected in (
+                ('before', 10, 129, [hup]),
+                ('pending', 10, 129, [kill, kill, kill]),
+                ('during', 10, 129, [hup, kill, kill]),
+                ('timeout', 1, 124, [signal.SIGTERM])):
+            handlers, deliveries = {}, []
+
+            def active(session):
+                self.assertEqual(session, pid)
+                if phase == 'timeout':
+                    if census.call_count == 2:
+                        handlers[cont](cont, None)
+                elif census.call_count == 1:
+                    if phase == 'before':
+                        handlers[cont](cont, None)
+                    handlers[hup](hup, None)
+                    if phase == 'pending':
+                        handlers[cont](cont, None)
+                return census.call_count <= 3
+
+            def deliver(session, number, *, skip_leader):
+                deliveries.append((pause.call_count, session, number, skip_leader))
+                if phase == 'during' and len(deliveries) == 1:
+                    handlers[cont](cont, None)
+                return True
+
+            with (self.subTest(phase=phase),
+                  mock.patch.object(module, 'check_capabilities'),
+                  mock.patch.object(signal, 'signal', side_effect=handlers.__setitem__),
+                  mock.patch.object(signal, 'pthread_sigmask', return_value=set()),
+                  mock.patch.object(os, 'fork', return_value=pid),
+                  mock.patch.object(os, 'waitid', return_value=object()),
+                  mock.patch.object(os, 'waitpid', return_value=(pid, 0)) as reap,
+                  mock.patch.object(time, 'monotonic', side_effect=[0, 1, 1.25, 1.5]),
+                  mock.patch.object(module, 'pause_before_poll') as pause,
+                  mock.patch.object(module, 'session_alive', side_effect=active) as census,
+                  mock.patch.object(module, 'signal_starting_child') as direct,
+                  mock.patch.object(module, 'signal_session', side_effect=deliver)):
+                self.assertEqual(module.supervise(['unused-command'], timeout, 1), status)
+                self.assertEqual(deliveries, [(poll, pid, number, False) for poll, number in enumerate(expected)])
+                self.assertEqual((census.call_count, pause.call_count), (4, 3))
+                direct.assert_not_called()
+                reap.assert_called_once_with(pid, 0)
+
     def test_capability_probe_requires_exclusive_child_collection(self):
         module = ProcessTests.supervisor_module()
         for disposition in (signal.SIG_IGN, signal.default_int_handler):
@@ -635,6 +688,37 @@ class ObservationFailureTests(unittest.TestCase):
                 if opened:
                     expected.append(mock.call.close(912))
                 self.assertEqual(calls.mock_calls, expected)
+
+    def test_session_signal_rechecks_each_member_after_pidfd_open(self):
+        module = ProcessTests.supervisor_module()
+        pids = (102, 103, 104, 105)
+        paths = [Path(f'/fixture/{pid}/stat') for pid in pids]
+        handles = (912, 913, 914, 915)
+        member = ['S', '101', '101', '101', *(['0'] * 15), '15']
+        # After the first accepted send, one member leaves the session and
+        # another PID is reused. Both changes leave valid decimal fields.
+        moved = [*member[:2], '103', '103', *member[4:]]
+        reused = [*member[:19], '16']
+        subgroup = [*member[:2], '105', '101', *member[4:19], '17']
+        calls = mock.Mock()
+        calls.pidfd_open.side_effect = handles
+        # A state change preserves identity. The last send fails, so the
+        # first success must survive both skipped members and the failure.
+        running = ['R', *member[1:]]
+        calls.identity.side_effect = [member, running, member, moved, member, reused, subgroup, subgroup]
+        calls.pidfd_send_signal.side_effect = [None, ProcessLookupError()]
+        with (mock.patch.object(module, 'process_paths', return_value=paths),
+              mock.patch.object(module, 'process_stat', calls.identity),
+              mock.patch.object(module, 'os', calls), mock.patch.object(module, 'signal', calls)):
+            self.assertIs(module.signal_session(101, signal.SIGTERM), True)
+
+        expected = []
+        for pid, path, fd in zip(pids, paths, handles, strict=True):
+            expected.extend((mock.call.identity(path), mock.call.pidfd_open(pid), mock.call.identity(path)))
+            if pid in (102, 105):
+                expected.append(mock.call.pidfd_send_signal(fd, signal.SIGTERM))
+            expected.append(mock.call.close(fd))
+        self.assertEqual(calls.mock_calls, expected)
 
     def test_hls_retry_barrier_owns_accepted_connection_through_admission(self):
         module = ProcessTests.hls_witness_module()
@@ -4022,8 +4106,10 @@ runpy.run_path(script, run_name='__main__')
         premature = self.root / 'premature-supervisor.py'
         source = supervisor.read_text()
         self.assertEqual(source.count('            delivery = signal.SIGKILL\n'), 1)
+        # Exit the helper itself. Returning from the delivery method
+        # would leave the supervisor polling the still-live consumer.
         premature.write_text(source.replace('            delivery = signal.SIGKILL\n',
-                                             '            return 137\n'))
+                                             '            raise SystemExit(137)\n'))
         cases = ((False, False, False), (True, False, False),
                  (False, True, False), (True, True, False), (False, True, True))
         for orphan, expire, mutant in cases:
@@ -4849,19 +4935,30 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
         paths = [Path(f'/proc/{pid}/stat') for pid in (leader, member)]
         fields = ['S', '12', '42000', '42000'] + ['0'] * 15 + ['777']
         starting = [*fields[:2], '7', '7', *fields[4:]]
-        term, kill = signal.SIGTERM, signal.SIGKILL
-        # The first close fails after the direct request. Only an accepted
-        # TERM lets the next scan skip the leader. KILL always includes it.
-        for case, direct, now, targets, delivery, status in (
-                ('accepted', None, 1.1, [member], term, 124),
-                ('refused', ProcessLookupError(), 1.1, [leader, member], term, 124),
-                ('expired', None, 2, [leader, member], kill, 137)):
+        term, hup, kill = signal.SIGTERM, signal.SIGHUP, signal.SIGKILL
+        # The first close fails after the direct request. A fresh request
+        # during delivery includes the leader even if it repeats TERM.
+        for case, refused, request, now, targets, delivery, status in (
+                ('accepted', False, None, 1.1, [member], term, 124),
+                ('refused', True, None, 1.1, [leader, member], term, 124),
+                ('expired', False, None, 2, [leader, member], kill, 137),
+                ('repeat', False, term, 1.1, [leader, member], term, 143),
+                ('change', False, hup, 1.1, [leader, member], hup, 129)):
+            handlers = {}
+
+            def send_signal(fd, _number):
+                if fd == 901:
+                    if refused:
+                        raise ProcessLookupError()
+                    if request is not None:
+                        handlers[request](request, None)
+
             handles = list(range(901, 902 + len(targets)))
             observations = [starting] + [fields] * (1 + 2 * len(targets))
             later = [None] * len(targets)
             with (self.subTest(case=case),
                   mock.patch.object(module, 'check_capabilities'),
-                  mock.patch.object(signal, 'signal'),
+                  mock.patch.object(signal, 'signal', side_effect=handlers.__setitem__),
                   mock.patch.object(signal, 'pthread_sigmask', return_value=set()),
                   mock.patch.object(os, 'fork', return_value=leader),
                   mock.patch.object(os, 'waitid', side_effect=[None, None, object()]),
@@ -4873,7 +4970,7 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                   mock.patch.object(module, 'process_stat', side_effect=observations),
                   mock.patch.object(os, 'pidfd_open', side_effect=handles) as opened,
                   mock.patch.object(os, 'close', side_effect=[OSError(), *later]) as closed,
-                  mock.patch.object(signal, 'pidfd_send_signal', side_effect=[direct, *later]) as send):
+                  mock.patch.object(signal, 'pidfd_send_signal', side_effect=send_signal) as send):
                 self.assertEqual(module.supervise(['unused-command'], 1, 1), status)
                 scan.assert_called_once_with()
                 self.assertEqual(opened.call_args_list, [mock.call(pid) for pid in [leader, *targets]])

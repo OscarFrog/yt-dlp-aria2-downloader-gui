@@ -531,6 +531,7 @@ for operation, expected_status, expected_value, selectors in (
     ('lost-video', 1, 'probe-tail-error/false', ['V:0']),
     ('incomplete-video', 1, 'probe-tail-error/false', ['V:0']),
     ('short-video', 0, '/true', ['V:0', 'a:0']),
+    ('lost-audio', 1, 'probe-tail-error/false', ['V:0', 'a:0']),
     ('empty-video', 0, '/true', ['V:0', 'a:0']),
     ('complete-video', 0, '/false', ['V:0']),
 ):
@@ -538,7 +539,7 @@ for operation, expected_status, expected_value, selectors in (
     directory.mkdir(mode=0o700)
     if operation.endswith('-video'):
         (directory / 'audio').write_text('{"packets":[{"pts_time":"5"}]}', encoding='ascii')
-    if operation == 'short-video':
+    if operation in ('short-video', 'lost-audio'):
         (directory / 'video').write_text('{"packets":[{"pts_time":"4.999999"}]}', encoding='ascii')
     elif operation == 'empty-video':
         (directory / 'video').write_text('{"packets":[]}', encoding='ascii')
