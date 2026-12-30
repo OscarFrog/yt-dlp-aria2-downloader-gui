@@ -1135,6 +1135,9 @@ ASCII independently of the locale, preserving arbitrary bytes in the unused proc
 surrogate escapes. A name truncated inside a multibyte character is not a
 failure to read its session/start identity. Actual read errors and invalid
 identity fields retain their admission refusal or post-admission shutdown veto.
+The Python cleanup checks require a complete record even for an unrelated
+process. Only the timed helper's session census also requires decimal start
+ticks for processes outside the target session.
 Admission refusals expose only an allowlisted builtin exception category and a
 bounded numeric errno, never the exception message, pathname or procfs content.
 

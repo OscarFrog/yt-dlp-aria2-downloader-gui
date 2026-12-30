@@ -2935,7 +2935,9 @@ The automated suite checks, among other things:
   WNOWAIT through all live subgroups; engine force escalation freezes an
   authenticated target through a pidfd, then checks every thread's stopped
   state, identity and children in two stable inventories before leaf KILL or
-  parent CONT;
+  parent CONT. A foreign record missing the start field blocks the final
+  KILL of the session leader. A complete foreign record need not supply
+  numeric start ticks;
 - both entry points must load the adjacent signal library. Remove the group
   and thread checks one at a time from a loadable copy. Require status 66 and
   a diagnostic before Zenity or any media command runs;

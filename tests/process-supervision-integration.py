@@ -4676,6 +4676,25 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
         exec(compile(tree, filename, 'exec'), namespace)
         return namespace
 
+    def test_escalation_requires_complete_foreign_records(self):
+        path = Path('/fixture/102/stat')
+        prefix = '102 (foreign) S 1 102 102' + ' 0' * 15
+        for filename, code in self.escalation_sources():
+            namespace = self.process_predicates(code, filename)
+            namespace['process_paths'] = lambda: [path]
+            scan = namespace['other_session_members_quiescent']
+            with self.subTest(target=filename), mock.patch.object(Path, 'read_text', autospec=True) as read:
+                # A plausible foreign SID cannot excuse a missing start field.
+                read.return_value = prefix + '\n'
+                with self.assertRaises(OSError):
+                    scan(101, 101)
+                read.assert_called_once()
+                # A complete foreign record needs no start tick comparison.
+                read.reset_mock()
+                read.return_value = prefix + ' invalid\n'
+                self.assertIs(scan(101, 101), True)
+                self.assertEqual([call.args[0] for call in read.call_args_list], [path, path])
+
     def test_procfs_enumeration_failure_is_unknown(self):
         module = self.supervisor_module()
         namespaces = []

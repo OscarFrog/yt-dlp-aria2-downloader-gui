@@ -236,7 +236,7 @@ def other_session_members_quiescent(pid, session):
                 fields = process_stat(path)
             except FileNotFoundError:
                 continue
-            if not fields[3].isdecimal():
+            if len(fields) <= 19 or not fields[3].isdecimal():
                 raise OSError('invalid process session')
             if int(fields[3]) == session:
                 if not process_quiescent(path.parent.name, fields[19]):
