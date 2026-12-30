@@ -4199,6 +4199,24 @@ test_mock_signal_registration_handoff() {
                 ${REGISTRATION_ESCALATION_REQUESTED} == true ]]
         ' bash "${source_copy}"
 
+    # After the last readiness poll, only the handler can escalate before
+    # registration finishes. The first status alone cannot prove delivery.
+    # shellcheck disable=SC2016 # Variables belong to the intentionally nested shell.
+    assert_status 0 'a repeated request sees the newly registered worker' \
+        bash -c '
+            set -euo pipefail
+            source "$1"
+            sent=()
+            signal_download_worker() { sent+=("$1"); }
+            begin_signal_registration
+            request_shutdown HUP 129
+            DOWNLOAD_WORKER_PID=$BASHPID
+            request_shutdown TERM 143
+            [[ ${sent[*]} == KILL ]]
+            finish_signal_registration
+            [[ ${sent[*]} == "KILL HUP" && ${REQUESTED_EXIT_STATUS} == 129 ]]
+        ' bash "${source_copy}"
+
     # A second trap may run between the two assignments that publish the first
     # deferred signal. The status is the ownership sentinel and must become
     # visible before the descriptive signal name.
@@ -5020,21 +5038,47 @@ test_mock_signal_gui_blocked_progress() {
     done
 }
 
+# A cancel after publication must preserve the completion text and any video warning.
+assert_cancel_after_publication() {
+    local warning=$1
+    shift
+    local media="${OUTPUT_DIR}/Mock media [abc123].webm" physical_dir
+    local dialog="${TEST_ROOT}/cancel-progress.status"
+    local marker="${TEST_ROOT}/published-result-before-cancel"
+    local info="${TEST_ROOT}/published-result-cancel-info.bin"
+    local question="${TEST_ROOT}/published-result-cancel-question.bin"
+
+    physical_dir=$(cd -P -- "${OUTPUT_DIR}" && pwd -P) \
+        || test_error 'Cannot resolve the mock output directory.'
+    rm -f -- "${media}" "${marker}" "${info}" "${question}"
+    : >"${dialog}"
+    assert_status 0 'confirmed result publication wins the cancel race' \
+        env "$@" MOCK_BLOCK_AFTER_RESULT_PUBLICATION=1 \
+        MOCK_CANCEL_DIALOG_RECEIPT="${dialog}" \
+        MOCK_RESULT_PUBLICATION_MARKER="${marker}" \
+        MOCK_CANCEL=1 MOCK_ZENITY_WAIT_FOR_WORKER_START=1 \
+        MOCK_STARTED_MARKER="${marker}" \
+        MOCK_INFO_ARGS_LOG="${info}" MOCK_QUESTION_ARGS_LOG="${question}" \
+        "${GUI_UNDER_TEST}"
+    assert_mock_receipt "${dialog}" 1 'Published-result cancellation dialog'
+    wait_for_file "${marker}" 10 'result record is published before cancellation'
+    assert_mock_receipt "${marker}" published 'Result publication'
+    assert_mock_result_absent "${info}" 'A confirmed published result was reported as canceled.'
+    assert_gui_profile_completion "${question}" "${warning}" "${physical_dir}/${media##*/}"
+    assert_no_test_processes 'published-result cancel race left worker processes'
+    rm -f -- "${media}"
+}
+
 test_mock_signal_gui_cancellation() {
     local cancel_info_log cancel_monitor_bundle cancel_monitor_question_log
     local cancel_monitor_termination_marker cancel_monitor_worker_marker
     local monitor_receipt="${TEST_ROOT}/cancel-monitor.status"
     local dialog_receipt="${TEST_ROOT}/cancel-progress.status"
     local late_receipt="${TEST_ROOT}/cancel-after-eof.status"
-    local argument physical_dir completed_media="${OUTPUT_DIR}/Mock media [abc123].webm"
-    local -a published_texts=()
-    local published_cancel_info_log published_cancel_marker
-    local published_cancel_question_log
+    local completed_media="${OUTPUT_DIR}/Mock media [abc123].webm"
     local pgid_delay_marker termination_marker worker_start_marker
     # shellcheck disable=SC2034 # Read indirectly through nameref helpers.
     local -a cancel_info_arguments=()
-    # shellcheck disable=SC2034 # Read indirectly through nameref helpers.
-    local -a published_cancel_question_arguments=()
 
     # Scenario: user cancellation terminates the complete process group.
     termination_marker="${TEST_ROOT}/terminated"
@@ -5132,54 +5176,17 @@ EOF_CANCEL_SIGPIPE_MONITOR
         'monitor-SIGPIPE cancellation left worker processes'
     assert_mock_receipt "${monitor_receipt}" 141 'cancellation monitor receipt'
 
-    # The private result record is the engine's atomic success boundary. A
-    # cancel that arrives after its no-overwrite publication must not report a
-    # contradiction while the confirmed media and result already exist.
-    physical_dir=$(cd -P -- "${OUTPUT_DIR}" && pwd -P) \
-        || test_error 'Cannot resolve the mock output directory.'
-    rm -f -- "${completed_media}"
-    published_cancel_marker="${TEST_ROOT}/published-result-before-cancel"
-    published_cancel_info_log="${TEST_ROOT}/published-result-cancel-info.bin"
-    published_cancel_question_log="${TEST_ROOT}/published-result-cancel-question.bin"
-    rm -f -- \
-        "${published_cancel_marker}" \
-        "${published_cancel_info_log}" \
-        "${published_cancel_question_log}"
     prepare_argument_log 'cancel-after-result-publication'
-    : >"${dialog_receipt}"
-    assert_status 0 'confirmed result publication wins the cancel race' \
-        env MOCK_BLOCK_AFTER_RESULT_PUBLICATION=1 \
-        MOCK_CANCEL_DIALOG_RECEIPT="${dialog_receipt}" \
-        MOCK_RESULT_PUBLICATION_MARKER="${published_cancel_marker}" \
-        MOCK_CANCEL=1 MOCK_ZENITY_WAIT_FOR_WORKER_START=1 \
-        MOCK_STARTED_MARKER="${published_cancel_marker}" \
-        MOCK_INFO_ARGS_LOG="${published_cancel_info_log}" \
-        MOCK_QUESTION_ARGS_LOG="${published_cancel_question_log}" \
-        "${GUI_UNDER_TEST}"
-    assert_mock_receipt "${dialog_receipt}" 1 'Published-result cancellation dialog'
-    wait_for_file "${published_cancel_marker}" 10 \
-        'result record is published before cancellation'
-    assert_mock_receipt "${published_cancel_marker}" published 'Result publication'
-    [[ ! -e ${published_cancel_info_log} && ! -L ${published_cancel_info_log} ]] \
-        || fail 'A confirmed published result was reported as canceled.'
-    read_arguments \
-        "${published_cancel_question_log}" \
-        published_cancel_question_arguments
-    for argument in "${published_cancel_question_arguments[@]}"; do
-        case ${argument} in
-            --text=*) published_texts+=("${argument}") ;;
-            *) ;;
-        esac
-    done
-    assert_equals 1 "${#published_texts[@]}" 'published-result completion text count'
-    builtin test "${published_texts[0]}" = \
-        $'--text=The download is complete.\n\nFile: '"${physical_dir}/${completed_media##*/}" \
-        || fail 'Published-result completion dialog names the wrong file.'
-    [[ -f ${completed_media} && ! -L ${completed_media} && -s ${completed_media} ]] \
-        || fail 'Published-result cancel race lost the confirmed media.'
-    assert_no_test_processes \
-        'published-result cancel race left worker processes'
-    rm -f -- "${completed_media}"
+    assert_cancel_after_publication ''
+
+    prepare_argument_log 'cancel-after-video-result-publication'
+    assert_cancel_after_publication \
+        'Warning: Audio reached the expected end, but the last video frames could not be verified. Check the end of the file.' \
+        MOCK_PROFILE='Complete video (MKV)' \
+        MOCK_FFPROBE_VIDEO_TAIL_PTS='90.000000' \
+        MOCK_FFPROBE_VIDEO_TAIL_DURATION='0.000000' \
+        MOCK_FFPROBE_AUDIO_TAIL_PTS='119.500000' \
+        MOCK_FFPROBE_AUDIO_TAIL_DURATION='0.500000'
 
     # Delayed PGID-file publication must still leave the GUI in control of the
     # setsid child group through the Linux /proc fallback. Some nested container

@@ -1735,22 +1735,15 @@ bootstrap_ytdlp_version() {
     check_runtime_download_paths "${YTDLP_ROOT}" "${version}" yt-dlp || return 1
     base_url="https://github.com/${YTDLP_RELEASE_REPOSITORY}/releases/download/${version}"
     RUNTIME_TEMP_REGISTRATION_ACTIVE=true
-    work=$(create_runtime_temporary -d --tmpdir="${RUNTIME_ROOT}" '.yt-dlp-bootstrap.XXXXXXXX') || {
-        finish_runtime_temp_registration
-        return 1
-    }
-    if ! register_runtime_temporary work "${work}" directory; then
+    if ! work=$(create_runtime_temporary -d --tmpdir="${RUNTIME_ROOT}" '.yt-dlp-bootstrap.XXXXXXXX') \
+        || ! register_runtime_temporary work "${work}" directory; then
         finish_runtime_temp_registration
         return 1
     fi
     finish_runtime_temp_registration
     RUNTIME_TEMP_REGISTRATION_ACTIVE=true
-    gpg_home=$(create_runtime_temporary -d --tmpdir=/tmp '.yt-dlp-gpg.XXXXXXXX') || {
-        finish_runtime_temp_registration
-        remove_runtime_temporary work || true
-        return 1
-    }
-    if ! register_runtime_temporary gpg "${gpg_home}" directory; then
+    if ! gpg_home=$(create_runtime_temporary -d --tmpdir=/tmp '.yt-dlp-gpg.XXXXXXXX') \
+        || ! register_runtime_temporary gpg "${gpg_home}" directory; then
         finish_runtime_temp_registration
         remove_runtime_temporary work || true
         return 1
@@ -1788,11 +1781,8 @@ bootstrap_ytdlp_version() {
         return 1
     fi
 
-    if ! select_runtime_checksum "${work}/SHA2-256SUMS" "${YTDLP_ASSET}" sums_line yt-dlp; then
-        cleanup_ytdlp_bootstrap_work
-        return 1
-    fi
-    if ! printf '%s\n' "${sums_line}" >"${work}/CHECKSUM"; then
+    if ! select_runtime_checksum "${work}/SHA2-256SUMS" "${YTDLP_ASSET}" sums_line yt-dlp \
+        || ! printf '%s\n' "${sums_line}" >"${work}/CHECKSUM"; then
         cleanup_ytdlp_bootstrap_work
         return 1
     fi
@@ -1843,11 +1833,8 @@ bootstrap_deno_version() {
     check_runtime_download_paths "${DENO_ROOT}" "${version}" Deno || return 1
     base_url="https://github.com/${DENO_RELEASE_REPOSITORY}/releases/download/v${version}"
     RUNTIME_TEMP_REGISTRATION_ACTIVE=true
-    work=$(create_runtime_temporary -d --tmpdir="${RUNTIME_ROOT}" '.deno-bootstrap.XXXXXXXX') || {
-        finish_runtime_temp_registration
-        return 1
-    }
-    if ! register_runtime_temporary work "${work}" directory; then
+    if ! work=$(create_runtime_temporary -d --tmpdir="${RUNTIME_ROOT}" '.deno-bootstrap.XXXXXXXX') \
+        || ! register_runtime_temporary work "${work}" directory; then
         finish_runtime_temp_registration
         return 1
     fi
@@ -1859,14 +1846,11 @@ bootstrap_deno_version() {
         remove_runtime_temporary work || true
         return 1
     fi
-    if ! select_runtime_checksum "${work}/${checksum_file}" "${DENO_ASSET}" checksum_line Deno; then
+    if ! select_runtime_checksum "${work}/${checksum_file}" "${DENO_ASSET}" checksum_line Deno \
+        || ! printf '%s\n' "${checksum_line}" >"${work}/CHECKSUM"; then
         remove_runtime_temporary work || true
         return 1
     fi
-    printf '%s\n' "${checksum_line}" >"${work}/CHECKSUM" || {
-        remove_runtime_temporary work || true
-        return 1
-    }
     if ! run_timed_in_dir "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" "${work}" \
         sha256sum --check CHECKSUM >/dev/null \
         || ! run_timed_in_dir "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" "${work}" \

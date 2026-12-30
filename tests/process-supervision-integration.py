@@ -23,16 +23,26 @@ import subprocess
 import sys
 import tempfile
 import time
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 import unittest
 import weakref
 from unittest import mock
 
 PROJECT = Path(__file__).resolve().parent.parent
 SOURCE_DIR = PROJECT / 'src'
-spec = importlib.util.spec_from_file_location('observer', PROJECT / 'tests/process-observer.py')
-observer = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(observer)
+
+
+def load_module(name: str, path: Path) -> ModuleType:
+    """Create a fresh module without registering it in sys.modules."""
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f'Missing module loader for {name}')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+observer = load_module('observer', PROJECT / 'tests/process-observer.py')
 
 
 @contextmanager
@@ -56,11 +66,7 @@ def denied_procfs_enumeration(error):
 class DisplayReadinessTests(unittest.TestCase):
     @staticmethod
     def helper():
-        module_spec = importlib.util.spec_from_file_location(
-            'zenity_events', PROJECT / 'tests/zenity-x11-events.py')
-        module = importlib.util.module_from_spec(module_spec)
-        module_spec.loader.exec_module(module)
-        return module
+        return load_module('zenity_events', PROJECT / 'tests/zenity-x11-events.py')
 
     def check_fragmented_frame(self, read_number):
         import threading
@@ -341,6 +347,11 @@ class ObservationFailureTests(unittest.TestCase):
         row = ['S', '0', '101', '101', *(['0'] * 15), '14']
         old_mask = {signal.SIGUSR1}
         blocked = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+        rejected = {
+            'early-exit': 'unable to observe the supervision probe stop',
+            'stopped-exit': 'the stopped supervision probe unexpectedly exited',
+            'missing-exit': 'unable to retain the supervision probe status',
+        }
         for mode in ('nominal', 'send-close', 'close', 'close-restore',
                      'send-close-restore', 'fork-restore', 'cli-send-close', 'restore',
                      'send-reap-close-restore', 'supervise-send-close',
@@ -348,7 +359,7 @@ class ObservationFailureTests(unittest.TestCase):
                      'send-reap-io-close-restore', 'send-reap-io-pending-close-restore',
                      'send-kill-close-restore', 'kill', 'kill-reap', 'interrupt-restore',
                      'send-interrupt-restore', 'interrupt-send-close',
-                     'child-complete', 'child-interrupted', 'early-exit',
+                     'child-complete', 'child-interrupted', *rejected,
                      'lost-stop', 'lost-poll', 'lost-exit-close-restore'):
             with self.subTest(mode=mode), ExitStack() as patches:
                 events = []
@@ -400,9 +411,10 @@ class ObservationFailureTests(unittest.TestCase):
                         self.assertEqual(options, first)
                         events.append('waitid-exit')
                         return SimpleNamespace(si_code=os.CLD_EXITED)
+                    exit_event = SimpleNamespace(si_code=os.CLD_KILLED)
                     replies = {first: SimpleNamespace(si_code=os.CLD_STOPPED),
-                               os.WEXITED | os.WNOHANG | os.WNOWAIT: None,
-                               os.WEXITED | os.WNOWAIT: SimpleNamespace()}
+                               os.WEXITED | os.WNOHANG | os.WNOWAIT: exit_event if mode == 'stopped-exit' else None,
+                               os.WEXITED | os.WNOWAIT: None if mode == 'missing-exit' else exit_event}
                     self.assertIn(options, replies, 'unexpected capability probe wait flags')
                     events.append('waitid')
                     if ((mode == 'lost-stop' and options == first)
@@ -435,9 +447,16 @@ class ObservationFailureTests(unittest.TestCase):
                 patches.enter_context(mock.patch.object(module, 'os', fake_os))
                 patches.enter_context(mock.patch.object(module, 'signal', fake_signal))
                 patches.enter_context(mock.patch.object(module, 'process_paths', return_value=[target]))
-                patches.enter_context(mock.patch.object(module, 'process_stat', return_value=row))
-                read = patches.enter_context(mock.patch.object(Path, 'read_text', autospec=True,
-                                                               return_value=''))
+                own = Path('/proc/101/task/101')
+
+                def read_stat(path):
+                    events.append(('stat', path))
+                    return row
+
+                patches.enter_context(mock.patch.object(module, 'process_stat', read_stat))
+                read_children = operation('children', (own / 'children',), '')
+                patches.enter_context(mock.patch.object(Path, 'read_text', autospec=True, side_effect=read_children))
+                expected = [('stat', target), ('stat', own / 'stat'), 'children', 'block', 'fork']
                 if child:
                     exit_status = 1 if mode == 'child-interrupted' else 0
                     terminated = SystemExit(exit_status)
@@ -447,7 +466,7 @@ class ObservationFailureTests(unittest.TestCase):
                     # The mock never exits this Python interpreter.
                     with self.assertRaises((SystemExit, KeyboardInterrupt)) as stopped:
                         module.check_capabilities()
-                    self.assertEqual(events, ['block', 'fork', 'sleep', 'exit'])
+                    self.assertEqual(events, expected + ['sleep', 'exit'])
                     self.assertIs(stopped.exception, terminated)
                     continue
                 if 'interrupt' in mode:
@@ -462,15 +481,14 @@ class ObservationFailureTests(unittest.TestCase):
                     self.assertEqual(status, 69)
                 elif mode == 'nominal':
                     self.assertIsNone(module.check_capabilities())
-                elif mode == 'early-exit':
-                    with self.assertRaisesRegex(OSError, r'^unable to observe the supervision probe stop\Z'):
+                elif mode in rejected:
+                    with self.assertRaises(OSError) as refusal:
                         module.check_capabilities()
+                    self.assertEqual(str(refusal.exception), rejected[mode])
                 else:
                     with self.assertRaises(OSError) as caught:
                         module.check_capabilities()
 
-                read.assert_called_once_with(Path('/proc/101/task/101/children'))
-                expected = ['block', 'fork']
                 if 'fork' not in mode:
                     expected.extend(('open', 'send-0'))
                     if mode == 'early-exit':
@@ -479,7 +497,7 @@ class ObservationFailureTests(unittest.TestCase):
                         expected.extend((f'send-{int(signal.SIGSTOP)}', 'waitid'))
                         if mode != 'lost-stop':
                             expected.append('waitid')
-                        if mode not in ('lost-stop', 'lost-poll'):
+                        if mode not in ('lost-stop', 'lost-poll', 'stopped-exit'):
                             expected.extend((f'send-{int(signal.SIGCONT)}', f'send-{int(signal.SIGKILL)}',
                                              'waitid'))
                     # ECHILD ends all operations on the numeric PID, including retirement.
@@ -502,7 +520,7 @@ class ObservationFailureTests(unittest.TestCase):
                     self.assertEqual(output.getvalue(),
                                      'Error: required Linux process supervision capabilities are unavailable. '
                                      f'cause=PermissionError errno={errno.EACCES}\n')
-                elif mode not in ('nominal', 'early-exit'):
+                elif mode != 'nominal' and mode not in rejected:
                     if mode.startswith('lost-'):
                         primary = lost
                     elif 'fork' in mode or 'send' in mode:
@@ -853,14 +871,7 @@ class ObservationFailureTests(unittest.TestCase):
     @staticmethod
     def _observer_build_module():
         """Load a fresh instance so one case cannot reuse another's cached binary."""
-        module_spec = importlib.util.spec_from_file_location(
-            'observer_build_case', PROJECT / 'tests/observer_build.py'
-        )
-        if module_spec is None or module_spec.loader is None:
-            raise ImportError('Missing observer build module loader')
-        module = importlib.util.module_from_spec(module_spec)
-        module_spec.loader.exec_module(module)
-        return module
+        return load_module('observer_build_case', PROJECT / 'tests/observer_build.py')
 
     def test_observer_cargo_requests_private_outputs(self):
         """Check the child mask and offline Cargo launch arguments."""
@@ -3896,11 +3907,7 @@ while True:
 
     @staticmethod
     def supervisor_module():
-        spec = importlib.util.spec_from_file_location(
-            'process_supervisor', SOURCE_DIR / 'private-process-supervisor.py')
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module
+        return load_module('process_supervisor', SOURCE_DIR / 'private-process-supervisor.py')
 
     def thread_fixture(self):
         script = self.root / 'thread-consumer.py'
@@ -4772,6 +4779,90 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
             self.assertFalse(state['replacement_signaled'], 'signaled an unrelated recycled PID')
             close.assert_called_once_with(900001)
 
+    def test_shutdown_pending_at_fork_and_during_delivery(self):
+        module = self.supervisor_module()
+        pid = 42000
+        handlers = {}
+        attempts = []
+
+        def mask(how, signals):
+            if how == signal.SIG_BLOCK:
+                self.assertIn(signal.SIGHUP, signals)
+                return set()
+            self.assertEqual((how, signals), (signal.SIG_SETMASK, set()))
+            fork.assert_called_once_with()
+            # A HUP queued during a successful fork runs upon unblocking.
+            handlers[signal.SIGHUP](signal.SIGHUP, None)
+
+        def deliver(session, number, *, skip_leader):
+            attempts.append((pause.call_count, session, number, skip_leader))
+            if len(attempts) == 1:
+                handlers[signal.SIGTERM](signal.SIGTERM, None)
+                return accepted
+            return False
+
+        # The leader has exited but its private session is still active.
+        # The second attempt is refused. It must not be retried on every
+        # poll or move the original grace deadline from 2 to 2.5.
+        for accepted in (True, False):
+            attempts.clear()
+            handlers.clear()
+            with (self.subTest(accepted=accepted),
+                  mock.patch.object(module, 'check_capabilities'),
+                  mock.patch.object(signal, 'signal', side_effect=handlers.__setitem__),
+                  mock.patch.object(signal, 'pthread_sigmask', side_effect=mask),
+                  mock.patch.object(os, 'fork', return_value=pid) as fork,
+                  mock.patch.object(os, 'waitid', return_value=object()),
+                  mock.patch.object(os, 'waitpid', return_value=(pid, 0)) as reap,
+                  mock.patch.object(time, 'monotonic', side_effect=[0, 1, 1.5, 1.75, 2]),
+                  mock.patch.object(time, 'sleep') as pause,
+                  mock.patch.object(module, 'session_alive', side_effect=[True] * 4 + [False]),
+                  mock.patch.object(module, 'signal_session', side_effect=deliver)):
+                self.assertEqual(module.supervise(['unused-command'], 10, 1), 129)
+                self.assertEqual(attempts, [(0, pid, signal.SIGHUP, False),
+                                            (1, pid, signal.SIGHUP, False),
+                                            (3, pid, signal.SIGKILL, False)])
+                reap.assert_called_once_with(pid, 0)
+
+    def test_timeout_handoff_skips_the_leader_only_after_an_accepted_term(self):
+        module = self.supervisor_module()
+        leader, member = 42000, 42001
+        paths = [Path(f'/proc/{pid}/stat') for pid in (leader, member)]
+        fields = ['S', '12', '42000', '42000'] + ['0'] * 15 + ['777']
+        starting = [*fields[:2], '7', '7', *fields[4:]]
+        term, kill = signal.SIGTERM, signal.SIGKILL
+        # The first close fails after the direct request. Only an accepted
+        # TERM lets the next scan skip the leader. KILL always includes it.
+        for case, direct, now, targets, delivery, status in (
+                ('accepted', None, 1.1, [member], term, 124),
+                ('refused', ProcessLookupError(), 1.1, [leader, member], term, 124),
+                ('expired', None, 2, [leader, member], kill, 137)):
+            handles = list(range(901, 902 + len(targets)))
+            observations = [starting] + [fields] * (1 + 2 * len(targets))
+            later = [None] * len(targets)
+            with (self.subTest(case=case),
+                  mock.patch.object(module, 'check_capabilities'),
+                  mock.patch.object(signal, 'signal'),
+                  mock.patch.object(signal, 'pthread_sigmask', return_value=set()),
+                  mock.patch.object(os, 'fork', return_value=leader),
+                  mock.patch.object(os, 'waitid', side_effect=[None, None, object()]),
+                  mock.patch.object(os, 'waitpid', return_value=(leader, 0)) as reap,
+                  mock.patch.object(time, 'monotonic', side_effect=[0, 1, now]),
+                  mock.patch.object(time, 'sleep'),
+                  mock.patch.object(module, 'session_alive', side_effect=[True, False]),
+                  mock.patch.object(module, 'process_paths', return_value=paths) as scan,
+                  mock.patch.object(module, 'process_stat', side_effect=observations),
+                  mock.patch.object(os, 'pidfd_open', side_effect=handles) as opened,
+                  mock.patch.object(os, 'close', side_effect=[OSError(), *later]) as closed,
+                  mock.patch.object(signal, 'pidfd_send_signal', side_effect=[direct, *later]) as send):
+                self.assertEqual(module.supervise(['unused-command'], 1, 1), status)
+                scan.assert_called_once_with()
+                self.assertEqual(opened.call_args_list, [mock.call(pid) for pid in [leader, *targets]])
+                expected = [mock.call(901, term)] + [mock.call(fd, delivery) for fd in handles[1:]]
+                self.assertEqual(send.call_args_list, expected)
+                self.assertEqual(closed.call_args_list, [mock.call(fd) for fd in handles])
+                reap.assert_called_once_with(leader, 0)
+
     def test_timeout_distinguishes_accepted_kill_from_attempt(self):
         module = self.supervisor_module()
         member = Path('/proc/42001/stat')
@@ -4860,6 +4951,37 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                 self.assertEqual(closed.call_args_list, [mock.call(fd) for fd in handles])
                 self.assertEqual(result, expected)
 
+    def test_unreadable_leader_after_empty_session_defers_collection(self):
+        module = self.supervisor_module()
+        pid = 42000
+        path = Path(f'/proc/{pid}/stat')
+        fields = ['S', '12', str(pid), str(pid)] + ['0'] * 15 + ['777']
+        observe = mock.call.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        for first in (None, PermissionError()):
+            events = mock.Mock()
+            events.waitid.side_effect = [first, object()]
+            events.active.return_value = False
+            # The first read confirms the SID. The second cannot prove exit.
+            events.stat.side_effect = [fields, PermissionError()]
+            events.waitpid.return_value = (pid, 37 << 8)
+            with (self.subTest(denied=first is not None),
+                  mock.patch.object(module, 'check_capabilities'),
+                  mock.patch.object(signal, 'signal'),
+                  mock.patch.object(signal, 'pthread_sigmask', return_value=set()),
+                  mock.patch.object(os, 'fork', return_value=pid),
+                  mock.patch.object(os, 'waitid', events.waitid),
+                  mock.patch.object(os, 'waitpid', events.waitpid),
+                  mock.patch.object(time, 'monotonic', side_effect=[0, 1]),
+                  mock.patch.object(time, 'sleep', events.pause),
+                  mock.patch.object(module, 'session_alive', events.active),
+                  mock.patch.object(module, 'process_stat', events.stat),
+                  mock.patch.object(module, 'signal_session', events.send),
+                  mock.patch.object(module, 'signal_starting_child', events.direct)):
+                self.assertEqual(module.supervise(['unused-command'], 10, 1), 37)
+                self.assertEqual(events.mock_calls, [
+                    observe, mock.call.stat(path), mock.call.active(pid), mock.call.stat(path),
+                    mock.call.pause(0.02), observe, mock.call.active(pid), mock.call.waitpid(pid, 0)])
+
     def test_final_collection_respects_child_identity_and_cancellation(self):
         module = self.supervisor_module()
         pid = 42000
@@ -4923,9 +5045,14 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
 
     def test_capability_refusal_precedes_consumer_launch(self):
         module = self.supervisor_module()
-        real_fork = os.fork
+        real_fork, real_send = os.fork, signal.pidfd_send_signal
+        touch_marker = 'import sys; from pathlib import Path; Path(sys.argv[1]).touch()'
         for failure in ('api', 'open', 'send', 'continue', 'waitid', 'procfs'):
             with self.subTest(failure=failure):
+                marker = self.root / f'unexpected-consumer-{failure}'
+                command = [sys.executable, '-c', touch_marker, str(marker)]
+                refused_signal = {'send': 0, 'continue': signal.SIGCONT}.get(failure)
+                denied = PermissionError(errno.EACCES, 'injected probe refusal')
                 created = []
 
                 def fork():
@@ -4934,33 +5061,45 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                         created.append(pid)
                     return pid
 
-                real_send = signal.pidfd_send_signal
-
                 def send(descriptor, number):
-                    if failure == 'send' or (failure == 'continue' and number == signal.SIGCONT):
-                        raise PermissionError('synthetic pidfd delivery refused')
+                    if number == refused_signal:
+                        raise denied
                     return real_send(descriptor, number)
 
-                with mock.patch.object(os, 'fork', fork), mock.patch.object(signal, 'pidfd_send_signal', send):
-                    if failure == 'api':
-                        context = mock.patch.object(os, 'pidfd_open')
-                    elif failure == 'open':
-                        context = mock.patch.object(os, 'pidfd_open', side_effect=PermissionError('denied'))
-                    elif failure == 'waitid':
-                        context = mock.patch.object(os, 'waitid', side_effect=PermissionError('denied'))
-                    elif failure == 'procfs':
-                        context = denied_procfs_enumeration(PermissionError('denied'))
+                with ExitStack() as patches:
+                    patches.enter_context(mock.patch.object(os, 'fork', fork))
+                    patches.enter_context(mock.patch.object(signal, 'pidfd_send_signal', send))
+                    report = patches.enter_context(mock.patch.object(
+                        module, 'report_capability_error', wraps=module.report_capability_error))
+                    if failure == 'procfs':
+                        patches.enter_context(denied_procfs_enumeration(denied))
                     else:
-                        context = mock.patch.object(module, 'time', wraps=time)
-                    with context:
-                        if failure == 'api':
-                            del os.pidfd_open
-                        status = module.supervise([sys.executable, '-c',
-                            'from pathlib import Path; Path("' + str(self.root / 'unexpected-consumer') + '").touch()'], 1, .1)
+                        # Keep unrelated procfs churn out of the selected refusal.
+                        own = Path(f'/proc/{os.getpid()}/stat')
+                        patches.enter_context(mock.patch.object(module, 'process_paths', return_value=[own]))
+                    if failure == 'api':
+                        patches.enter_context(mock.patch.object(os, 'pidfd_open'))
+                        del os.pidfd_open
+                    elif failure == 'open':
+                        patches.enter_context(mock.patch.object(os, 'pidfd_open', side_effect=denied))
+                    elif failure == 'waitid':
+                        patches.enter_context(mock.patch.object(os, 'waitid', side_effect=denied))
+                    status = module.supervise(command, 1, .1)
                 self.assertEqual(status, 69)
-                self.assertFalse((self.root / 'unexpected-consumer').exists())
+                self.assertFalse(marker.exists())
+                self.assertEqual(len(created), 0 if failure in ('api', 'procfs') else 1)
+                report.assert_called_once()
+                error, = report.call_args_list[0].args
+                if failure == 'api':
+                    self.assertIs(type(error), OSError)
+                    self.assertEqual(str(error), 'required process supervision API is unavailable')
+                else:
+                    self.assertIs(error, denied)
                 for pid in created:
-                    self.assertFalse(Path(f'/proc/{pid}').exists(), 'capability probe was not reaped')
+                    # A numeric PID can already name an unrelated process.
+                    with self.assertRaises(ChildProcessError) as collected:
+                        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                    self.assertEqual(collected.exception.errno, errno.ECHILD)
 
     def test_capability_admission_requires_readable_process_inventory(self):
         module = self.supervisor_module()
@@ -5202,7 +5341,7 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
         # A modeled leader can use a multiline name without changing the host's
         # process inventory. Never send a real signal to a synthetic PID.
         direct = ('process_is_running', 'process_is_session_group_leader',
-                  'read_session_leader_start', 'process_is_direct_child_of')
+                  'read_session_leader_start', 'read_direct_child_start', 'process_is_direct_child_of')
         # A failed split may still assign a plausible prefix of the ticks.
         failed_split = r'''
 read() {
@@ -5222,6 +5361,13 @@ for terminal in Z X; do
         printf ' 12345\n'
     } >900003/stat
     process_is_running 900003 && exit 84
+    # Neither a foreign PID nor a bare terminal suffix confirms this worker's exit.
+    valid=$(<900003/stat)
+    for record in "${valid/#900003/900005}" "${valid##*) }"; do
+        printf '%s\n' "$record" >900003/stat
+        process_is_running 900003 || exit 78
+    done
+    printf '%s\n' "$valid" >900003/stat
 done
 printf 'alive\n'
 '''
@@ -5250,6 +5396,9 @@ candidate=900001
 process_is_running "$candidate" 12345 || exit 94
 process_is_running "$candidate" 12344 && exit 95
 [[ $? == 1 && $probes == 5 ]] || exit 96
+# A missing closing parenthesis must not turn the thread count into start ticks.
+printf '900001 (open S 700000 900001 900001 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 12345\n' >900001/stat
+process_is_running "$candidate" 12345 || exit 97
 candidate=900008
 WORKER_PID=900008 LOG_FILE=progress.log
 python3() {
@@ -5294,10 +5443,24 @@ status=0
 read_session_leader_start 900001 "$BASHPID" unchanged false invalid || status=$?
 [[ $status == 2 && ! -v unchanged ]] || exit 123
 process_is_direct_child_of 900002 "$BASHPID" child false && exit 81
+# A valid suffix alone cannot establish identity for another or missing PID.
+valid=$(<900001/stat)
+for record in "${valid/#900001/900005}" "${valid##*) }"; do
+    printf '%s\n' "$record" >900001/stat
+    leader_status=0 child_status=0
+    process_is_session_group_leader 900001 "$BASHPID" unchanged false || leader_status=$?
+    process_is_direct_child_of 900001 "$BASHPID" partial false || child_status=$?
+    [[ $leader_status == 1 && $child_status == 1 && ! -v unchanged && ! -v partial ]] || exit 124
+done
+printf '%s\n' "$valid" >900001/stat
 # A different start time alone cannot release a mismatched PID record.
 original=$(<900002/stat)
 printf '%s\n' "${original/#900002/900005}" >900002/stat
 process_is_running 900002 12344 || exit 122
+# Even matching start ticks cannot make another PID's terminal state ours.
+terminal=$(<900003/stat)
+printf '%s\n' "$terminal" >900002/stat
+process_is_running 900002 12345 || exit 79
 printf '%s\n' "$original" >900002/stat
 printf 'direct\n'
 ''' + failed_split + r'''
@@ -5332,12 +5495,16 @@ mapfile() {
     fi
     builtin mapfile "$@"
 }
-for mode in valid prefix error; do
-    printf '900002 900006' >"$list"
-    [[ $mode == prefix ]] || printf ' ' >>"$list"
+for mode in missing valid mixed prefix error; do
+    if [[ $mode != missing ]]; then
+        printf '900002 900006' >"$list"
+        [[ $mode == prefix ]] || printf ' ' >>"$list"
+        # A short last PID can also spell the name of the preceding valid child.
+        [[ $mode != mixed ]] || printf '900006' >>"$list"
+    fi
     status=0
 '''
-        recovered = '0 900006 12345\n1 - -\nfailed\n1 - -\n'
+        recovered = '1 - -\n0 900006 12345\n0 900006 12345\n1 - -\nfailed\n1 - -\n'
         # An old setsid parent and its child need independent generations.
         # Keep the child valid while replacing the wrapper during discovery.
         generation = launch + r'''
@@ -5356,13 +5523,14 @@ printf '%s\n' "${child%12345}23456" >900006/stat
 mapfile() {
     builtin mapfile "$@" || exit 116
     if [[ $route == direct* && $case == swapped && $fired == false &&
-        ${*: -1} == stat_record && ${FUNCNAME[1]} == process_is_direct_child_of ]]; then
+        ${*: -1} == stat_record && ${FUNCNAME[1]} == read_direct_child_start &&
+        ${FUNCNAME[2]-} == process_is_direct_child_of ]]; then
         [[ ${stat_record[0]} == "$wrapper"$'\n' ]] || exit 117
         printf '%s\n' "$replacement" >900005/stat
         fired=true
     fi
 }
-for route in children marker direct ${extra-}; do
+for route in children empty marker direct ${extra-}; do
     expected=900006
     expected_ticks=23456
     record=missing
@@ -5372,7 +5540,9 @@ for route in children marker direct ${extra-}; do
         expected_ticks=12345
         wrapper=${wrapper//700000/900005}
     fi
-    if [[ $route == children ]]; then
+    if [[ $route == children || $route == empty ]]; then
+        # The marker exists before the worker publishes its process group.
+        if [[ $route == empty ]]; then record=empty; : >"$record"; fi
         printf '900006 ' >"$list"
     elif [[ $route != direct_unpublished ]]; then
         record=marker
@@ -5405,7 +5575,7 @@ route=direct case=swapped fired=false ticks='' sid=''
 
 '''
         cases = ('original', 'stale', 'missing', 'swapped')
-        admissions = ''.join(f'{route} {case}\n' for route in ('children', 'marker', 'direct') for case in cases)
+        admissions = ''.join(f'{route} {case}\n' for route in ('children', 'empty', 'marker', 'direct') for case in cases)
         # The same zombie can release its session only with a complete task inventory.
         terminal_member = r'''
 mkdir -p 900003/task/900003
@@ -5417,7 +5587,23 @@ mkdir -p 900003/task/900003
 ln 900003/stat 900003/task/900003/stat
 escalate_owned_process() { exit 94; }
 '''
+        # Only the GUI requires a successful probe before writing either output.
+        refusal = r'''
+unset -v seen sid
+probes=0 status=0
+kill() { [[ $# == 3 && $1 == -0 && $2 == -- && $3 == 900001 ]] || exit 98; ((++probes)); return 1; }
+'''
         for filename, names, checks, expected_output in (
+            ('src/download-video.sh', direct, refusal + r'''
+process_is_direct_child_of 900001 "$BASHPID" seen false
+[[ $seen == 12345 && $probes == 0 ]] || exit 99
+process_is_direct_child_of 900001 "$BASHPID" seen false sid || status=$?
+[[ $status == 2 && ! -v sid && $probes == 0 ]] || exit 100
+''', ''),
+            ('src/download-video-gui.sh', direct, refusal + r'''
+process_is_direct_child_of 900001 "$BASHPID" seen false sid || status=$?
+[[ $status == 1 && ! -v seen && ! -v sid && $probes == 1 ]] || exit 101
+''', ''),
             ('src/download-video.sh', direct + ('recover_download_pgid', 'download_worker_is_current'), r'''
 discover() {
     DOWNLOAD_WORKER_PID=900005 DOWNLOAD_WORKER_START_TIME=$ticks DOWNLOAD_PGID_FILE=$record
@@ -5457,12 +5643,20 @@ sleep() {
 status=0
 wait_for_worker_pgid missing "$WORKER_PID" || status=$?
 printf '%s|%s|%s\n' "$status" "$WORKER_PGID" "$WORKER_PGID_START_TIME"
+# The empty child list leaves only the marker to identify this leader.
+for content in 900006 $'900006\n'; do
+    printf '%s' "$content" >marker
+    status=0
+    wait_for_worker_pgid marker "$WORKER_PID" || status=$?
+    printf '%s|%s|%s\n' "$status" "$WORKER_PGID" "$WORKER_PGID_START_TIME"
+done
+WORKER_PGID='' WORKER_PGID_START_TIME=''
 # An unrelated replacement is detectable before the first polling delay.
 { printf '900005 (other) S 1 800000 800000'; printf ' 0%.0s' {1..15}; printf ' 12346\n'; } >900005/stat
 status=0
 wait_for_worker_pgid missing "$WORKER_PID" || status=$?
 printf '%s|%s|%s\n' "$status" "$WORKER_PGID" "$WORKER_PGID_START_TIME"
-''', 'delay failed\n4||\n3||\n'),
+''', 'delay failed\n4||\ndelay failed\n4||\n0|900006|12345\n3||\n'),
             ('src/download-video.sh', direct + ('recover_download_pgid', 'download_worker_is_current',
                                             'wait_for_download_registration',
                                             'run_supervised_command', 'process_directory_is_absent'), launch + r'''
@@ -5549,8 +5743,24 @@ read() {
 }
 signal_download_worker KILL || exit 101
 signal_download_worker TERM || exit 122
+# A failed reread can still fill the buffer. Do not even split it.
+mapfile() {
+    builtin mapfile "$@" || exit 102
+    [[ ${*: -1} == worker_stat ]] || return 0
+    [[ ${worker_stat[0]} == "900005 ("*$' 12345\n' ]] || exit 103
+    printf 'session reread %s\n' "$fault"
+    case $fault in
+        failed) return 1 ;;
+        wrong-pid) worker_stat[0]=${worker_stat[0]/#900005/900006} ;;
+        no-lf) worker_stat[0]=${worker_stat[0]%$'\n'} ;;
+    esac
+}
+for fault in failed wrong-pid no-lf; do
+    signal_download_worker TERM || exit 123
+done
+unset -v fault
 printf 'returned\n'
-unset -f read
+unset -f read mapfile
 {
     printf '900005 (ui) Z\nchild) S %s 700002 700000' "$BASHPID"
     printf ' 0%.0s' {1..15}
@@ -5575,10 +5785,11 @@ mapfile() {
 }
 signal_download_worker TERM
 ''', recovered + 'wrapper refused\nforce 900005 12345 700000\nsession split failed\n'
-                 'session split failed\nreturned\nforce 900005 12345 700000\n'
+                 'session split failed\nsession reread failed\nsession reread wrong-pid\n'
+                 'session reread no-lf\nreturned\nforce 900005 12345 700000\n'
                  'changed generation\nchanged generation\nchanged parent\n'),
             ('src/download-video-gui.sh', direct + ('recover_worker_pgid', 'worker_pid_is_current', 'signal_worker_tree',
-                                                'process_directory_is_absent'),
+                                                'signal_worker_gracefully', 'process_directory_is_absent'),
              children + r'''
     WORKER_PID=900005 WORKER_PID_START_TIME=12345 WORKER_PGID=- WORKER_PGID_START_TIME=-
     recover_worker_pgid "$WORKER_PID" || status=$?
@@ -5653,8 +5864,9 @@ printf '%s\n' "${child/#900006/900004}" >900004/stat
 WORKER_PGID=900006 WORKER_PGID_START_TIME=12345
 worker_group_is_current() { return 0; }
 worker_group_has_live_member() { return 0; }
+marked_leader=''
 process_has_worker_group_identity() {
-    [[ $1 == 900004 ]] || return 1
+    [[ $1 == 900004 || $1 == "$marked_leader" ]] || return 1
     if [[ $# == 3 ]]; then
         printf -v "$3" '%s' 12345
     else
@@ -5662,9 +5874,15 @@ process_has_worker_group_identity() {
     fi
 }
 signal_owned_process() {
-    [[ $2 == 12345 && $3 == 900006 && $4 == TERM ]] || exit 104
+    local sid=900006
+    if [[ $marked_leader == 900005 ]]; then
+        sid=900005
+    elif [[ $1 == 900005 ]]; then
+        sid=700000
+    fi
+    [[ $2 == 12345 && $3 == "$sid" && $4 == TERM ]] || exit 104
     if [[ $# == 5 ]]; then
-        [[ $1 == 900006 && $5 == group ]] || exit 105
+        [[ $1 == "$sid" && $5 == group ]] || exit 105
         printf 'session %s\n' "$outcome"
         return "$outcome"
     fi
@@ -5674,13 +5892,28 @@ signal_owned_process() {
 for outcome in 0 75 1; do
     signal_worker_tree TERM || exit 107
 done
+# A marked subgroup in the same session still needs individual delivery
+# even when the main group accepted the signal or its handle failed to close.
+subgroup=${child/#900006/900004}
+printf '%s\n' "${subgroup/900005 900006/900005 900004}" >900004/stat
+for outcome in 0 1 75; do
+    signal_worker_tree TERM || exit 116
+done
+# A listed child reached via its token still leaves the wrapper eligible.
+marked_leader=900006
+outcome=75
+signal_worker_tree TERM
+rm -r 900004
+: >"$list"
+entered=${wrapper//700000/900005}
+# A marked launcher, however, must never receive the same request twice.
+WORKER_PGID=900005 marked_leader=900005
+printf '%s\n' "$entered" >900005/stat
+signal_worker_tree TERM
 # A direct refusal can mean that the launch child has just called setsid.
 # Only that transition permits one more pass, bounded by the new group.
 # A close failure after delivery (1) must never cause a second request.
-rm -r 900004
-: >"$list"
 process_has_worker_group_identity() { return 1; }
-entered=${wrapper//700000/900005}
 signal_owned_process() {
     [[ $1 == 900005 && $2 == 12345 && $4 == TERM ]] || exit 127
     printf '%s %s %s\n' "$transition" "$3" "${5-direct}"
@@ -5701,19 +5934,92 @@ mapfile() {
 for transition in entered refused delivered unchanged replaced leader; do
     WORKER_PGID='' WORKER_PGID_START_TIME=''
     printf '%s\n' "$wrapper" >900005/stat
-    signal_worker_tree TERM || exit 112
+    # A conditional call here would suppress errexit inside the function.
+    signal_worker_tree TERM
     printf '%s registered %s\n' "$transition" "${WORKER_PGID:--}"
 done
-''', '0 900006 12345\nchild group\n1 - -\nwrapper refused\nfailed\n1 - -\nfailed\nwrapper refused\n'
+# The launcher can expose a separate child only after the first discovery.
+# Once its own request is refused, rediscovery must retain the child's
+# generation without repeating a request that may already have arrived.
+mkdir 900004
+mapfile() {
+    builtin mapfile "$@" || exit 113
+    if [[ ${*: -1} == child_pids && ! -s $list ]]; then
+        printf '900006 ' >"$list"
+    fi
+}
+process_has_worker_group_identity() {
+    [[ $WORKER_PGID == 900006 ]] || return 1
+    [[ $1 == 900004 || $1 == 900006 || ($mode == group && $1 == 900003) ]] || return 1
+    if [[ $# == 3 ]]; then
+        printf -v "$3" '%s' 12345
+    else
+        [[ $2 == 12345 ]] || exit 103
+    fi
+}
+signal_owned_process() {
+    [[ $4 == TERM ]] || exit 108
+    printf '%s %s %s %s\n' "$1" "$2" "$3" "${5-direct}"
+    case $1:${5-direct} in
+        900005:direct)
+            if [[ $mode == replaced ]]; then
+                printf '%s\n' "${child%12345}12346" >900006/stat
+            else
+                printf '%s\n' "$child" >900006/stat
+            fi
+            return 75 ;;
+        900006:group)
+            [[ -z $WORKER_PGID ]] || return 0
+            [[ $mode != group && $mode != replaced ]] || return 1
+            return 75 ;;
+        900006:direct)
+            [[ $mode == refused ]] || return 1
+            return 75 ;;
+        900004:direct) return 0 ;;
+        *) exit 110 ;;
+    esac
+}
+printf '%s\n' "${child/#900006/900003}" >900003/stat
+printf '%s\n' "$wrapper" >900005/stat
+for mode in group direct entered refused replaced; do
+    : >"$list"
+    WORKER_PGID='' WORKER_PGID_START_TIME=''
+    printf '%s\n' "$mode"
+    printf '%s\n' "$child" >900006/stat
+    printf '%s\n' "$subgroup" >900004/stat
+    if [[ $mode == entered ]]; then
+        printf '%s\n' "${child/900006 900006/700000 700000}" >900006/stat
+    elif [[ $mode == group ]]; then
+        printf '%s\n' "${subgroup/900005 900006/900005 900004}" >900004/stat
+    fi
+    signal_worker_tree TERM
+    printf 'registered %s %s\n' "$WORKER_PGID" "$WORKER_PGID_START_TIME"
+done
+''', '1 - -\nwrapper refused\n0 900006 12345\nchild group\n0 900006 12345\nchild group\n'
+                 '1 - -\nwrapper refused\nfailed\n1 - -\nfailed\nwrapper refused\n'
                  'wrapper changed\nwrapper changed\nchild sent\nchild refused\nwrapper refused\n'
                  'new 75\ndirect 900006\nnew 1\ndirect 900005\n'
                  'session 0\nsession 75\nfallback 900004\nfallback 900006\nsession 1\n'
+                 'session 0\nfallback 900004\nsession 1\nfallback 900004\n'
+                 'session 75\nfallback 900004\nfallback 900006\n'
+                 'session 75\nfallback 900004\nfallback 900006\nfallback 900005\n'
+                 'session 75\nfallback 900005\n'
                  'entered 700000 direct\nentered 900005 group\nentered registered 900005\n'
                  'refused 700000 direct\nrefused 900005 group\nrefused 900005 direct\n'
                  'refused registered 900005\ndelivered 700000 direct\ndelivered registered -\n'
                  'unchanged 700000 direct\nunchanged registered -\n'
                  'replaced 700000 direct\nreplaced registered -\n'
-                 'leader 900005 direct\nleader registered -\n'),
+                 'leader 900005 direct\nleader registered -\n'
+                 'group\n900006 12345 900006 group\n900005 12345 700000 direct\n'
+                 '900004 12345 900006 direct\nregistered 900006 12345\n'
+                 'direct\n900006 12345 900006 group\n900006 12345 900006 direct\n'
+                 '900005 12345 700000 direct\n900004 12345 900006 direct\nregistered 900006 12345\n'
+                 'entered\n900006 12345 700000 direct\n900005 12345 700000 direct\n'
+                 '900004 12345 900006 direct\nregistered 900006 12345\n'
+                 'refused\n900006 12345 900006 group\n900006 12345 900006 direct\n'
+                 '900005 12345 700000 direct\n900006 12345 900006 group\nregistered 900006 12345\n'
+                 'replaced\n900006 12345 900006 group\n900005 12345 700000 direct\n'
+                 '900006 12346 900006 group\nregistered 900006 12346\n'),
             ('src/download-video.sh', direct + ('download_worker_is_current', 'wait_for_download_exit',
                                             'private_paths_are_absent', 'process_directory_is_absent'), r'''
 DOWNLOAD_FORCE_STOP=false REUSE_CURRENT_SESSION=false DOWNLOAD_SESSION_ID=''
@@ -5730,11 +6036,16 @@ result=0
 wait_for_download_exit 1 || result=$?
 [[ $result == 1 && $DOWNLOAD_WORKER_PID == 900004 && -z $DOWNLOAD_WAITED_STATUS ]] || exit 96
 DOWNLOAD_WORKER_START_TIME=12344
+# A nested mock must unset the caller's result without exposing or replacing
+# an outer variable on the next wait. The builtin operates in the caller.
+shopt -s localvar_unset
+completed_pid=outer
 wait() {
     [[ $# == 3 && $1 == -p && $3 == 900004 ]] || exit 97
     printf 'wait %s\n' "$outcome"
     case $outcome in
         interrupted) unset -v "$2"; return 143 ;;
+        retry) outcome=0; unset -v "$2"; return 143 ;;
         foreign) printf -v "$2" '%s' 900005; return 0 ;;
         unavailable) unset -v "$2"; return 127 ;;
         *) printf -v "$2" '%s' "$3"; return "$outcome" ;;
@@ -5752,6 +6063,12 @@ for outcome in 23 143 127 0; do
     [[ -z $DOWNLOAD_WORKER_PID && -z $DOWNLOAD_WORKER_START_TIME && -z $DOWNLOAD_WORKER_PGID &&
         $DOWNLOAD_WAITED_STATUS == "$outcome" ]] || exit 99
 done
+# An interrupted first wait must not supply the status of the next successful wait.
+DOWNLOAD_WORKER_PID=900004 DOWNLOAD_WORKER_START_TIME=12344 DOWNLOAD_WAITED_STATUS=''
+outcome=retry
+wait_for_download_exit 2
+[[ -z $DOWNLOAD_WORKER_PID && -z $DOWNLOAD_WORKER_START_TIME && -z $DOWNLOAD_WORKER_PGID &&
+    $DOWNLOAD_WAITED_STATUS == 0 && $completed_pid == outer ]] || exit 118
 # Retain the GUI-owned session across an interrupted wait.
 REUSE_CURRENT_SESSION=true DOWNLOAD_SESSION_ID=700000
 DOWNLOAD_WORKER_PID=900004 DOWNLOAD_WORKER_START_TIME=12344 DOWNLOAD_WAITED_STATUS=''
@@ -5807,7 +6124,8 @@ mv -- 900004 unsearchable
 wait_for_download_exit 1
 [[ -z $DOWNLOAD_WORKER_PID && -z $DOWNLOAD_WORKER_PGID && -z $DOWNLOAD_WAITED_STATUS ]] || exit 101
 ''', 'held\nwait interrupted\nheld\nwait foreign\nheld\n'
-                 'wait 23\nwait 143\nwait 127\nwait 0\nwait interrupted\nheld\nwait 23\n'
+                 'wait 23\nwait 143\nwait 127\nwait 0\nwait retry\nheld\nwait 0\n'
+                 'wait interrupted\nheld\nwait 23\n'
                  'wait unavailable\nheld\nwait unavailable\nwait unavailable\nheld\n'
                  'held\nwait unavailable\n'),
             ('src/progress-monitor.sh', ('process_is_running', 'monitor_worker_progress', 'monitor_stderr'),
@@ -5862,6 +6180,23 @@ write_member() {
 write_member 12345
 signal_download_session_members TERM 900010
 signal_download_session_members KILL 900010
+# A changed header must not redirect a request away from the scanned directory.
+mapfile() {
+    builtin mapfile "$@" || exit 125
+    if [[ $process_path == ./900004/stat ]]; then
+        ((reads += 1))
+        if [[ $reads == "$changed_read" ]]; then
+            [[ ${stat_record[0]} == '900004 '* ]] || exit 126
+            stat_record[0]=${stat_record[0]/#900004/900005}
+        fi
+    fi
+}
+for changed_read in 1 2; do
+    reads=0
+    signal_download_session_members TERM 900010
+    [[ $reads == 2 ]] || exit 127
+done
+unset -f mapfile
 # Reject a stable malformed generation before testing a change between reads.
 read() {
     builtin read "$@" || exit 96
@@ -5906,6 +6241,7 @@ anchor=retired
 signal_download_session_members TERM 900010
 signal_download_session_members KILL 900010
 ''', 'alive\ndirect\nfault\nfault\nsend 900004 12345 900010 TERM\nforce 900004 12345 900010\n'
+                 'send 900004 12345 900010 TERM\nsend 900004 12345 900010 TERM\n'
                  'invalid ticks TERM\ninvalid ticks KILL\nchanged\n'
                  'group 0\nmember 900004\ngroup 75\nmember 900004\nmember 900005\ngroup 1\nmember 900004\n'),
             ('src/download-video-gui.sh', direct + ('worker_pid_is_current', 'wait_for_worker_exit',
@@ -5933,9 +6269,33 @@ write_gui_child() {
         printf ' %s\n' "$3"
     } >"$1/stat"
 }
+# Analysis can check the dialog without requesting a result. None of the
+# dialog or monitor identity reads should require a signal-zero probe.
+(
+    kill() { exit 127; }
+    write_gui_child 900001 "$BASHPID" 12345
+    ignored_start=unchanged
+    gui_child_is_confirmed_running "$ZENITY_PID" || exit 128
+    [[ $ignored_start == unchanged ]] || exit 133
+    gui_child_is_confirmed_running "$ZENITY_PID" ticks || exit 129
+    gui_child_is_confirmed_running "$ZENITY_PID" started sid || exit 130
+    [[ $ticks == 12345 && $started == 12345 && $sid == 700000 ]] || exit 131
+    write_gui_child 900001 "$((BASHPID + 1))" 12345
+    result=0
+    gui_child_is_confirmed_running "$ZENITY_PID" || result=$?
+    [[ $result == 1 ]] || exit 132
+)
 write_gui_child 900001 "$BASHPID" 12345
 gui_child_is_confirmed_running "$ZENITY_PID" ZENITY_START_TIME || exit 119
 signal_gui_children TERM
+# A matching parent and start time cannot repair a different PID in the record.
+write_gui_child 900002 "$BASHPID" 12345
+cp -- 900002/stat 900001/stat
+result=0
+gui_child_is_confirmed_running "$ZENITY_PID" partial unknown || result=$?
+[[ $result == 1 && ! -v partial && ! -v unknown ]] || exit 126
+signal_gui_children TERM
+write_gui_child 900001 "$BASHPID" 12345
 PROGRESS_MONITOR_PID=900002
 write_gui_child 900002 "$BASHPID" 67890
 gui_child_is_confirmed_running "$PROGRESS_MONITOR_PID" PROGRESS_MONITOR_START_TIME || exit 120
@@ -6062,18 +6422,37 @@ for saved in '' 143; do
     [[ -z $WORKER_PID && -z $WORKER_PID_START_TIME && -z $WORKER_PGID && -z $WORKER_PGID_START_TIME &&
         $WAITED_WORKER_STATUS == "${saved:-23}" ]] || exit 107
 done
+(
+    # A signal may interrupt retirement between clearing the PID and its
+    # start time. Re-entering cleanup must still respect the group veto.
+    WORKER_PID='' WORKER_PID_START_TIME=12345 WAITED_WORKER_STATUS=143
+    WORKER_PGID=900003 WORKER_PGID_START_TIME=67890
+    wait() { exit 122; }
+    worker_group_may_be_alive() { [[ $alive == true ]]; }
+    alive=true result=0
+    wait_for_worker_exit 1 || result=$?
+    [[ $result == 1 && -z $WORKER_PID && $WORKER_PID_START_TIME == 12345 &&
+        $WORKER_PGID == 900003 && $WORKER_PGID_START_TIME == 67890 &&
+        $WAITED_WORKER_STATUS == 143 ]] || exit 123
+    alive=false
+    wait_for_worker_exit 1 || exit 124
+    [[ -z $WORKER_PID && -z $WORKER_PID_START_TIME && -z $WORKER_PGID &&
+        -z $WORKER_PGID_START_TIME && $WAITED_WORKER_STATUS == 143 ]] || exit 125
+)
 # An unrelated live process may hold the number of the former worker.
 # Only Bash can supply the original result. A different direct child or
 # surviving session must veto wait even if the worker generation changed.
 (
+    # As in the engine mock, unset only the result in the caller's scope.
+    shopt -s localvar_unset
+    completed_pid=outer
     kill() { [[ $# == 3 && $1 == -0 && $2 == -- && $3 == "$expected_pid" ]] || exit 81; return 1; }
     wait() {
         [[ $# == 3 && $1 == -p && $3 == "$expected_pid" ]] || exit 82
         ((calls += 1))
-        # Unsetting the caller's local before printf -v would create a
-        # global result in this mock, unlike the builtin wait.
         case $outcome in
             interrupted) unset -v "$2"; return 143 ;;
+            retry) outcome=0; unset -v "$2"; return 143 ;;
             foreign) printf -v "$2" '%s' 900099; return 0 ;;
             lost|zombie|parent) unset -v "$2"; return 127 ;;
             *) printf -v "$2" '%s' "$3"; return "$outcome" ;;
@@ -6083,7 +6462,7 @@ done
         [[ $outcome == group || ( $outcome == early && $WORKER_PGID == 900001 && -z $WORKER_PGID_START_TIME ) ]]
     }
     expected_pid=900001
-    for outcome in direct group malformed parent interrupted foreign lost 127 143 0 early zombie; do
+    for outcome in direct group malformed parent interrupted retry foreign lost 127 143 0 early zombie; do
         WORKER_PGID=900003 WORKER_PGID_START_TIME=777
         WORKER_PID=$expected_pid WORKER_PID_START_TIME=12344 WAITED_WORKER_STATUS=''
         parent=1 ticks=12345 calls=0 pauses=0 result=0
@@ -6092,6 +6471,12 @@ done
         if [[ $outcome == parent ]]; then parent=1_7; fi
         write_gui_child 900001 "$parent" "$ticks"
         case $outcome in
+            retry)
+                wait_for_worker_exit 2 || exit 98
+                [[ $calls == 2 && $pauses == 1 && $WAITED_WORKER_STATUS == 0 && $completed_pid == outer &&
+                    -z $WORKER_PID && -z $WORKER_PID_START_TIME && -z $WORKER_PGID && -z $WORKER_PGID_START_TIME ]] || exit 99
+                printf 'retried\n'
+                continue ;;
             early) WORKER_PGID='' WORKER_PGID_START_TIME='' ;;
             zombie)
                 terminal=$(<900003/stat)
@@ -6189,13 +6574,21 @@ done
 ''', 'alive\ndirect\nfault\nfault\npinned TERM 900001\npinned KILL 900001\npinned KILL 900002\n'
                  'retained ZENITY_PID\nretained PROGRESS_MONITOR_PID\n'
                  'retained worker unknown\nretained worker 12345\nearly veto\ngroup veto\ncollected\ncollected\n'
-                 'worker generation\n'),
+                 'retried\nworker generation\n'),
             ('src/install-gui.sh', ('installer_helper_is_direct_child',), r'''
 installer_helper_is_direct_child 900001 child
 [[ $child == 12345 ]]
 status=0
 installer_helper_is_direct_child 900002 partial || status=$?
 [[ $status == 1 && ! -v partial ]]
+valid=$(<900001/stat)
+for record in "${valid/#900001/9000010}" "${valid##*) }" "900001 (open ${valid##*) }"; do
+    printf '%s\n' "$record" >900001/stat
+    status=0
+    installer_helper_is_direct_child 900001 partial || status=$?
+    [[ $status == 2 && ! -v partial ]] || exit 125
+done
+printf '%s\n' "$valid" >900001/stat
 printf 'direct\n'
 ''' + failed_split + r'''
 status=0
@@ -6220,7 +6613,8 @@ test_runner_pid_has_group_identity 900001 900001 '' 123 && exit 91
         ):
             with self.subTest(source=filename), tempfile.TemporaryDirectory(dir=self.root) as root:
                 source = (PROJECT / filename).read_text(encoding='utf-8')
-                if set(names) & {'process_directory_is_absent', 'process_threads_are_quiescent', 'read_session_leader_start'}:
+                if set(names) & {'process_directory_is_absent', 'process_threads_are_quiescent',
+                                 'read_session_leader_start', 'read_direct_child_start'}:
                     source += (SOURCE_DIR / 'private-process-signals.sh').read_text(encoding='utf-8')
                 program = r'''set -euo pipefail
 leader=''
@@ -6526,18 +6920,67 @@ sys.exit(status)
                     self.assertEqual(foreign_reads, ['first', 'second'])
                     if stage == 'reordered':
                         self.assertEqual(injected, [vanished / 'stat'])
+                    # Compare inventories without order, then recheck in the
+                    # original order. Each witness needs both task snapshots.
+                    expected = []
                     for item in witnesses:
-                        self.assertIn(item / 'task' / item.name / 'stat', checked)
+                        stat = item / 'stat'
+                        task = item / 'task' / item.name / 'stat'
+                        expected.extend((stat, stat, task, stat, task))
+                    self.assertEqual(checked, expected)
                 else:
                     self.assertEqual(injected, [(observer_dir if stage in ('first', 'second') else leader) / 'stat'])
                 self.assertIs(type(result.exception.code), int)
                 self.assertEqual(result.exception.code, 0 if success else 1)
 
-    def embedded_signal_probe(self, marker):
-        source = (SOURCE_DIR / 'private-process-signals.sh').read_text(encoding='utf-8')
+    def embedded_signal_probe(self, marker, filename='private-process-signals.sh'):
+        source = (SOURCE_DIR / filename).read_text(encoding='utf-8')
         opening = f"<<'{marker}'\n"
         self.assertEqual(source.count(opening), 1)
         return source.split(opening, 1)[1].split(f'\n{marker}\n', 1)[0]
+
+    def test_installer_rechecks_the_child_record_after_pidfd_open(self):
+        marker = 'PY_INSTALLER_TERM'
+        code = compile(self.embedded_signal_probe(marker, 'install-gui.sh'), marker, 'exec')
+        row = b'900001 (ui) Z\nchild) S 900000 900001 900001' + b' 0' * 15 + b' 12345\n'
+        for record, status in ((row, 0), (row.replace(b'900001 (', b'9000010 ('), 2),
+                               (row.replace(b'900000', b'900003'), 3), (row[:-1], 2)):
+            with self.subTest(record=record):
+                calls = mock.Mock()
+                calls.bind.return_value = 91
+                calls.read_record.return_value = io.BytesIO(record)
+                with (mock.patch.object(sys, 'argv', ['-', '900001', '900000', '12345']),
+                      mock.patch.object(os, 'getpid', return_value=900002),
+                      mock.patch.object(os, 'getppid', return_value=900000),
+                      mock.patch.object(os, 'pidfd_open', calls.bind),
+                      mock.patch('builtins.open', calls.read_record),
+                      mock.patch.object(signal, 'pidfd_send_signal', calls.send),
+                      mock.patch.object(os, 'kill', calls.numeric),
+                      mock.patch.object(os, 'close', calls.close)):
+                    if status:
+                        with self.assertRaises(SystemExit) as caught:
+                            exec(code, {})
+                        self.assertEqual(caught.exception.code, status)
+                    else:
+                        exec(code, {})
+                expected = [mock.call.bind(900001), mock.call.read_record('/proc/900001/stat', 'rb')]
+                if status == 0:
+                    expected.append(mock.call.send(91, signal.SIGTERM))
+                self.assertEqual(calls.method_calls, [*expected, mock.call.close(91)])
+
+    def test_group_absence_and_escalation_agree_on_procfs_predicates(self):
+        names = ('process_paths', 'process_stat', 'process_quiescent')
+
+        def definitions(marker):
+            tree = ast.parse(self.embedded_signal_probe(marker), filename=marker)
+            shared = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+            self.assertCountEqual([node.name for node in shared], names, marker)
+            return {node.name: node for node in shared}
+
+        absence = definitions('PY_GROUP_ABSENT')
+        escalation = definitions('PY_ESCALATE_OWNED')
+        for name in names:
+            self.assertTrue(ast.compare(absence[name], escalation[name]), name)
 
     def test_group_absence_wrappers_forward_only_their_own_group_and_probe_status(self):
         # Distinguish each PGID from both leader PIDs and the other wrapper's PGID.
@@ -6560,7 +7003,7 @@ done
         expected = ['status 1'] * 9
         for group in (4242, 65535):
             for status in (0, 1, 127):
-                expected.extend([f'probe 4 -I -B - {group}', f'status {status}'])
+                expected.extend([f'probe 5 -I -S -B - {group}', f'status {status}'])
         for filename, wrapper, variable in (
                 ('download-video.sh', 'download_group_is_absent', 'DOWNLOAD_WORKER_PGID'),
                 ('download-video-gui.sh', 'worker_group_is_absent', 'WORKER_PGID')):
@@ -7276,22 +7719,35 @@ WORKER_PGID=31
 WORKER_PGID_START_TIME=14
 WORKER_IDENTITY_TOKEN=fixture
 worker_group_has_live_member() { return 1; }
-process_is_session_group_leader() { return 1; }
-worker_group_has_identity_token() { [[ $scenario == late ]]; }
+process_is_session_group_leader() {
+    case $scenario in
+        current) printf -v "$3" '%s' 14 ;;
+        replaced) printf -v "$3" '%s' 15 ;;
+        *) return 1 ;;
+    esac
+}
+worker_group_has_identity_token() {
+    ((++reads))
+    [[ $scenario == late || $scenario == replaced ]]
+}
 worker_group_is_absent() { [[ $scenario == gone ]]; }
-for scenario in late gone uncertain; do
+for scenario in late gone uncertain current replaced; do
+    reads=0
     current=0
     worker_group_is_current || current=$?
     present=0
     worker_group_may_be_alive || present=$?
-    printf '%s %s %s\n' "$scenario" "$current" "$present"
+    printf '%s %s %s %s\n' "$scenario" "$current" "$present" "$reads"
 done
 '''
         result = subprocess.run(
             ['bash', '-c', script, 'bash', str(source)],
             cwd=self.root, capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, 'late 0 0\ngone 1 1\nuncertain 1 0\n')
+        self.assertEqual(result.stderr, '')
+        # A visible replacement bars group delivery. A token can still veto cleanup.
+        self.assertEqual(result.stdout, 'late 0 0 2\ngone 1 1 2\nuncertain 1 0 2\n'
+                                        'current 0 1 0\nreplaced 1 0 1\n')
 
     def test_gui_publishes_worker_pgid_with_start_time(self):
         """Observe the first command boundary after publication on all discovery routes."""
@@ -7336,7 +7792,7 @@ printf '%s %s\n' "$status" "$observed"
                     expected = f'{refusal} false\n'.encode() if kind == 'stale' else b'0 true\n'
                     self.assertEqual((result.returncode, result.stdout, result.stderr), (0, expected, b''))
 
-    def test_gui_signals_keep_authenticated_generation(self):
+    def gui_signal_model(self):
         # Change only the modeled /proc entry. Even a bad selection can reach
         # only the recording functions below, never a kernel signal.
         gui = (SOURCE_DIR / 'download-video-gui.sh').read_text(encoding='utf-8')
@@ -7348,12 +7804,13 @@ printf '%s %s\n' "$status" "$observed"
         # Import only the read-only dependencies. All delivery helpers remain doubles.
         library = (SOURCE_DIR / 'private-process-signals.sh').read_text(encoding='utf-8')
         identity += self.shell_function(library, 'read_session_leader_start')
+        identity += self.shell_function(library, 'read_direct_child_start')
         identity += self.shell_function(library, 'process_threads_are_quiescent')
         identity += self.shell_function(library, 'process_directory_is_absent')
-        program = (identity + signals).replace('/proc/', './') + r'''set -euo pipefail
+        return (identity + signals).replace('/proc/', './') + r'''set -euo pipefail
 WORKER_PGID=515151
 group=515152
-if [[ $3 == leader ]]; then
+if [[ $3 == leader || $3 == supervised ]]; then
     WORKER_PGID=900001
     group=900001
 fi
@@ -7362,10 +7819,14 @@ WORKER_ENGINE_SUPERVISION=false
 WORKER_IDENTITY_TOKEN=fixture
 worker_group_is_current() { return 1; }
 probe=-900001
-if [[ $3 == wrapper ]]; then
+if [[ $3 == wrapper || $3 == supervised ]]; then
     WORKER_PID=900001
-    WORKER_PID_START_TIME=12345
+    WORKER_PID_START_TIME=${4-12345}
     probe=900001
+fi
+if [[ $3 == supervised ]]; then
+    WORKER_ENGINE_SUPERVISION=true
+    WORKER_PGID_START_TIME=12345
 fi
 kill() { [[ $# == 3 && $1 == -0 && $2 == -- && $3 == "$probe" ]] || exit 81; }
 signal_owned_process() { (($# == 4)) || exit 82; printf 'signal|%s|%s|%s|%s\n' "$@"; }
@@ -7408,12 +7869,17 @@ if [[ $scenario == veto || $scenario == *_sid || $scenario == *_lookup ]]; then
 elif [[ $scenario == veto_short ]]; then
     mkdir 900002
     printf '900002 (user) S 1 900002 90000\n' >900002/stat
-elif [[ $scenario == veto_thread || $scenario == retired ]]; then
+elif [[ $scenario == veto_thread || $scenario == veto_consumer_pid || $scenario == retired ]]; then
     mkdir -p 900002/task/900002 900002/task/900003
     { printf '900002 (user) Z 1 900002 900001'; printf ' 0%.0s' {1..15}; printf ' 67890\n'; } >900002/stat
     cp 900002/stat 900002/task/900002/stat
-    state=S
-    [[ $scenario != retired ]] || state=Z
+    state=Z
+    [[ $scenario != veto_thread ]] || state=S
+    if [[ $scenario == veto_consumer_pid ]]; then
+        # Both tasks are terminal. Only the consumer's own record has the wrong PID.
+        row=$(<900002/stat)
+        printf '900005 %s\n' "${row#* }" >900002/stat
+    fi
     { printf '900003 (child) %s 1 900002 900001' "$state"; printf ' 0%.0s' {1..15}; printf ' 67891\n'; } >900002/task/900003/stat
 fi
 reads=0
@@ -7427,7 +7893,9 @@ read() {
         fi
         printf 'token read\n'
     elif [[ ${*: -1} == process_fields && $injected == false ]] &&
-        { [[ $scenario == recheck && $reads == 2 ]] || [[ $scenario == subgroup && $reads == 3 ]]; }; then
+        { [[ $scenario == recheck && $reads == 2 ]] ||
+          [[ $scenario == subgroup && $reads == 3 ]] ||
+          [[ $scenario == final && $reads == 4 ]]; }; then
         [[ ${process_fields[19]} == 12345 ]] || exit 84
         injected=true
         printf 'split failed\n'
@@ -7448,7 +7916,7 @@ read() {
         elif [[ $scenario == veto_short ]]; then
             [[ ${#fields[@]} == 4 && ${fields[3]} == 90000 ]] || exit 89
             printf 'short veto\n'
-        elif [[ $scenario == veto_thread || $scenario == retired ]]; then
+        elif [[ $scenario == veto_thread || $scenario == veto_consumer_pid || $scenario == retired ]]; then
             [[ ${fields[0]} == Z && ${fields[19]} == 67890 ]] || exit 90
             printf 'consumer checked\n'
         fi
@@ -7484,7 +7952,7 @@ mapfile() {
     fi
 }
 case $scenario in
-    recheck|subgroup|veto|wrapper|*_lookup)
+    recheck|subgroup|final|veto|wrapper|*_lookup)
         # stop_worker is used as a predicate, so errexit cannot guard the reads.
         signal_worker_tree "$1" || exit 87 ;;
     *) signal_worker_tree "$1" ;;
@@ -7492,6 +7960,25 @@ esac
 printf 'completed\n'
 exit 143
 '''
+
+    def test_gui_supervised_leader_keeps_direct_child_proof(self):
+        # A registered leader needs no further token read. A multiline name
+        # vetoes the leader check but still allows an independent parent check.
+        program = self.gui_signal_model()
+        resume = 'signal|900001|12345|900001|CONT\n'
+        observed = 'observed multiline\n'
+        for scenario, start, trace in (
+                ('stable', '12345', resume),
+                ('unmarked', '12345', resume),
+                ('multiline', '12345', observed + 'escalate|900001|12345|900001\n'),
+                ('multiline', '12344', observed)):
+            with self.subTest(scenario=scenario, start=start), tempfile.TemporaryDirectory(dir=self.root) as root:
+                result = subprocess.run(['bash', '-s', '--', 'KILL', scenario, 'supervised', start],
+                                        input=program, cwd=root, encoding='utf-8', capture_output=True, timeout=5)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (143, trace + 'completed\n', ''))
+
+    def test_gui_signals_keep_authenticated_generation(self):
+        program = self.gui_signal_model()
         cases = (('TERM', 'member', 'signal|900001|12345|515151|TERM\n'),
                  ('KILL', 'member', 'escalate|900001|12345|515151\n'),
                  ('KILL', 'leader', 'escalate|900001|12345|900001\n'),
@@ -7504,9 +7991,10 @@ exit 143
             if role == 'member':
                 scenarios.append('multiline')
             if action == 'TERM':
-                scenarios.append('subgroup')
+                # The last identity read follows the separate subgroup observation.
+                scenarios.extend(('subgroup', 'final'))
             elif role == 'leader':
-                scenarios.extend(('veto', 'veto_short', 'veto_thread', 'retired',
+                scenarios.extend(('veto', 'veto_short', 'veto_thread', 'veto_consumer_pid', 'retired',
                                   'veto_bad_sid', 'veto_padded_sid', 'retired_zero_sid'))
             elif role == 'wrapper':
                 scenarios = ['stable', 'multiline', 'wrapper', 'wrapper_replaced']
@@ -7551,7 +8039,7 @@ exit 143
                         observed = 'consumer SID 0900001\n'
                     elif scenario == 'retired_zero_sid':
                         observed = 'consumer SID 0\ntoken read\n'
-                    elif scenario in ('veto_thread', 'retired'):
+                    elif scenario in ('veto_thread', 'veto_consumer_pid', 'retired'):
                         observed = 'consumer checked\n' + ('token read\n' if scenario == 'retired' else '')
                     elif scenario == 'folded_mismatch':
                         observed = 'case Fixture\ntoken read\n'
@@ -7562,7 +8050,7 @@ exit 143
                         if scenario in ('folded_exact', 'folded_thread'):
                             observed = 'case fixture\n' + observed
                         observed += f'observed {scenario}\n'
-                        if scenario in ('recheck', 'subgroup'):
+                        if scenario in ('recheck', 'subgroup', 'final'):
                             observed += 'split failed\n'
                     # A token-only group leader still needs an unambiguous name.
                     deliver = scenario in ('stable', 'folded_exact', 'folded_thread', 'multiline', 'retired', 'retired_zero_sid',
@@ -7601,13 +8089,13 @@ write_state() {
     # targeted generation field can veto these otherwise identical scans.
     printf '%s %s\n' "$row" "${5-12345}" >"$FIXTURE_ROOT/$1/stat"
     printf '%s %s\n' "$row" "${6-12345}" >"$FIXTURE_ROOT/$1/task/$1/stat"
-    if [[ $2 == Z && (${scenario-} == short-task || ${scenario-} == live-task) ]]; then
+    if [[ $2 == Z && ${scenario-} == @(short|live|quiet)-task ]]; then
         mkdir "$FIXTURE_ROOT/$1/task/900000004" || exit 97
-        # A terminal sibling lacks its final LF. A live sibling has a complete record.
+        # The complete sibling records differ only in state. The short one lacks its final LF.
         if [[ $scenario == short-task ]]; then
             printf '900000004 %s 12346' "${row#* }"
         else
-            row=${row/ Z / S }
+            [[ $scenario != live-task ]] || row=${row/ Z / S }
             printf '900000004 %s 12346\n' "${row#* }"
         fi >"$FIXTURE_ROOT/$1/task/900000004/stat" || exit 98
         if [[ $scenario == short-task ]]; then
@@ -7620,6 +8108,10 @@ write_state 900000001 S
 # An unrelated session with a valid multiline comm cannot supply the veto.
 scenario=$3
 task_reads=0
+if [[ $scenario == member-pid ]]; then
+    # A second terminal process has the same start time and its own complete task list.
+    write_state 900000002 Z peer 900000002
+fi
 if [[ $scenario == foreign* ]]; then
     write_state 900000003 S $'other)\nname' 900000003
 fi
@@ -7681,6 +8173,14 @@ mapfile() {
     # In the single-task model both task observations precede the leader reread.
     if [[ ${*: -1} == task_stat ]]; then
         case "$scenario:$task_reads" in
+            # A different valid start must veto cleanup before the leader reread.
+            changed-ticks:1) task_stat[0]=${task_stat[0]/%$' 12345\n'/$' 12346\n'} ;;
+            changed-ticks:2) exit 108 ;;
+            task-pid:1|leader-pid:2)
+                [[ ${task_stat[0]} == '900000001 '* ]] || exit 106
+                task_stat[0]=${task_stat[0]/#900000001/900000002}
+                printf '%s' "$scenario" >injected || exit 107
+                ;;
             task-read:0|leader-read:2|leader-short:2)
                 [[ ${task_stat[0]} == *$' 12345\n' ]] || exit 100
                 printf '%s' "$scenario" >injected || exit 101
@@ -7688,6 +8188,12 @@ mapfile() {
                 task_stat[0]=${task_stat[0]%$'\n'}
                 ;;
         esac
+    fi
+    if [[ $scenario == member-pid && ${*: -1} == process_stat &&
+        ${process_path:-${process_dir:-}/stat} == "$FIXTURE_ROOT/900000001/stat" ]]; then
+        [[ ${process_stat[0]} == '900000001 '* ]] || exit 104
+        process_stat[0]=${process_stat[0]/#900000001/900000002}
+        printf '%s' "$scenario" >injected || exit 105
     fi
     if [[ $scenario == short && ! -e $FIXTURE_ROOT/injected && ${*: -1} == process_stat &&
         ${process_path:-${process_dir:-}/stat} == "$FIXTURE_ROOT/900000001/stat" ]]; then
@@ -7714,6 +8220,10 @@ read() {
         if [[ $scenario == task-ticks && $task_reads == 1 ]]; then
             [[ ${fields[19]} == 1_7 ]] || exit 82
             printf '%s' "$scenario" >"$FIXTURE_ROOT/injected"
+        fi
+        if [[ $scenario == changed-ticks && $task_reads == 2 ]]; then
+            [[ $task_observation == 2 && ${fields[0]} == Z && ${fields[19]} == 12346 ]] || exit 109
+            printf '%s' "$scenario" >injected || exit 110
         fi
     elif [[ ${*: -1} == process_fields &&
         ${process_path:-${process_dir:-}/stat} == "$FIXTURE_ROOT/900000001/stat" ]]; then
@@ -7771,11 +8281,12 @@ printf '%s\n' "$status"
         for label, (probe, suffix, retained, released) in cases.items():
             self.assertEqual(probe.count('for observation in 1 2; do'), 1)
             faults = ('split', 'task-split', 'leader-split', 'short', 'short-task', 'live-task',
-                      'task-read', 'leader-read', 'leader-short', 'member-ticks', 'task-ticks',
+                      'task-read', 'leader-read', 'leader-short', 'member-pid', 'task-pid', 'leader-pid',
+                      'member-ticks', 'task-ticks', 'changed-ticks',
                       'bad-sid', 'negative-sid', 'padded-sid', 'double-zero-sid', 'missing-tasks', 'lost-tasks')
             foreign = ('foreign', 'foreign-zero', 'foreign-ticks', 'foreign-zero-ticks')
             lookups = ('open-loop', 'open-gone', 'read-loop', 'read-gone')
-            for scenario in ('fork', 'one-pass', *foreign, 'zombie', 'empty-ifs', *faults, *lookups, 'directory-only'):
+            for scenario in ('fork', 'one-pass', *foreign, 'zombie', 'quiet-task', 'empty-ifs', *faults, *lookups, 'directory-only'):
                 with self.subTest(target=label, scenario=scenario):
                     code = probe if scenario != 'one-pass' else probe.replace(
                         'for observation in 1 2; do', 'for observation in 1; do', 1)
@@ -7804,9 +8315,9 @@ printf '%s\n' "$status"
                         for number in (1, 2):
                             (directory / f'ready-{number}').symlink_to('.')
                             (directory / f'loop-{number}').symlink_to('view')
-                    code = code.replace('/proc/', './')
+                    program = (setup + code + suffix).replace('/proc/', './')
                     completed = subprocess.run(
-                        ['bash', '-c', setup + code + suffix, 'bash', str(directory), label, scenario,
+                        ['bash', '-c', program, 'bash', str(directory), label, scenario,
                          str(SOURCE_DIR / 'private-process-signals.sh')],
                         capture_output=True, text=True, timeout=5)
                     self.assertEqual(completed.stderr, '')
@@ -7833,7 +8344,7 @@ printf '%s\n' "$status"
         source = (SOURCE_DIR / name).read_text(encoding='utf-8').removesuffix('main "$@"\n')
         return source + (SOURCE_DIR / 'private-process-signals.sh').read_text(encoding='utf-8')
 
-    def loaded_signal_functions(self, filename, *, omit=False, missing=None):
+    def loaded_signal_functions(self, filename, *, omit=False, missing=None, deny_probe=None):
         # Observe the shell definitions in the real entry point before it can
         # prepare runtimes, create a download, or interact with the desktop.
         with tempfile.TemporaryDirectory(dir=self.root) as temporary:
@@ -7843,8 +8354,9 @@ printf '%s\n' "$status"
             entry = bundle / filename
             shutil.copy2(SOURCE_DIR / filename, entry)
             functions = ('process_is_session_group_leader signal_owned_process escalate_owned_process '
-                         'process_group_is_absent process_threads_are_quiescent read_session_leader_start')
-            probe = '' if missing else f'\n    declare -f {functions} || exit 43\n    exit 42'
+                         'process_group_is_absent process_threads_are_quiescent '
+                         'read_session_leader_start read_direct_child_start')
+            probe = '' if missing or deny_probe else f'\n    declare -f {functions} || exit 43\n    exit 42'
             source, count = re.subn(r'^    source "[^"]+/private-process-signals[.]sh" [|][|] exit 66$',
                                     lambda match: ('' if omit else match[0]) + probe,
                                     entry.read_text(encoding='utf-8'), flags=re.M)
@@ -7854,6 +8366,14 @@ printf '%s\n' "$status"
             launcher.symlink_to(entry)
             library = SOURCE_DIR / 'private-process-signals.sh'
             shutil.copy2(library, bundle / library.name)
+            if deny_probe:
+                # The engine needs this file before the probe. Leave its runtime manager absent.
+                if filename == 'download-video.sh':
+                    (bundle / 'private-aria2-plan.py').touch()
+                (bundle / 'private-process-supervisor.py').write_text(
+                    "import sys\n"
+                    "if sys.argv[1:] != ['--check-capabilities']:\n    sys.exit(84)\n"
+                    "print('probe refused', file=sys.stderr)\nsys.exit(69)\n", encoding='utf-8')
             if missing:
                 # The file still loads. Only the selected definition is unavailable.
                 target = bundle / library.name
@@ -7869,11 +8389,18 @@ printf '%s\n' "$status"
             request.write_text('https://fixture.invalid/media\n')
             request.chmod(0o600)
             args = ['--mode', 'video', '--url-file', str(request)] if filename == 'download-video.sh' else []
-            result = subprocess.run([launcher, *args], cwd=root, stdin=subprocess.DEVNULL,
-                                    env=dict(PATH=str(root) + os.pathsep + os.defpath, HOME=str(root),
-                                             LC_ALL='C.UTF-8'), capture_output=True, encoding='utf-8', timeout=10)
+            env = dict(PATH=str(root) + os.pathsep + os.defpath, HOME=str(root), LC_ALL='C.UTF-8')
+            if deny_probe == 'external':
+                env.update(YTDLP_ARIA2_SKIP_RUNTIME_UPDATE='1', YTDLP_ARIA2_YTDLP_BIN=str(root / 'absent'))
+            result = subprocess.run([launcher, *args], cwd=root, stdin=subprocess.DEVNULL, env=env,
+                                    capture_output=True, encoding='utf-8', timeout=10)
             self.assertFalse((root / 'command-invoked').exists(), 'A presence-only command was invoked')
-            if missing:
+            if deny_probe:
+                action = 'start a download' if filename == 'download-video.sh' else 'open a download session'
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (69, '', 'probe refused\nError: Linux process supervision is unavailable; '
+                                  f'refusing to {action}.\n'))
+            elif missing:
                 self.assertEqual(result.returncode, 66, result.stderr)
                 self.assertIn('Error: process signal library is incomplete.', result.stderr)
             elif omit:
@@ -7884,7 +8411,8 @@ printf '%s\n' "$status"
                 self.assertNotIn('process_threads_are_quiescent', result.stdout)
             else:
                 self.assertEqual(result.returncode, 42, result.stderr)
-                self.assertIn("<<'PY_SIGNAL_OWNED'", result.stdout)
+                for marker in ('PY_SIGNAL_OWNED', 'PY_ESCALATE_OWNED'):
+                    self.assertIn(f"""python3 -I -S -B - "$@" <<'{marker}'""", result.stdout)
                 self.assertIn("<<'PY_GROUP_ABSENT'", result.stdout)
                 self.assertIn('process_threads_are_quiescent ()', result.stdout)
                 self.assertIn('read_session_leader_start "$@"', result.stdout)
@@ -7893,11 +8421,16 @@ printf '%s\n' "$status"
     def test_each_entry_point_requires_its_signal_library(self):
         for filename in ('download-video.sh', 'download-video-gui.sh'):
             with self.subTest(target=filename):
-                self.assertIn("<<'PY_ESCALATE_OWNED'", self.loaded_signal_functions(filename))
+                self.loaded_signal_functions(filename)
                 self.loaded_signal_functions(filename, omit=True)
-                for name in ('process_group_is_absent', 'process_threads_are_quiescent', 'read_session_leader_start'):
+                for name in ('process_group_is_absent', 'process_threads_are_quiescent',
+                             'read_session_leader_start', 'read_direct_child_start'):
                     with self.subTest(missing=name):
                         self.loaded_signal_functions(filename, missing=name)
+                modes = ('managed', 'external') if filename == 'download-video.sh' else ('gui',)
+                for mode in modes:
+                    with self.subTest(denied=mode):
+                        self.loaded_signal_functions(filename, deny_probe=mode)
 
     def test_group_signal_requires_the_original_session_leader(self):
         source = self.loaded_signal_functions('download-video.sh')
@@ -8002,11 +8535,12 @@ printf '%s\n' "$status"
 
     def test_signal_helpers_reject_partial_process_identities(self):
         source = self.loaded_signal_functions('download-video.sh')
-        for scenario in ('complete', 'short-stat', 'short-child', 'foreign-parent', 'changed-parent',
-                         'bad-start', 'bad-task-start', 'bad-child-start', 'bad-session', 'bad-child-parent',
+        initial_refusals = ('short-stat', 'bad-start', 'bad-session', 'changed-session')
+        for scenario in ('complete', *initial_refusals, 'short-child', 'short-last-child', 'foreign-parent',
+                         'changed-parent', 'bad-task-start', 'bad-child-start', 'bad-child-parent',
                          'bad-census-session'):
             for direct in (True, False):
-                if direct and scenario not in ('complete', 'short-stat', 'bad-start', 'bad-session'):
+                if direct and scenario != 'complete' and scenario not in initial_refusals:
                     continue
                 marker = 'PY_SIGNAL_OWNED' if direct else 'PY_ESCALATE_OWNED'
                 opening = f"<<'{marker}'\n"
@@ -8029,9 +8563,10 @@ printf '%s\n' "$status"
                             return ''
                         if pid != 900001 or (90000, signal.SIGKILL) in events:
                             return ''
-                        if scenario == 'short-child':
+                        if scenario in ('short-child', 'short-last-child'):
                             injected.append(scenario)
-                            return '90000'  # Prefix of 900006 matches a different live PID.
+                            # Escalation needs the complete list before visiting any child.
+                            return '90000' if scenario == 'short-child' else '90000 900006'
                         return '90000 '
                     self.assertEqual(path.name, 'stat')
                     parent = 1 if pid == 900001 else 900001
@@ -8044,6 +8579,11 @@ printf '%s\n' "$status"
                     if scenario == 'bad-census-session' and pid == 90000:
                         injected.append(scenario)
                         return row.replace('700001 900001', '700001 7_00001') + '\n'
+                    if scenario == 'changed-session' and pid == 900001 and 'task' not in path.parts:
+                        # The same generation entered a new session before the pidfd check.
+                        self.assertEqual(bound, [pid])
+                        injected.append(scenario)
+                        return row.replace('700001 700001', '900001 900001') + '\n'
                     if scenario == 'bad-session' and pid == 900001 and 'task' not in path.parts:
                         injected.append(scenario)
                         return row.replace('700001 700001', '700001 7_00001') + '\n'
@@ -8089,7 +8629,7 @@ printf '%s\n' "$status"
                         except SystemExit as refused:
                             status = refused.code
                         self.assertIn(scenario, injected)
-                        expected = [] if scenario in ('short-stat', 'bad-start', 'bad-session') else [
+                        expected = [] if scenario in initial_refusals else [
                             (900001, signal.SIGSTOP), (900001, signal.SIGCONT)]
                     self.assertEqual(events, expected)
                     if scenario != 'complete':
@@ -8604,11 +9144,7 @@ exit 124
 
     @staticmethod
     def hls_witness_module():
-        module_spec = importlib.util.spec_from_file_location(
-            'hls_witness', PROJECT / 'tests/hls-cancellation-witness.py')
-        module = importlib.util.module_from_spec(module_spec)
-        module_spec.loader.exec_module(module)
-        return module
+        return load_module('hls_witness', PROJECT / 'tests/hls-cancellation-witness.py')
 
     def exercise_hls_witness(self, mode, *, late_inventory=False, corruption=None,
                              restore_mutation=False):
@@ -9489,6 +10025,11 @@ if marker.name in ('refused', 'cancelled', 'double-fault'):
     if signal.pthread_sigmask(signal.SIG_BLOCK, []) != previous:
         sys.exit(82)
     sys.exit(status)
+if marker.name == 'reparented':
+    # The child has lost its original supervisor. Executing anything is a failure.
+    os.getppid = lambda: 0
+    os.execvp = lambda *_: os._exit(83)
+    sys.exit(module.supervise(['/bin/true'], 3, .15))
 def hold():
     if marker.name == 'after':
         setsid()
@@ -9511,13 +10052,14 @@ sys.exit(module.supervise([sys.executable, '-c', 'raise SystemExit(83)'],
                           6 if marker.name == 'before' or live_fault else .3, .15))
 ''', encoding='utf-8')
         for phase, expected_status in (('refused', 81), ('cancelled', 130), ('double-fault', 81),
-                                       ('before', 130), ('after', 137), ('live-fault', 69), ('cancel-fault', 130)):
+                                       ('reparented', 127), ('before', 130), ('after', 137),
+                                       ('live-fault', 69), ('cancel-fault', 130)):
             with self.subTest(startup=phase):
                 pending = self.launch([sys.executable, '-I', '-B', str(startup),
                                        str(SOURCE_DIR / 'private-process-supervisor.py'), str(self.root / phase)])
-                if phase in ('refused', 'cancelled', 'double-fault'):
+                if phase in ('refused', 'cancelled', 'double-fault', 'reparented'):
                     out, err = pending.communicate(timeout=4)
-                    expected = b'fork\nrestore\n' if phase == 'double-fault' else b'fork\n'
+                    expected = {'double-fault': b'fork\nrestore\n', 'reparented': b''}.get(phase, b'fork\n')
                     self.assertEqual((out, err), (expected, b''))
                     self.assertEqual(pending.returncode, expected_status)
                     continue
@@ -9679,12 +10221,20 @@ main require
             tool.write_text(r'''#!/usr/bin/env bash
 set -eu
 tool=${0##*/}
-if [[ $tool == "$STEP" && $* == *"$TARGET."* ]]; then
+if [[ $* == *"$TARGET."* && -s $HOME/interruptions ]]; then
+    printf 'unexpected %s\n' "$tool" >>"$HOME/interruptions"
+    exit 82
+fi
+if [[ $tool == "${STEP%-ok}" && $* == *"$TARGET."* ]]; then
     if [[ $tool == mktemp ]]; then path=$(/usr/bin/mktemp "$@"); fi
-    printf '%s\n' "$tool" >>"$HOME/interruptions"
+    printf '%s\n' "$STEP" >>"$HOME/interruptions"
     IFS= read -rt 5 answer <>"$HOME/gate"
     if [[ $tool == mktemp ]]; then
         printf '%s\n' "$path"
+        exit 0
+    elif [[ $STEP == chmod-ok ]]; then
+        /usr/bin/chmod "$@"
+        printf 'secured\n' >>"$HOME/interruptions"
         exit 0
     fi
     exit 1
@@ -9693,7 +10243,7 @@ exec "/usr/bin/$tool" "$@"
 ''', encoding='utf-8')
             tool.chmod(0o700)
         for target in ('.runtime-owner', '.runtime-data-home'):
-            for step in steps:
+            for step in (*steps, 'chmod-ok'):
                 with self.subTest(target=target, step=step), ExitStack() as stack:
                     home = self.root / f'{target}-{step}'
                     home.mkdir(mode=0o700)
@@ -9713,7 +10263,12 @@ exec "/usr/bin/$tool" "$@"
                     out, err = p.communicate(timeout=6)
                     self.assertEqual(p.returncode, 143, err)
                     self.assertEqual(out, b'')
-                    self.assertEqual((home / 'interruptions').read_text(), step + '\n')
+                    expected = step + '\n'
+                    if step == 'chmod-ok':
+                        expected += 'secured\n'
+                    if step in ('mktemp', 'chmod-ok'):
+                        self.assertEqual(err, b'')
+                    self.assertEqual((home / 'interruptions').read_text(), expected)
                     files = sorted(x.name for x in home.rglob('*') if not x.is_dir() and x.name != 'gate')
                     prior = ['.package-runtime-owner-v1'] if target == '.runtime-data-home' else []
                     self.assertEqual(files, [*prior, 'interruptions'])
@@ -10216,9 +10771,14 @@ DOWNLOAD_WORKER_PGID_START_TIME=14
 DOWNLOAD_PGID_FILE=''
 attempts=0
 download_group_is_current() {
-    (( ++attempts > 1 )) && [[ $scenario != lost ]]
+    (( ++attempts ))
+    if [[ $scenario == current || $scenario == empty ]]; then
+        (( attempts == 1 ))
+    else
+        (( attempts > 1 )) && [[ $scenario != lost ]]
+    fi
 }
-download_group_has_live_member() { return 0; }
+download_group_has_live_member() { [[ $scenario != empty ]]; }
 download_worker_is_current() { printf 'direct\n'; return 1; }
 signal_owned_process() {
     printf 'send %s\n' "$*"
@@ -10237,6 +10797,8 @@ fi
 printf 'checks %s\n' "$attempts"
 '''
         for case, expected in (
+                ('current', 'send 31 14 31 INT group\nmembers INT 31 0\nchecks 1\n'),
+                ('empty', 'direct\nchecks 1\n'),
                 ('transient', 'send 31 14 31 INT group\nmembers INT 31 0\nchecks 2\n'),
                 ('ambiguous', 'send 31 14 31 INT group\nmembers INT 31 1\nchecks 2\n'),
                 ('lost', 'direct\nchecks 2\n'),
@@ -10249,6 +10811,7 @@ printf 'checks %s\n' "$attempts"
                     ['bash', '-c', script, 'bash', str(source), case],
                     cwd=self.root, capture_output=True, text=True, timeout=5)
                 self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, '')
                 self.assertEqual(result.stdout, expected)
 
     def test_engine_registration_limits(self):

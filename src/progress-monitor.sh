@@ -54,22 +54,17 @@ PY_MONITOR_ABSENCE
             *) return 2 ;;
         esac
     fi
-    if [[ -r /proc/${pid}/stat ]]; then
-        if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
-            || [[ ${stat_record[0]-} != "${pid} ("*") "*$'\n' ]]; then
-            return 0
-        fi
-        IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
-        [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 0
-        # A sibling cannot wait for the worker. A different generation
-        # permits the final drain, never a successful worker verdict.
-        if [[ -n ${expected_start} && ${fields[19]} != "${expected_start}" ]]; then
-            [[ ${expected_start} =~ ^[1-9][0-9]*$ ]] || return 0
-            return 1
-        fi
-        [[ ${fields[0]} != Z && ${fields[0]} != X ]] || return 1
+    [[ -r /proc/${pid}/stat ]] || return 0
+    if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
+        || [[ ${stat_record[0]-} != "${pid} ("*") "*$'\n' ]]; then
         return 0
     fi
+    IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
+    [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 0
+    # The expected start was validated at entry. A different generation
+    # permits the final drain, never a successful worker verdict.
+    [[ -z ${expected_start} || ${fields[19]} == "${expected_start}" ]] || return 1
+    [[ ${fields[0]} != Z && ${fields[0]} != X ]] || return 1
     return 0
 }
 

@@ -157,11 +157,12 @@ that code and returns 1. The files may already have changed. A status of
 137 can also arise from an abrupt termination before cleanup. The wrapper
 reports the status without inferring the cause. HUP, INT and TERM
 received by the wrapper retain their public 129/130/143 statuses. Before forwarding
-TERM the wrapper checks the direct parent in the complete procfs stat record.
+TERM the wrapper checks the requested PID and direct parent in the complete
+procfs stat record.
 The process name may contain a newline or a closing parenthesis. A failed
 read permits one fresh check. Neither an unverified PID nor an observed
 non-child is signalled. The isolated signal sender checks its own parent,
-opens a Linux pidfd and rechecks the target's direct parent and start ticks.
+opens a Linux pidfd and rechecks the target's PID, direct parent and start ticks.
 Only that descriptor can receive TERM. A changed identity or unavailable
 pidfd operation never triggers a numeric PID fallback.
 Once the helper has started and cancellation is pending, the wrapper
@@ -173,7 +174,9 @@ inherited job control locally before starting the helper. Otherwise Bash
 can report a stop status even with `wait -f` when the helper resumes and
 exits before Bash processes both changes. The helper stays in the wrapper's
 process group and owns its transaction until it terminates. The wrapper
-uses `wait -f -p` for collection and restores shell options on return.
+uses `wait -p` with the exact child PID and restores shell options on return.
+With job control already disabled, adding `-f` can leave Bash 5.3.15
+repeating a missing-process diagnostic inside the builtin after SIGKILL.
 The wrapper resumes an interrupted wait even if procfs was unreadable.
 Persistent observation failure can prevent cancellation, so the helper may finish normally while
 the wrapper preserves the requested signal status.
@@ -204,7 +207,9 @@ decimal group, session and start fields. A truncated SID cannot exclude a
 member from the group. ESRCH or the kernel's transient reap tuple allows a
 single fresh read. Only a missing path establishes disappearance.
 Capture, exit observation and deadline failures retain priority over later
-group and wait errors. A signal ending only the validator yields no verdict.
+group and wait errors. If the clock fails while waiting after EOF,
+the launcher still attempts to stop the session, collect the child and
+close the pipe. A signal ending only the validator yields no verdict.
 The helper reports the signal number and keeps validation status 65
 (wrapper status 1). A positive exit code remains a validation failure.
 A failed wait still closes the capture pipe. Neither
@@ -481,6 +486,9 @@ The GUI opens the track analysis FIFO for reading and writing before
 launching Zenity. The child opens its input before closing the inherited
 writer. A ready catalogue can therefore finish before the reader runs,
 without losing progress or holding the channel open after the last write.
+After closing its writer, the GUI waits for the analysis dialog to finish.
+It checks once more after the last allowed pause and collects the status
+as soon as exit is confirmed. A later probe cannot override that result.
 A channel open failure launches no analysis dialog. A failed polling pause
 before or after closing the channel is a technical failure (status 1).
 The GUI closes its writer before requesting shutdown. If a pause fails
@@ -857,12 +865,19 @@ A zombie thread leader remains active while
 any sibling thread can still use resources.
 
 The engine and GUI load `src/private-process-signals.sh` beside the physical
-entry point. The library checks session leaders, absent process directories,
-absent groups and quiescent threads. It also provides identity-bound signaling
-and escalation. Both entry points require the leader, group and thread checks
-before launching work. The leader check reads a single record and returns
-the start time only after verifying the process group, session and any
-expected parent.
+entry point. Both launchers require the direct-child, session-leader, group
+and thread checks before starting work. The library also checks for absent
+process directories and provides identity-bound signaling and escalation.
+
+Both launchers read the parent and start time of a direct child from one
+procfs record. The engine records the start time without a signal probe.
+For its download worker the GUI also requires a successful signal-zero
+probe before storing either the start time or the optional session ID.
+A refused probe leaves both outputs untouched. For Zenity and the progress
+monitor the GUI reads the same record without a signal probe and rejects
+terminal states. The separate session-leader check verifies the process
+group, session and any expected parent before returning the start time.
+
 Each caller validates its own group ID and owns its traps, grace periods and
 cleanup decisions. The CLI sentinel runs in a separate shell and keeps its
 own thread check.
@@ -915,11 +930,13 @@ No signal or new session lookup follows a collection failure.
 Monotonic TERM/KILL deadlines govern timed commands. A failed polling sleep
 falls back to a delay without descriptors. If both delays fail, the helper
 continues observing the session with the same deadlines and wait ownership.
-Duplicate ordinary graceful
-signals retain the first requested status and do not shorten the initial grace
-period. Outer KILL escalation instead sends CONT to a non-leaf supervisor: the
-helper treats CONT as a force request only after a graceful signal has already
-been recorded, then KILLs its own pinned private session. Before that first
+The supervisor preserves the first shutdown signal and the original grace
+deadline. Requests pending at a poll share one delivery attempt. A request
+received during that attempt schedules another pass even if the first
+delivery failed. Failure alone does not schedule a retry.
+An outer supervisor requests escalation with CONT. The helper treats CONT
+as a force request only after a graceful signal has already been recorded,
+then sends KILL to its own pinned private session. Before that first
 signal, CONT has no force effect. An outer supervisor does not KILL this helper
 while it still has children, including the pinned zombie leader; it must reap
 them first. After the deadline or force request, KILL delivery repeats while
@@ -994,7 +1011,11 @@ The engine, its sentinel and the GUI require a positive task inventory
 to establish thread quiescence. Missing tasks veto cleanup without
 interrupting the supervisor under `failglob`. Private timed-command SIDs remain
 the helper's responsibility, with the live helper connecting their lifetime to
-outer supervision. Graceful fallback to a single wrapper or child uses
+outer supervision. If an external SIGKILL terminates the helper, its private
+command session can outlive it. The outer session checks in the engine and
+GUI cannot establish that the private command session has ended in that case.
+
+Graceful fallback to a single wrapper or child uses
 its observed start ticks and SID, which can still be the launching session
 before setsid. A failed pidfd send never retries that PID by number or
 establishes quiescence. If the helper refuses the GUI's request because the
@@ -1009,6 +1030,11 @@ Status 75 means that a group or individual request was refused before
 delivery or by the kernel. After a group refusal it permits individual
 delivery only with separate authority.
 A close failure after delivery does not permit a second signal.
+If a separate launcher exposes its child only during cancellation, the
+GUI records the recovered group and start ticks even after such a failure.
+It avoids resending to that child generation, including through its group.
+Other marked members remain eligible for their first request. A group
+request also covers the primary group, but not its subgroups.
 The CLI checks its standalone anchor after observing each candidate.
 The GUI rechecks marked survivors, including the primary group after refusal,
 and binds direct children to their launcher. Neither retries by numeric PGID.
@@ -1054,7 +1080,9 @@ permission changes, which retain the existing shutdown veto.
 The Bash child and session identity checks read the NUL-free Linux stat record
 through its final newline before locating the last closing parenthesis and
 interpreting state, parent, group or start time. A newline inside a directly
-owned child's name does not end the record. This also keeps the progress
+owned child's name does not end the record. A terminal state is evidence
+of exit only when the record begins with the requested PID and a delimited
+command name, even if the start ticks match. This also keeps the progress
 monitor from mistaking a name fragment for a zombie state. The engine
 uses the full record both to discover and to revalidate session members
 before requesting individual delivery or escalation. A failed field

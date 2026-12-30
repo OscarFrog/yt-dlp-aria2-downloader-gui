@@ -1251,22 +1251,19 @@ process_is_running() {
         return 1
     fi
 
-    if [[ -r /proc/${pid}/stat ]]; then
-        # Linux comm may contain LF. Read the entire NUL-free stat record before splitting.
-        if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
-            || [[ ${stat_record[0]-} != *$'\n' ]]; then
-            return 0
-        fi
-        IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
-        [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 0
-        if [[ -n ${expected_start} && ${fields[19]} != "${expected_start}" ]]; then
-            [[ ${expected_start} =~ ^[1-9][0-9]*$ && ${stat_record[0]} == "${pid} ("*") "* ]] || return 0
-            return 2
-        fi
-        [[ ${fields[0]} != Z && ${fields[0]} != X ]] || return 1
+    [[ -r /proc/${pid}/stat ]] || return 0
+    # Linux comm may contain LF. Read the entire NUL-free stat record before splitting.
+    if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
+        || [[ ${stat_record[0]-} != "${pid} ("*") "*$'\n' ]]; then
         return 0
     fi
-
+    IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
+    [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 0
+    if [[ -n ${expected_start} && ${fields[19]} != "${expected_start}" ]]; then
+        [[ ${expected_start} =~ ^[1-9][0-9]*$ ]] || return 0
+        return 2
+    fi
+    [[ ${fields[0]} != Z && ${fields[0]} != X ]] || return 1
     return 0
 }
 
@@ -1276,37 +1273,7 @@ process_is_session_group_leader() {
 
 process_is_direct_child_of() {
     (($# == 4)) || return 2
-    local pid=$1
-    local expected_parent=$2
-    local output_variable=$3
-    local allow_zombie=$4
-    local -a stat_record=()
-    local process_state=''
-    local process_parent=''
-    local process_start_time=''
-    local -a process_fields=()
-
-    [[ ${pid} =~ ^[1-9][0-9]*$ && ${expected_parent} =~ ^[1-9][0-9]*$ ]] \
-        || return 1
-    [[ -r /proc/${pid}/stat ]] || return 1
-    if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
-        || [[ ${stat_record[0]-} != *$'\n' ]]; then
-        return 1
-    fi
-    IFS=' ' read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
-    ((${#process_fields[@]} > 19)) || return 1
-    process_state=${process_fields[0]}
-    process_parent=${process_fields[1]}
-    process_start_time=${process_fields[19]}
-
-    [[ ${process_state} != X ]] || return 1
-    if [[ ${allow_zombie} != true && ${process_state} == Z ]]; then
-        return 1
-    fi
-    [[ ${process_parent} == "${expected_parent}" ]] || return 1
-    [[ ${process_start_time} =~ ^[1-9][0-9]*$ ]] || return 1
-    printf -v "${output_variable}" '%s' "${process_start_time}" || return 1
-    return 0
+    read_direct_child_start stat "$@"
 }
 
 download_worker_is_current() {
@@ -1334,7 +1301,7 @@ download_group_is_current() {
 }
 
 download_group_has_live_member() {
-    local process_path=''
+    local process_path='' process_pid=''
     local -a process_stat=()
     local observation members='' previous_members='' inventory_self_seen=false
     local -a process_fields=()
@@ -1365,8 +1332,11 @@ download_group_has_live_member() {
             [[ ${process_fields[3]} == "${session_id}" ]] || continue
             [[ ${process_fields[19]} =~ ^[0123456789]+$ ]] || return 0
             [[ ${process_fields[0]} == Z || ${process_fields[0]} == X ]] || return 0
+            process_pid=${process_path%/stat}
+            process_pid=${process_pid##*/}
+            [[ ${process_stat[0]} == "${process_pid} ("*") "* ]] || return 0
             # shellcheck disable=SC2310 # Any live task or uncertain read vetoes cleanup.
-            process_threads_are_quiescent "${process_stat[0]%% *}" "${process_fields[19]}" || return 0
+            process_threads_are_quiescent "${process_pid}" "${process_fields[19]}" || return 0
             members+="${process_path}:${process_fields[19]} "
         done
         [[ ${inventory_self_seen} == true ]] || return 0
@@ -1479,28 +1449,25 @@ recover_download_pgid() {
         fi
     fi
 
-    if [[ -n ${DOWNLOAD_WORKER_PID} ]]; then
-        children_file="/proc/${DOWNLOAD_WORKER_PID}/task/${DOWNLOAD_WORKER_PID}/children"
-        # procfs terminates each child PID with a space, including the last.
-        if [[ -r ${children_file} ]] \
-            && { mapfile -d ' ' child_pids <"${children_file}"; } 2>/dev/null; then
-            for candidate in "${child_pids[@]}"; do
-                [[ ${candidate} == *' ' ]] || continue
-                candidate=${candidate% }
-                [[ ${candidate} =~ ^[1-9][0-9]*$ ]] || continue
-                candidate_start_time=''
-                # shellcheck disable=SC2310 # Failure rejects an unrelated child.
-                if process_is_session_group_leader \
-                    "${candidate}" "${DOWNLOAD_WORKER_PID}" \
-                    candidate_start_time false \
-                    && download_worker_is_current false; then
-                    DOWNLOAD_WORKER_PGID=${candidate}
-                    DOWNLOAD_WORKER_PGID_START_TIME=${candidate_start_time}
-                    return 0
-                fi
-            done
+    children_file="/proc/${DOWNLOAD_WORKER_PID}/task/${DOWNLOAD_WORKER_PID}/children"
+    # procfs terminates each child PID with a space, including the last.
+    { mapfile -d ' ' child_pids <"${children_file}"; } 2>/dev/null || return 1
+
+    for candidate in "${child_pids[@]}"; do
+        [[ ${candidate} == *' ' ]] || continue
+        candidate=${candidate% }
+        [[ ${candidate} =~ ^[1-9][0-9]*$ ]] || continue
+        candidate_start_time=''
+        # shellcheck disable=SC2310 # Failure rejects an unrelated child.
+        if process_is_session_group_leader \
+            "${candidate}" "${DOWNLOAD_WORKER_PID}" \
+            candidate_start_time false \
+            && download_worker_is_current false; then
+            DOWNLOAD_WORKER_PGID=${candidate}
+            DOWNLOAD_WORKER_PGID_START_TIME=${candidate_start_time}
+            return 0
         fi
-    fi
+    done
 
     return 1
 }
@@ -1524,7 +1491,8 @@ signal_download_session_members() {
         ((${#fields[@]} > 19)) || continue
         [[ ${fields[3]} == "${session_id}" ]] || continue
         [[ ${fields[19]} =~ ^[0123456789]+$ ]] || continue
-        process_pid=${stat_record[0]%% *}
+        process_pid=${process_path%/stat}
+        process_pid=${process_pid##*/}
         # shellcheck disable=SC2310 # A zombie main thread can still own running tasks.
         if [[ ${fields[0]} == Z || ${fields[0]} == X ]] \
             && process_threads_are_quiescent "${process_pid}" "${fields[19]}"; then
@@ -1623,27 +1591,24 @@ signal_download_worker() {
         # observed group so wait/cleanup can still veto resource removal.
     fi
 
-    if [[ -n ${DOWNLOAD_WORKER_PID} ]]; then
-        # shellcheck disable=SC2310 # Direct fallback requires the original child.
-        if ! download_worker_is_current false; then
-            return 0
-        fi
-        # A wrapper may still be in the launching session before setsid.
-        # Bind delivery to the observed child and SID, even for TERM.
-        local -a worker_stat=() fields=()
-        if { mapfile -d '' -n 1 worker_stat <"/proc/${DOWNLOAD_WORKER_PID}/stat"; } 2>/dev/null \
-            && [[ ${worker_stat[0]-} == "${DOWNLOAD_WORKER_PID} ("*$'\n' ]]; then
-            IFS=' ' read -r -a fields <<<"${worker_stat[0]##*) }" || return 0
-            [[ ${fields[19]-} == "${DOWNLOAD_WORKER_START_TIME}" &&
-                ${fields[1]-} == "${BASHPID}" && ${fields[3]-} =~ ^[1-9][0-9]*$ ]] || return 0
-            if [[ ${signal_name} == KILL ]]; then
-                # shellcheck disable=SC2310 # Failed force delivery retains the quiescence veto.
-                escalate_owned_process "${DOWNLOAD_WORKER_PID}" "${DOWNLOAD_WORKER_START_TIME}" "${fields[3]}" || true
-            else
-                # shellcheck disable=SC2310 # One Python command. Failure never lifts the shutdown veto.
-                signal_owned_process "${DOWNLOAD_WORKER_PID}" "${DOWNLOAD_WORKER_START_TIME}" "${fields[3]}" "${signal_name}" || true
-            fi
-        fi
+    [[ -n ${DOWNLOAD_WORKER_PID} ]] || return 0
+    # shellcheck disable=SC2310 # Direct fallback requires the original child.
+    download_worker_is_current false || return 0
+
+    # A wrapper may still be in the launching session before setsid.
+    # Bind delivery to the observed child and SID, even for TERM.
+    local -a worker_stat=() fields=()
+    { mapfile -d '' -n 1 worker_stat <"/proc/${DOWNLOAD_WORKER_PID}/stat"; } 2>/dev/null || return 0
+    [[ ${worker_stat[0]-} == "${DOWNLOAD_WORKER_PID} ("*$'\n' ]] || return 0
+    IFS=' ' read -r -a fields <<<"${worker_stat[0]##*) }" || return 0
+    [[ ${fields[19]-} == "${DOWNLOAD_WORKER_START_TIME}" &&
+        ${fields[1]-} == "${BASHPID}" && ${fields[3]-} =~ ^[1-9][0-9]*$ ]] || return 0
+    if [[ ${signal_name} == KILL ]]; then
+        # shellcheck disable=SC2310 # Failed force delivery retains the quiescence veto.
+        escalate_owned_process "${DOWNLOAD_WORKER_PID}" "${DOWNLOAD_WORKER_START_TIME}" "${fields[3]}" || true
+    else
+        # shellcheck disable=SC2310 # One Python command. Failure never lifts the shutdown veto.
+        signal_owned_process "${DOWNLOAD_WORKER_PID}" "${DOWNLOAD_WORKER_START_TIME}" "${fields[3]}" "${signal_name}" || true
     fi
 
     return 0
@@ -1698,11 +1663,8 @@ cleanup_download_registration_files() {
 wait_for_download_exit() {
     local attempts=$1
     local attempt
-    local worker_alive=false
-    local group_alive=false
-    local completed_pid
-    local worker_replaced=false
-    local wait_status=0
+    local worker_alive worker_replaced group_alive
+    local completed_pid wait_status
 
     for ((attempt = 0; attempt < attempts; attempt++)); do
         if [[ ${DOWNLOAD_FORCE_STOP} == true ]]; then
@@ -1737,21 +1699,14 @@ wait_for_download_exit() {
             DOWNLOAD_WORKER_PGID_START_TIME=''
         fi
 
-        if [[ ${worker_alive} != true && -n ${DOWNLOAD_SESSION_ID} ]]; then
-            # The supervisor itself is excluded by the observation predicate.
-            # shellcheck disable=SC2310 # Presence alone vetoes resource cleanup.
+        if [[ ${worker_alive} != true && (-n ${DOWNLOAD_SESSION_ID} || -n ${DOWNLOAD_WORKER_PGID}) ]]; then
+            # A live member vetoes cleanup in either mode. Only a separate
+            # worker group also needs a current leader or confirmed absence.
+            # shellcheck disable=SC2310 # Presence does not authorize signaling.
             if download_group_has_live_member; then
                 group_alive=true
-            fi
-        fi
-
-        if [[ ${worker_alive} != true && -n ${DOWNLOAD_WORKER_PGID} ]]; then
-            # Liveness can veto cleanup without authorizing a group signal.
-            # A missing/recycled leader must never hide a surviving descendant.
-            # shellcheck disable=SC2310 # Failed absence proof preserves tracking.
-            if download_group_has_live_member; then
-                group_alive=true
-            elif ! download_group_is_current && ! download_group_is_absent; then
+            elif [[ -n ${DOWNLOAD_WORKER_PGID} ]] \
+                && ! download_group_is_current && ! download_group_is_absent; then
                 group_alive=true
             fi
         fi
@@ -1772,9 +1727,7 @@ wait_for_download_exit() {
                 # Without a result or a proven replacement, confirm absence and
                 # leave the caller's internal failure or cancellation intact.
                 # shellcheck disable=SC2310 # Uncertain absence retains tracking.
-                if ! private_paths_are_absent "/proc/${DOWNLOAD_WORKER_PID}"; then
-                    worker_alive=true
-                fi
+                private_paths_are_absent "/proc/${DOWNLOAD_WORKER_PID}" || worker_alive=true
             fi
         fi
 
@@ -1820,7 +1773,6 @@ stop_download_worker() {
 run_supervised_command() {
     local registration_ready=false
     local pending_record=''
-    local worker_status=0
     local -a worker_command=("$@")
 
     DOWNLOAD_STATUS=125
@@ -1828,9 +1780,7 @@ run_supervised_command() {
         error 'previous command shutdown is unconfirmed; refusing to replace its process tracking.'
         return 0
     fi
-    DOWNLOAD_WORKER_PID=''
     DOWNLOAD_WORKER_START_TIME=''
-    DOWNLOAD_WORKER_PGID=''
     DOWNLOAD_WORKER_PGID_START_TIME=''
     if [[ -n ${DOWNLOAD_PGID_FILE} || -n ${DOWNLOAD_READY_FILE} ]]; then
         cleanup_download_registration_files
@@ -1888,18 +1838,6 @@ run_supervised_command() {
             exec "$@"
         ' bash "${DOWNLOAD_READY_FILE}" "${worker_command[@]}" &
         DOWNLOAD_WORKER_PID=$!
-        # shellcheck disable=SC2310 # A fast failure is handled after registration.
-        process_is_direct_child_of \
-            "${DOWNLOAD_WORKER_PID}" "${BASHPID}" \
-            DOWNLOAD_WORKER_START_TIME true || DOWNLOAD_WORKER_START_TIME=''
-        # Keep signals deferred until env has restored their default disposition
-        # and the post-env wrapper has atomically published its readiness.
-        # shellcheck disable=SC2310
-        if wait_for_download_registration ready; then
-            registration_ready=true
-            cleanup_download_registration_files
-        fi
-        finish_signal_registration
     else
         begin_signal_registration
         if ! pending_record=$(mktemp \
@@ -1958,7 +1896,7 @@ run_supervised_command() {
             wait "${command_pid}" || command_status=$?
 
             process_threads_are_quiescent() {
-                local pid=$1 expected_start=$2 task_path task_observation
+                local pid=$1 expected_start=$2 task_id task_path task_observation
                 local tasks="" previous_tasks=""
                 local -a fields=() task_stat=() task_paths=()
 
@@ -1967,21 +1905,22 @@ run_supervised_command() {
                     # A disappearing task list must veto cleanup even under failglob.
                     compgen -V task_paths -G "/proc/${pid}/task/[0-9]*" || return 1
                     for task_path in "${task_paths[@]}"; do
+                        task_id=${task_path##*/}
                         task_path+=/stat
                         { mapfile -d "" -n 1 task_stat <"${task_path}"; } 2>/dev/null || return 1
-                        [[ ${task_stat[0]-} == *"${stat_lf}" ]] || return 1
+                        [[ ${task_stat[0]-} == "${task_id} ("*") "*"${stat_lf}" ]] || return 1
                         IFS=" " read -r -a fields <<<"${task_stat[0]##*) }" || return 1
                         ((${#fields[@]} > 19)) || return 1
                         [[ ${fields[19]} =~ ^[0123456789]+$ ]] || return 1
                         [[ ${fields[0]} == Z || ${fields[0]} == X ]] || return 1
-                        tasks+="${task_path}:${fields[19]} "
+                        tasks+="${task_id}:${fields[19]}/"
                     done
                     [[ -n ${tasks} ]] || return 1
                     [[ ${task_observation} != 2 || ${tasks} == "${previous_tasks}" ]] || return 1
                     previous_tasks=${tasks}
                 done
                 { mapfile -d "" -n 1 task_stat <"/proc/${pid}/stat"; } 2>/dev/null || return 1
-                [[ ${task_stat[0]-} == *"${stat_lf}" ]] || return 1
+                [[ ${task_stat[0]-} == "${pid} ("*") "*"${stat_lf}" ]] || return 1
                 IFS=" " read -r -a fields <<<"${task_stat[0]##*) }" || return 1
                 [[ ${fields[19]:-} == "${expected_start}" ]]
             }
@@ -2019,8 +1958,7 @@ except OSError:
                             fi
                             continue
                         fi
-                        process_pid=${process_stat[0]%% *}
-                        if [[ ${process_pid} == "$$" ]]; then
+                        if [[ ${process_path} == /proc/"$$"/stat && ${process_stat[0]} == "$$ ("*") "* ]]; then
                             inventory_self_seen=true
                             continue
                         fi
@@ -2032,7 +1970,10 @@ except OSError:
                             break
                         fi
                         [[ ${process_fields[3]} == "$$" ]] || continue
-                        if [[ ! ${process_fields[19]} =~ ^[0123456789]+$ ]] \
+                        process_pid=${process_path%/stat}
+                        process_pid=${process_pid##*/}
+                        if [[ ${process_stat[0]} != "${process_pid} ("*") "* ]] \
+                            || [[ ! ${process_fields[19]} =~ ^[0123456789]+$ ]] \
                             || [[ ${process_fields[0]} != Z && ${process_fields[0]} != X ]]; then
                             group_member_alive=true
                             break
@@ -2059,35 +2000,40 @@ except OSError:
             exit "${command_status}"
         ' bash "${DOWNLOAD_PGID_FILE}" "${worker_command[@]}" &
         DOWNLOAD_WORKER_PID=$!
-        # shellcheck disable=SC2310 # A fast failure is handled after registration.
-        process_is_direct_child_of \
-            "${DOWNLOAD_WORKER_PID}" "${BASHPID}" \
-            DOWNLOAD_WORKER_START_TIME true || DOWNLOAD_WORKER_START_TIME=''
-        # PGID publication happens only after the inner env restored signal
-        # dispositions inside the new session.
-        # Holding the registration critical section until then prevents an
-        # inherited ignored SIGINT from consuming the first shutdown request.
-        # shellcheck disable=SC2310
+    fi
+
+    # shellcheck disable=SC2310 # A fast failure is handled after registration.
+    process_is_direct_child_of \
+        "${DOWNLOAD_WORKER_PID}" "${BASHPID}" \
+        DOWNLOAD_WORKER_START_TIME true || DOWNLOAD_WORKER_START_TIME=''
+    # Keep shutdown deferred until the post-env wrapper has restored signal
+    # dispositions and published readiness or the standalone PGID.
+    # shellcheck disable=SC2310
+    if [[ ${REUSE_CURRENT_SESSION} == true ]]; then
+        if wait_for_download_registration ready; then
+            registration_ready=true
+        fi
+    else
         if wait_for_download_registration pgid; then
             registration_ready=true
-            cleanup_download_registration_files
         fi
-        finish_signal_registration
     fi
+    if [[ ${registration_ready} == true ]]; then
+        cleanup_download_registration_files
+    fi
+    finish_signal_registration
 
     # A command may fail before its readiness marker appears. Preserve the real
     # command status instead of converting a legitimate fast failure into the
     # internal startup status 125.
     if [[ ${registration_ready} != true ]]; then
-        worker_status=0
         # shellcheck disable=SC2310
         if ! process_is_running "${DOWNLOAD_WORKER_PID}" "${DOWNLOAD_WORKER_START_TIME}" \
             && wait_for_download_exit 1; then
-            worker_status=${DOWNLOAD_WAITED_STATUS:-125}
             if [[ ${SHUTDOWN_REQUESTED} == true ]]; then
                 DOWNLOAD_STATUS=${REQUESTED_EXIT_STATUS:-143}
             else
-                DOWNLOAD_STATUS=${worker_status}
+                DOWNLOAD_STATUS=${DOWNLOAD_WAITED_STATUS:-125}
             fi
             cleanup_download_registration_files
             return 0
@@ -3469,7 +3415,8 @@ initialize_runtime_dependencies() {
     # shellcheck source=src/private-process-signals.sh
     source "${script_dir}/private-process-signals.sh" || exit 66
     # An older library can load successfully but lack the shutdown checks.
-    if ! declare -F process_group_is_absent process_threads_are_quiescent read_session_leader_start >/dev/null; then
+    if ! declare -F process_group_is_absent process_threads_are_quiescent \
+        read_session_leader_start read_direct_child_start >/dev/null; then
         error 'process signal library is incomplete.'
         exit 66
     fi

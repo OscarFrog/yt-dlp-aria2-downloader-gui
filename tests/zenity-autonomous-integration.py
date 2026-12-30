@@ -3616,6 +3616,7 @@ class LocaleProtocolTests(unittest.TestCase):
         probe += '    printf "%s\\0" "${!response-unset}"\ndone\n'
         self.assertEqual(source.count('\nmain "$@"'), 1)
         source = source.rsplit('\nmain "$@"', 1)[0]
+        source += '\n' + (PROJECT / 'src/private-process-signals.sh').read_text(encoding='utf-8')
         with tempfile.TemporaryDirectory(prefix='zenity-locale-callsite-') as temporary:
             root = Path(temporary)
             binary = root / 'bin'
@@ -3668,13 +3669,19 @@ finish_signal_registration() {
         set +e
         wait "${ZENITY_PID}"
         printf '%s\n' "$?" >"${LOCALE_TEST_ROOT}/status"
-        if [[ -n ${PROGRESS_MONITOR_PID} ]]; then
+        if [[ ${LOCALE_TEST_TARGET} == progress ]]; then
+            [[ -n ${PROGRESS_MONITOR_PID} ]] || exit 93
             wait "${PROGRESS_MONITOR_PID}"
+            [[ $? == 42 ]] || exit 94
         fi
         exit 0
     fi
 }
-bash() { return 0; }
+bash() {
+    # A distinct status proves that the monitor was called and collected.
+    [[ $# == 6 && $1 == /dev/null && $4 == "${RESULT_FILE}" && $5 == video ]] || return 95
+    return 42
+}
 run_fixture() {
     # Later diagnostics must also stay private when other programs run.
     [[ ${ZENITY_ERROR@a} != *x* ]] || exit 92
@@ -3683,6 +3690,8 @@ run_fixture() {
     PROGRESS_DIALOG_ERROR_FILE=${LOCALE_TEST_ROOT}/dialog-error
     PROGRESS_MONITOR_ERROR_FILE=${LOCALE_TEST_ROOT}/monitor-error
     PROGRESS_MONITOR=/dev/null
+    RESULT_FILE=${LOCALE_TEST_ROOT}/result
+    PROGRESS_PROFILE=video
     OUTPUT_DIR=${LOCALE_TEST_ROOT}
     case ${LOCALE_TEST_TARGET} in
         capture)
@@ -3706,7 +3715,7 @@ resolve_script_dir() {
             statements += '{\n' + probe + '} >"${LOCALE_TEST_ROOT}/parent-before.env"\nmain\n'
             completed = subprocess.run(['/bin/bash', '-s'], input=(source + statements).encode('utf-8'),
                                        env=environment, capture_output=True, timeout=10)
-            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual((completed.returncode, completed.stderr), (0, b''))
             self.assertEqual((root / 'status').read_bytes(), b'0\n' if target == 'capture' else b'1\n')
             registered = (root / 'registered.pid').read_bytes()
             self.assertRegex(registered, rb'\A[1-9][0-9]*\n\Z')

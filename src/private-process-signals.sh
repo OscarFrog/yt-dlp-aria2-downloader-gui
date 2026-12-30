@@ -51,7 +51,7 @@ read_session_leader_start() {
     [[ ${pid} =~ ^[1-9][0-9]*$ ]] || return 1
     [[ -r /proc/${pid}/stat ]] || return 1
     if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
-        || [[ ${stat_record[0]-} != *$'\n' ]]; then
+        || [[ ${stat_record[0]-} != "${pid} ("*") "*$'\n' ]]; then
         return 1
     fi
     [[ $5 == any || -n ${expected_parent} || ${stat_record[0]%$'\n'} != *$'\n'* ]] || return 1
@@ -77,10 +77,44 @@ read_session_leader_start() {
     return 0
 }
 
+# Read one child generation. The GUI probes its worker before publishing
+# the start time or session ID. Dialogs and the monitor use stat alone.
+read_direct_child_start() {
+    (($# == 5 || $# == 6)) || return 2
+    [[ $1 == stat || $1 == probe ]] || return 2
+    local pid=$2 expected_parent=$3 output_variable=$4 allow_zombie=$5
+    local -a stat_record=() process_fields=()
+
+    [[ ${pid} =~ ^[1-9][0-9]*$ && ${expected_parent} =~ ^[1-9][0-9]*$ ]] \
+        || return 1
+    [[ -r /proc/${pid}/stat ]] || return 1
+    if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
+        || [[ ${stat_record[0]-} != "${pid} ("*") "*$'\n' ]]; then
+        return 1
+    fi
+    IFS=' ' read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
+    ((${#process_fields[@]} > 19)) || return 1
+    local process_state=${process_fields[0]} process_parent=${process_fields[1]}
+    local process_start_time=${process_fields[19]}
+
+    [[ ${process_parent} == "${expected_parent}" && ${process_state} != X ]] || return 1
+    [[ ${allow_zombie} == true || ${process_state} != Z ]] || return 1
+    [[ ${process_start_time} =~ ^[1-9][0-9]*$ ]] || return 1
+    if [[ $1 == probe ]]; then
+        kill -0 -- "${pid}" 2>/dev/null || return 1
+    fi
+    if (($# == 6)); then
+        [[ ${process_fields[3]} =~ ^[1-9][0-9]*$ ]] || return 1
+        printf -v "$6" '%s' "${process_fields[3]}" || return 1
+    fi
+    printf -v "${output_variable}" '%s' "${process_start_time}" || return 1
+    return 0
+}
+
 # Requests return 75 only before delivery or on a refused send.
 # Other failures (including close after delivery) must not trigger a retry.
 signal_owned_process() {
-    python3 -I -B - "$@" <<'PY_SIGNAL_OWNED'
+    python3 -I -S -B - "$@" <<'PY_SIGNAL_OWNED'
 import os
 from pathlib import Path
 import signal
@@ -126,7 +160,7 @@ PY_SIGNAL_OWNED
 # Keep an authenticated parent frozen while its same-session children stop.
 # pidfds pin delivery; a child in a private SID keeps its supervisor alive.
 escalate_owned_process() {
-    python3 -I -B - "$@" <<'PY_ESCALATE_OWNED'
+    python3 -I -S -B - "$@" <<'PY_ESCALATE_OWNED'
 import os
 from pathlib import Path
 import signal
@@ -316,7 +350,7 @@ PY_ESCALATE_OWNED
 # to send a real signal to a possibly recycled group.
 process_group_is_absent() {
     (($# == 1)) || return 1
-    python3 -I -B - "$1" <<'PY_GROUP_ABSENT'
+    python3 -I -S -B - "$1" <<'PY_GROUP_ABSENT'
 import os
 from pathlib import Path
 import sys
@@ -418,7 +452,7 @@ PY_GROUP_ABSENT
 
 # A zombie leader can retain live sibling threads and their shared FDs.
 process_threads_are_quiescent() {
-    local pid=$1 expected_start=$2 task_path task_observation
+    local pid=$1 expected_start=$2 task_id task_path task_observation
     local tasks="" previous_tasks=""
     local -a fields=() task_stat=() task_paths=()
 
@@ -427,21 +461,22 @@ process_threads_are_quiescent() {
         # A disappearing task list must veto cleanup even under failglob.
         compgen -V task_paths -G "/proc/${pid}/task/[0-9]*" || return 1
         for task_path in "${task_paths[@]}"; do
+            task_id=${task_path##*/}
             task_path+=/stat
             { mapfile -d '' -n 1 task_stat <"${task_path}"; } 2>/dev/null || return 1
-            [[ ${task_stat[0]-} == *$'\n' ]] || return 1
+            [[ ${task_stat[0]-} == "${task_id} ("*") "*$'\n' ]] || return 1
             IFS=' ' read -r -a fields <<<"${task_stat[0]##*) }" || return 1
             ((${#fields[@]} > 19)) || return 1
             [[ ${fields[19]} =~ ^[0123456789]+$ ]] || return 1
             [[ ${fields[0]} == Z || ${fields[0]} == X ]] || return 1
-            tasks+="${task_path}:${fields[19]} "
+            tasks+="${task_id}:${fields[19]}/"
         done
         [[ -n ${tasks} ]] || return 1
         [[ ${task_observation} != 2 || ${tasks} == "${previous_tasks}" ]] || return 1
         previous_tasks=${tasks}
     done
     { mapfile -d '' -n 1 task_stat <"/proc/${pid}/stat"; } 2>/dev/null || return 1
-    [[ ${task_stat[0]-} == *$'\n' ]] || return 1
+    [[ ${task_stat[0]-} == "${pid} ("*") "*$'\n' ]] || return 1
     IFS=' ' read -r -a fields <<<"${task_stat[0]##*) }" || return 1
     [[ ${fields[19]:-} == "${expected_start}" ]]
 }

@@ -870,6 +870,90 @@ def retire_validator_members(session_id: int) -> bool:
     return busy
 
 
+def stop_validator_session(process: subprocess.Popen[bytes]) -> None:
+    """Stop the private session while the unreaped child pins its ID."""
+
+    # WNOWAIT confirms child ownership without releasing the PID or PGID.
+    validator_child_has_exited(process)
+    # A descendant can outlive the original group in this private session.
+    with suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
+    stop_deadline = time.monotonic() + 2
+    # Require two consecutive idle scans. Only a busy scan needs a delay.
+    while retire_validator_members(process.pid) or retire_validator_members(process.pid):
+        if time.monotonic() >= stop_deadline:
+            raise TemporaryLauncherError(
+                "desktop-file-validate group did not stop after termination"
+            )
+        time.sleep(0.01)
+
+
+def finish_validator(
+    process: subprocess.Popen[bytes],
+    deadline: float,
+    *,
+    timed_out: bool,
+    operation_interrupted: bool,
+) -> bool:
+    """Finish cleanup and return whether the validation deadline expired."""
+
+    wait_error: BaseException | None = None
+    if not timed_out and not operation_interrupted:
+        try:
+            while not validator_child_has_exited(process):
+                if shutdown_requested():
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                time.sleep(min(0.1, remaining))
+            operation_interrupted = shutdown_requested()
+        except BaseException as exc:
+            # Even a failed deadline check must allow cleanup.
+            operation_interrupted = True
+            wait_error = exc
+    if process.returncode is None:
+        try:
+            stop_validator_session(process)
+        except (LauncherError, OSError) as exc:
+            # The caller may still be unwinding a capture exception.
+            # It reports any timeout after cleanup.
+            if operation_interrupted or timed_out:
+                report_diagnostic(
+                    "Warning: desktop-file-validate group cleanup also failed."
+                )
+            else:
+                wait_error = exc
+    try:
+        process.wait(timeout=2)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        if operation_interrupted or timed_out or wait_error is not None:
+            report_diagnostic(
+                "Warning: desktop-file-validate wait also failed."
+            )
+        elif isinstance(exc, subprocess.TimeoutExpired):
+            wait_error = TemporaryLauncherError(
+                "desktop-file-validate could not be reaped after "
+                "termination"
+            )
+            wait_error.__cause__ = exc
+        else:
+            wait_error = exc
+    finally:
+        if process.stdout is not None:
+            try:
+                process.stdout.close()
+            except OSError as exc:
+                report_diagnostic(
+                    "Warning: unable to close desktop-file-validate output: "
+                    f"{exc}."
+                )
+    if wait_error is not None:
+        raise wait_error
+    return timed_out
+
+
 def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
     raise_pending_shutdown()
     validator = shutil.which("desktop-file-validate")
@@ -893,7 +977,6 @@ def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
     deadline = time.monotonic() + VALIDATOR_TIMEOUT_SECONDS
     timed_out = False
     operation_interrupted = False
-    wait_error: BaseException | None = None
 
     # Once process creation begins, honor a recorded request only after every
     # group member has stopped, the direct child is reaped, and its output is
@@ -945,88 +1028,12 @@ def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
             raise
         finally:
             if process is not None:
-                if not timed_out and not operation_interrupted:
-                    while True:
-                        try:
-                            if validator_child_has_exited(process):
-                                break
-                        except BaseException as exc:
-                            operation_interrupted = True
-                            wait_error = exc
-                            break
-                        if shutdown_requested():
-                            operation_interrupted = True
-                            break
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            timed_out = True
-                            break
-                        try:
-                            time.sleep(min(0.1, remaining))
-                        except BaseException as exc:
-                            operation_interrupted = True
-                            wait_error = exc
-                            break
-                if shutdown_requested():
-                    operation_interrupted = True
-                if process.returncode is None:
-                    try:
-                        # WNOWAIT authenticates the still-owned child without
-                        # reaping an exited leader. Its PID/PGID cannot be
-                        # recycled before the collective termination below.
-                        validator_child_has_exited(process)
-                        # Even an absent original group cannot exclude a
-                        # descendant in another group of this private SID.
-                        with suppress(ProcessLookupError):
-                            os.killpg(process.pid, signal.SIGKILL)
-                        stop_deadline = time.monotonic() + 2
-                        empty_scans = 0
-                        while empty_scans < 2:
-                            if retire_validator_members(process.pid):
-                                empty_scans = 0
-                            else:
-                                empty_scans += 1
-                                continue
-                            if time.monotonic() >= stop_deadline:
-                                raise TemporaryLauncherError(
-                                    "desktop-file-validate group did not stop after termination"
-                                )
-                            time.sleep(0.01)
-                    except (LauncherError, OSError) as exc:
-                        # A capture exception may still be unwinding through
-                        # this finally block. The timeout is reported below.
-                        if operation_interrupted or timed_out:
-                            report_diagnostic(
-                                "Warning: desktop-file-validate group cleanup also failed."
-                            )
-                        else:
-                            wait_error = exc
-                try:
-                    process.wait(timeout=2)
-                except (OSError, subprocess.TimeoutExpired) as exc:
-                    if operation_interrupted or timed_out or wait_error is not None:
-                        report_diagnostic(
-                            "Warning: desktop-file-validate wait also failed."
-                        )
-                    elif isinstance(exc, subprocess.TimeoutExpired):
-                        wait_error = TemporaryLauncherError(
-                            "desktop-file-validate could not be reaped after "
-                            "termination"
-                        )
-                        wait_error.__cause__ = exc
-                    else:
-                        wait_error = exc
-                finally:
-                    if process.stdout is not None:
-                        try:
-                            process.stdout.close()
-                        except OSError as exc:
-                            report_diagnostic(
-                                "Warning: unable to close desktop-file-validate output: "
-                                f"{exc}."
-                            )
-                if wait_error is not None:
-                    raise wait_error
+                timed_out = finish_validator(
+                    process,
+                    deadline,
+                    timed_out=timed_out,
+                    operation_interrupted=operation_interrupted,
+                )
 
     if timed_out:
         raise TemporaryLauncherError(

@@ -783,11 +783,8 @@ recover_worker_pgid() {
         return 0
     fi
 
-    [[ -r ${children_file} ]] || return 1
     # Keep the trailing space on every procfs PID so a truncated prefix cannot match.
-    if ! { mapfile -d ' ' child_pids <"${children_file}"; } 2>/dev/null; then
-        return 1
-    fi
+    { mapfile -d ' ' child_pids <"${children_file}"; } 2>/dev/null || return 1
 
     for candidate in "${child_pids[@]}"; do
         [[ ${candidate} == *' ' ]] || continue
@@ -829,53 +826,16 @@ worker_group_is_current() {
     # shellcheck disable=SC2310 # Both branches are identity predicates.
     if process_is_session_group_leader \
         "${WORKER_PGID}" "${expected_parent}" current_start_time true; then
-        [[ ${current_start_time} == "${WORKER_PGID_START_TIME}" ]] \
-            || return 1
-        return 0
+        [[ ${current_start_time} == "${WORKER_PGID_START_TIME}" ]]
+    else
+        [[ ${1:-} != leader-only ]] || return 1
+        worker_group_has_identity_token
     fi
-    [[ ${1:-} != leader-only ]] || return 1
-    worker_group_has_identity_token
 }
 
 # Direct delivery also needs the SID from this same stat record.
 process_is_direct_child_of() {
-    (($# == 4 || $# == 5)) || return 2
-    local pid=$1
-    local expected_parent=$2
-    local output_variable=$3
-    local allow_zombie=$4
-    local process_parent=''
-    local -a stat_record=()
-    local process_state=''
-    local process_start_time=''
-    local -a process_fields=()
-
-    [[ ${pid} =~ ^[1-9][0-9]*$ && ${expected_parent} =~ ^[1-9][0-9]*$ ]] \
-        || return 1
-    [[ -r /proc/${pid}/stat ]] || return 1
-    if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
-        || [[ ${stat_record[0]-} != *$'\n' ]]; then
-        return 1
-    fi
-    IFS=' ' read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
-    ((${#process_fields[@]} > 19)) || return 1
-    process_state=${process_fields[0]}
-    process_parent=${process_fields[1]}
-    process_start_time=${process_fields[19]}
-
-    [[ ${process_parent} == "${expected_parent}" &&
-        ${process_state} != X ]] || return 1
-    if [[ ${allow_zombie} != true && ${process_state} == Z ]]; then
-        return 1
-    fi
-    [[ ${process_start_time} =~ ^[1-9][0-9]*$ ]] || return 1
-    kill -0 -- "${pid}" 2>/dev/null || return 1
-    if (($# == 5)); then
-        [[ ${process_fields[3]} =~ ^[1-9][0-9]*$ ]] || return 1
-        printf -v "$5" '%s' "${process_fields[3]}" || return 1
-    fi
-    printf -v "${output_variable}" '%s' "${process_start_time}" || return 1
-    return 0
+    read_direct_child_start probe "$@"
 }
 
 worker_pid_is_current() {
@@ -1022,6 +982,7 @@ worker_group_has_live_member() {
             [[ ${process_fields[3]} == "${WORKER_PGID}" ]] || continue
             [[ ${process_fields[19]} =~ ^[0123456789]+$ ]] || return 0
             [[ ${process_fields[0]} == Z || ${process_fields[0]} == X ]] || return 0
+            [[ ${process_stat[0]} == "${process_dir##*/} ("*") "* ]] || return 0
             # shellcheck disable=SC2310 # A zombie main thread can have living siblings.
             process_threads_are_quiescent "${process_dir##*/}" "${process_fields[19]}" || return 0
             members+="${process_dir}:${process_fields[19]} "
@@ -1075,21 +1036,19 @@ process_is_running() {
 
     # Do not let an unrelated replacement keep the GUI waiting. A different
     # direct child could own this number in Bash too, so never wait for it.
-    if [[ -r /proc/${pid}/stat ]]; then
-        if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
-            || [[ ${stat_record[0]-} != "${pid} ("*") "*$'\n' ]]; then
-            return 0
-        fi
-        IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
-        [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 0
-        if [[ -n ${expected_start} && ${fields[19]} != "${expected_start}" ]]; then
-            [[ ${expected_start} =~ ^[1-9][0-9]*$ &&
-                ${fields[1]} =~ ^(0|[1-9][0-9]*)$ && ${fields[1]} != "${BASHPID}" ]] || return 0
-            return 2
-        fi
-        [[ ${fields[0]} != Z && ${fields[0]} != X ]] || return 1
+    [[ -r /proc/${pid}/stat ]] || return 0
+    if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
+        || [[ ${stat_record[0]-} != "${pid} ("*") "*$'\n' ]]; then
+        return 0
     fi
-
+    IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
+    [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 0
+    if [[ -n ${expected_start} && ${fields[19]} != "${expected_start}" ]]; then
+        [[ ${expected_start} =~ ^[1-9][0-9]*$ &&
+            ${fields[1]} =~ ^(0|[1-9][0-9]*)$ && ${fields[1]} != "${BASHPID}" ]] || return 0
+        return 2
+    fi
+    [[ ${fields[0]} != Z && ${fields[0]} != X ]] || return 1
     return 0
 }
 
@@ -1098,31 +1057,10 @@ process_is_running() {
 # Optional outputs capture the launch generation or bind a later delivery.
 gui_child_is_confirmed_running() {
     (($# >= 1 && $# <= 3)) || return 2
-    local pid=$1
-    local -a stat_record=()
-    local -a process_fields=()
+    # shellcheck disable=SC2034 # Keep the reader's output local for a status-only check.
+    local ignored_start=''
 
-    [[ ${pid} =~ ^[1-9][0-9]*$ ]] || return 1
-    if [[ ! -r /proc/${pid}/stat ]]; then
-        return 1
-    fi
-    if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
-        || [[ ${stat_record[0]-} != "${pid} ("*$'\n' ]]; then
-        return 1
-    fi
-    IFS=' ' read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
-    ((${#process_fields[@]} >= 20)) || return 1
-    [[ ${process_fields[1]} == "${BASHPID}" &&
-        ${process_fields[0]} != Z && ${process_fields[0]} != X &&
-        ${process_fields[19]} =~ ^[1-9][0-9]*$ ]] || return 1
-
-    if (($# == 3)); then
-        [[ ${process_fields[3]} =~ ^[1-9][0-9]*$ ]] || return 1
-        printf -v "$3" '%s' "${process_fields[3]}" || return 1
-    fi
-    if (($# >= 2)); then
-        printf -v "$2" '%s' "${process_fields[19]}" || return 1
-    fi
+    read_direct_child_start stat "$1" "${BASHPID}" "${2-ignored_start}" false "${@:3}"
 }
 
 signal_gui_children() {
@@ -1208,38 +1146,25 @@ stop_gui_children() {
 }
 
 worker_tree_alive() {
-    if [[ -n ${WORKER_PGID} ]]; then
-        # shellcheck disable=SC2310 # Unauthenticated presence still vetoes cleanup.
-        if worker_group_may_be_alive; then
-            return 0
-        fi
+    # Unauthenticated group presence still vetoes cleanup.
+    # shellcheck disable=SC2310
+    if [[ -n ${WORKER_PGID} ]] && worker_group_may_be_alive; then
+        return 0
     fi
-    if [[ -n ${WORKER_PID} ]]; then
-        # shellcheck disable=SC2310 # Expected failure means the worker exited or lost identity.
-        if worker_pid_is_current false; then
-            return 0
-        fi
-        return 1
+    # shellcheck disable=SC2310 # The child may be gone or have a new identity.
+    if [[ -n ${WORKER_PID} ]] && worker_pid_is_current false; then
+        return 0
     fi
     return 1
 }
 
 signal_worker_tree() {
     local signal_name=$1
-    local children_file
-    local candidate
-    local signaled_target=false
-    local group_status=75 child_status wrapper_status
-    local -A attempted=()
-    local candidate_start_time='' candidate_sid='' wrapper_sid=''
-    local -a child_pids=()
 
     if [[ -z ${WORKER_PGID} && -n ${WORKER_PID} ]]; then
         # A missing PGID is expected while the setsid child is not yet visible.
         # shellcheck disable=SC2310 # Failed recovery leaves only authenticated direct-child fallback authority.
-        if ! recover_worker_pgid "${WORKER_PID}"; then
-            :
-        fi
+        recover_worker_pgid "${WORKER_PID}" || true
     fi
 
     if [[ ${signal_name} == KILL ]]; then
@@ -1258,25 +1183,48 @@ signal_worker_tree() {
         return 0
     fi
 
+    # shellcheck disable=SC2034 # Both passes share this request through a nameref.
+    local -A uncertain=()
+    signal_worker_gracefully "${signal_name}" uncertain
+}
+
+# One request may span two passes. Keep uncertain deliveries by PID and
+# start ticks even when the child changes sessions between those passes.
+signal_worker_gracefully() {
+    local signal_name=$1
+    local -n prior=$2
+    local prior_scope=''
+    local children_file
+    local candidate
+    local signaled_target=false
+    local group_status=75 child_status wrapper_status
+    local -A attempted=()
+    local candidate_start_time='' candidate_sid='' wrapper_sid=''
+    local -a child_pids=()
+
+    if [[ -n ${WORKER_PGID} && -n ${WORKER_PGID_START_TIME:-} ]]; then
+        prior_scope=${prior["${WORKER_PGID}:${WORKER_PGID_START_TIME}"]-}
+    fi
+
     # Snapshot direct children before signaling anything. If the session leader
     # exits during shutdown, its /proc children entry disappears.
     # shellcheck disable=SC2310 # A current direct-child identity gates the snapshot.
     if [[ -n ${WORKER_PID} ]] && worker_pid_is_current false; then
         children_file="/proc/${WORKER_PID}/task/${WORKER_PID}/children"
-        if [[ -r ${children_file} ]]; then
-            { mapfile -d ' ' child_pids <"${children_file}"; } 2>/dev/null || child_pids=()
-        fi
+        { mapfile -d ' ' child_pids <"${children_file}"; } 2>/dev/null || child_pids=()
     fi
 
-    # A successful existence probe cannot establish delivery.
-    if [[ -n ${WORKER_PGID} ]]; then
-        # shellcheck disable=SC2310 # Only an authenticated leader can receive a group request.
-        if worker_group_is_current && worker_group_has_live_member; then
-            group_status=0
-            # shellcheck disable=SC2310 # A refusal allows only independently authenticated fallback.
-            signal_owned_process "${WORKER_PGID}" "${WORKER_PGID_START_TIME}" \
-                "${WORKER_PGID}" "${signal_name}" group || group_status=$?
-        fi
+    # A prior individual request bars a group send to the same leader but
+    # leaves other members eligible. A group request already covered them.
+    # shellcheck disable=SC2310 # Only an authenticated leader can receive a group request.
+    if [[ ${prior_scope} == group ]]; then
+        group_status=1
+    elif [[ -z ${prior_scope} && -n ${WORKER_PGID} ]] \
+        && worker_group_is_current && worker_group_has_live_member; then
+        group_status=0
+        # shellcheck disable=SC2310 # A refusal allows only independently authenticated fallback.
+        signal_owned_process "${WORKER_PGID}" "${WORKER_PGID_START_TIME}" \
+            "${WORKER_PGID}" "${signal_name}" group || group_status=$?
     fi
 
     # timeout and timed probes can own another group in this session. A
@@ -1287,67 +1235,81 @@ signal_worker_tree() {
     for process_dir in /proc/[0-9]*; do
         process_pid=${process_dir##*/}
         # shellcheck disable=SC2310 # Token plus revalidated session identity grants authority.
-        if process_has_worker_group_identity "${process_pid}" '' member_start; then
-            if ! { mapfile -d '' -n 1 process_stat <"${process_dir}/stat"; } 2>/dev/null \
-                || [[ ${process_stat[0]-} != *$'\n' ]]; then
-                continue
+        process_has_worker_group_identity "${process_pid}" '' member_start || continue
+        if ! { mapfile -d '' -n 1 process_stat <"${process_dir}/stat"; } 2>/dev/null \
+            || [[ ${process_stat[0]-} != *$'\n' ]]; then
+            continue
+        fi
+        IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || continue
+        # A second stat may be short or describe a replacement without the token.
+        [[ ${process_fields[19]:-} == "${member_start}" ]] || continue
+        [[ ${group_status} == 75 || ${process_fields[2]} != "${WORKER_PGID}" ]] || continue
+        [[ -z ${prior["${process_pid}:${member_start}"]-} ]] || continue
+        # shellcheck disable=SC2310 # Recheck immediately before individual delivery.
+        if process_has_worker_group_identity "${process_pid}" "${member_start}"; then
+            attempted[${process_pid}]=${member_start}
+            signal_owned_process "${process_pid}" "${member_start}" "${WORKER_PGID}" "${signal_name}" || true
+        fi
+    done
+
+    # Only refusal or an unavailable group permits fallback. A late close
+    # failure after delivery must never cause a duplicate request.
+    [[ ${group_status} == 75 && -z ${prior_scope} ]] || return 0
+
+    # Revalidate each recorded child immediately before delivery.
+    for candidate in "${child_pids[@]}"; do
+        [[ ${candidate} == *' ' ]] || continue
+        candidate=${candidate% }
+        [[ ${candidate} =~ ^[1-9][0-9]*$ ]] || continue
+
+        candidate_start_time=''
+        # shellcheck disable=SC2310 # Each branch authenticates the current child before signaling.
+        if process_is_session_group_leader \
+            "${candidate}" "${WORKER_PID}" candidate_start_time false; then
+            candidate_sid=${candidate}
+            # A second group send could hit members already handled
+            # by token. Only a previously unknown leader is eligible.
+            if [[ ${candidate} != "${WORKER_PGID}" ]]; then
+                [[ -z ${prior["${candidate}:${candidate_start_time}"]-} ]] || continue
+                # shellcheck disable=SC2310 # Revalidate the launcher after the child probe.
+                worker_pid_is_current false || continue
+                child_status=0
+                # shellcheck disable=SC2310 # Refusal permits direct delivery to this child.
+                signal_owned_process "${candidate}" "${candidate_start_time}" \
+                    "${candidate_sid}" "${signal_name}" group || child_status=$?
+                if [[ ${child_status} == 0 ]]; then
+                    signaled_target=true
+                    continue
+                elif [[ ${child_status} != 75 ]]; then
+                    prior["${candidate}:${candidate_start_time}"]=group
+                    continue
+                fi
             fi
-            IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || continue
-            # A second stat may be short or describe a replacement without the token.
-            [[ ${process_fields[19]:-} == "${member_start}" ]] || continue
-            [[ ${group_status} == 75 || ${process_fields[2]} != "${WORKER_PGID}" ]] || continue
-            # shellcheck disable=SC2310 # Recheck immediately before individual delivery.
-            if process_has_worker_group_identity "${process_pid}" "${member_start}"; then
-                attempted[${process_pid}]=${member_start}
-                signal_owned_process "${process_pid}" "${member_start}" "${WORKER_PGID}" "${signal_name}" || true
+        elif ! process_is_direct_child_of \
+            "${candidate}" "${WORKER_PID}" candidate_start_time false candidate_sid; then
+            continue
+        fi
+        # shellcheck disable=SC2310 # Recheck the launcher before direct fallback.
+        if [[ ${attempted[${candidate}]-} != "${candidate_start_time}" ]] \
+            && [[ -z ${prior["${candidate}:${candidate_start_time}"]-} ]] \
+            && worker_pid_is_current false; then
+            child_status=0
+            # shellcheck disable=SC2310 # Only refusal rules out a previous delivery.
+            signal_owned_process "${candidate}" "${candidate_start_time}" \
+                "${candidate_sid}" "${signal_name}" || child_status=$?
+            if [[ ${child_status} == 0 ]]; then
+                signaled_target=true
+            elif [[ ${child_status} != 75 ]]; then
+                prior["${candidate}:${candidate_start_time}"]=direct
             fi
         fi
     done
 
-    # Revalidate every snapshotted direct child
-    # immediately before using it as either a group or direct-process target.
-    if [[ ${group_status} == 75 ]]; then
-        for candidate in "${child_pids[@]}"; do
-            [[ ${candidate} == *' ' ]] || continue
-            candidate=${candidate% }
-            [[ ${candidate} =~ ^[1-9][0-9]*$ ]] || continue
-
-            candidate_start_time=''
-            # shellcheck disable=SC2310 # Each branch authenticates the current child before signaling.
-            if process_is_session_group_leader \
-                "${candidate}" "${WORKER_PID}" candidate_start_time false; then
-                candidate_sid=${candidate}
-                # A second group send could hit members already handled
-                # by token. Only a previously unknown leader is eligible.
-                if [[ ${candidate} != "${WORKER_PGID}" ]]; then
-                    # shellcheck disable=SC2310 # Revalidate the launcher after the child probe.
-                    worker_pid_is_current false || continue
-                    child_status=0
-                    # shellcheck disable=SC2310 # Refusal permits direct delivery to this child.
-                    signal_owned_process "${candidate}" "${candidate_start_time}" \
-                        "${candidate_sid}" "${signal_name}" group || child_status=$?
-                    if [[ ${child_status} != 75 ]]; then
-                        [[ ${child_status} != 0 ]] || signaled_target=true
-                        continue
-                    fi
-                fi
-            elif ! process_is_direct_child_of \
-                "${candidate}" "${WORKER_PID}" candidate_start_time false candidate_sid; then
-                continue
-            fi
-            # shellcheck disable=SC2310 # Recheck the launcher before direct fallback.
-            if [[ ${attempted[${candidate}]-} != "${candidate_start_time}" ]] \
-                && worker_pid_is_current false \
-                && signal_owned_process "${candidate}" "${candidate_start_time}" "${candidate_sid}" "${signal_name}"; then
-                signaled_target=true
-            fi
-        done
-    fi
-
-    # Avoid a redundant direct graceful signal after a group member was reached.
-    # KILL always uses frozen inspection above, including before PGID discovery.
+    # Skip the launcher after a successful child fallback or an attempt on
+    # the launcher itself. A token attempt on another PID proves neither.
+    # KILL has already passed control to the engine or checked consumers above.
     # shellcheck disable=SC2310 # The launch identity gates direct-PID fallback delivery.
-    if [[ ${group_status} == 75 && ${signaled_target} == false && -n ${WORKER_PID} ]] \
+    if [[ ${signaled_target} == false && -n ${WORKER_PID} ]] \
         && [[ ${attempted[${WORKER_PID}]-} != "${WORKER_PID_START_TIME}" ]] \
         && worker_pid_is_current false wrapper_sid; then
         wrapper_status=0
@@ -1361,14 +1323,13 @@ signal_worker_tree() {
             # refusal must not lose the only graceful request. Authenticate
             # the new session and repeat once, now with a registered group.
             # A refusal in an unchanged session never permits a second send.
-            signal_worker_tree "${signal_name}"
+            signal_worker_gracefully "$@"
         fi
     fi
 }
 
 signal_worker_consumers_kill() {
     local process_dir process_pid leader_start='' member_start=''
-    local consumers_alive=false
     local -a fields=() process_stat=()
 
     for process_dir in /proc/[0-9]*; do
@@ -1380,41 +1341,37 @@ signal_worker_consumers_kill() {
             escalate_owned_process "${process_pid}" "${member_start}" "${WORKER_PGID}" || true
         fi
     done
-    # Presence is a separate veto, including members without a readable token.
+    # All deliveries above have been attempted. Any remaining or uncertain
+    # consumer vetoes leader retirement, even without a readable token.
     for process_dir in /proc/[0-9]*; do
         process_pid=${process_dir##*/}
         [[ ${process_pid} != "${WORKER_PGID}" && ${process_pid} != "${WORKER_PID}" ]] || continue
         if ! { mapfile -d '' -n 1 process_stat <"${process_dir}/stat"; } 2>/dev/null \
             || [[ ${process_stat[0]-} != *$'\n' ]]; then
-            # shellcheck disable=SC2310 # Do not retire a leader while lookup is uncertain.
-            if [[ -d ${process_dir} ]] || ! process_directory_is_absent "${process_dir}"; then
-                consumers_alive=true
-            fi
+            [[ ! -d ${process_dir} ]] || return 0
+            # shellcheck disable=SC2310 # An uncertain lookup vetoes cleanup.
+            process_directory_is_absent "${process_dir}" || return 0
             continue
         fi
-        if ! IFS=' ' read -r -a fields <<<"${process_stat[0]##*) }" \
-            || ((${#fields[@]} < 20)) \
-            || [[ ! ${fields[3]} =~ ^(0|[123456789][0123456789]*)$ ]]; then
-            consumers_alive=true
-        elif [[ ${fields[3]} == "${WORKER_PGID}" ]]; then
-            # A terminal thread-group leader can still share open files
-            # with a live sibling. Missing proof keeps the retirement veto.
-            # shellcheck disable=SC2310 # Quiescence requires two complete task inventories.
-            if [[ ${fields[0]} != Z && ${fields[0]} != X ]] \
-                || [[ ! ${fields[19]} =~ ^[1-9][0-9]*$ ]] \
-                || ! process_threads_are_quiescent "${process_pid}" "${fields[19]}"; then
-                consumers_alive=true
-            fi
-        fi
+        IFS=' ' read -r -a fields <<<"${process_stat[0]##*) }" || return 0
+        ((${#fields[@]} >= 20)) || return 0
+        [[ ${fields[3]} =~ ^(0|[123456789][0123456789]*)$ ]] || return 0
+        [[ ${fields[3]} == "${WORKER_PGID}" ]] || continue
+        # A terminal thread-group leader can still share open files with
+        # a live sibling. Missing proof keeps the retirement veto.
+        [[ ${fields[0]} == Z || ${fields[0]} == X ]] || return 0
+        [[ ${fields[19]} =~ ^[1-9][0-9]*$ ]] || return 0
+        # shellcheck disable=SC2310 # Quiescence requires two complete task inventories.
+        process_threads_are_quiescent "${process_pid}" "${fields[19]}" || return 0
     done
-    [[ ${consumers_alive} == false ]] || return 0
     # shellcheck disable=SC2310 # The launch identity still gates leader delivery.
     if process_has_worker_group_identity "${WORKER_PGID}" '' member_start \
         && process_is_session_group_leader "${WORKER_PGID}" '' leader_start false \
         && [[ ${leader_start} == "${member_start}" ]]; then
         escalate_owned_process "${WORKER_PGID}" "${leader_start}" "${WORKER_PGID}" || true
     fi
-    # shellcheck disable=SC2310 # Covers the older forked setsid wrapper too.
+    # The direct child may be a separate setsid wrapper or the leader itself.
+    # shellcheck disable=SC2310 # Parentage is independent of the leader token.
     if [[ -n ${WORKER_PID} ]] && worker_pid_is_current false; then
         if { mapfile -d '' -n 1 process_stat <"/proc/${WORKER_PID}/stat"; } 2>/dev/null \
             && [[ ${process_stat[0]-} == *$'\n' ]]; then
@@ -1428,25 +1385,20 @@ signal_worker_consumers_kill() {
 wait_for_worker_exit() {
     local attempts=$1
     local attempt
-    local status=0
-    local completed_pid=''
-    local replaced=false
-    local worker_alive=false
-    local group_alive=false
+    local worker_alive worker_replaced group_alive
+    local completed_pid wait_status
 
     for ((attempt = 0; attempt < attempts; attempt++)); do
         worker_alive=false
+        worker_replaced=false
         group_alive=false
-        replaced=false
 
         # Group presence remains a cleanup veto after signaling authority is
         # lost. A readable token can restore authority, but its absence cannot
         # establish that descendants have stopped using private resources.
-        if [[ -n ${WORKER_PGID} ]]; then
-            # shellcheck disable=SC2310 # Observation is deliberately independent of authority.
-            if worker_group_may_be_alive; then
-                group_alive=true
-            fi
+        # shellcheck disable=SC2310 # Observation is deliberately independent of authority.
+        if [[ -n ${WORKER_PGID} ]] && worker_group_may_be_alive; then
+            group_alive=true
         fi
 
         if [[ -n ${WORKER_PID} ]]; then
@@ -1456,7 +1408,7 @@ wait_for_worker_exit() {
             if process_is_running "${WORKER_PID}" "${WORKER_PID_START_TIME}"; then
                 worker_alive=true
             elif (($? == 2)); then
-                replaced=true
+                worker_replaced=true
             fi
             # shellcheck disable=SC2310 # Check the possible session even after PID reuse.
             if [[ ${worker_alive} == false && -z ${WORKER_PGID} ]] \
@@ -1465,28 +1417,26 @@ wait_for_worker_exit() {
                 # Its possible session vetoes cleanup only for this probe.
                 group_alive=true
             elif [[ ${worker_alive} == false && ${group_alive} == false ]]; then
-                status=0
-                wait -p completed_pid "${WORKER_PID}" 2>/dev/null || status=$?
+                wait_status=0
+                wait -p completed_pid "${WORKER_PID}" 2>/dev/null || wait_status=$?
                 if [[ ${completed_pid:-} == "${WORKER_PID}" ]]; then
                     if [[ -z ${WAITED_WORKER_STATUS} ]]; then
-                        WAITED_WORKER_STATUS=${status}
+                        WAITED_WORKER_STATUS=${wait_status}
                     fi
-                elif [[ -v completed_pid ]] || ((status != 127)); then
+                elif [[ -v completed_pid ]] || ((wait_status != 127)); then
                     worker_alive=true
-                elif [[ ${replaced} == false ]]; then
+                elif [[ ${worker_replaced} == false ]]; then
                     # A missing result is not an exit code. Keep the PID
                     # unless the original worker is independently gone.
                     # shellcheck disable=SC2310 # An uncertain lookup vetoes cleanup.
                     process_directory_is_absent "/proc/${WORKER_PID}" || worker_alive=true
                 fi
-                if [[ ${worker_alive} == false ]]; then
-                    WORKER_PID=''
-                    WORKER_PID_START_TIME=''
-                fi
             fi
         fi
 
         if [[ ${worker_alive} == false && ${group_alive} == false ]]; then
+            WORKER_PID=''
+            WORKER_PID_START_TIME=''
             WORKER_PGID=''
             WORKER_PGID_START_TIME=''
             return 0
@@ -2195,13 +2145,11 @@ append_session_diagnostic() {
     fi
 
     # Keep open failures local even when the caller's stderr has no reader.
-    if ! {
+    {
         printf '\n%s\n' "${label}" >>"${LOG_FILE}" \
             && tail -c "${ZENITY_CAPTURE_MAX_BYTES}" -- "${diagnostic_snapshot}" >>"${LOG_FILE}" \
             && printf '\n' >>"${LOG_FILE}"
-    } 2>/dev/null; then
-        append_failed=true
-    fi
+    } 2>/dev/null || append_failed=true
     rm -f -- "${diagnostic_snapshot}" || true
     if [[ ${append_failed} == true ]]; then
         gui_cleanup_warning 'unable to append a private session diagnostic.'
@@ -2768,30 +2716,29 @@ wait_for_worker_pgid() {
 
     [[ ${worker_pid} == "${WORKER_PID}" ]] || return 3
     for ((attempt = 0; attempt < PGID_WAIT_ATTEMPTS; attempt++)); do
+        candidate=''
         # shellcheck disable=SC2310 # Never adopt a marker from a recycled launch.
-        if [[ -f ${pgid_file} ]] && worker_pid_is_current false; then
-            candidate=''
-            if { IFS= read -r candidate <"${pgid_file}"; } 2>/dev/null \
-                && [[ ${candidate} =~ ^[1-9][0-9]*$ ]]; then
-                candidate_start_time=''
+        if [[ -f ${pgid_file} ]] && worker_pid_is_current false \
+            && { IFS= read -r candidate <"${pgid_file}"; } 2>/dev/null \
+            && [[ ${candidate} =~ ^[1-9][0-9]*$ ]]; then
+            candidate_start_time=''
+            if [[ ${candidate} == "${worker_pid}" ]]; then
+                expected_parent=${BASHPID}
+            else
+                expected_parent=${worker_pid}
+            fi
+            # shellcheck disable=SC2310 # The published PGID is accepted only with full process identity.
+            if process_is_session_group_leader \
+                "${candidate}" "${expected_parent}" \
+                candidate_start_time false; then
                 if [[ ${candidate} == "${worker_pid}" ]]; then
-                    expected_parent=${BASHPID}
+                    [[ ${candidate_start_time} == "${WORKER_PID_START_TIME}" ]] || return 3
                 else
-                    expected_parent=${worker_pid}
+                    # shellcheck disable=SC2310 # The published child must belong to this launch.
+                    worker_pid_is_current false || return 3
                 fi
-                # shellcheck disable=SC2310 # The published PGID is accepted only with full process identity.
-                if process_is_session_group_leader \
-                    "${candidate}" "${expected_parent}" \
-                    candidate_start_time false; then
-                    if [[ ${candidate} == "${worker_pid}" ]]; then
-                        [[ ${candidate_start_time} == "${WORKER_PID_START_TIME}" ]] || return 3
-                    else
-                        # shellcheck disable=SC2310 # The published child must belong to this launch.
-                        worker_pid_is_current false || return 3
-                    fi
-                    WORKER_PGID=${candidate} WORKER_PGID_START_TIME=${candidate_start_time}
-                    return 0
-                fi
+                WORKER_PGID=${candidate} WORKER_PGID_START_TIME=${candidate_start_time}
+                return 0
             fi
         fi
 
@@ -2860,7 +2807,8 @@ initialize_gui_environment() {
     # shellcheck source=src/private-process-signals.sh
     source "${SCRIPT_DIR}/private-process-signals.sh" || exit 66
     # An older library can load successfully but lack the shutdown checks.
-    if ! declare -F process_group_is_absent process_threads_are_quiescent read_session_leader_start >/dev/null; then
+    if ! declare -F process_group_is_absent process_threads_are_quiescent \
+        read_session_leader_start read_direct_child_start >/dev/null; then
         gui_stderr 'Error: process signal library is incomplete.'
         exit 66
     fi
@@ -3244,22 +3192,19 @@ wait_for_arte_catalogue() {
     PROGRESS_CHANNEL_FD=''
     # Only Zenity is registered until selection finishes. Its main thread can
     # exit while a sibling still holds the progress channel.
-    for ((attempt = 0; attempt < 20; attempt++)); do
-        [[ ${pause_failed} == false ]] || break
-        # shellcheck disable=SC2310 # Probe liveness without granting signal authority.
-        gui_children_are_running || break
-        if ! sleep 0.1; then
-            pause_failed=true
-            break
+    # Observe after the final pause, but never probe again after confirmed exit.
+    attempt=0
+    # shellcheck disable=SC2310 # Uncertainty vetoes a blocking wait.
+    while [[ ${pause_failed} == false ]] && gui_children_are_running; do
+        if ((attempt >= 20)); then
+            fail_arte_analysis_dialog 'The track analysis dialog did not close.'
         fi
+        sleep 0.1 || pause_failed=true
+        ((attempt += 1))
     done
     # A timer failure supplies no dialog status or permission to reuse its PID.
     if [[ ${pause_failed} == true ]]; then
         fail_arte_analysis_dialog 'Unable to wait for the track analysis dialog.'
-    fi
-    # shellcheck disable=SC2310 # A nonresponsive dialog is a bounded failure.
-    if gui_children_are_running; then
-        fail_arte_analysis_dialog 'The track analysis dialog did not close.'
     fi
     wait "${ZENITY_PID}" || status=$?
     ZENITY_PID=''
@@ -3616,7 +3561,7 @@ select_arte_tracks() {
 
 # Start the isolated engine session and require a controllable process group.
 start_download_worker() {
-    local pgid_status
+    local pgid_status=0
     local worker_start_time=''
     local worker_exit_status=''
     local launched_pid='' published_pid='' record_size=''
@@ -3645,10 +3590,8 @@ start_download_worker() {
     fi
     finish_signal_registration
 
-    set +e
-    wait_for_worker_pgid "${PGID_FILE}" "${WORKER_PID}"
-    pgid_status=$?
-    set -e
+    # shellcheck disable=SC2310 # The startup path handles each publication status explicitly.
+    wait_for_worker_pgid "${PGID_FILE}" "${WORKER_PID}" || pgid_status=$?
     if ((pgid_status != 0)); then
         launched_pid=${WORKER_PID}
         # shellcheck disable=SC2310

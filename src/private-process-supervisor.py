@@ -80,6 +80,20 @@ def session_alive(session: int) -> bool:
     return False
 
 
+def signal_starting_child(pid: int, number: int) -> bool:
+    """Signal our unreaped child before its session is confirmed."""
+    sent = False
+    with suppress(OSError):
+        descriptor = os.pidfd_open(pid)
+        try:
+            signal.pidfd_send_signal(descriptor, number)
+            # A late close failure cannot undo an accepted request.
+            sent = True
+        finally:
+            os.close(descriptor)
+    return sent
+
+
 def signal_session(session: int, number: int, *, skip_leader: bool = False) -> bool:
     """Report any accepted send to this pinned SID, without inferring exit."""
     try:
@@ -138,7 +152,7 @@ def probe_cleanup(phase, release):
 
 
 def check_capabilities() -> None:
-    """Probe APIs and kernel permissions using only our own unreaped child."""
+    """Check supervision prerequisites before starting work."""
     # SIG_IGN permits automatic collection. A competing handler could also
     # release the PID before this single-threaded supervisor retires it.
     if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
@@ -148,6 +162,12 @@ def check_capabilities() -> None:
                           (signal, ('pidfd_send_signal', 'pthread_sigmask'))):
         if any(not hasattr(module, name) for name in names):
             raise OSError('required process supervision API is unavailable')
+    check_admission_inventory()
+    probe_owned_child()
+
+
+def check_admission_inventory() -> None:
+    """Check visible process identities and our own task files."""
     # Session closure needs every visible process identity. Reject an already
     # unreadable inventory before starting work that we could never retire.
     for path in process_paths():
@@ -172,6 +192,10 @@ def check_capabilities() -> None:
     own = Path(f'/proc/{os.getpid()}/task/{os.getpid()}')
     process_stat(own / 'stat')
     (own / 'children').read_text()
+
+
+def probe_owned_child() -> None:
+    """Probe pidfds, signals and collection on our disposable child."""
     descriptor = None
     managed = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, managed)
@@ -250,8 +274,7 @@ def check_capabilities() -> None:
                 raise OSError('the stopped supervision probe unexpectedly exited')
             signal.pidfd_send_signal(descriptor, signal.SIGCONT)
             signal.pidfd_send_signal(descriptor, signal.SIGKILL)
-            exited = observe_child(os.WEXITED)
-            if exited is None:
+            if observe_child(os.WEXITED) is None:
                 raise OSError('unable to retain the supervision probe status')
 
 
@@ -312,18 +335,33 @@ def capability_status() -> int:
     return 0
 
 
+def exec_private_session(command: list[str] | tuple[str, ...], owner: int,
+                         signals: tuple[signal.Signals, ...], old_mask: set[signal.Signals | int]) -> None:
+    """Replace the forked child or exit with status 127. Never return to the parent loop."""
+    try:
+        for number in (*signals, signal.SIGPIPE, signal.SIGCONT):
+            signal.signal(number, signal.SIG_DFL)
+        os.setsid()
+        if os.getppid() != owner:
+            os._exit(127)
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+        os.execvp(command[0], command)
+    except OSError:
+        os._exit(127)
+
+
 def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float) -> int:
     if status := capability_status():
         return status
     requested = 0
-    count = 0
+    pending = False
     force_requested = False
 
     def remember(number, _frame):
-        nonlocal requested, count
+        nonlocal requested, pending
         if not requested:
             requested = number
-        count += 1
+        pending = True
 
     def force(_number, _frame):
         nonlocal force_requested
@@ -354,16 +392,7 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
             return 128 + requested
         raise
     if pid == 0:
-        try:
-            for number in (*signals, signal.SIGPIPE, signal.SIGCONT):
-                signal.signal(number, signal.SIG_DFL)
-            os.setsid()
-            if os.getppid() != owner:
-                os._exit(127)
-            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
-            os.execvp(command[0], command)
-        except OSError:
-            os._exit(127)
+        exec_private_session(command, owner, signals, old_mask)
     session = pid
     mask_failure = None
     try:
@@ -376,7 +405,6 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
     starting = True
     escalation = None
     timed_out = False
-    sent_count = 0
     queued = None
     kill_sent = False
     while True:
@@ -412,26 +440,14 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
             except (OSError, ValueError, IndexError):
                 alive = True
         if not alive:
-            try:
-                result = collect_exit_status(pid)
-            except OSError as error:
-                if mask_failure is None:
-                    report_capability_error(error)
-                result = 69
-            if requested:
-                return 128 + requested
-            if mask_failure is not None:
-                report_capability_error(mask_failure)
-                return 69
-            if timed_out:
-                return 137 if kill_sent else 124
-            return result
+            break
         now = time.monotonic()
         delivery = None
         skip_leader = False
-        if requested and sent_count != count:
+        if pending:
             delivery = requested
-            sent_count = count
+            # A request received during delivery needs another pass.
+            pending = False
             if escalation is None:
                 escalation = now + grace
         elif escalation is None and now >= deadline:
@@ -447,25 +463,16 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
             delivery = signal.SIGKILL
             skip_leader = False
         if delivery is not None:
-            try:
-                if starting:
-                    # Queue the request on our unreaped child only. It can
-                    # complete setsid concurrently. Keep the original grace
-                    # and check its entire SID even after an early exit.
-                    descriptor = os.pidfd_open(pid)
-                    try:
-                        signal.pidfd_send_signal(descriptor, delivery)
-                        queued = delivery
-                        if delivery == signal.SIGKILL:
-                            kill_sent = True
-                    finally:
-                        os.close(descriptor)
-                else:
-                    sent = signal_session(session, delivery, skip_leader=skip_leader)
-                    if sent and delivery == signal.SIGKILL:
-                        kill_sent = True
-            except OSError:
-                pass
+            if starting:
+                # The child can complete setsid concurrently. Keep the original
+                # grace and check the whole session even after an early exit.
+                sent = signal_starting_child(pid, delivery)
+                if sent:
+                    queued = delivery
+            else:
+                sent = signal_session(session, delivery, skip_leader=skip_leader)
+            if sent and delivery == signal.SIGKILL:
+                kill_sent = True
         # If KILL cannot stop an uninterruptible consumer, stay alive and keep
         # inherited resource reservations. Returning would authorize cleanup.
         try:
@@ -475,6 +482,21 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
             # even if both kernel waits fail. Never sleep on a borrowed fd.
             with suppress(OSError):
                 select.select([], [], [], 0.02)
+
+    try:
+        result = collect_exit_status(pid)
+    except OSError as error:
+        if mask_failure is None:
+            report_capability_error(error)
+        result = 69
+    if requested:
+        return 128 + requested
+    if mask_failure is not None:
+        report_capability_error(mask_failure)
+        return 69
+    if timed_out:
+        return 137 if kill_sent else 124
+    return result
 
 
 def main() -> int:

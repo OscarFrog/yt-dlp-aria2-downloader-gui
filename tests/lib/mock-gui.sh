@@ -134,7 +134,7 @@ PY_GUI_FAILURE
 
 # Each profile has its own capture of the completion question.
 assert_gui_profile_completion() {
-    local question_log=$1 warning=${2:-}
+    local question_log=$1 warning=${2:-} expected_path=${3:-}
     local media="${OUTPUT_DIR}/Mock media [abc123].webm"
     local resolved option expected='The download is complete.'
     local -a arguments=() texts=()
@@ -143,6 +143,9 @@ assert_gui_profile_completion() {
     assert_file_text_lf "${media}" 'mock media payload' \
         'The GUI changed the completed media.' 'Cannot compare the completed media'
     resolved=$(realpath -e -- "${media}") || test_error 'Cannot resolve the completed media.'
+    if [[ -n ${expected_path} ]]; then
+        assert_equals "${expected_path}" "${resolved}" 'Published media path after cancellation'
+    fi
     if [[ -n ${warning} ]]; then
         expected+=$'\n\n'"${warning}"
     fi
@@ -1630,7 +1633,9 @@ from pathlib import Path
 import subprocess
 import sys
 
-source = Path(sys.argv[1]).read_text().rsplit('\nmain "$@"', 1)[0]
+gui = Path(sys.argv[1])
+source = gui.read_text(encoding="utf-8").rsplit('\nmain "$@"', 1)[0]
+source += "\n" + gui.with_name("private-process-signals.sh").read_text(encoding="utf-8")
 root = Path(sys.argv[2]) / "gui-url-cases"
 root.mkdir(mode=0o700)
 state = root / "state"
@@ -1703,7 +1708,7 @@ show_zenity_error 'Expected capture failure'
 '''
     outcome = subprocess.run(["bash", "-s", "--", str(case), str(raw), str(captured_diagnostic)],
                              input=capture_program, text=True, capture_output=True, timeout=15)
-    if outcome.returncode or not captured_diagnostic.is_file():
+    if outcome.returncode or outcome.stderr or not captured_diagnostic.is_file():
         raise AssertionError(f"Zenity capture boundary fixture failed: {name}")
     captured = captured_diagnostic.read_bytes()
     if token in captured or len(captured) > 65536 or captured_diagnostic.stat().st_mode & 0o077:
@@ -2715,19 +2720,28 @@ exec_zenity() {
     [[ $status == 1 && -z $line ]] || exit 92
     printf 'eof\n'
 }
-released=false
+reader_state=blocked
 gui_children_are_running() {
-    if [[ $released == false ]]; then
+    if [[ $reader_state == blocked ]]; then
         [[ -z $PROGRESS_CHANNEL_FD ]] || exit 93
-        released=true
+        reader_state=released
         printf 'closed\n' >&"$gate" || exit 94
     fi
-    original_presence
+    # Once the reader has finished, collect its status without another probe.
+    [[ $reader_state == released ]] || exit 96
+    original_presence && return 0
+    reader_state=finished
+    return 1
+}
+wait() {
+    [[ $reader_state == finished && $# == 1 && $1 == "$ZENITY_PID" && $1 == "$!" ]] || exit 97
+    reader_state=collected
+    builtin wait "$@"
 }
 show_error() { printf '%s\n' "$1" >&2; }
 ''' + delayed + r'''
 wait_for_arte_catalogue
-[[ $released == true && -z $ZENITY_PID && -z $PROGRESS_CHANNEL_FD ]] || exit 95
+[[ $reader_state == collected && -z $ZENITY_PID && -z $PROGRESS_CHANNEL_FD ]] || exit 95
 '''
     presence = source.index('gui_children_are_running() {')
     early = source[presence:source.index('\n}', presence) + 2].replace(

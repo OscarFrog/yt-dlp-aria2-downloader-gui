@@ -79,17 +79,19 @@ mock_trace_pre_env() {
 '''
 source = source.replace("request_shutdown() {\n", trace_function + "request_shutdown() {\n", 1)
 handler_entry = "request_shutdown() {\n    local signal_name=$1\n    local exit_status=$2\n\n"
+exit_poll = "    for ((attempt = 0; attempt < attempts; attempt++)); do\n"
+exit_body = source.partition("\nwait_for_download_exit() {\n")[2].partition("\n}\n")[0]
+if exit_poll not in exit_body:
+    raise SystemExit("expected the engine exit polling loop in wait_for_download_exit")
 probes = (
     (handler_entry, handler_entry + "    mock_trace_pre_env request-entry\n", 1),
     (needle, needle + "            mock_trace_pre_env deferred-recorded\n", 1),
     ("    SIGNAL_REGISTRATION_ACTIVE=false\n",
      "    mock_trace_pre_env finish-entry\n    SIGNAL_REGISTRATION_ACTIVE=false\n", 1),
-    ("            DOWNLOAD_WORKER_START_TIME true || DOWNLOAD_WORKER_START_TIME=''\n",
-     "            DOWNLOAD_WORKER_START_TIME true || DOWNLOAD_WORKER_START_TIME=''\n"
-     "        mock_trace_pre_env registered-child\n", 2),
-    ("    local wait_status=0\n\n    for ((attempt = 0; attempt < attempts; attempt++)); do\n",
-     "    local wait_status=0\n\n    mock_trace_pre_env wait-entry\n"
-     "    for ((attempt = 0; attempt < attempts; attempt++)); do\n", 1),
+    ("        DOWNLOAD_WORKER_START_TIME true || DOWNLOAD_WORKER_START_TIME=''\n",
+     "        DOWNLOAD_WORKER_START_TIME true || DOWNLOAD_WORKER_START_TIME=''\n"
+     "    mock_trace_pre_env registered-child\n", 1),
+    (exit_poll, "    mock_trace_pre_env wait-entry\n" + exit_poll, 1),
     ('            wait -p completed_pid "${DOWNLOAD_WORKER_PID}" 2>/dev/null || wait_status=$?\n',
      '            mock_trace_pre_env before-child-wait\n'
      '            wait -p completed_pid "${DOWNLOAD_WORKER_PID}" 2>/dev/null || wait_status=$?\n', 1),
@@ -2364,15 +2366,18 @@ def malformed_receipt(paths):
     expected = Path(sys.argv[sys.argv.index("--output-dir") + 1]) / source.name
     assert list(paths) == [expected] and expected.read_bytes() == source.read_bytes()
     payload = os.fsencode(expected)
+    terminator = b"\n"
     if fault == "receipt-nul":
         payload += b"\0"
+    elif fault == "receipt-nul-end":
+        terminator = b"\0"
     elif fault == "receipt-extra":
         payload += b"\nextra"
     else:
         other = expected.with_name("Existing media file.webm")
         assert other != expected and other.is_file() and len(os.fsencode(other)) == len(payload)
         payload = os.fsencode(other)
-    module.write_machine_output(payload + b"\n")
+    module.write_machine_output(payload + terminator)
     marker.write_text(fault, encoding="ascii")
 
 
@@ -2380,7 +2385,7 @@ if fault == "write-enospc":
     module.os.write = write
 elif fault in {"rename-uncertain", "rename-term"}:
     module.rename_without_overwrite = rename
-elif fault in {"receipt-nul", "receipt-extra", "receipt-other"}:
+elif fault in {"receipt-nul", "receipt-nul-end", "receipt-extra", "receipt-other"}:
     module.write_path_records = malformed_receipt
 else:
     raise SystemExit("unknown publication fault")

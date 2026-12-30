@@ -2449,6 +2449,9 @@ result publication. An earlier command can also fail with status 1.
 After the result link succeeds, require its publication receipt, one
 completion message naming the physical output path, a nonempty regular file
 at that path without following a symlink, and no cancellation info log.
+Repeat with video ending before the expected audio end. Both cases must
+preserve the exact media bytes. Only the video case must include the
+warning about the unverified final frames in the completion message.
 Check the simulated monitor exit (141)
 and the dialog exit after progress EOF (1) in separate, freshly emptied
 private receipts. Each must contain exactly one line. The GUI must return
@@ -2816,7 +2819,11 @@ The automated suite checks, among other things:
   trace while registration is active and requires exit in under five seconds
   from the second request. The mock never receives permission to publish
   the PGID. Its polling loop fails closed if the worker survives. The separate
-  seven-second polling budget does not bound an individual observer call;
+  seven-second polling budget does not bound an individual observer call.
+  In a separate handler fixture, defer HUP, provide the worker PID and
+  request TERM without another poll. Require an immediate KILL request
+  before registration finishes, then replay of HUP and status 129.
+  The fixture records requests without sending signals.
 - independent progress-monitor and Zenity statuses across the private
   owner-only FIFO, plus 64 KiB accepted-stdout and in-memory stderr bounds for
   captured dialogs. For the oversized entry, record the 65,537-byte
@@ -2981,9 +2988,16 @@ The automated suite checks, among other things:
   Confirm no extra diagnostic on 0, 65, 70 or 75. Also let the disposable
   helper terminate itself with SIGKILL. Require status 1 and exactly one
   wrapper advisory for status 137 even if Bash prints its own notice.
+  Bound the captured output of this case before reading it. A repeated
+  missing-process diagnostic or a blocked wait must fail the test.
+  Simulate status 127 with and without a collected PID. Only the missing
+  PID should trigger the collection diagnostic. After an interrupted wait
+  with TERM pending, require a second wait on the same child and preserve
+  status 143 without reporting the child's subsequent 137.
 - Start the wrapper with inherited Bash job control in a new session.
   Confirm its disposable launcher helper stays in the wrapper's process
-  group and job control is disabled during the wait. Stop the helper after
+  group and job control is disabled during the wait. Require `wait -p`
+  with the registered PID and no `-f` option. Stop the helper after
   its PID and the waiter's PID argument agree. Observe the stopped state,
   resume the same helper by pidfd and require its completion message before
   the collected PID and status zero. A stop status cannot finish the wrapper.
@@ -3000,6 +3014,9 @@ The automated suite checks, among other things:
   Exercise registration, waiting and idle separately with a retained
   non-child PID. During the wait, inject one failed read, require exactly
   one fresh probe and preserve the first status across a second signal.
+  Reject a mismatched PID or incomplete name in the first stat record as
+  unreadable. On a simulated second read after pidfd binding, change only
+  the PID and require refusal without delivery and one descriptor close.
   Supply a stale parent and stale start ticks separately at the first
   observation. Require identity refusal after pidfd binding in each case.
   The child with mismatched ticks must accept a release and exit normally.
@@ -3106,9 +3123,14 @@ The automated suite checks, among other things:
   error on the inspected inode only. Icon, executable and directory refusals
   and an interrupted target inspection must survive it even with closed stderr.
   A close error after successful inspection must still fail the operation.
-  The bounded validator fixture combines capture, group inspection and wait
-  faults with a real child. It checks the first exception by identity, the
-  injection order, reaping and pipe closure before fixture cleanup.
+  The bounded validator fixture combines capture, post-EOF clock, group
+  inspection and wait faults with a real child. It checks the first exception
+  by identity, the injection order, reaping and pipe closure before fixture
+  cleanup. Fail the clock once after a pending observation and require two
+  idle scans before the final wait.
+  Separately, let the child close both output descriptors and stay alive.
+  Verify EOF and a pending child before advancing the validator clock to
+  the deadline. Require the exact timeout error after cleanup and reaping.
   For each descendant case, wait for the real child marker and match the
   inherited directory before injecting TERM or advancing the validator
   clock. Only the timeout case advances that clock, after a real poll on
@@ -3350,6 +3372,9 @@ The automated suite checks, among other things:
   successful worker write, substitute an identical receipt on another inode
   and require 73 even if closing the capture also fails. Check the original
   descriptor identity, unchanged result path and metadata cleanup veto.
+  With the original receipt intact, fail only the close after a successful
+  worker write. Require the warning, status 74, an unchanged result path,
+  recovery advice and removal of the authenticated receipt without a veto.
   Exercise usage,
   dependency and platform refusals, a failed runtime probe with nonempty
   output, dialog fallback and EXIT cleanup with ordinary stderr, closed
@@ -3582,6 +3607,9 @@ The automated suite checks, among other things:
   Keep all 64 KiB at the limit. Grow the input during capture and require
   only complete tail lines after the cut. Require the exact live log bytes,
   continuation to the dialog boundary, status 7 and eventual session removal.
+  With readable stderr, refuse the final newline after the diagnostic bytes
+  reach the log. Require one exact append warning, the saved bytes without a
+  trailing newline, snapshot removal and the same dialog and exit status.
   Exchange the staging or published inode before writing, after assembly,
   before rename and during successful or failed final validation. Require the
   injection, phase-specific warning, no advertised log and the foreign inode
@@ -3880,8 +3908,10 @@ The automated suite checks, among other things:
   of `current` and `rejected`. Verify status 1, the actual links, journal replay
   and diagnostics that account for possible changes despite the error.
 - runtime marker cleanup before lock acquisition. Deliver TERM to the
-  manager during successful allocation and during failed chmod and rename
-  for each record. Require status 143, no unpublished temporary and an
+  manager during successful allocation, successful or failed chmod and
+  failed rename for each record. After interruption during allocation,
+  forbid chmod. After successful chmod, forbid rename. Require no warning
+  in those two cases. Require status 143, no unpublished temporary and an
   intact ownership sentinel when the second record is interrupted.
 - temporary registration and retirement under process group cancellation.
   Gate each of the three registration probes, both removal probes and the
@@ -3901,6 +3931,10 @@ The automated suite checks, among other things:
   bootstrap if the lookup cannot establish whether `previous` exists.
   Reject a directory at previous or at
   the installed executable before allocating a download workspace.
+  For Deno, return a plausible workspace path from a failed allocation.
+  Do not register it. Refuse registration separately after a successful
+  allocation. End signal deferral before returning failure, or exit 143
+  if TERM was recorded during registration. Never start the transfer.
   For both components, deny read access to a regular cached executable.
   When the running user cannot read it, require only the two latest-version
   lookups. Preserve its mode, inode, bytes and activation links. Also exercise
@@ -4098,8 +4132,11 @@ Veto the first group observation and require the second to recover status
 65. With both observations inconclusive, require the missing-catalogue
 diagnostic and leave collection to EXIT. Verify the final worker status,
 the progress events and the absence of a published catalogue in both cases.
-For a stalled analysis dialog, require the specific
-error, retain the dialog PID through EXIT and avoid a replacement window.
+For the delayed reader, require a wait for the registered Zenity PID after
+the first confirmed exit, without another probe.
+For a stalled analysis dialog, require 21 observations across 20 pauses
+and the specific error. Retain the dialog PID through EXIT and avoid a
+replacement window.
 Fail each polling pause independently with a live child. Check the channel
 state at injection and its closure before shutdown, the technical status
 and the fixed diagnostic when shutdown remains unconfirmed.
@@ -5292,6 +5329,7 @@ controlled consumers; real-media cycles are qualified separately:
 | Orphan observer and intentional external viewer | The actual Zenity harness rejects a marked orphan in another SID. Match the synthetic argv URL and both live samples to that orphan's generation. The explicitly opened viewer must remain alive and excluded without being signaled. Verify its external identity, running state and absence of a TERM marker before fixture cleanup. |
 | Timed command with early leader exit | A resistant descendant in another process group retains its pipe/resource until the helper signals the pinned private SID and returns 137 after KILL |
 | Runtime timed probe | The actual runtime capture path retains the original manager's update lock and registered temporary through the child's last access, then cleans up and returns 124 |
+| Timed shutdown requests | Deliver a pending HUP when the parent restores its mask after a successful fork. Inject TERM during delivery. Check the first and repeated HUP, no retry just for a refusal, KILL at the original deadline, one collection and status 129. |
 | Timed session escalation | Hold the same leader status across mocked timeouts. Verify 124 if no KILL is accepted, including inventory or delivery failures. Require 137 after one accepted KILL even if close or another send fails. Check exact handles, all attempts, final quiescence and one leader reap. |
 | Engine wrapper exit, GUI and CLI modes | Keep the resource and lock after the producer exits and through cancellation. Require last access, status 143 and a terminal consumer pidfd immediately after the engine wait, before draining inherited pipes. Check the fixture's exact 143 receipt with one newline and absence of the resource entry. Leave adopted zombies unreaped until after the production verdict. |
 | Engine FFprobe cancellation, GUI and CLI paths | Authenticate the controlled FFprobe leader in the actual `capture_media_probe` path and verify its exit at 23 before TERM. Require a fresh TERM timestamp within five seconds. Observe the exact stop receipt within five seconds for GUI delegation or seven for CLI including the two-second supervisor grace, always before the probe's independent 15-second timeout. Record elapsed time, TERM presence, consumer readiness and launcher status on observation failure. Keep the original capture until the resistant consumer's pidfd is terminal. Only then allow fixture removal. Require 143, no surviving marked consumer and no remaining capture. In GUI mode verify the engine's collected 143 separately from the wrapper exit, successful CONT delegation and the force call from that trap. Reject any direct GUI escalation attempt even if its marker write failed. |
@@ -5300,13 +5338,14 @@ controlled consumers; real-media cycles are qualified separately:
 | GUI shutdown after worker leader exit | A token-bearing GNU-timeout subgroup remains observable. Verify that the admitted consumer's pidfd is terminal immediately after waiting for the GUI wrapper, before draining inherited pipes. |
 | Zombie leader with surviving threads | Real orphan and direct-child witnesses retain a pipe after pthread_exit; observer, GUI/CLI predicates and timed supervisor must still detect and stop the live thread before return. A revalidated consumer pidfd must be readable immediately after helper wait, before pipe draining; a premature-return mutant fails this assertion before rescue |
 | Timed command registration | Hold the real forked child before or after creating its SID. Confirm the barrier, interrupt the first parent or let the second deadline expire, then require 130 or 137 respectively and an actual KILL wait result for the held child before rescue. |
-| Capability admission and degraded observation | Exercise the real private-child pidfd/WNOWAIT probe and pre-launch refusals. Witness denial of the non-consuming waitid for the admitted child and the task read failure between STOP and CONT. An unrelated error cannot substitute for either injection. Errors never authorize cleanup. |
+| Capability admission and degraded observation | Exercise the real private-child pidfd/WNOWAIT probe and pre-launch refusals. Witness denial of the non-consuming waitid for the admitted child and the task read failure between STOP and CONT. An unrelated error cannot substitute for either injection. If waitid has no event or fails and the session appears empty, deny the direct child's stat read. Require one polling delay and another observation before collection. Errors never authorize cleanup. |
 | Final timed child status | After quiescence, inject failure of the consuming wait. Verify a single recovery for the same PID, exit and signal decoding, no new lookup after ECHILD and preservation of the first cancellation. An unconfirmed result cannot be success. |
 | Observer procfs failure | The real Zenity harness rejects an incomplete observation, including when an older success file exists. Native tests exercise identity binding, permission and I/O errors, and distinct thread and group readiness. |
 | GUI signal target after token validation | Observe the token read and refuse a different token even for a stable process. Change the modeled stat after the token and its first recheck. A name with an embedded newline or a replacement with a new start time and no token must prevent individual delivery and let shutdown continue. Stable controls check the exact TERM and escalation arguments, including leader retirement. No kernel signal is sent. |
 | GUI cancellation with a failed field split | Exercise the predicate context used by `stop_worker`. Require an injection marker and no delivery after a failed token recheck, subgroup split or wrapper SID split, even with usable fields. A truncated SID from an unmarked consumer must veto leader retirement before reading its token. Verify the stable wrapper still reaches the recording helper with the expected PID, ticks and SID. |
 | GUI process names and generation changes | Read the entire procfs stat record. Verify a member with LF and a closing delimiter, a rename between reads and a multiline direct wrapper. Require unchanged ticks and SID. Reject missing final LF, short fields, replacement, missing token and an ambiguous token-only leader. Veto escalation while an unmarked consumer has a live sibling. Verify retirement after two matching terminal task inventories and a generation check. Reject a replacement wrapper. |
-| Launch identity and early exit | Exercise the engine and GUI with a direct or forked session, a marker or a child list, and distinct parent and child start ticks. Require the original launch, reject missing, stale and changing identities, and witness the replacement. Cover urgent discovery and both GUI fallback targets. A live child before setsid must veto a blocking wait. A possible session after early exit must veto GUI cleanup without granting signal authority. In the engine, a replacement at the launched PID must end both registration polls before their first delay and keep the collected status 23. |
+| Direct-child registration | Refuse the GUI signal-zero probe and verify that neither start time nor session ID is set. The engine must read the start time without a probe and reject an extra output argument. Remove the shared reader from an otherwise loadable library and require both launchers to exit with status 66 before invoking aria2c, FFmpeg, FFprobe or Zenity. |
+| Launch identity and early exit | Exercise the engine and GUI with a direct or forked session and distinct parent and child start ticks. Check discovery with a published group marker and via the child list when the marker is absent or still empty. Reject a partial list after a failed read. Require the original launch, reject missing, stale and changing identities, and witness the replacement. Cover urgent discovery and both GUI fallback targets. A live child before setsid must veto a blocking wait. A possible session after early exit must veto GUI cleanup without granting signal authority. In the engine, a replacement at the launched PID must end both registration polls before their first delay and keep the collected status 23. |
 | GUI cancellation while the worker enters its session | Hold the real launch child before `setsid`, request TERM during registration and release the child after the GUI read its SID. Require refusal 75 for the launcher, one TERM to the new group, a single receipt in the engine fixture, status 143, no survivor and removal of the private session. The model checks a refused repeat, an unchanged session, a replacement, a session already entered and a close failure after delivery. Only a refusal with an authenticated new session permits the repeat. |
 | Bash quiescence decisions | A private procfs model changes an enumerated parent to a zombie and adds a live child before its stat is read; GUI session reuse, GUI observation and the CLI sentinel retain supervision. Removing the second inventory fails each oracle without creating or signaling the modeled processes. After glob expansion and after a failed read, a directory lookup loop vetoes cleanup and GUI leader retirement while an independently confirmed disappearance permits it |
 | Bash session and start fields | Keep malformed ticks stable across reads and vary the member and task independently. Require all three inventories to retain supervision for either fault and for malformed or zero-padded SIDs. A foreign SID, including 0, permits release even if foreign ticks are unusable. Check that bad member ticks suppress individual TERM and KILL and that uncertain consumer SIDs veto GUI leader retirement. |
@@ -5419,8 +5458,18 @@ share a two-read limit. Tests cover every known kernel state sampled before
 reap, a fresh valid identity, disappearance, persistent/transposed transient
 errors, permission/I/O errors and malformed identity fields. Refusals precede
 even the disposable capability probe; invalid tuples cannot request a retry.
-An exit before the initial stop must wake the non-consuming probe wait,
-fail admission and still reach child retirement, close and mask restoration.
+Trace the selected process stat, our own task stat and children read in
+order before blocking signals or forking. An exit before the initial stop
+must wake the non-consuming probe wait. Also simulate an exit after the
+stop, before CONT. Both must fail admission without resuming the probe.
+Simulate a missing retained exit after KILL. All three must fail admission
+and still reach child retirement, close and mask restoration.
+For each real admission refusal check the error reported by the supervisor,
+the number of forks and the absence of the consumer marker. Verify ECHILD
+for each probe after restoring the real waitid. PID reuse alone must not
+make the test fail. In the GUI and the engine with both managed and external
+tools, require the simulated supervisor's refusal followed by the exact
+launcher diagnostic, status 69, empty stdout and no media or dialog command.
 Reject ignored or handled SIGCHLD before forking the probe. Inject ECHILD
 at the stop, poll and exit observations independently. Require no further
 signal or wait on that PID, but still close the pidfd and restore the mask.
@@ -5477,24 +5526,49 @@ member to the recording helpers with the expected PID, ticks and SID.
 Change the ticks after discovery and require that revalidation vetoes delivery.
 At escalation, reject a nondecimal parent or session even when integer
 conversion would recover the expected ID. Resume an already stopped parent
-on refusal and close every acquired pidfd.
-In both PGID recovery paths and the GUI's TERM fallback, model a procfs
-children file with a trailing space and no newline. Remove just the final
+on refusal and close every acquired pidfd. For a well-formed SID change
+with unchanged start ticks, require both direct and escalation helpers
+to close the pidfd without sending even the first signal.
+In both PGID recovery paths and the GUI's TERM fallback, start with a
+missing procfs children file. Require silent discovery failure and only
+the authenticated wrapper fallback in the GUI. Keep the error redirection
+around the entire read, including the open. Then create a children file
+with a trailing space and no newline. Remove just the final
 space so the truncated PID still names an otherwise eligible child. Reject
 that token and an injected failed read that left an array populated.
 Require direct TERM fallback to the authenticated wrapper in both refusals.
+With a valid child followed by a truncated PID, keep the complete candidate
+for group discovery and send just one simulated group request. Frozen-tree
+inspection needs the entire list. If the last PID is incomplete, resume the
+parent without opening even the first child's pidfd.
 Require pidfd delivery to the verified leader's group. Check the order of
 open, identity read, signal with the group flag and close. Reject a changed
 generation, PGID or SID, unexpected scope and group KILL. Simulate group
 refusal and a close failure after sending. Check exact transcripts for the
 CLI primary group and subgroup, GUI member, known and newly discovered
 leaders and wrapper. Only a definite refusal permits individual fallback
-to a group member. Never retry by numeric PID or PGID. Check the SID
+to a group member. After refusal, a child reached via its token and
+also listed by the launcher must not receive the request twice. Check
+the distinct launcher fallback and the single request when the launcher
+itself is marked. Expose a separate child after the first discovery and
+refuse the launcher request. After a late close failure on the group or
+child, require registration without repeating delivery, even if only
+the SID changed. Check another marked member and a subgroup. Two definite
+refusals or a different child generation must allow group delivery.
+A different leader start tick must veto group delivery
+without consulting the token. A later token check can still veto cleanup.
+Never retry by numeric PID or PGID. Check the SID
 independently of the PID and group. For the engine's direct TERM and KILL
 fallbacks, require the exact PID, start ticks and SID. Include a multiline
-wrapper for KILL. A failed SID
-split or a generation change on the final read must prevent escalation
+wrapper for KILL. With engine supervision active and the launch PID equal
+to the PGID, check CONT by registered generation even without a token.
+For a multiline name, only the current direct child may be escalated.
+A failed SID split or a generation change on the final read must prevent escalation
 without changing the supervisor's status.
+For GUI TERM, make the final identity read fail after the token and subgroup
+checks, even though it assigned plausible fields. Require no individual send.
+For direct engine fallback, a failed reread that fills the buffer, a
+different PID prefix or a missing final LF must stop before field splitting.
 Fail the 10 ms startup pause in both engine registration modes. Require
 two isolated timer recoveries before the fixture announces readiness.
 If both timers fail, reject even a marker written during the failed pause.
@@ -5510,11 +5584,15 @@ With no new child, require retirement despite a multiline name in a foreign
 session or in the zombie and its task. Remove only the final newline or
 fail one field split after assignment, isolating the process inventory,
 first task read and final leader recheck. Each fault must be observed
-and veto retirement.
-For Zenity and the monitor, verify that the delivery helper receives the
-registered start ticks, current SID and intended signal. Reject a changed
-generation under the same parent, a different parent and missing launch
-ticks. Refusing pidfd delivery must never lead to a numeric retry.
+and veto retirement. Also change only the valid start ticks of a terminal
+task between the two inventories. Require a veto before the leader reread.
+For Zenity and the monitor, check the direct child without a signal-zero
+probe, with zero, one or two output variables. Verify that the delivery helper
+receives the registered start ticks, current SID and intended signal.
+Reject a changed generation under the same parent, a different parent and
+missing launch ticks. Refusing pidfd delivery must never lead to a numeric
+retry. In the locale fixture, require a clean stderr and collect the
+monitor double's distinct status before accepting the progress dialog.
 For each GUI child slot, a refused signal-zero probe with a visible process
 or a terminal leader with a live sibling must exhaust both shutdown phases
 without entering wait. Confirm collection after all tasks terminate or
@@ -5540,14 +5618,21 @@ For an early exit with status 73, confirm collection on the first clear
 observation or after a single inconclusive one. Two consecutive vetoes must
 retain the worker without calling wait. A technical startup failure keeps
 the single observation. None of these inactive-tree cases may send a signal.
-For the engine, distinguish an interrupted wait from an attributed child
-status 143. Reject a different returned PID. A child exit of 127 must remain
-distinct from a missing result, which requires independent procfs proof of
-absence or a changed generation before tracking can be released without a child status.
+For both the engine and GUI, distinguish an interrupted wait from an
+attributed child status 143. Within one polling loop, interrupt the first
+wait without a PID, then collect the registered child at status 0 after one
+pause. Require the fresh status, cleared tracking and an unchanged outer
+PID variable. Reject a different returned PID. A child exit of 127 must
+remain distinct from a missing result, which requires independent procfs
+proof of absence or a changed generation before releasing tracking without
+a child status.
 The monitor and its fixture must continue observing a live worker even when
 its name looks like a zombie state, and stop on real Z or X states despite
-a successful simulated kill -0. Refuse the probe for a visible worker, a
-looping entry and a missing PID. Without a recorded generation, only
+a successful simulated kill -0. The engine, GUI, monitor and monitor fixture
+must keep observing a worker if the terminal record names another PID or
+lacks its PID and name. In the engine and GUI, also check an X record for
+another PID with matching start ticks. Refuse the probe for a visible worker,
+a looping entry and a missing PID. Without a recorded generation, only
 the missing PID permits a final drain in those cases. Exercise a stale
 generation on the live test parent and require the complete last record
 without a success verdict. Check the GUI passes the registered ticks and
@@ -5563,6 +5648,8 @@ on persistent faults. Exercise a progress event split across
 worker exit without a final newline. The complete event must render.
 A distinct read error during polling or final drain must drop the pending
 prefix and report unavailable progress without skipping result verification.
+Include a delimiter followed by a complete metadata event in the failed
+polling read. Neither the damaged prefix nor this event may advance progress.
 After a polling read error, check recovery on both a short read at EOF
 and a full 65,536-byte read. For the full read, separate two failed worker
 probes with a confirmed presence. Require both complete events to render
@@ -6635,9 +6722,11 @@ an unsupported rename must prevent the hard-link fallback. Check the attempted
 rename, absent link call, signal-specific exit, empty receipt, unchanged source
 and absence of new names in the destination. Directory replacement
 before or after publication cannot redirect writes to the replacement.
-After a real copy and publication in the simulated network fixture, inject a NUL,
-an extra line or a different existing name of equal byte length. Require status 73,
-no success record, local recovery and unchanged destination contents.
+After a real copy and publication in the simulated network fixture, insert a NUL
+before the final LF, replace the LF with a NUL, append a line or report a different
+existing name of equal byte length. Replacing the LF preserves the byte count but
+makes Bash `read` fail after it discards the NUL. Require status 73, no success
+record, local recovery and unchanged destination contents.
 After a real hard link, deny removal of the temporary name. Require status 70,
 an empty receipt, both names on the private inode and unchanged local media.
 Check for one `TEMPORARY_PRESERVED` warning before `PUB_UNCERTAIN` if the

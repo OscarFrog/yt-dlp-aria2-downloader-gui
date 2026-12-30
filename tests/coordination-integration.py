@@ -205,6 +205,15 @@ run_final_ytdlp_transfer
 '''
 
 
+def gui_dialog_functions():
+    """Load the dialog dependencies when an actor skips the GUI entry point."""
+    source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+    entrypoint = 'main "$@"\n'
+    if not source.endswith(entrypoint):
+        raise AssertionError('GUI entry point changed')
+    return source.removesuffix(entrypoint) + (PROJECT / 'private-process-signals.sh').read_text(encoding='utf-8')
+
+
 class DiagnosticStatusTests(unittest.TestCase):
     def test_engine_requires_requested_text(self):
         engine = str(PROJECT / 'download-video.sh')
@@ -837,11 +846,9 @@ main "$@"
 
     def test_url_whitespace_and_controls_are_locale_independent(self):
         """Keep the supplied URL private and verify what reaches the next step."""
-        gui = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
         engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
-        for script in (gui, engine):
-            self.assertTrue(script.endswith('main "$@"\n'))
-        dialog = gui.removesuffix('main "$@"\n') + r'''
+        self.assertTrue(engine.endswith('main "$@"\n'))
+        dialog = gui_dialog_functions() + r'''
 RUNTIME_TMPDIR=$PWD
 original=$LC_ALL
 shopt -s nocasematch
@@ -976,9 +983,8 @@ done
                                  + b'2 unset\n0 youtube-hls\n0 audio\n' + b'2 unset\n' * 3)
 
     def test_folder_capture_rejects_nul_and_size_changes(self):
-        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
-        self.assertTrue(source.endswith('main "$@"\n'))
-        actor = source.removesuffix('main "$@"\n') + r'''
+        functions = gui_dialog_functions()
+        actor = functions + r'''
 answer=unchanged
 set +e
 read_zenity_output answer capture "$1" folder
@@ -999,7 +1005,7 @@ exit "$code"
 
         # Exercise the same byte boundary through the public dialog paths.
         # Change only the measured stdout, after stat emitted the real size.
-        dialog = source.removesuffix('main "$@"\n') + r'''
+        dialog = functions + r'''
 RUNTIME_TMPDIR=$PWD
 fault=$1
 exec 3>&1
@@ -1083,9 +1089,7 @@ acquire_output_lock() {
 prepare_output_directory
 exit 82
 '''
-        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
-        self.assertTrue(source.endswith('main "$@"\n'))
-        actor = source.removesuffix('main "$@"\n') + r'''
+        actor = gui_dialog_functions() + r'''
 RUNTIME_TMPDIR=$PWD
 answer=unchanged
 choice=$1
@@ -2206,10 +2210,7 @@ handle_worker_result
 
     def test_dialog_setup_failure_is_not_cancel(self):
         """Only an executed dialog may supply Cancel, even after file admission."""
-        gui = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
-        self.assertTrue(gui.endswith('main "$@"\n'))
-        signals = (PROJECT / 'private-process-signals.sh').read_text(encoding='utf-8')
-        actor = gui.removesuffix('main "$@"\n') + signals + r'''
+        actor = gui_dialog_functions() + r'''
 RUNTIME_TMPDIR=$PWD
 stage=$1
 mode=$2
@@ -2469,9 +2470,7 @@ exit "$code"
 
     def test_late_cancel_preserves_collected_worker_errors(self):
         """Only Cancel can reconcile a saved file, and it cannot override a worker error."""
-        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
-        self.assertTrue(source.endswith('main "$@"\n'))
-        actor = source.removesuffix('main "$@"\n') + r'''
+        actor = gui_dialog_functions() + r'''
 OUTPUT_DIR=$PWD RESULT_FILE=$PWD/result
 dialog_status=$3
 ZENITY_COMMAND=(bash -c 'exit "$1"' dialog "$dialog_status")
@@ -2571,9 +2570,7 @@ handle_worker_result
                         self.assertEqual(record.read_bytes(), os.fsencode(media) + b'\n')
 
     def test_completion_actions_require_a_valid_dialog_status(self):
-        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
-        self.assertTrue(source.endswith('main "$@"\n'))
-        actor = source.removesuffix('main "$@"\n') + r'''
+        actor = gui_dialog_functions() + r'''
 RUNTIME_TMPDIR=$PWD
 SCRIPT_PATH=$PWD/restart
 LOG_FILE=$PWD/live
@@ -2656,9 +2653,7 @@ wait
                     self.assertEqual((root / 'live').read_bytes(), b'synthetic log')
 
     def test_refused_restart_keeps_saved_media_and_cleanup_status(self):
-        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
-        self.assertTrue(source.endswith('main "$@"\n'))
-        actor = source.removesuffix('main "$@"\n') + r'''
+        actor = gui_dialog_functions() + r'''
 RUNTIME_TMPDIR=$PWD OUTPUT_DIR=$PWD RESULT_FILE=$PWD/result
 TEMP_DIR=$PWD/session SCRIPT_PATH=$PWD/restart WORKER_STATUS=0
 fault=$1
@@ -2723,9 +2718,7 @@ exit 84
                 self.assertEqual(len(list(root.glob('zenity-capture.*'))), int(fault == 'capture'))
 
     def test_zenity_capture_retains_ownership_after_failed_removal(self):
-        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
-        self.assertTrue(source.endswith('main "$@"\n'))
-        actor = source.removesuffix('main "$@"\n') + r'''
+        actor = gui_dialog_functions() + r'''
 RUNTIME_TMPDIR=$PWD
 mode=$1
 exec 3>&1
@@ -3404,17 +3397,19 @@ case $1 in
         trap 'if ! remove_active_private_aria2_sensitive_metadata; then printf "sweep vetoed\n" >&2; fi' EXIT
         validate_final_media_file() { [[ $# == 2 && $1 == "$PWD/clip.mkv" && $2 == video ]] || exit 85; }
         fault=$3
-        if [[ $fault == replaced* ]]; then
+        if [[ $fault == replaced* || $fault == close ]]; then
             run_supervised_command() {
                 [[ $4 == fixture && $5 == publish-media ]] || exit 90
                 [[ metadata/published-path -ef /proc/$BASHPID/fd/1 ]] || exit 92
                 printf '%s\n' "${PUBLICATION_RECORD_IDENTITY-}" >created
                 printf '%s\n' "$FINAL_OUTPUT_DIR/clip.mkv"
-                mv -- metadata/published-path held
-                cp -- held metadata/published-path
+                if [[ $fault == replaced* ]]; then
+                    mv -- metadata/published-path held
+                    cp -- held metadata/published-path
+                fi
                 DOWNLOAD_STATUS=0
-                if [[ $fault == replaced-close ]]; then
-                    exec() { printf 'refused\n' >close-attempt; return 1; }
+                if [[ $fault == *close ]]; then
+                    exec() { printf '%s\n' "$DOWNLOAD_STATUS" >close-attempt; return 1; }
                 fi
             }
             normalize_path_record() { exit 91; }
@@ -3434,6 +3429,7 @@ exit 86
             ('publish', 'dangling', 73, refusal, events),
             ('publish', 'replaced', 73, b'unable to record the published media destination.', events),
             ('publish', 'replaced-close', 73, b'unable to record the published media destination.', events),
+            ('publish', 'close', 74, b'unable to publish the final media safely (status 74).', events),
         ):
             with self.subTest(stage=stage, fault=fault), tempfile.TemporaryDirectory() as work:
                 root = Path(work).resolve()
@@ -3459,19 +3455,22 @@ exit 86
                 self.assertEqual(result.stdout, output)
                 self.assertIn(b'Error: ' + message + b'\n', result.stderr)
                 if stage == 'publish':
-                    self.assertIn(b'sweep vetoed\n', result.stderr)
+                    self.assertEqual(b'sweep vetoed\n' in result.stderr, fault != 'close')
                     self.assertEqual((root / 'record').read_bytes(), os.fsencode(media) + b'\n')
+                    if fault.endswith('close'):
+                        expected = b'0\n' if fault == 'close' else b'73\n'
+                        self.assertEqual((root / 'close-attempt').read_bytes(), expected)
+                        self.assertIn(b'Warning: unable to close the private command output.\n', result.stderr)
                     if fault.startswith('replaced'):
                         held = (root / 'held').stat()
                         self.assertEqual((root / 'created').read_bytes(), f'{held.st_dev}:{held.st_ino}\n'.encode())
                         self.assertFalse(os.path.samestat(held, receipt.stat()))
                         self.assertEqual(receipt.read_bytes(), os.fsencode(root / 'destination/clip.mkv') + b'\n')
-                        if fault == 'replaced-close':
-                            self.assertEqual((root / 'close-attempt').read_bytes(), b'refused\n')
-                            self.assertIn(b'unable to close the private command output.', result.stderr)
                     else:
                         self.assertIn(b'local recovery location before use: ' + os.fsencode(media), result.stderr)
-                        if fault == 'directory':
+                        if fault == 'close':
+                            self.assertFalse(os.path.lexists(receipt))
+                        elif fault == 'directory':
                             self.assertTrue(receipt.is_dir())
                         elif fault == 'alias':
                             self.assertTrue(receipt.samefile(media))
@@ -3670,6 +3669,7 @@ require_install_tree_commands"""
             ('progress-monitor.sh', 'main', 2,
              b'Usage: actor LOG_FILE WORKER_PID RESULT_FILE PROFILE OUTPUT_DIR [WORKER_START_TIME]\n'),
             ('progress-monitor.sh', 'main input 1 result video . 1_2', 2, b'Error: invalid worker start time.\n'),
+            ('progress-monitor.sh', 'main input 1 result video . 012345', 2, b'Error: invalid worker start time.\n'),
             ('packaging/install-tree.sh', 'main', 2, b'Usage: actor DESTDIR VERSION PRIVATE_DIR\n'),
             ('packaging/install-tree.sh', 'main / 1.0.0 /usr/lib/app', 2,
              b'Error: DESTDIR must be an absolute canonical staging path.\n'),
@@ -6306,9 +6306,7 @@ exit "$2"
 
     def test_gui_cleanup_survives_lost_warning_output(self):
         """A warning cannot interrupt either child shutdown or private URL removal."""
-        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
-        self.assertTrue(source.endswith('main "$@"\n'))
-        (self.root / 'gui-functions.sh').write_text(source.removesuffix('main "$@"\n'), encoding='utf-8')
+        (self.root / 'gui-functions.sh').write_text(gui_dialog_functions(), encoding='utf-8')
         actor = r'''
 source ./gui-functions.sh
 TEMP_DIR=$1
@@ -6364,7 +6362,6 @@ exit 7
         tracks = r'''
 source ./gui-functions.sh
 TEMP_DIR=$1 fault=$2 SCRIPT_DIR=$3 RUNTIME_TMPDIR=$PWD
-source "$SCRIPT_DIR/private-process-signals.sh"
 ARTE_CATALOG_FILE=$TEMP_DIR/catalogue.json ARTE_SELECTION_FILE=$TEMP_DIR.handoff
 LOG_FILE=$TEMP_DIR/live.log PGID_FILE=$TEMP_DIR/pgid WORKER_IDENTITY_TOKEN=$TEMP_DIR/identity
 exec 3>&1
@@ -6570,6 +6567,11 @@ rm() {
     if [[ $# == 3 && $1 == -f && $2 == -- && $3 == "$TEMP_DIR"/session-diagnostic.* ]]; then
         [[ -f $3 ]] || exit 81
         printf 'unlink\n' >&3
+        if [[ $fault == append-lf ]]; then
+            command rm "$@" || exit 97
+            [[ ! -e $3 ]] || exit 98
+            return 0
+        fi
         return 73
     fi
     command rm "$@"
@@ -6625,6 +6627,11 @@ tail() {
     fi
     command tail "$@" || exit 82
     case $fault:$path in
+        append-lf:"$TEMP_DIR"/session-diagnostic.*)
+            # Refuse the final open after the diagnostic bytes have been written.
+            command mv -- "$LOG_FILE" "$STATE_DIR/observed" || exit 96
+            mkdir -- "$LOG_FILE" || exit 97
+            return 0 ;;
         extra:"$TEMP_DIR"/log-final-payload.*)
             printf 'unexpected bytes\n' || exit 90
             printf 'extra\n' >&3
@@ -6678,10 +6685,10 @@ case $fault in
         trap 'handle_gui_signal 143' TERM
         retain_sanitized_log
         exit 96 ;;
-    append | copy | bound | late | measure | malformed | oversize | trim | exact)
+    append | append-lf | copy | bound | late | measure | malformed | oversize | trim | exact)
         append_session_diagnostic "$STATE_DIR/input" 'Monitor diagnostic:'
         printf 'dialog\n'
-        cp -- "$LOG_FILE" "$STATE_DIR/observed"
+        [[ $fault == append-lf ]] || cp -- "$LOG_FILE" "$STATE_DIR/observed"
         LOG_RETENTION_ATTEMPTED=true ;;
     *)
         retain_sanitized_log_impl
@@ -6703,7 +6710,7 @@ exit 7
         sizes = {'prefix': 'open', 'extra': 'assembled', 'nul': 'assembled', 'grown': 'final'}
         bounds = ('measure', 'malformed', 'oversize', 'trim')
         interrupted = ('interrupt-copy', 'interrupt-filter', 'interrupt-filter-twice')
-        for fault in ('normal', 'pattern', 'append', 'copy', 'bound', 'late', 'exact',
+        for fault in ('normal', 'pattern', 'append', 'append-lf', 'copy', 'bound', 'late', 'exact',
                       *bounds, *sizes, *warnings, *interrupted):
             with self.subTest(fault=fault):
                 state = self.root / fault
@@ -6755,6 +6762,10 @@ exit 7
                 elif fault == 'late':
                     self.assertEqual((result.stdout, result.stderr), (b'late\nunlink\ndialog\n', b''))
                     self.assertEqual((state / 'observed').read_bytes(), b'diagnostic\n\nMonitor diagnostic:\nKEPT\n\n')
+                elif fault == 'append-lf':
+                    self.assertEqual(result.stdout, b'unlink\ndialog\n')
+                    self.assertEqual(result.stderr, b'Warning: unable to append a private session diagnostic.\n')
+                    self.assertEqual((state / 'observed').read_bytes(), b'diagnostic\n\nMonitor diagnostic:\nxxxxxxxxxx')
                 elif fault in ('append', 'exact'):
                     self.assertEqual((result.stdout, result.stderr), (b'unlink\ndialog\n', b''))
                     data = b'x' * (65536 if fault == 'exact' else 10)
