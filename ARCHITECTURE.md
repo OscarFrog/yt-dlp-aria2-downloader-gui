@@ -934,6 +934,9 @@ If the final `waitpid` fails while the child is still owned, one consuming
 ownership immediately. A missing status is a supervision failure (69),
 subject to the existing precedence of cancellation, mask failure and expiry.
 No signal or new session lookup follows a collection failure.
+After the command fork, a mask or collection failure can occur even if the
+command has already run. Its diagnostic distinguishes that possibility from
+a refusal during the capability probe.
 
 Monotonic TERM/KILL deadlines govern timed commands. A failed polling sleep
 falls back to a delay without descriptors. If both delays fail, the helper

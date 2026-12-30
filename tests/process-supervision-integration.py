@@ -4938,7 +4938,9 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                 else:
                     fallback.assert_not_called()
                 if case == 'lost status':
-                    self.assertIn(f'cause=OSError errno={errno.ECHILD}', errors.getvalue())
+                    self.assertEqual(errors.getvalue(),
+                                     'Error: process supervision failed. The command may have run. '
+                                     f'cause=OSError errno={errno.ECHILD}\n')
                 else:
                     self.assertEqual(errors.getvalue(), '')
                 observation = mock.call(os.P_PID, 42000, os.WEXITED | os.WNOHANG | os.WNOWAIT)
@@ -5091,10 +5093,12 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                 diagnostic = errors.getvalue()
                 if case == 'mask and wait':
                     self.assertEqual(diagnostic,
-                                     'Error: required Linux process supervision capabilities are unavailable. '
+                                     'Error: process supervision failed. The command may have run. '
                                      f'cause=PermissionError errno={errno.EPERM}\n')
                 elif missing or expected == 69:
-                    self.assertIn(f'cause=OSError errno={errno.ECHILD if missing else errno.EIO}', diagnostic)
+                    self.assertEqual(diagnostic,
+                                     'Error: process supervision failed. The command may have run. '
+                                     f'cause=OSError errno={errno.ECHILD if missing else errno.EIO}\n')
                     self.assertNotIn('private', diagnostic)
                     self.assertNotIn('secondary', diagnostic)
                 else:
@@ -5127,7 +5131,7 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                     patches.enter_context(mock.patch.object(os, 'fork', fork))
                     patches.enter_context(mock.patch.object(signal, 'pidfd_send_signal', send))
                     report = patches.enter_context(mock.patch.object(
-                        module, 'report_capability_error', wraps=module.report_capability_error))
+                        module, 'report_supervision_error', wraps=module.report_supervision_error))
                     if failure == 'procfs':
                         patches.enter_context(denied_procfs_enumeration(denied))
                     else:
@@ -10318,7 +10322,7 @@ sys.exit(module.supervise([sys.executable, '-c', 'raise SystemExit(83)'],
                     expected = b'restore\n' + expected
                 self.assertEqual(out, expected)
                 if phase == 'live-fault':
-                    self.assertEqual(err, b'Error: required Linux process supervision capabilities are unavailable. '
+                    self.assertEqual(err, b'Error: process supervision failed. The command may have run. '
                                           b'cause=PermissionError errno=1\n')
                 else:
                     self.assertEqual(err, b'')

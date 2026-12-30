@@ -281,7 +281,7 @@ def probe_owned_child() -> None:
                 raise OSError('unable to retain the supervision probe status')
 
 
-def report_capability_error(error: Exception) -> None:
+def report_supervision_error(error: Exception, *, after_fork: bool) -> None:
     """Expose a bounded failure category, never exception text or private data."""
     kinds = (PermissionError, ProcessLookupError, FileNotFoundError,
              UnicodeDecodeError, AttributeError, IndexError, ValueError, OSError)
@@ -292,8 +292,9 @@ def report_capability_error(error: Exception) -> None:
     stream = sys.stderr
     if stream is None:
         return
-    message = ('Error: required Linux process supervision capabilities are unavailable. '
-               f'cause={kind} errno={number}\n')
+    reason = ('process supervision failed. The command may have run.' if after_fork
+              else 'required Linux process supervision capabilities are unavailable.')
+    message = f'Error: {reason} cause={kind} errno={number}\n'
     try:
         if stream is sys.__stderr__:
             # A buffered write to a broken pipe can turn status 69 into 120
@@ -333,7 +334,7 @@ def capability_status() -> int:
     try:
         check_capabilities()
     except (AttributeError, OSError, ValueError, IndexError) as error:
-        report_capability_error(error)
+        report_supervision_error(error, after_fork=False)
         return 69
     return 0
 
@@ -506,12 +507,12 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
         result = collect_exit_status(pid)
     except OSError as error:
         if mask_failure is None:
-            report_capability_error(error)
+            report_supervision_error(error, after_fork=True)
         result = 69
     if requested:
         return 128 + requested
     if mask_failure is not None:
-        report_capability_error(mask_failure)
+        report_supervision_error(mask_failure, after_fork=True)
         return 69
     if timed_out:
         return 137 if kill_sent else 124
