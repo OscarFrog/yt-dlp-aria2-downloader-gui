@@ -3866,6 +3866,9 @@ The automated suite checks, among other things:
   validation and canonicalization, status 1 from reading `current`, inspecting
   `previous` and replaying the journal, and unchanged output variables.
   A searchable directory with no journal must still return success on replay.
+  Acquire a pre-existing runtime update lock with mode 0640 and require its
+  repair to 0600. Refuse missing descriptor or name metadata independently
+  and matching malformed identities.
   Make the metadata read return the expected identity but fail after
   opening the runtime update lock, setting permissions and acquiring it.
   Also replace the named file after acquisition. Require status 73, a

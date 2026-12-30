@@ -523,17 +523,17 @@ release_runtime_lock() {
 runtime_lock_identity_is_safe() {
     local require_mode=$1
     local fd_path="/proc/${BASHPID}/fd/${LOCK_FD}"
-    local fd_owner=''
+    local fd_fields=''
     local fd_mode=''
     local fd_identity=''
     local path_identity=''
 
     [[ -n ${LOCK_FD} && -f ${fd_path} ]] || return 1
-    fd_owner=$(LC_ALL=C stat -Lc '%u' -- "${fd_path}" 2>/dev/null) || return 1
-    fd_mode=$(LC_ALL=C stat -Lc '%a' -- "${fd_path}" 2>/dev/null) || return 1
-    fd_identity=$(LC_ALL=C stat -Lc '%d:%i' -- "${fd_path}" 2>/dev/null) || return 1
-    [[ ${fd_identity} =~ ^[0123456789]+:[0123456789]+$ ]] || return 1
-    [[ ${fd_owner} == "${EUID}" ]] || return 1
+    fd_fields=$(LC_ALL=C stat -Lc '%u:%a:%d:%i' -- "${fd_path}" 2>/dev/null) || return 1
+    # An existing lock can need repair. Enforce the mode only after chmod.
+    [[ ${fd_fields} =~ ^${EUID}:([^:]*):([0123456789]+:[0123456789]+)$ ]] || return 1
+    fd_mode=${BASH_REMATCH[1]}
+    fd_identity=${BASH_REMATCH[2]}
     [[ ${require_mode} != true || ${fd_mode} == 600 ]] || return 1
 
     [[ ! -L ${LOCK_FILE} && -f ${LOCK_FILE} ]] || return 1
