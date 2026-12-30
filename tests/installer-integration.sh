@@ -4007,6 +4007,8 @@ for label, samples, expected_member in (
     ("cut-session", [stat_prefix + "10"], None),
     ("short", [stat_prefix + "10\n"], None),
     ("wrong-pid", ["315" + live[3:]], None),
+    # Splitting the whole line would yield 20 fields and a plausible foreign SID.
+    ("missing-separator", ["314 (worker 101 102" + stat_tail], None),
     ("invalid-start", [live[:-3] + "bad\n"], None),
     ("reap-member", [reaping, live], True),
     ("reap-removed", [reaping, FileNotFoundError()], False),

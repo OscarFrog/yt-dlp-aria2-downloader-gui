@@ -3145,6 +3145,7 @@ The automated suite checks, among other things:
   or changed session must prevent delivery without any numeric fallback.
   Simulate a cut SID, a missing start tick, a mismatched PID and malformed
   ticks alongside intact foreign and local members with a multiline name.
+  Reject a missing name separator even when the whole line looks like 20 fields.
   A short record must never establish that the group is empty. ESRCH and
   the kernel reap tuple share a single retry. Check the observed calls and
   file closure for confirmation, disappearance and repeated uncertainty.
