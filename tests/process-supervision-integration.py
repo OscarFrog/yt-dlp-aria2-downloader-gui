@@ -317,13 +317,20 @@ class ObservationFailureTests(unittest.TestCase):
         # All three polls precede the grace deadline. Only a CONT after
         # the request forces KILL, even before the first delivery. Repeat
         # it while the session is live, including after an accepted KILL.
-        for phase, expected in (('before', [hup]), ('pending', [kill, kill, kill]),
-                                ('during', [hup, kill, kill])):
+        # A timeout TERM alone does not turn CONT into a force request.
+        for phase, timeout, status, expected in (
+                ('before', 10, 129, [hup]),
+                ('pending', 10, 129, [kill, kill, kill]),
+                ('during', 10, 129, [hup, kill, kill]),
+                ('timeout', 1, 124, [signal.SIGTERM])):
             handlers, deliveries = {}, []
 
             def active(session):
                 self.assertEqual(session, pid)
-                if census.call_count == 1:
+                if phase == 'timeout':
+                    if census.call_count == 2:
+                        handlers[cont](cont, None)
+                elif census.call_count == 1:
                     if phase == 'before':
                         handlers[cont](cont, None)
                     handlers[hup](hup, None)
@@ -349,7 +356,7 @@ class ObservationFailureTests(unittest.TestCase):
                   mock.patch.object(module, 'session_alive', side_effect=active) as census,
                   mock.patch.object(module, 'signal_starting_child') as direct,
                   mock.patch.object(module, 'signal_session', side_effect=deliver)):
-                self.assertEqual(module.supervise(['unused-command'], 10, 1), 129)
+                self.assertEqual(module.supervise(['unused-command'], timeout, 1), status)
                 self.assertEqual(deliveries, [(poll, pid, number, False) for poll, number in enumerate(expected)])
                 self.assertEqual((census.call_count, pause.call_count), (4, 3))
                 direct.assert_not_called()
@@ -681,6 +688,37 @@ class ObservationFailureTests(unittest.TestCase):
                 if opened:
                     expected.append(mock.call.close(912))
                 self.assertEqual(calls.mock_calls, expected)
+
+    def test_session_signal_rechecks_each_member_after_pidfd_open(self):
+        module = ProcessTests.supervisor_module()
+        pids = (102, 103, 104, 105)
+        paths = [Path(f'/fixture/{pid}/stat') for pid in pids]
+        handles = (912, 913, 914, 915)
+        member = ['S', '101', '101', '101', *(['0'] * 15), '15']
+        # After the first accepted send, one member leaves the session and
+        # another PID is reused. Both changes leave valid decimal fields.
+        moved = [*member[:2], '103', '103', *member[4:]]
+        reused = [*member[:19], '16']
+        subgroup = [*member[:2], '105', '101', *member[4:19], '17']
+        calls = mock.Mock()
+        calls.pidfd_open.side_effect = handles
+        # A state change preserves identity. The last send fails, so the
+        # first success must survive both skipped members and the failure.
+        running = ['R', *member[1:]]
+        calls.identity.side_effect = [member, running, member, moved, member, reused, subgroup, subgroup]
+        calls.pidfd_send_signal.side_effect = [None, ProcessLookupError()]
+        with (mock.patch.object(module, 'process_paths', return_value=paths),
+              mock.patch.object(module, 'process_stat', calls.identity),
+              mock.patch.object(module, 'os', calls), mock.patch.object(module, 'signal', calls)):
+            self.assertIs(module.signal_session(101, signal.SIGTERM), True)
+
+        expected = []
+        for pid, path, fd in zip(pids, paths, handles, strict=True):
+            expected.extend((mock.call.identity(path), mock.call.pidfd_open(pid), mock.call.identity(path)))
+            if pid in (102, 105):
+                expected.append(mock.call.pidfd_send_signal(fd, signal.SIGTERM))
+            expected.append(mock.call.close(fd))
+        self.assertEqual(calls.mock_calls, expected)
 
     def test_hls_retry_barrier_owns_accepted_connection_through_admission(self):
         module = ProcessTests.hls_witness_module()

@@ -5492,12 +5492,22 @@ With a controlled clock, inject CONT before HUP, after HUP but before
 delivery, and during the first delivery. Require HUP alone, immediate
 KILL, and HUP followed by KILL, respectively. Check each subsequent
 poll while the session is live and require status 129 in all three cases.
+With no cancellation, deliver CONT during the timeout grace period.
+Require TERM alone and status 124 when the session stops before expiry.
 
 At registration, replay an accepted timeout TERM to descendants only.
 Include the leader if the direct send failed or the grace period expired.
 Inject a fresh TERM or HUP during the direct send and check both the
 leader and the descendant, the signal delivered and status 143 or 129.
 A failed descriptor close must not change which targets receive a signal.
+
+After one accepted send, change the next member's session ID and the
+following member's start time between observation and revalidation.
+Keep both values decimal. A change of process state alone must still
+allow the first send. Check each path again after opening its pidfd,
+skip both changed identities and attempt TERM for a later member in a
+different process group. Fail that last send and require the first
+success to stand. Check that all four descriptors are closed.
 
 The force path requires Linux pidfds and Python's `os.pidfd_open` and
 `signal.pidfd_send_signal`. Entry admission actually probes pidfd open and
