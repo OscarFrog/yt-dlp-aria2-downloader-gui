@@ -8111,6 +8111,8 @@ task_reads=0
 if [[ $scenario == member-pid ]]; then
     # A second terminal process has the same start time and its own complete task list.
     write_state 900000002 Z peer 900000002
+elif [[ $scenario == misplaced-row ]]; then
+    write_state 900000002 S $'peer)\nname' 900000002
 fi
 if [[ $scenario == foreign* ]]; then
     write_state 900000003 S $'other)\nname' 900000003
@@ -8157,6 +8159,7 @@ mapfile() {
         comm=fixture
         [[ $scenario != zombie && $scenario != directory-only ]] || comm=$'a) Z\nthread'
         case $scenario in
+            misplaced-row) : ;;  # Keep the original member alive.
             member-ticks) write_state 900000001 Z "$comm" "$fixture_session" 1_7 ;;
             missing-tasks)
                 write_state 900000001 Z "$comm"
@@ -8188,6 +8191,13 @@ mapfile() {
                 task_stat[0]=${task_stat[0]%$'\n'}
                 ;;
         esac
+    fi
+    if [[ $scenario == misplaced-row && ${*: -1} == process_stat &&
+        ${process_path:-${process_dir:-}/stat} == "$FIXTURE_ROOT/900000001/stat" ]]; then
+        [[ ${process_stat[0]} == "900000001 (fixture) S 0 $fixture_session $fixture_session "* ]] || exit 111
+        builtin mapfile "$@" <900000002/stat || exit 112
+        [[ ${process_stat[0]} == $'900000002 (peer)\nname) S 0 900000002 900000002 '* ]] || exit 113
+        printf '%s' "$scenario" >injected || exit 114
     fi
     if [[ $scenario == member-pid && ${*: -1} == process_stat &&
         ${process_path:-${process_dir:-}/stat} == "$FIXTURE_ROOT/900000001/stat" ]]; then
@@ -8281,7 +8291,7 @@ printf '%s\n' "$status"
         for label, (probe, suffix, retained, released) in cases.items():
             self.assertEqual(probe.count('for observation in 1 2; do'), 1)
             faults = ('split', 'task-split', 'leader-split', 'short', 'short-task', 'live-task',
-                      'task-read', 'leader-read', 'leader-short', 'member-pid', 'task-pid', 'leader-pid',
+                      'task-read', 'leader-read', 'leader-short', 'member-pid', 'misplaced-row', 'task-pid', 'leader-pid',
                       'member-ticks', 'task-ticks', 'changed-ticks',
                       'bad-sid', 'negative-sid', 'padded-sid', 'double-zero-sid', 'missing-tasks', 'lost-tasks')
             foreign = ('foreign', 'foreign-zero', 'foreign-ticks', 'foreign-zero-ticks')

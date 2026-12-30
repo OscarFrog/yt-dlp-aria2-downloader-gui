@@ -1329,12 +1329,12 @@ download_group_has_live_member() {
             IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || return 0
             ((${#process_fields[@]} > 19)) || return 0
             [[ ${process_fields[3]} =~ ^(0|[123456789][0123456789]*)$ ]] || return 0
-            [[ ${process_fields[3]} == "${session_id}" ]] || continue
-            [[ ${process_fields[19]} =~ ^[0123456789]+$ ]] || return 0
-            [[ ${process_fields[0]} == Z || ${process_fields[0]} == X ]] || return 0
             process_pid=${process_path%/stat}
             process_pid=${process_pid##*/}
             [[ ${process_stat[0]} == "${process_pid} ("*") "* ]] || return 0
+            [[ ${process_fields[3]} == "${session_id}" ]] || continue
+            [[ ${process_fields[19]} =~ ^[0123456789]+$ ]] || return 0
+            [[ ${process_fields[0]} == Z || ${process_fields[0]} == X ]] || return 0
             # shellcheck disable=SC2310 # Any live task or uncertain read vetoes cleanup.
             process_threads_are_quiescent "${process_pid}" "${process_fields[19]}" || return 0
             members+="${process_path}:${process_fields[19]} "
@@ -1962,18 +1962,18 @@ except OSError:
                             inventory_self_seen=true
                             continue
                         fi
+                        process_pid=${process_path%/stat}
+                        process_pid=${process_pid##*/}
                         process_fields=()
                         if ! IFS=" " read -r -a process_fields <<<"${process_stat[0]##*) }" \
                             || ((${#process_fields[@]} <= 19)) \
-                            || [[ ! ${process_fields[3]} =~ ^(0|[123456789][0123456789]*)$ ]]; then
+                            || [[ ! ${process_fields[3]} =~ ^(0|[123456789][0123456789]*)$ ]] \
+                            || [[ ${process_stat[0]} != "${process_pid} ("*") "* ]]; then
                             group_member_alive=true
                             break
                         fi
                         [[ ${process_fields[3]} == "$$" ]] || continue
-                        process_pid=${process_path%/stat}
-                        process_pid=${process_pid##*/}
-                        if [[ ${process_stat[0]} != "${process_pid} ("*") "* ]] \
-                            || [[ ! ${process_fields[19]} =~ ^[0123456789]+$ ]] \
+                        if [[ ! ${process_fields[19]} =~ ^[0123456789]+$ ]] \
                             || [[ ${process_fields[0]} != Z && ${process_fields[0]} != X ]]; then
                             group_member_alive=true
                             break

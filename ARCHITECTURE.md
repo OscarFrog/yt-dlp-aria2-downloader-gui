@@ -1112,8 +1112,10 @@ keep a session alive. An incomplete record for a still-present process or
 a failed field split vetoes cleanup even if some fields look usable.
 Before comparing session IDs as strings, the Bash inventories require ASCII
 decimal digits with no leading zero except for the single value 0. An
-ambiguous SID also vetoes GUI leader retirement. A valid foreign SID excludes
-the process without consulting its start ticks. For session members, the
+ambiguous SID also vetoes GUI leader retirement. On each pass, all three
+readers check that the record starts with the PID of the scanned directory
+and a parenthesized name before excluding a process by SID. A valid foreign
+SID then excludes the process before any tick check. For session members, the
 process and each thread must supply decimal start ticks even when repeated
 reads agree. The engine skips individual delivery and escalation for a
 member whose start ticks are malformed.
