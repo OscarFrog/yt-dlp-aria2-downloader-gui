@@ -9223,7 +9223,8 @@ verdict=$3
 setsid() {
     case $case_name in
         absent|absent-both) : ;;
-        other) printf '0\n' >"$PGID_FILE" ;;
+        # A wrong PID of the right width must fail the content check alone.
+        other) printf '%0*d\n' "${#BASHPID}" 0 >"$PGID_FILE" ;;
         extra) printf '%s\nextra\n' "$BASHPID" >"$PGID_FILE" ;;
         *) printf '%s\n' "$BASHPID" >"$PGID_FILE" ;;
     esac
@@ -9240,7 +9241,8 @@ stop_worker() {
     wait -p child "$WORKER_PID" || result=$?
     [[ ${child:-} == "$WORKER_PID" ]] || exit 92
     [[ $case_name == missing ]] || WAITED_WORKER_STATUS=$result
-    [[ $case_name != uncertain ]]
+    [[ $case_name != uncertain ]] || return 1
+    WORKER_PID=''
 }
 gui_cleanup_warning() { :; }
 show_success_dialog() { printf 'ok %s\n' "$1"; }

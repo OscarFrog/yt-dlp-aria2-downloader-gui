@@ -3800,21 +3800,19 @@ run_progress_dialog() {
         exit 1
     fi
 
-    if [[ -z ${worker_status} ]]; then
+    # shellcheck disable=SC2310
+    if [[ -z ${worker_status} ]] && ! wait_for_worker_exit 100; then
         # shellcheck disable=SC2310
-        if wait_for_worker_exit 100; then
-            worker_status=${WAITED_WORKER_STATUS}
-        else
-            # shellcheck disable=SC2310
-            if ! stop_worker; then
-                gui_cleanup_warning 'worker shutdown could not be confirmed after the progress dialog closed.'
-            fi
-            show_error_with_log \
-                'Download failed' \
-                "Worker shutdown could not be confirmed within the time limit. ${DESTINATION_RETRY_ADVICE}"
-            exit 1
+        if ! stop_worker; then
+            gui_cleanup_warning 'worker shutdown could not be confirmed after the progress dialog closed.'
         fi
+        show_error_with_log \
+            'Download failed' \
+            "Worker shutdown could not be confirmed within the time limit. ${DESTINATION_RETRY_ADVICE}"
+        exit 1
     fi
+    # Keep a status already reconciled after cancellation.
+    worker_status=${worker_status:-${WAITED_WORKER_STATUS}}
 
     if [[ -z ${worker_status} ]]; then
         show_error_with_log 'Download failed' "The download worker exit status is unavailable. ${DESTINATION_RETRY_ADVICE}"
