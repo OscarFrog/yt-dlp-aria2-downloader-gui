@@ -2449,6 +2449,9 @@ result publication. An earlier command can also fail with status 1.
 After the result link succeeds, require its publication receipt, one
 completion message naming the physical output path, a nonempty regular file
 at that path without following a symlink, and no cancellation info log.
+Repeat with video ending before the expected audio end. Both cases must
+preserve the exact media bytes. Only the video case must include the
+warning about the unverified final frames in the completion message.
 Check the simulated monitor exit (141)
 and the dialog exit after progress EOF (1) in separate, freshly emptied
 private receipts. Each must contain exactly one line. The GUI must return

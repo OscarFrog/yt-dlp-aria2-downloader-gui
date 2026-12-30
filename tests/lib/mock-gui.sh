@@ -134,7 +134,7 @@ PY_GUI_FAILURE
 
 # Each profile has its own capture of the completion question.
 assert_gui_profile_completion() {
-    local question_log=$1 warning=${2:-}
+    local question_log=$1 warning=${2:-} expected_path=${3:-}
     local media="${OUTPUT_DIR}/Mock media [abc123].webm"
     local resolved option expected='The download is complete.'
     local -a arguments=() texts=()
@@ -143,6 +143,9 @@ assert_gui_profile_completion() {
     assert_file_text_lf "${media}" 'mock media payload' \
         'The GUI changed the completed media.' 'Cannot compare the completed media'
     resolved=$(realpath -e -- "${media}") || test_error 'Cannot resolve the completed media.'
+    if [[ -n ${expected_path} ]]; then
+        assert_equals "${expected_path}" "${resolved}" 'Published media path after cancellation'
+    fi
     if [[ -n ${warning} ]]; then
         expected+=$'\n\n'"${warning}"
     fi
