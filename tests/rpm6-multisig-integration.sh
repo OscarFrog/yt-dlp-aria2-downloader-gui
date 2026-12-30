@@ -710,6 +710,7 @@ package_id = f'{name}:0:{version}:{arch}'
 prefix = r'''set -Eeuo pipefail
 umask 077
 readonly fixture_dir=$1 fixture_fingerprint=$2 fixture_id=$3
+shift 3  # The helper itself takes no arguments.
 export TMPDIR=${fixture_dir}
 system_keyring=${fixture_dir}/system-keyring
 events=${fixture_dir}/events
@@ -849,7 +850,8 @@ if body.count(checksig) != 1:
     raise AssertionError('RPM checksum verification call is not uniquely located')
 legacy_body = body.replace(checksig, '--define "_pkgverify_level digest" ' + checksig, 1)
 require_refusal(run('unsigned-legacy-policy', unsigned, implementation=legacy_body),
-                [], 'explicit signature presence did not reject an unsigned RPM')
+                [], 'explicit signature presence did not reject an unsigned RPM',
+                'bootstrap package has no OpenPGP signature')
 legacy_without_presence = legacy_body[:presence_start] + legacy_body[presence_end:]
 observed = run('mutant-presence', unsigned, implementation=legacy_without_presence)
 if observed[0].returncode or observed[1] != ['verify', 'system-import', 'dnf']:

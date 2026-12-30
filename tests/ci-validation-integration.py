@@ -2653,6 +2653,38 @@ class ProcessExitObservationTests(unittest.TestCase):
 class VersionBoundaryTests(unittest.TestCase):
     """Replay real workflow scripts with inert remote-read fixtures, never GitHub."""
 
+    def test_fedora_media_cleans_only_an_allocated_workspace(self):
+        # Exercise the entry point with a fixed platform and no package tools.
+        fixture = r"""
+source() { [[ $1 == /etc/os-release ]] || exit 97; ID=fedora VERSION_ID=45; }
+uname() { printf '%s\n' x86_64; }
+rpm() { printf '%s\n' x86_64; }
+mktemp() {
+    [[ $1 == -d ]] || exit 74
+    printf '%s\n' "$TMPDIR/bootstrap"
+    [[ $FAIL != allocation ]] || return 72
+    [[ ! -e $TMPDIR/bootstrap ]] || exit 74
+    /usr/bin/mkdir -- "$TMPDIR/bootstrap"
+}
+mkdir() { return 73; }
+rm() {
+    [[ $* == "-rf -- $TMPDIR/bootstrap" ]] || exit 75
+    /usr/bin/rmdir -- "$TMPDIR/bootstrap"
+}
+builtin source "$0"
+"""
+        for failure, status in (("allocation", 72), ("setup", 73)):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                decoy = Path(tmp) / "bootstrap"
+                if failure == "allocation":
+                    # An unsuccessful allocator can still print a path we do not own.
+                    decoy.mkdir()
+                result = subprocess.run(["/usr/bin/bash", "--norc", "-c", fixture, PROJECT / "scripts/ci-fedora-media.sh"],
+                                        env={"PATH": tmp, "TMPDIR": tmp, "FAIL": failure},
+                                        capture_output=True, timeout=5, check=False)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (status, b"", b""))
+                self.assertEqual(list(Path(tmp).iterdir()), [decoy] if failure == "allocation" else [])
+
     def test_release_rpm_inventory_preserves_and_sorts_one_nevra_per_line(self):
         step = self.step("release.yml", "Record resolved release dependency versions")
         lines = [line.strip() for line in step.splitlines() if "rpm -qa" in line]
@@ -2844,12 +2876,20 @@ exit 71
                     executable.write_text(stub, encoding="ascii")
                     executable.chmod(0o700)
                 source = self.step(workflow, step_name)
-                p = subprocess.run(["/usr/bin/bash", "-c", source], cwd=root,
+                p = subprocess.run(["/usr/bin/bash", "--norc", "-c", source], cwd=root,
                                    env={"PATH": tmp, "TRACE": str(trace), "RUNNER_TEMP": tmp},
                                    capture_output=True, timeout=2, check=False)
                 self.assertEqual(p.returncode, 71, step_name)
                 self.assertTrue(trace.is_file() and trace.read_bytes() == expected,
                                 "unexpected provisioning trace")
+
+    def test_fedora_media_refuses_arguments_before_provisioning(self):
+        for argument in ("--help", ""):
+            with self.subTest(argument=argument), tempfile.TemporaryDirectory() as empty:
+                result = subprocess.run(["/usr/bin/bash", "--", PROJECT / "scripts/ci-fedora-media.sh", argument],
+                                        env={"PATH": empty}, capture_output=True, timeout=5, check=False)
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (64, b"", b"Usage: scripts/ci-fedora-media.sh\n"))
 
     def test_fedora_media_identity_tracks_installed_rpm_and_rejects_substitution(self):
         source = (PROJECT / "scripts/ci-fedora-media.sh").read_text()
@@ -2868,7 +2908,8 @@ rpm() {
   [[ $# == 5 && $1 == -qf && $2 == --qf && $4 == -- &&
      ( $5 == "$CHECK_BIN/ffmpeg" || $5 == "$CHECK_BIN/ffprobe" ) ]] || return 83
   case $3 in
-    '%{NAME}') printf '%s' "$PKG" ;;
+    '%{NAME}')
+      if [[ $5 == "$CHECK_BIN/ffprobe" ]]; then printf '%s' "$PROBE_PKG"; else printf '%s' "$PKG"; fi ;;
     '%{NEVRA}') printf 'ffmpeg-10.2-1.fc45.x86_64' ;;
     '%{VERSION}') printf '10.2' ;;
     *) return 83 ;;
@@ -2881,27 +2922,33 @@ dnf() {
 }
 verify_media
 """
-            for pkg, origin, version, status, probes in (
-                    ("ffmpeg", "rpmfusion-free", "10.2", 0, b"ffmpeg\nffprobe\n"),
-                    ("ffmpeg", "rpmfusion-free-updates", "10.2", 0, b"ffmpeg\nffprobe\n"),
-                    ("ffmpeg-free", "updates", "10.2", 65, b""),
-                    ("ffmpeg-free", "rpmfusion-free", "10.2", 65, b""),
-                    ("ffmpeg", "rpmfusion-free-updates-testing", "10.2", 65, b""),
-                    ("ffmpeg", "rpmfusion-free", "10.20", 65, b"ffmpeg\n")):
-                with self.subTest(pkg=pkg, origin=origin, version=version):
+            wrong_package = "Error: {} comes from RPM package ffmpeg-free, expected ffmpeg.\n"
+            both = ("ffmpeg", "ffprobe")
+            for pkg, probe_pkg, origin, version, probes, verified, error in (
+                    ("ffmpeg", "ffmpeg", "rpmfusion-free", "10.2", b"ffmpeg\nffprobe\n", both, ""),
+                    ("ffmpeg", "ffmpeg", "rpmfusion-free-updates", "10.2", b"ffmpeg\nffprobe\n", both, ""),
+                    ("ffmpeg-free", "ffmpeg-free", "updates", "10.2", b"", (), wrong_package.format("ffmpeg")),
+                    ("ffmpeg-free", "ffmpeg-free", "rpmfusion-free", "10.2", b"", (), wrong_package.format("ffmpeg")),
+                    ("ffmpeg", "ffmpeg-free", "rpmfusion-free", "10.2", b"ffmpeg\n", ("ffmpeg",),
+                     wrong_package.format("ffprobe")),
+                    ("ffmpeg", "ffmpeg", "rpmfusion-free-updates-testing", "10.2", b"", (),
+                     "Error: unapproved origin for ffmpeg-10.2-1.fc45.x86_64: rpmfusion-free-updates-testing\n"),
+                    ("ffmpeg", "ffmpeg", "rpmfusion-free", "10.20", b"ffmpeg\n", (),
+                     "Error: ffmpeg reports 10.20-1.fc45, RPM version is 10.2.\n")):
+                with self.subTest(pkg=pkg, probe_pkg=probe_pkg, origin=origin, version=version):
                     journal = root / "probes"
                     journal.write_bytes(b"")
-                    env = dict(os.environ, PKG=pkg, ORIGIN=origin, VERSION=version, CHECK_BIN=str(root),
-                               PATH=str(root) + os.pathsep + os.defpath, CHECK_TOOLS=str(journal))
+                    env = dict(os.environ, PKG=pkg, PROBE_PKG=probe_pkg, ORIGIN=origin, VERSION=version,
+                               CHECK_BIN=str(root), PATH=str(root) + os.pathsep + os.defpath, CHECK_TOOLS=str(journal))
                     result = subprocess.run(["bash", "-c", body + fixture], env=env, timeout=5,
                                             capture_output=True, text=True)
-                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertEqual(result.returncode, 65 if error else 0, result.stderr)
+                    self.assertEqual(result.stderr, error)
                     self.assertEqual(journal.read_bytes(), probes)
-                    if status == 0:
-                        self.assertEqual(result.stdout.splitlines(), [
-                            f"{tool}: 10.2-1.fc45; RPM ffmpeg-10.2-1.fc45.x86_64; repository {origin}"
-                            for tool in ("ffmpeg", "ffprobe")
-                        ])
+                    self.assertEqual(result.stdout.splitlines(), [
+                        f"{tool}: 10.2-1.fc45; RPM ffmpeg-10.2-1.fc45.x86_64; repository {origin}"
+                        for tool in verified
+                    ])
 
     def test_pinned_engine_installation_preserves_hashes_and_pip_failure(self):
         lock = "scripts/dev-tools/yt-dlp-requirements.txt"
