@@ -9,7 +9,7 @@ import ast
 import ctypes
 import errno
 import gc
-from contextlib import ExitStack, contextmanager, redirect_stderr
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 import importlib.util
 import io
 import json
@@ -534,6 +534,15 @@ class ObservationFailureTests(unittest.TestCase):
                     self.assertEqual(status, 69)
                 elif mode == 'nominal':
                     self.assertIsNone(module.check_capabilities())
+                    direct = events.copy()
+                    events.clear()
+                    with (mock.patch.object(sys, 'argv', command),
+                          redirect_stdout(io.StringIO()) as output,
+                          redirect_stderr(io.StringIO()) as errors):
+                        status = module.main()
+                    self.assertEqual(status, 0)
+                    self.assertEqual((output.getvalue(), errors.getvalue()), ('', ''))
+                    self.assertEqual(events, direct)
                 elif mode in rejected:
                     with self.assertRaises(OSError) as refusal:
                         module.check_capabilities()
@@ -660,6 +669,27 @@ class ObservationFailureTests(unittest.TestCase):
         self.assertEqual(calls.mock_calls, [
             mock.call.paths(), mock.call.stat(other), mock.call.paths(),
             mock.call.stat(other), mock.call.stat(anchor), mock.call.quiescent('101', '14')])
+
+        # Reverse two quiescent members and vary one identity field at a time.
+        zombie = [*anchor_row[:19], '15']
+        for case, later, row, alive in (
+                ('reordered', other, zombie, False),
+                ('new-start', other, [*zombie[:19], '16'], True),
+                ('new-path', Path('/fixture/103/stat'), zombie, True)):
+            calls = mock.Mock()
+            calls.paths.side_effect = [[anchor, other], [later, anchor]]
+            calls.stat.side_effect = [anchor_row, zombie, row, anchor_row]
+            calls.quiescent.return_value = True
+            with (self.subTest(members=case),
+                  mock.patch.object(module, 'process_paths', calls.paths),
+                  mock.patch.object(module, 'process_stat', calls.stat),
+                  mock.patch.object(module, 'process_quiescent', calls.quiescent)):
+                self.assertIs(module.session_alive(101), alive)
+                self.assertEqual(calls.mock_calls, [
+                    mock.call.paths(), mock.call.stat(anchor), mock.call.quiescent('101', '14'),
+                    mock.call.stat(other), mock.call.quiescent('102', '15'),
+                    mock.call.paths(), mock.call.stat(later), mock.call.quiescent(later.parent.name, row[19]),
+                    mock.call.stat(anchor), mock.call.quiescent('101', '14')])
 
         # No real pidfd or signal is used, even on a regression. The second
         # observation must match the admitted identity after opening the handle.
@@ -5514,6 +5544,21 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                 self.assertIs(namespace['process_quiescent'](42001, start), quiet)
                 self.assertEqual([call.args[0] for call in observe.call_args_list], sequence[:count])
 
+        # Equal start ticks must not hide a new TID. Enumeration order does not matter.
+        replacement = leader / 'task' / '42003'
+        for case, second, quiet in (
+                ('reordered', [sibling, task], True),
+                ('replaced-tid', [task, replacement], False)):
+            paths = [leader / 'stat', task / 'stat', sibling / 'stat',
+                     leader / 'stat', *(entry / 'stat' for entry in second)]
+            rows = [complete.decode('ascii').replace('42001', path.parent.name, 1) for path in paths]
+            with (self.subTest(tasks=case),
+                  mock.patch.object(Path, 'iterdir', autospec=True, side_effect=[[task, sibling], second]) as scans,
+                  mock.patch.object(Path, 'read_text', autospec=True, side_effect=rows) as observe):
+                self.assertIs(namespace['process_quiescent'](42001, '19'), quiet)
+                self.assertEqual(scans.call_args_list, [mock.call(leader / 'task')] * 2)
+                self.assertEqual([call.args[0] for call in observe.call_args_list], paths)
+
     def test_procfs_identity_ignores_arbitrary_thread_name_bytes(self):
         # A modeled leader can use a multiline name without changing the host's
         # process inventory. Never send a real signal to a synthetic PID.
@@ -7059,7 +7104,7 @@ if first:
     trace = error.__traceback__
     if (kind == os.P_PID and options == (os.WEXITED | os.WNOHANG | os.WNOWAIT)
             and error.errno == errno.EACCES and trace is not None
-            and trace.tb_frame.f_code is module.supervise.__code__):
+            and trace.tb_frame.f_code is module.wait_until_collectible.__code__):
         print(pid)
 sys.exit(status)
 ''')

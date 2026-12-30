@@ -5471,13 +5471,17 @@ the test releases its own barrier after the verdict.
 Confirmed zombie-only state requires stable inventories of every
 thread. The timed supervisor and the embedded group and escalation predicates
 must reject a repeated nondecimal start tick on the leader or a sibling.
-The valid case must read both full inventories. A zombie leader alone is insufficient.
+The valid case must read both full inventories. Reordering two tasks with
+equal start ticks must preserve quiescence. Replacing one TID at the same
+tick must prevent it. A zombie leader alone is insufficient.
 Quiescence means no live consumer can
 use a descriptor, not that the application reaped every descendant. Production engine/GUI
 lost-authority checks require two complete, stable inventories and identity/state
 revalidation, with uncertain observations preserving state. Timed helpers also
 require two complete unchanged member inventories with no live member, then
-reap their own direct child retained through WNOWAIT. A child forked after
+reap their own direct child retained through WNOWAIT. Reverse two quiescent
+members on the second pass. At equal count, a new PID or a new start tick
+for the same PID must keep the session under observation. A child forked after
 the first `/proc` enumeration must be caught by the second complete inventory;
 rechecking only the already enumerated zombie PIDs is insufficient.
 For the shared group predicate, let a directory entry disappear before
