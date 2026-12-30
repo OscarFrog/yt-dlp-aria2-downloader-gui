@@ -14,9 +14,12 @@ readonly PACKAGE_NAME='yt-dlp-aria2-downloader-gui'
 work_dir=''
 
 cleanup() {
+    local status=$? cleanup_status=0
+
     if [[ -n ${work_dir} ]]; then
-        rm -rf -- "${work_dir}"
+        rm -rf -- "${work_dir}" || cleanup_status=$?
     fi
+    exit "$((status != 0 ? status : cleanup_status))"
 }
 
 parse_rpm_build_arguments() {
@@ -122,8 +125,17 @@ initialize_rpm_workspace() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
 
+    # Git and the RPM build phases change directories after allocation.
+    if [[ -n ${TMPDIR:-} && ${TMPDIR} != /* ]]; then
+        export TMPDIR="${PWD}/${TMPDIR}"
+    fi
     work_dir=$(mktemp -d)
     readonly work_dir
+    # rpmbuild reads _topdir only up to the first newline.
+    if [[ ${work_dir} == *$'\n'* ]]; then
+        (printf '%s\n' 'Error: the RPM build directory must not contain a newline. Check TMPDIR.' >&2) || :
+        exit 65
+    fi
 }
 
 prepare_rpmbuild_tree() {

@@ -3207,6 +3207,13 @@ The automated suite checks, among other things:
   inputs check the suffix of the resolved target, including through a symlink.
   Recheck the builder with a real RPM in a private output directory and
   compare the result with a sibling whose name lacks the final newline.
+- Resolve a relative `TMPDIR` from the starting directory before allocating
+  the workspace. Check this by running the builder outside the checkout.
+  Before invoking `rpmbuild`, reject a newline in the allocated workspace
+  with status 65. RPM would truncate its build directory at that boundary.
+  The staging test records the cleanup arguments with NUL separators and
+  checks the refusal with standard error open and closed. A cleanup error
+  must preserve a prior failure and supply its own status after success.
 - package install-tree layout, stable command symlinks, system desktop entry,
   dedicated hicolor icon, documentation permissions, positive inclusion of the
   native aria2 helper, and exclusion of tests, obsolete images, and the

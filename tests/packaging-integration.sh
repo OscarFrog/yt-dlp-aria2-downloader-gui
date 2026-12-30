@@ -131,6 +131,47 @@ RPM_PROBE
     done
 }
 
+test_rpm_workspace_refusal() {
+    local probe="${root}/rpm-workspace.sh"
+    local ordinary='/fixture/nom ordinaire/tmp.abc'
+    local workspace=$'/fixture/build\npart/tmp.fixture'
+    local expected="${root}/rpm-expected"
+    local receipt="${root}/rpm-cleanup"
+
+    # Exercise the allocation and EXIT trap without invoking the RPM toolchain.
+    sed -n '/^cleanup() {$/,/^}$/p; /^initialize_rpm_workspace() {$/,/^}$/p' \
+        "${PROJECT_DIR}/packaging/rpm/build-rpm.sh" >"${probe}"
+    cat >>"${probe}" <<'RPM_WORKSPACE'
+set -Eeuo pipefail
+PATH=/dev/null
+workspace=$1
+mktemp() { printf '%s\n' "${workspace:-${TMPDIR}/tmp.fixture}"; }
+rm_status=${2:-0}
+rm() { printf '%s\0' "$#" "$@" >&3; return "${rm_status}"; }
+[[ ${3:-} != closed ]] || exec 2>&-
+initialize_rpm_workspace
+RPM_WORKSPACE
+    assert_status_split 0 'RPM builder accepts an ordinary workspace' \
+        bash "${probe}" "${ordinary}" 3>/dev/null
+    assert_status 0 'RPM builder resolves a relative TMPDIR before allocation' \
+        env TMPDIR=work bash "${probe}" '' 3>"${receipt}"
+    printf '%s\0' 3 -rf -- "${PWD}/work/tmp.fixture" >"${expected}"
+    cmp -s -- "${expected}" "${receipt}" || fail 'RPM builder must keep the original working directory'
+    assert_status_split 65 'RPM builder rejects a newline in the allocated path' \
+        bash "${probe}" "${workspace}" 3>"${receipt}"
+    assert_equals '' "${ASSERT_STDOUT}" 'no RPM output on workspace refusal'
+    assert_equals 'Error: the RPM build directory must not contain a newline. Check TMPDIR.' \
+        "${ASSERT_STDERR}" 'RPM builder reports the workspace refusal'
+    printf '%s\0' 3 -rf -- "${workspace}" >"${expected}"
+    cmp -s -- "${expected}" "${receipt}" || fail 'RPM builder must clean only the allocated path once'
+    assert_status 65 'RPM workspace refusal survives a closed stderr' \
+        bash "${probe}" "${workspace}" 0 closed 3>/dev/null
+    assert_status 65 'RPM workspace refusal takes precedence over cleanup failure' \
+        bash "${probe}" "${workspace}" 7 3>/dev/null
+    assert_status 7 'RPM cleanup failure is reported after success' \
+        bash "${probe}" "${ordinary}" 7 3>/dev/null
+}
+
 test_rpm_version_check() {
     local stage="${root}/rpm-version"
     local spec="${PROJECT_DIR}/packaging/rpm/yt-dlp-aria2-downloader-gui.spec"
@@ -438,6 +479,7 @@ run_staging_checks() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
     test_rpm_build_target_refusal
+    test_rpm_workspace_refusal
     test_rpm_transaction_routing
     test_rpm_version_check
     test_rejected_private_directories
