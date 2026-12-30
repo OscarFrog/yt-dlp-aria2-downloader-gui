@@ -4590,7 +4590,9 @@ summary must fail without changing the output variable. A lost HLS duration
 must leave an explicit unknown for the remux guard. A lost video packet
 report must give `probe-tail-error` without trying audio, even when audio
 would reach the threshold. A missing packets array also fails. An explicit
-empty array or a parsed short video permits the audio fallback.
+empty array or a parsed short video permits the audio fallback. If the
+audio packet report then goes missing, require `probe-tail-error` after
+both selectors and keep the audio confirmation flag false.
 No case may print the private capture path.
 
 When only audio confirms the end of a video, require success, the original
