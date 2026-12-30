@@ -153,19 +153,17 @@ installer_helper_is_direct_child() {
 }
 
 terminate_installer_helper_if_child() {
-    local probe_status=0 helper_start='' wrapper_pid=${BASHPID}
+    local helper_start='' wrapper_pid=${BASHPID}
 
     [[ -n ${INSTALLER_HELPER_PID} ]] || return 1
     # One fresh observation after an unreadable record. A known non-child
     # or a second inconclusive read never authorizes a signal.
     # shellcheck disable=SC2310 # The probe distinguishes absence from read failure.
-    installer_helper_is_direct_child "${INSTALLER_HELPER_PID}" helper_start || probe_status=$?
-    if ((probe_status == 2)); then
+    installer_helper_is_direct_child "${INSTALLER_HELPER_PID}" helper_start || {
+        (($? == 2)) || return 1
         # shellcheck disable=SC2310 # Delivery requires a positive result.
         installer_helper_is_direct_child "${INSTALLER_HELPER_PID}" helper_start || return 1
-    elif ((probe_status != 0)); then
-        return 1
-    fi
+    }
 
     # A background child may inherit SIGINT ignored before Python installs its
     # handlers. TERM is the reliable internal cancellation signal; the wrapper

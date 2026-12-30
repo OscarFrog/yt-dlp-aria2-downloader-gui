@@ -7487,6 +7487,34 @@ exec bash -c '[[ -z ${URL+x} && -z ${URL_HOST+x} ]]'
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(record.read_bytes(), f'{media.resolve()}\n'.encode())
 
+    def test_engine_reports_path_record_normalization_failures(self):
+        media = self.root / 'media'
+        media.touch()
+        record = self.root / 'record'
+        script = self.source_without_main('download-video.sh') + r"""
+OUTPUT_DIR=$PWD
+PATH_RECORD_FD_PATH=$1
+# Force an open failure only after normal engine startup clears noclobber.
+if [[ $2 == refuse ]]; then set -C; fi
+normalize_successful_path_record
+"""
+        for mode, status in (('normal', 0), ('invalid', 1), ('refuse', 13)):
+            with self.subTest(mode=mode):
+                original = b'./missing\n' if mode == 'invalid' else b'./media\n'
+                record.write_bytes(original)
+                result = subprocess.run(['bash', '-s', '--', record, mode], input=script, text=True, cwd=self.root,
+                                        env=dict(PATH=os.defpath, HOME=str(self.root)), capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(result.stdout, '')
+                if status:
+                    message = ('yt-dlp did not report a valid final media path inside the destination directory.'
+                               if status == 1 else 'unable to normalize the final media path record.')
+                    self.assertIn(f'Error: {message}', result.stderr.splitlines())
+                    self.assertEqual(record.read_bytes(), original)
+                else:
+                    self.assertEqual(result.stderr, '')
+                    self.assertEqual(record.read_bytes(), f'{media.resolve()}\n'.encode())
+
     def test_sentinel_resets_noglob_from_bash_startup(self):
         # The sentinel runs a fresh noninteractive shell after the engine
         # reset its own options. Bound the broken case at the first literal
@@ -10353,7 +10381,7 @@ os.execv("/usr/bin/rm", ["rm", *sys.argv[1:]])
         source = (SOURCE_DIR / 'runtime-manager.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))
         manager.write_text(source.removesuffix('main "$@"\n') + r'''
-export HOME=$1 TARGET=$2 PATH="${1%/*}:$PATH"
+export HOME=$1 TARGET=$2 MANAGER_PID=$BASHPID PATH="${1%/*}:$PATH"
 initialize_runtime_layout() { return 0; }
 initialize_runtime_platform() { return 0; }
 prepare_runtime_storage() { return 0; }
@@ -10377,8 +10405,23 @@ main require
             tool.write_text(r'''#!/usr/bin/env bash
 set -eu
 tool=${0##*/}
-if [[ $tool == stat && $TARGET != probe && $LC_ALL != C ]]; then exit 90; fi
-printf '%s\n' "$tool" >>"$HOME/calls"
+step=$tool
+if [[ $TARGET != probe ]]; then
+    if [[ $tool == stat ]]; then
+        [[ $LC_ALL == C && $# == 4 && $3 == -- ]] || exit 90
+        if [[ $1 == -c && $2 == '%d:%i' && $4 == "$HOME/work" ]]; then
+            step=name
+        elif [[ $1 == -Lc && $2 == '%d:%i:%u' &&
+            $4 =~ ^/proc/${MANAGER_PID}/fd/[0123456789]+$ && $4 -ef $HOME/work ]]; then
+            step=descriptor
+        else
+            exit 91
+        fi
+    else
+        [[ $tool == rm && $# == 3 && $1 == -rf && $2 == -- && $3 == "$HOME/work" ]] || exit 92
+    fi
+fi
+printf '%s\n' "$step" >>"$HOME/calls"
 mapfile -t calls <"$HOME/calls"
 if [[ ${#calls[@]} == "$TARGET" || ($TARGET == probe && $tool == rm) ]]; then
     printf '%s\n' "$BASHPID" >"$HOME/ready"
@@ -10387,7 +10430,7 @@ fi
 exec "/usr/bin/$tool" "$@"
 ''', encoding='utf-8')
             tool.chmod(0o700)
-        registration = ['stat'] * 5 + ['rm']
+        registration = ['name', 'descriptor', 'name', 'name', 'rm']
         for index in [*range(1, len(registration) + 1), 'probe']:
             with self.subTest(call=index), ExitStack() as stack:
                 root = self.root / str(index)

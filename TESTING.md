@@ -3034,8 +3034,10 @@ The automated suite checks, among other things:
   as the readiness marker. Check that the helper existed before INT
   and is gone after the wrapper exits with status 130.
   Exercise registration, waiting and idle separately with a retained
-  non-child PID. During the wait, inject one failed read, require exactly
-  one fresh probe and preserve the first status across a second signal.
+  non-child PID. If the first read finds a different parent, require
+  refusal after that single read without starting the signal sender.
+  During the wait, inject one failed read, require exactly one fresh probe
+  and preserve the first status across a second signal.
   Reject a mismatched PID or incomplete name in the first stat record as
   unreadable. On a simulated second read after pidfd binding, change only
   the PID and require refusal without delivery and one descriptor close.
@@ -3864,6 +3866,9 @@ The automated suite checks, among other things:
   validation and canonicalization, status 1 from reading `current`, inspecting
   `previous` and replaying the journal, and unchanged output variables.
   A searchable directory with no journal must still return success on replay.
+  Acquire a pre-existing runtime update lock with mode 0640 and require its
+  repair to 0600. Refuse missing descriptor or name metadata independently
+  and matching malformed identities.
   Make the metadata read return the expected identity but fail after
   opening the runtime update lock, setting permissions and acquiring it.
   Also replace the named file after acquisition. Require status 73, a
@@ -3943,8 +3948,10 @@ The automated suite checks, among other things:
   in those two cases. Require status 143, no unpublished temporary and an
   intact ownership sentinel when the second record is interrupted.
 - temporary registration and retirement under process group cancellation.
-  Gate each of the three registration probes, both removal probes and the
-  removal itself. Require TERM status 143, C-locale stat, the full sequence
+  Gate the name and descriptor probes in that order during registration,
+  then both name checks and removal. Check the arguments and distinguish
+  device and inode on the name from device, inode and owner on the descriptor.
+  Require TERM status 143, C-locale stat, the full sequence
   exactly once, no surviving child and no remaining work directory.
   Inspect the removal process before it executes the real rm. Require
   ignored HUP, INT and TERM, no inherited update lock and no pending alarm.

@@ -1123,11 +1123,18 @@ trap cleanup_runtime_manager EXIT
 export LC_ALL=C.UTF-8
 probe_fault=none
 stat() {
+    local target=''
     [[ ${LC_ALL} == C ]] || return 90
-    case "${probe_fault}:${2}" in
-        owner:%u|empty:%d:%i|malformed:%d:%i)
-            printf '%s\n' "${probe_fault}" >>"${RUNTIME_ROOT}/hits" || exit 91
+    case "$1:$2:$3:$4" in
+        -c:%u:--:/) target=root ;;
+        -Lc:%u:%a:%d:%i:--:"/proc/${RUNTIME_CLEANUP_OWNER_BASHPID}/fd/${LOCK_FD}") target=fd ;;
+        -Lc:%d:%i:--:"${LOCK_FILE}") target=name ;;
+    esac
+    case "${probe_fault}:${target}" in
+        owner:root|empty-fd:fd|empty-name:name|malformed:fd|malformed:name)
+            printf '%s\n' "${target}" >>"${RUNTIME_ROOT}/hits" || exit 91
             if [[ ${probe_fault} == malformed ]]; then
+                [[ ${target} != fd ]] || printf '%s:600:' "${EUID}"
                 printf '12,3:45\n'
             fi
             return 0
@@ -1152,8 +1159,10 @@ validate_runtime_path_chain "${RUNTIME_ROOT}/probes" || status=$?
 [[ ${split_calls} == 1 && ${status} == 73 ]] || exit 101
 unset -f read
 validate_runtime_path_chain "${RUNTIME_ROOT}/probes" || exit 102
+: >"${LOCK_FILE}" && chmod 0640 -- "${LOCK_FILE}" || exit 103
 acquire_runtime_lock || exit 93
-for probe_fault in owner empty malformed; do
+[[ $(command stat -c '%a' -- "${LOCK_FILE}") == 600 ]] || exit 104
+for probe_fault in owner empty-fd empty-name malformed; do
     : >"${RUNTIME_ROOT}/hits" || exit 94
     status=0
     if [[ ${probe_fault} == owner ]]; then
