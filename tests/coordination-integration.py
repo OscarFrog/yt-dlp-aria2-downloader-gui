@@ -4979,6 +4979,7 @@ fi
             self.assertEqual(os.readlink(last), 'absent')
 
     def test_input_cleanup_preserves_transfer_status(self):
+        commit_failure = b'unable to confirm publication of the aria2 transfer.'
         actor = r'''
 source "$COORDINATION_FIXTURE/engine-functions.sh"
 PRIVATE_ARIA2_HELPER="$COORDINATION_FIXTURE/helper.py"
@@ -5004,7 +5005,9 @@ replace() {
     printf '%s\n' "$PRIVATE_ARIA2_METADATA/$TARGET" >&3
 }
 python3() {
-    if [[ $1 == -I && $2 == -B && $3 == "$PRIVATE_ARIA2_HELPER" && $4 == build ]]; then
+    if [[ $1 == -I && $2 == -B && $3 == "$PRIVATE_ARIA2_HELPER" && $4 == commit && $PHASE == commit-output ]]; then
+        command python3 "$@" >/dev/full
+    elif [[ $1 == -I && $2 == -B && $3 == "$PRIVATE_ARIA2_HELPER" && $4 == build ]]; then
         if [[ $PHASE == collision ]]; then replace; fi
         if [[ $PHASE == short ]]; then
             receipt=$(command python3 "$@") || exit 82
@@ -5027,7 +5030,7 @@ python3() {
 run_supervised_command() {
     [[ $1 == bash && $5 == aria2c &&
        $6 == "--input-file=$PRIVATE_ARIA2_INPUT" ]] || exit 83
-    if [[ $PHASE == commit || $PHASE == replay-* ]]; then
+    if [[ $PHASE == commit* || $PHASE == replay-* ]]; then
         printf 'component' >"$PRIVATE_ARIA2_STAGING/item-000.download" || exit 87
         printf '%s\n' "$PRIVATE_ARIA2_METADATA" >&3
         DOWNLOAD_STATUS=0
@@ -5058,6 +5061,7 @@ exit 85
 '''
         cases = [('transfer', 'aria2.input', status) for status in (0, 29, 143)]
         cases.extend((phase, 'audio.m4a', 143) for phase in ('replay-start', 'replay-done'))
+        cases.append(('commit-output', 'audio.m4a', 0))
         cases.extend(('commit', 'manifest.json', int(sig)) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM))
         cases.extend((phase, 'aria2.input', 0) for phase in ('short', 'output'))
         cases.extend((phase, name, 0) for phase in ('collision', 'registration', 'registration-private')
@@ -5096,6 +5100,13 @@ exit 85
                             self.assertNotIn(b'preserving local media', result.stderr)
                             self.assertFalse(os.path.lexists(root / 'output'), result.stderr)
                         continue
+                    if phase == 'commit-output':
+                        self.assertEqual(result.returncode, 65, result.stderr)
+                        self.assertIn(b'components already published, result delivery failed', result.stderr)
+                        self.assertEqual(result.stderr.count(commit_failure), 1)
+                        self.assertFalse(os.path.lexists(path))
+                        self.assertEqual((root / 'output' / name).read_bytes(), b'component')
+                        continue
                     if phase == 'commit':
                         self.assertEqual(path.parent, root / 'runtime')
                         self.assertEqual(result.stderr.count(f'HELPER_SIGNAL={status}\n'.encode()), 1)
@@ -5103,7 +5114,7 @@ exit 85
                         self.assertFalse(os.path.lexists(path))
                         self.assertEqual(list((root / 'output').iterdir()), [])
                         self.assertEqual(result.returncode, 128 + status, result.stderr)
-                        self.assertNotIn(b'unable to publish the completed aria2 transfer', result.stderr)
+                        self.assertNotIn(commit_failure, result.stderr)
                         continue
                     self.assertEqual(path.parent.parent, root / 'runtime')
                     self.assertEqual(path.name, name)
