@@ -16,6 +16,9 @@ import sys
 import time
 
 
+POLL_INTERVAL = 0.02
+
+
 def process_stat(path: Path) -> list[str]:
     """Decode identity fields independently of locale and arbitrary comm bytes."""
     # Linux truncates comm at a byte boundary, including inside UTF-8. Its
@@ -350,6 +353,16 @@ def exec_private_session(command: list[str] | tuple[str, ...], owner: int,
         os._exit(127)
 
 
+def pause_before_poll(delay: float = POLL_INTERVAL) -> None:
+    try:
+        time.sleep(delay)
+    except OSError:
+        # A delay is only pacing. Keep the child and monotonic deadlines
+        # even if both kernel waits fail. Never sleep on a borrowed fd.
+        with suppress(OSError):
+            select.select([], [], [], delay)
+
+
 def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float) -> int:
     if status := capability_status():
         return status
@@ -417,6 +430,14 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
             # A capability can fail after admission. Do not abandon the private
             # SID or its resources. Retry observation while retaining our child.
             leader = None
+        else:
+            # A running child can only postpone the census. Always scan
+            # on handoff, cancellation, expiry and before collection.
+            if leader is None and not starting and escalation is None:
+                remaining = deadline - time.monotonic()
+                if remaining > 0 and not pending:
+                    pause_before_poll(min(POLL_INTERVAL, remaining))
+                    continue
         handoff = False
         if starting:
             # The direct child is pinned across this observation. A missing
@@ -475,13 +496,7 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
                 kill_sent = True
         # If KILL cannot stop an uninterruptible consumer, stay alive and keep
         # inherited resource reservations. Returning would authorize cleanup.
-        try:
-            time.sleep(0.02)
-        except OSError:
-            # A delay is only pacing. Keep the child and monotonic deadlines
-            # even if both kernel waits fail. Never sleep on a borrowed fd.
-            with suppress(OSError):
-                select.select([], [], [], 0.02)
+        pause_before_poll()
 
     try:
         result = collect_exit_status(pid)

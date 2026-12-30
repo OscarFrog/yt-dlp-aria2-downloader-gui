@@ -4951,6 +4951,63 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                 self.assertEqual(closed.call_args_list, [mock.call(fd) for fd in handles])
                 self.assertEqual(result, expected)
 
+    def test_idle_child_poll_is_bounded_and_skips_only_a_successful_empty_wait(self):
+        module = self.supervisor_module()
+        pid = 42000
+        fields = ['S', '12', str(pid), str(pid)] + ['0'] * 15 + ['777']
+        # At 9.994 an inventory could still see a live child at 9.9998,
+        # then misclassify its 9.9999 exit using the clock at 10.0001.
+        for case, second, sample, status, delay in (
+                ('steady', None, 1., 0, .02),
+                ('before', None, 9.994, 0, 10 - 9.994),
+                ('at', None, 10., 124, .02),
+                ('error', PermissionError(), 9.994, 0, .02),
+                ('cancel', None, 9.994, 143, .02)):
+            handlers, visits = {}, []
+            times = iter((0., .1, sample, 10.0001))
+
+            def active(session):
+                self.assertEqual(session, pid)
+                visits.append(observe.call_count)
+                return observe.call_count < 3
+
+            def clock():
+                now = next(times)
+                if case == 'cancel' and now == sample:
+                    handlers[signal.SIGTERM](signal.SIGTERM, None)
+                return now
+
+            with (self.subTest(case=case),
+                  mock.patch.object(module, 'check_capabilities'),
+                  mock.patch.object(signal, 'signal', side_effect=handlers.__setitem__),
+                  mock.patch.object(signal, 'pthread_sigmask', return_value=set()),
+                  mock.patch.object(os, 'fork', return_value=pid),
+                  mock.patch.object(os, 'waitid', side_effect=[None, second, object()]) as observe,
+                  mock.patch.object(os, 'waitpid', return_value=(pid, 0)) as reap,
+                  mock.patch.object(time, 'monotonic', side_effect=clock) as read,
+                  mock.patch.object(time, 'sleep') as pause,
+                  mock.patch.object(select, 'select') as fallback,
+                  mock.patch.object(module, 'process_stat', return_value=fields),
+                  mock.patch.object(module, 'session_alive', side_effect=active),
+                  mock.patch.object(module, 'signal_session') as send,
+                  mock.patch.object(module, 'signal_starting_child') as direct):
+                if case == 'before':
+                    pause.side_effect = [None, InterruptedError()]
+                self.assertEqual(module.supervise(['unused-command'], 10, 1), status)
+                self.assertEqual(visits, [1, 3] if case in ('steady', 'before') else [1, 2, 3])
+                self.assertEqual(read.call_count, 4 if status else 3)
+                self.assertEqual(pause.call_args_list, [mock.call(.02), mock.call(delay)])
+                if case == 'before':
+                    fallback.assert_called_once_with([], [], [], delay)
+                else:
+                    fallback.assert_not_called()
+                if status:
+                    send.assert_called_once_with(pid, signal.SIGTERM, skip_leader=False)
+                else:
+                    send.assert_not_called()
+                direct.assert_not_called()
+                reap.assert_called_once_with(pid, 0)
+
     def test_unreadable_leader_after_empty_session_defers_collection(self):
         module = self.supervisor_module()
         pid = 42000
