@@ -6242,6 +6242,10 @@ All five source workflows, including `qualification.yml`, are mandatory; the
 former optional extended-qualification flag no longer changes this contract.
 By default, the generated Markdown report is written below `qualification-evidence/`, an ignored local output.
 Supply a third path to place it in a separately managed evidence archive.
+Quote paths containing spaces. Relative paths start at the repository root.
+Before collecting evidence, the script rejects extra arguments with status 64
+and directories or paths ending in a slash with status 65. It creates the
+parent directory only when writing the report.
 
 For each workflow the collector takes the first eligible run in GitHub's
 newest-first list of the last 20 successes on `main`. It accepts

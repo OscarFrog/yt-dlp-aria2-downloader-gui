@@ -1010,11 +1010,68 @@ class ScheduleDateTests(unittest.TestCase):
     def setUpClass(cls):
         source = (PROJECT / "scripts/release/release-evidence-qualification.sh").read_text(encoding="utf-8")
         functions = []
-        for name in ("fail_qualification", "select_latest_tool_run", "assert_tool_run_fresh"):
+        for name in ("fail_qualification", "usage", "parse_qualification_arguments",
+                     "select_latest_tool_run", "assert_tool_run_fresh"):
             start = source.index(name + "() {\n")
             end = source.index("\n}\n", start) + 3
             functions.append(source[start:end])
         cls.functions = "\n".join(functions)
+
+    def test_report_path_accepts_one_optional_argument(self):
+        script = "set -Eeuo pipefail\n" + self.functions + r"""
+DEFAULT_MAX_SCHEDULE_AGE_DAYS=14
+parse_qualification_arguments tag sha report age "$@"
+printf '%s' "$report"
+"""
+        for extras, code, output in (
+                ([], 0, ""), ([""], 0, ""), (["two words.md"], 0, "two words.md"),
+                (["two", "words.md"], 64, ""), (["one.md", ""], 64, "")):
+            with self.subTest(arguments=extras):
+                result = subprocess.run(
+                    ["/usr/bin/bash", "-c", script, "input", "v1.2.3", "0" * 40, *extras],
+                    env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual((result.returncode, result.stdout), (code, output))
+                if code:
+                    self.assertTrue(result.stderr.startswith("Usage: scripts/release/"))
+                else:
+                    self.assertEqual(result.stderr, "")
+
+    def test_report_directory_is_rejected_before_collection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "scripts/release/release-evidence-qualification.sh"
+            script.parent.mkdir(parents=True)
+            shutil.copyfile(PROJECT / script.relative_to(root), script)
+            caller = root / "caller"
+            caller.mkdir()
+            (caller / "only-here").mkdir()
+            (root / "existing.md").write_bytes(b"keep")
+            work = root / "work"
+            work.mkdir()
+            for name in ("gh", "git"):
+                tool = root / name
+                tool.write_text('#!/bin/sh\nprintf "%s\\n" "${0##*/}" >>"$JOURNAL"\necho invalid\n', encoding="ascii")
+                tool.chmod(0o755)
+            journal = root / "calls"
+            env = {"PATH": str(root) + os.pathsep + os.defpath, "JOURNAL": str(journal), "TMPDIR": str(work)}
+            for path, is_directory in (("scripts", True), ("absent/", True), (str(caller), True),
+                                       ("only-here", False), ("existing.md", False), ("new/name.md", False),
+                                       ("", False), (None, False)):
+                with self.subTest(path=path):
+                    journal.write_bytes(b"")
+                    args = ["/usr/bin/bash", str(script), "v1.2.3", "0" * 40]
+                    if path is not None:
+                        args.append(path)
+                    result = subprocess.run(args, cwd=caller, env=env, capture_output=True, timeout=5)
+                    expected = (b"FAIL: REPORT_FILE must name a file, not a directory.\n" if is_directory
+                                else b"FAIL: unable to resolve GitHub repository nameWithOwner.\n")
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (65, b"", expected))
+                    self.assertEqual(journal.read_bytes(), b"" if is_directory else b"gh\n")
+                    self.assertEqual(list(work.iterdir()), [])
+                    self.assertEqual((root / "existing.md").read_bytes(), b"keep")
+                    for directory in ("absent", "new", "qualification-evidence"):
+                        self.assertFalse((root / directory).exists())
 
     @staticmethod
     def run_record(**changes):
