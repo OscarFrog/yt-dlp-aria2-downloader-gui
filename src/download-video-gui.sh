@@ -1356,6 +1356,7 @@ signal_worker_consumers_kill() {
         IFS=' ' read -r -a fields <<<"${process_stat[0]##*) }" || return 0
         ((${#fields[@]} >= 20)) || return 0
         [[ ${fields[3]} =~ ^(0|[123456789][0123456789]*)$ ]] || return 0
+        [[ ${process_stat[0]} == "${process_pid} ("*") "* ]] || return 0
         [[ ${fields[3]} == "${WORKER_PGID}" ]] || continue
         # A terminal thread-group leader can still share open files with
         # a live sibling. Missing proof keeps the retirement veto.

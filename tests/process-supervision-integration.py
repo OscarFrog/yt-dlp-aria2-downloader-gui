@@ -7858,14 +7858,16 @@ fi
 if [[ $scenario == veto || $scenario == *_sid || $scenario == *_lookup ]]; then
     # A live unmarked consumer bars retirement unless its SID excludes membership.
     mkdir 900002
+    fixture_pid=900002
     case $scenario in
         veto) fixture_sid=900001 ;;
         veto_lookup|retired_lookup) fixture_sid=$WORKER_PGID ;;
         veto_bad_sid) fixture_sid=1_7 ;;
         veto_padded_sid) fixture_sid=0900001 ;;
+        veto_misplaced_sid) fixture_pid=900005 fixture_sid=0 ;;
         retired_zero_sid) fixture_sid=0 ;;
     esac
-    { printf '900002 (user) S 1 900002 %s' "$fixture_sid"; printf ' 0%.0s' {1..15}; printf ' 67890\n'; } >900002/stat
+    { printf '%s (user) S 1 900002 %s' "$fixture_pid" "$fixture_sid"; printf ' 0%.0s' {1..15}; printf ' 67890\n'; } >900002/stat
 elif [[ $scenario == veto_short ]]; then
     mkdir 900002
     printf '900002 (user) S 1 900002 90000\n' >900002/stat
@@ -7912,6 +7914,7 @@ read() {
     elif [[ ${*: -1} == fields && ${FUNCNAME[1]} == signal_worker_consumers_kill ]]; then
         if [[ $scenario == *_sid ]]; then
             [[ ${fields[0]} == S && ${fields[19]} == 67890 ]] || exit 92
+            [[ ${process_stat[0]} == "$fixture_pid ("* && $process_pid == 900002 ]] || exit 98
             printf 'consumer SID %s\n' "${fields[3]}"
         elif [[ $scenario == veto_short ]]; then
             [[ ${#fields[@]} == 4 && ${fields[3]} == 90000 ]] || exit 89
@@ -7995,7 +7998,7 @@ exit 143
                 scenarios.extend(('subgroup', 'final'))
             elif role == 'leader':
                 scenarios.extend(('veto', 'veto_short', 'veto_thread', 'veto_consumer_pid', 'retired',
-                                  'veto_bad_sid', 'veto_padded_sid', 'retired_zero_sid'))
+                                  'veto_bad_sid', 'veto_padded_sid', 'veto_misplaced_sid', 'retired_zero_sid'))
             elif role == 'wrapper':
                 scenarios = ['stable', 'multiline', 'wrapper', 'wrapper_replaced']
             if action == 'KILL' and role in ('leader', 'wrapper'):
@@ -8037,6 +8040,8 @@ exit 143
                         observed = 'consumer SID 1_7\n'
                     elif scenario == 'veto_padded_sid':
                         observed = 'consumer SID 0900001\n'
+                    elif scenario == 'veto_misplaced_sid':
+                        observed = 'consumer SID 0\n'
                     elif scenario == 'retired_zero_sid':
                         observed = 'consumer SID 0\ntoken read\n'
                     elif scenario in ('veto_thread', 'veto_consumer_pid', 'retired'):
