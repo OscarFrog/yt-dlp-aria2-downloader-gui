@@ -7487,6 +7487,34 @@ exec bash -c '[[ -z ${URL+x} && -z ${URL_HOST+x} ]]'
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(record.read_bytes(), f'{media.resolve()}\n'.encode())
 
+    def test_engine_reports_path_record_normalization_failures(self):
+        media = self.root / 'media'
+        media.touch()
+        record = self.root / 'record'
+        script = self.source_without_main('download-video.sh') + r"""
+OUTPUT_DIR=$PWD
+PATH_RECORD_FD_PATH=$1
+# Force an open failure only after normal engine startup clears noclobber.
+if [[ $2 == refuse ]]; then set -C; fi
+normalize_successful_path_record
+"""
+        for mode, status in (('normal', 0), ('invalid', 1), ('refuse', 13)):
+            with self.subTest(mode=mode):
+                original = b'./missing\n' if mode == 'invalid' else b'./media\n'
+                record.write_bytes(original)
+                result = subprocess.run(['bash', '-s', '--', record, mode], input=script, text=True, cwd=self.root,
+                                        env=dict(PATH=os.defpath, HOME=str(self.root)), capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(result.stdout, '')
+                if status:
+                    message = ('yt-dlp did not report a valid final media path inside the destination directory.'
+                               if status == 1 else 'unable to normalize the final media path record.')
+                    self.assertIn(f'Error: {message}', result.stderr.splitlines())
+                    self.assertEqual(record.read_bytes(), original)
+                else:
+                    self.assertEqual(result.stderr, '')
+                    self.assertEqual(record.read_bytes(), f'{media.resolve()}\n'.encode())
+
     def test_sentinel_resets_noglob_from_bash_startup(self):
         # The sentinel runs a fresh noninteractive shell after the engine
         # reset its own options. Bound the broken case at the first literal

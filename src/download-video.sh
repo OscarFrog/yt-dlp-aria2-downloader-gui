@@ -4625,14 +4625,12 @@ execute_selected_transport() {
 
 # Normalize yt-dlp's last reported result and enforce destination containment.
 normalize_successful_path_record() {
-    local path_record_status
+    local path_record_status=0
 
     [[ -n ${PATH_RECORD_FD_PATH} ]] || return 0
 
-    set +e
-    normalize_path_record "${PATH_RECORD_FD_PATH}" "${OUTPUT_DIR}"
-    path_record_status=$?
-    set -e
+    # shellcheck disable=SC2310 # The normalizer returns every failure explicitly.
+    normalize_path_record "${PATH_RECORD_FD_PATH}" "${OUTPUT_DIR}" || path_record_status=$?
     case ${path_record_status} in
         0) ;;
         1)
