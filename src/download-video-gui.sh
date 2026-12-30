@@ -2173,13 +2173,11 @@ append_session_diagnostic() {
 
 remove_temporary_zenity_diagnostic() {
     local diagnostic_dir=${ZENITY_DIAGNOSTIC_DIR}
-    local registered=false
     local removed=false
 
     [[ -n ${diagnostic_dir} ]] || return 0
     if [[ ${CLEANUP_DONE} != true ]]; then
         begin_signal_registration
-        registered=true
     fi
     # shellcheck disable=SC2310 # Only the registered file and then an empty directory may be removed.
     if ! zenity_diagnostic_matches_registration; then
@@ -2198,7 +2196,7 @@ remove_temporary_zenity_diagnostic() {
             gui_cleanup_warning 'unable to remove the private Zenity diagnostic directory.'
         fi
     fi
-    if [[ ${registered} == true ]]; then
+    if [[ ${CLEANUP_DONE} != true ]]; then
         finish_signal_registration
     fi
     [[ ${removed} == true ]]
