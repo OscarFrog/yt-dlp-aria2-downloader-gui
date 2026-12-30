@@ -7749,6 +7749,48 @@ done
         self.assertEqual(result.stdout, 'late 0 0 2\ngone 1 1 2\nuncertain 1 0 2\n'
                                         'current 0 1 0\nreplaced 1 0 1\n')
 
+    def test_engine_publishes_worker_pgid_with_start_time(self):
+        """A trap must never see half the identity, even on urgent discovery."""
+        engine = (SOURCE_DIR / 'download-video.sh').read_text(encoding='utf-8')
+        discovery = self.shell_function(engine, 'recover_download_pgid')
+        urgent = self.shell_function(engine, 'signal_download_worker')
+        actor = (discovery + urgent).replace('/proc/', './') + r'''set -euo pipefail
+DOWNLOAD_WORKER_PID=900005 DOWNLOAD_WORKER_START_TIME=777 REUSE_CURRENT_SESSION=false
+DOWNLOAD_WORKER_PGID='' DOWNLOAD_WORKER_PGID_START_TIME='' DOWNLOAD_PGID_FILE=''
+download_worker_is_current() { [[ $1 == false ]]; }
+process_is_session_group_leader() {
+    [[ $1 == 900005 || $1 == 900006 ]] || exit 91
+    printf -v "$3" '%s' "$expected_ticks"
+}
+# Stop at the first command after either assignment, before any delivery.
+observe() {
+    if [[ -n $DOWNLOAD_WORKER_PGID || -n $DOWNLOAD_WORKER_PGID_START_TIME ]]; then
+        printf '%s:%s\n' "$DOWNLOAD_WORKER_PGID" "$DOWNLOAD_WORKER_PGID_START_TIME"
+        exit 0
+    fi
+}
+expected_ticks=$2
+[[ $1 != marker ]] || DOWNLOAD_PGID_FILE=marker
+set -T
+trap observe DEBUG
+if [[ $1 == urgent ]]; then
+    signal_download_worker KILL
+else
+    recover_download_pgid
+fi
+exit 92
+'''
+        (self.root / 'marker').write_bytes(b'900005\n')
+        children = self.root / '900005/task/900005/children'
+        children.parent.mkdir(parents=True)
+        children.write_bytes(b'900006 ')
+        for route, pid, ticks in (('marker', 900005, 777), ('children', 900006, 888), ('urgent', 900005, 777)):
+            with self.subTest(route=route):
+                result = subprocess.run(['bash', '-s', '--', route, str(ticks)], cwd=self.root, input=actor.encode(),
+                                        timeout=5, capture_output=True)
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (0, f'{pid}:{ticks}\n'.encode(), b''))
+
     def test_gui_publishes_worker_pgid_with_start_time(self):
         """Observe the first command boundary after publication on all discovery routes."""
         actor = self.source_without_main('download-video-gui.sh') + r'''

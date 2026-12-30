@@ -1153,6 +1153,8 @@ Discovery binds the direct session leader to the launch ticks captured at
 registration. For a forked session the child has its own ticks. The parent
 must still match the launch before discovery and after the child probe.
 Neither a marker nor a child list can restore a missing launch identity.
+Both launchers assign the authenticated group and start ticks in a single
+shell command so a trap cannot observe the group without its generation.
 An unreadable identity does not authorize a blocking wait on a live child.
 The GUI checks the possible no-fork session even if publication never
 completed, without turning that observation into permission to signal.

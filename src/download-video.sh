@@ -1442,8 +1442,7 @@ recover_download_pgid() {
                     # shellcheck disable=SC2310 # A numeric parent alone cannot authenticate a forked session.
                     download_worker_is_current false || return 1
                 fi
-                DOWNLOAD_WORKER_PGID=${candidate}
-                DOWNLOAD_WORKER_PGID_START_TIME=${candidate_start_time}
+                DOWNLOAD_WORKER_PGID=${candidate} DOWNLOAD_WORKER_PGID_START_TIME=${candidate_start_time}
                 return 0
             fi
         fi
@@ -1463,8 +1462,7 @@ recover_download_pgid() {
             "${candidate}" "${DOWNLOAD_WORKER_PID}" \
             candidate_start_time false \
             && download_worker_is_current false; then
-            DOWNLOAD_WORKER_PGID=${candidate}
-            DOWNLOAD_WORKER_PGID_START_TIME=${candidate_start_time}
+            DOWNLOAD_WORKER_PGID=${candidate} DOWNLOAD_WORKER_PGID_START_TIME=${candidate_start_time}
             return 0
         fi
     done
@@ -1551,8 +1549,7 @@ signal_download_worker() {
                 "${DOWNLOAD_WORKER_PID}" "${BASHPID}" \
                 candidate_start_time false \
             && [[ ${candidate_start_time} == "${DOWNLOAD_WORKER_START_TIME}" ]]; then
-            DOWNLOAD_WORKER_PGID=${DOWNLOAD_WORKER_PID}
-            DOWNLOAD_WORKER_PGID_START_TIME=${candidate_start_time}
+            DOWNLOAD_WORKER_PGID=${DOWNLOAD_WORKER_PID} DOWNLOAD_WORKER_PGID_START_TIME=${candidate_start_time}
         fi
     fi
 

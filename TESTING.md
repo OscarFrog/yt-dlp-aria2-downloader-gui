@@ -5597,9 +5597,11 @@ For each GUI child slot, a refused signal-zero probe with a visible process
 or a terminal leader with a live sibling must exhaust both shutdown phases
 without entering wait. Confirm collection after all tasks terminate or
 the process directory disappears.
-At the first observable Bash command boundary, require the GUI worker PGID
-and start time together. Exercise marker and recovery paths for direct and
-supervised workers. A stale direct worker must publish neither field.
+At the first observable Bash command boundary, require the worker PGID
+and start time together in both launchers. Exercise the engine's marker,
+child list and urgent discovery paths before delivery. Check GUI marker
+and recovery paths for direct and supervised workers. A stale direct worker
+must publish neither field.
 Exercise the GUI worker wait before PGID publication with missing ticks
 and an unreadable identity. Refuse the signal-zero probe with a live worker,
 a non-directory entry and an absent PID. Only the last permits collection
