@@ -3604,6 +3604,9 @@ The automated suite checks, among other things:
   Keep all 64 KiB at the limit. Grow the input during capture and require
   only complete tail lines after the cut. Require the exact live log bytes,
   continuation to the dialog boundary, status 7 and eventual session removal.
+  With readable stderr, refuse the final newline after the diagnostic bytes
+  reach the log. Require one exact append warning, the saved bytes without a
+  trailing newline, snapshot removal and the same dialog and exit status.
   Exchange the staging or published inode before writing, after assembly,
   before rename and during successful or failed final validation. Require the
   injection, phase-specific warning, no advertised log and the foreign inode

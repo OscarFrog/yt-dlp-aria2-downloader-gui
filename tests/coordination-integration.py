@@ -6567,6 +6567,11 @@ rm() {
     if [[ $# == 3 && $1 == -f && $2 == -- && $3 == "$TEMP_DIR"/session-diagnostic.* ]]; then
         [[ -f $3 ]] || exit 81
         printf 'unlink\n' >&3
+        if [[ $fault == append-lf ]]; then
+            command rm "$@" || exit 97
+            [[ ! -e $3 ]] || exit 98
+            return 0
+        fi
         return 73
     fi
     command rm "$@"
@@ -6622,6 +6627,11 @@ tail() {
     fi
     command tail "$@" || exit 82
     case $fault:$path in
+        append-lf:"$TEMP_DIR"/session-diagnostic.*)
+            # Refuse the final open after the diagnostic bytes have been written.
+            command mv -- "$LOG_FILE" "$STATE_DIR/observed" || exit 96
+            mkdir -- "$LOG_FILE" || exit 97
+            return 0 ;;
         extra:"$TEMP_DIR"/log-final-payload.*)
             printf 'unexpected bytes\n' || exit 90
             printf 'extra\n' >&3
@@ -6675,10 +6685,10 @@ case $fault in
         trap 'handle_gui_signal 143' TERM
         retain_sanitized_log
         exit 96 ;;
-    append | copy | bound | late | measure | malformed | oversize | trim | exact)
+    append | append-lf | copy | bound | late | measure | malformed | oversize | trim | exact)
         append_session_diagnostic "$STATE_DIR/input" 'Monitor diagnostic:'
         printf 'dialog\n'
-        cp -- "$LOG_FILE" "$STATE_DIR/observed"
+        [[ $fault == append-lf ]] || cp -- "$LOG_FILE" "$STATE_DIR/observed"
         LOG_RETENTION_ATTEMPTED=true ;;
     *)
         retain_sanitized_log_impl
@@ -6700,7 +6710,7 @@ exit 7
         sizes = {'prefix': 'open', 'extra': 'assembled', 'nul': 'assembled', 'grown': 'final'}
         bounds = ('measure', 'malformed', 'oversize', 'trim')
         interrupted = ('interrupt-copy', 'interrupt-filter', 'interrupt-filter-twice')
-        for fault in ('normal', 'pattern', 'append', 'copy', 'bound', 'late', 'exact',
+        for fault in ('normal', 'pattern', 'append', 'append-lf', 'copy', 'bound', 'late', 'exact',
                       *bounds, *sizes, *warnings, *interrupted):
             with self.subTest(fault=fault):
                 state = self.root / fault
@@ -6752,6 +6762,10 @@ exit 7
                 elif fault == 'late':
                     self.assertEqual((result.stdout, result.stderr), (b'late\nunlink\ndialog\n', b''))
                     self.assertEqual((state / 'observed').read_bytes(), b'diagnostic\n\nMonitor diagnostic:\nKEPT\n\n')
+                elif fault == 'append-lf':
+                    self.assertEqual(result.stdout, b'unlink\ndialog\n')
+                    self.assertEqual(result.stderr, b'Warning: unable to append a private session diagnostic.\n')
+                    self.assertEqual((state / 'observed').read_bytes(), b'diagnostic\n\nMonitor diagnostic:\nxxxxxxxxxx')
                 elif fault in ('append', 'exact'):
                     self.assertEqual((result.stdout, result.stderr), (b'unlink\ndialog\n', b''))
                     data = b'x' * (65536 if fault == 'exact' else 10)

@@ -2150,13 +2150,11 @@ append_session_diagnostic() {
     fi
 
     # Keep open failures local even when the caller's stderr has no reader.
-    if ! {
+    {
         printf '\n%s\n' "${label}" >>"${LOG_FILE}" \
             && tail -c "${ZENITY_CAPTURE_MAX_BYTES}" -- "${diagnostic_snapshot}" >>"${LOG_FILE}" \
             && printf '\n' >>"${LOG_FILE}"
-    } 2>/dev/null; then
-        append_failed=true
-    fi
+    } 2>/dev/null || append_failed=true
     rm -f -- "${diagnostic_snapshot}" || true
     if [[ ${append_failed} == true ]]; then
         gui_cleanup_warning 'unable to append a private session diagnostic.'
