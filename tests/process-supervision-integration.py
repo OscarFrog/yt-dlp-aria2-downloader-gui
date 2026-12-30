@@ -6025,11 +6025,16 @@ result=0
 wait_for_download_exit 1 || result=$?
 [[ $result == 1 && $DOWNLOAD_WORKER_PID == 900004 && -z $DOWNLOAD_WAITED_STATUS ]] || exit 96
 DOWNLOAD_WORKER_START_TIME=12344
+# A nested mock must unset the caller's result without exposing or replacing
+# an outer variable on the next wait. The builtin operates in the caller.
+shopt -s localvar_unset
+completed_pid=outer
 wait() {
     [[ $# == 3 && $1 == -p && $3 == 900004 ]] || exit 97
     printf 'wait %s\n' "$outcome"
     case $outcome in
         interrupted) unset -v "$2"; return 143 ;;
+        retry) outcome=0; unset -v "$2"; return 143 ;;
         foreign) printf -v "$2" '%s' 900005; return 0 ;;
         unavailable) unset -v "$2"; return 127 ;;
         *) printf -v "$2" '%s' "$3"; return "$outcome" ;;
@@ -6047,6 +6052,12 @@ for outcome in 23 143 127 0; do
     [[ -z $DOWNLOAD_WORKER_PID && -z $DOWNLOAD_WORKER_START_TIME && -z $DOWNLOAD_WORKER_PGID &&
         $DOWNLOAD_WAITED_STATUS == "$outcome" ]] || exit 99
 done
+# An interrupted first wait must not supply the status of the next successful wait.
+DOWNLOAD_WORKER_PID=900004 DOWNLOAD_WORKER_START_TIME=12344 DOWNLOAD_WAITED_STATUS=''
+outcome=retry
+wait_for_download_exit 2
+[[ -z $DOWNLOAD_WORKER_PID && -z $DOWNLOAD_WORKER_START_TIME && -z $DOWNLOAD_WORKER_PGID &&
+    $DOWNLOAD_WAITED_STATUS == 0 && $completed_pid == outer ]] || exit 118
 # Retain the GUI-owned session across an interrupted wait.
 REUSE_CURRENT_SESSION=true DOWNLOAD_SESSION_ID=700000
 DOWNLOAD_WORKER_PID=900004 DOWNLOAD_WORKER_START_TIME=12344 DOWNLOAD_WAITED_STATUS=''
@@ -6102,7 +6113,8 @@ mv -- 900004 unsearchable
 wait_for_download_exit 1
 [[ -z $DOWNLOAD_WORKER_PID && -z $DOWNLOAD_WORKER_PGID && -z $DOWNLOAD_WAITED_STATUS ]] || exit 101
 ''', 'held\nwait interrupted\nheld\nwait foreign\nheld\n'
-                 'wait 23\nwait 143\nwait 127\nwait 0\nwait interrupted\nheld\nwait 23\n'
+                 'wait 23\nwait 143\nwait 127\nwait 0\nwait retry\nheld\nwait 0\n'
+                 'wait interrupted\nheld\nwait 23\n'
                  'wait unavailable\nheld\nwait unavailable\nwait unavailable\nheld\n'
                  'held\nwait unavailable\n'),
             ('src/progress-monitor.sh', ('process_is_running', 'monitor_worker_progress', 'monitor_stderr'),

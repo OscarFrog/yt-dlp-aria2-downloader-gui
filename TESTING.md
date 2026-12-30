@@ -5619,7 +5619,10 @@ observation or after a single inconclusive one. Two consecutive vetoes must
 retain the worker without calling wait. A technical startup failure keeps
 the single observation. None of these inactive-tree cases may send a signal.
 For the engine, distinguish an interrupted wait from an attributed child
-status 143. Reject a different returned PID. A child exit of 127 must remain
+status 143. Within one polling loop, interrupt the first wait without a PID,
+then collect the registered child at status 0 after one pause. Require the
+fresh status and cleared tracking. Reject a different returned PID.
+A child exit of 127 must remain
 distinct from a missing result, which requires independent procfs proof of
 absence or a changed generation before tracking can be released without a child status.
 The monitor and its fixture must continue observing a live worker even when

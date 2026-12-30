@@ -1666,11 +1666,8 @@ cleanup_download_registration_files() {
 wait_for_download_exit() {
     local attempts=$1
     local attempt
-    local worker_alive=false
-    local group_alive=false
-    local completed_pid
-    local worker_replaced=false
-    local wait_status=0
+    local worker_alive worker_replaced group_alive
+    local completed_pid wait_status
 
     for ((attempt = 0; attempt < attempts; attempt++)); do
         if [[ ${DOWNLOAD_FORCE_STOP} == true ]]; then

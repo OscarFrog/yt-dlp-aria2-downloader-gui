@@ -79,6 +79,10 @@ mock_trace_pre_env() {
 '''
 source = source.replace("request_shutdown() {\n", trace_function + "request_shutdown() {\n", 1)
 handler_entry = "request_shutdown() {\n    local signal_name=$1\n    local exit_status=$2\n\n"
+exit_poll = "    for ((attempt = 0; attempt < attempts; attempt++)); do\n"
+exit_body = source.partition("\nwait_for_download_exit() {\n")[2].partition("\n}\n")[0]
+if exit_poll not in exit_body:
+    raise SystemExit("expected the engine exit polling loop in wait_for_download_exit")
 probes = (
     (handler_entry, handler_entry + "    mock_trace_pre_env request-entry\n", 1),
     (needle, needle + "            mock_trace_pre_env deferred-recorded\n", 1),
@@ -87,9 +91,7 @@ probes = (
     ("        DOWNLOAD_WORKER_START_TIME true || DOWNLOAD_WORKER_START_TIME=''\n",
      "        DOWNLOAD_WORKER_START_TIME true || DOWNLOAD_WORKER_START_TIME=''\n"
      "    mock_trace_pre_env registered-child\n", 1),
-    ("    local wait_status=0\n\n    for ((attempt = 0; attempt < attempts; attempt++)); do\n",
-     "    local wait_status=0\n\n    mock_trace_pre_env wait-entry\n"
-     "    for ((attempt = 0; attempt < attempts; attempt++)); do\n", 1),
+    (exit_poll, "    mock_trace_pre_env wait-entry\n" + exit_poll, 1),
     ('            wait -p completed_pid "${DOWNLOAD_WORKER_PID}" 2>/dev/null || wait_status=$?\n',
      '            mock_trace_pre_env before-child-wait\n'
      '            wait -p completed_pid "${DOWNLOAD_WORKER_PID}" 2>/dev/null || wait_status=$?\n', 1),
