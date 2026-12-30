@@ -2893,10 +2893,10 @@ initialize_gui_environment() {
     load_settings
 }
 
-# Let each loop distinguish an accepted choice (0) from invalid input (2).
+# Retry only after invalid input (2).
 check_request_dialog_status() {
     case $1 in
-        0 | 2) return 0 ;;
+        2) return 0 ;;
         1) exit 0 ;;
         5) show_error "$2" ;;
         *) show_zenity_error "$3" ;;
@@ -2907,23 +2907,17 @@ check_request_dialog_status() {
 # Collect and persist one valid URL/profile/destination request.
 collect_download_request() {
     local is_youtube=false
-    local status
-    local settings_status
+    local settings_status=0
 
     URL=''
     PROFILE=''
     OUTPUT_DIR=''
 
-    while true; do
-        set +e
-        select_url URL
-        status=$?
-        set -e
-
-        check_request_dialog_status "${status}" \
+    # shellcheck disable=SC2310 # The dialog status selects the next step.
+    until select_url URL; do
+        check_request_dialog_status "$?" \
             'The URL entry dialog timed out.' \
             'Zenity could not display the URL entry dialog.'
-        ((status == 0)) && break
     done
 
     # Keep the menu preventive while the engine remains the authoritative
@@ -2933,16 +2927,11 @@ collect_download_request() {
         is_youtube=true
     fi
 
-    while true; do
-        set +e
-        select_profile PROFILE "${is_youtube}"
-        status=$?
-        set -e
-
-        check_request_dialog_status "${status}" \
+    # shellcheck disable=SC2310 # The dialog status selects the next step.
+    until select_profile PROFILE "${is_youtube}"; do
+        check_request_dialog_status "$?" \
             'The profile selection dialog timed out.' \
             'Zenity could not display the profile selection dialog.'
-        ((status == 0)) && break
         show_error 'The selected profile is invalid.'
     done
 
@@ -2951,23 +2940,16 @@ collect_download_request() {
         LAST_OUTPUT_DIR=$(default_output_dir)
     fi
 
-    while true; do
-        set +e
-        select_output_dir OUTPUT_DIR "${LAST_OUTPUT_DIR}"
-        status=$?
-        set -e
-
-        check_request_dialog_status "${status}" \
+    # shellcheck disable=SC2310 # The dialog status selects the next step.
+    until select_output_dir OUTPUT_DIR "${LAST_OUTPUT_DIR}"; do
+        check_request_dialog_status "$?" \
             'The folder selection dialog timed out.' \
             'Zenity could not display the folder selection dialog.'
-        ((status == 0)) && break
     done
 
     begin_signal_registration
-    set +e
-    save_settings "${OUTPUT_DIR}" "${PROFILE}"
-    settings_status=$?
-    set -e
+    # shellcheck disable=SC2310 # A failed save only produces a warning.
+    save_settings "${OUTPUT_DIR}" "${PROFILE}" || settings_status=$?
     finish_signal_registration
     if ((settings_status != 0)); then
         gui_stderr 'Warning: GUI settings could not be saved.'
