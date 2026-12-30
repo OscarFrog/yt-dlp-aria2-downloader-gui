@@ -5496,6 +5496,19 @@ done
 process_is_session_group_leader 900001 "$BASHPID" leader false
 process_is_direct_child_of 900001 "$BASHPID" child false
 [[ $leader == 12345 && $child == 12345 ]]
+# A failed local declaration must not let an inherited S hide the
+# terminal state of 900003. Its parent is the outer fixture shell.
+fixture_parent=$BASHPID
+(
+    readonly process_state=S
+    kill() { exit 125; }
+    rc=0 start=old sid=old
+    read_direct_child_start probe 900003 "$fixture_parent" start false sid 2>/dev/null || rc=$?
+    [[ $rc == 1 && $start == old && $sid == old ]] || exit 126
+    rc=0
+    read_session_leader_start 900003 "$fixture_parent" start false any 2>/dev/null || rc=$?
+    [[ $rc == 1 && $start == old ]] || exit 127
+)
 status=0
 read_session_leader_start 900001 "$BASHPID" unchanged false invalid || status=$?
 [[ $status == 2 && ! -v unchanged ]] || exit 123

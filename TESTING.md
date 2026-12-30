@@ -5525,9 +5525,11 @@ Only a non-leader thread is renamed, keeping other parallel suites' root procfs
 inventories unaffected. Its private barrier is released after the verdict.
 The same method models two leaders whose names contain a false state and
 a newline. Both Bash entry points must recover the correct start time and
-reject the wrong parent. Only the owned child may reach the GUI's recording
-signal function. The runner must accept the observed generation and reject
-a different start time. No modeled PID receives a kernel signal.
+reject the wrong parent. Model a read-only variable masking a terminal
+state. Both identity readers must refuse before probing the PID and leave
+the caller's outputs unchanged. Only the owned child may reach the GUI's
+recording signal function. The runner must accept the observed generation
+and reject a different start time. No modeled PID receives a kernel signal.
 The engine must route both TERM and forced escalation for the multiline
 member to the recording helpers with the expected PID, ticks and SID.
 Change the ticks after discovery and require that revalidation vetoes delivery.
