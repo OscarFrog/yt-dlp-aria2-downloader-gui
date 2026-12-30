@@ -9,7 +9,7 @@ import ast
 import ctypes
 import errno
 import gc
-from contextlib import ExitStack, contextmanager, redirect_stderr
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 import importlib.util
 import io
 import json
@@ -534,6 +534,15 @@ class ObservationFailureTests(unittest.TestCase):
                     self.assertEqual(status, 69)
                 elif mode == 'nominal':
                     self.assertIsNone(module.check_capabilities())
+                    direct = events.copy()
+                    events.clear()
+                    with (mock.patch.object(sys, 'argv', command),
+                          redirect_stdout(io.StringIO()) as output,
+                          redirect_stderr(io.StringIO()) as errors):
+                        status = module.main()
+                    self.assertEqual(status, 0)
+                    self.assertEqual((output.getvalue(), errors.getvalue()), ('', ''))
+                    self.assertEqual(events, direct)
                 elif mode in rejected:
                     with self.assertRaises(OSError) as refusal:
                         module.check_capabilities()
