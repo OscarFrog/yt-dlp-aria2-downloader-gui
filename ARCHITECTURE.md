@@ -1635,7 +1635,10 @@ use status 2. Neither help nor invalid usage runs a transfer handler.
 When writing a machine reply fails outside media publication, the helper
 keeps `IO_ERROR`, errno and status 70, and identifies the output channel.
 For `commit` the components were already published before that write.
-A failed `publish-media` receipt keeps its publication context and advice.
+A failed `publish-media` receipt identifies standard output as the failed
+channel and keeps its publication context and recovery advice. Handler
+registration failures precede publication. A handler restoration failure
+can follow a completed transfer. Neither failure diagnoses a storage fault.
 
 Human diagnostics are separate from these machine interfaces. Stable bracketed
 identifiers classify important failures without changing their numeric status.

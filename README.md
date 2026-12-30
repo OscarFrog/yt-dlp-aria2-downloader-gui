@@ -521,6 +521,7 @@ Include the application version and diagnostic identifier when reporting a probl
 | YouTube HLS unavailable | Firefox login, the selected profile and current availability for that session. |
 | `HLS_LIVE_UNSAFE` | Live or uncertain HLS is refused before media transfer. Use a validated on-demand recording; changing cookies does not bypass this protection. |
 | `TRANSPORT_UNSAFE` / `YTDLP_FFMPEG_REFUSED` | An external program would need the private URL. Choose the complete video, another format or another source. |
+| `PUB_UNCERTAIN` at `result-record` | The helper could not report the saved path. Keep the local copy and check the destination before retrying, even if the message includes `ENOSPC`. |
 | `ENOSPC` / `EDQUOT` | Free space and quota on both the local workspace and destination. |
 | `cannot write help` from `private-aria2-plan.py` | The helper could not write its help text (exit 70). Check the output file or pipe, or run `--help` in a terminal. |
 | `PRIVATE_STORAGE` after file creation | If the log says the file identity could not be confirmed, an empty private file may remain. Check local storage before retrying. |

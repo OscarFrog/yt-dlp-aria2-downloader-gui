@@ -5952,7 +5952,9 @@ with and without ownership under `ascii:ignore` and `utf-16` stdout settings.
 That scenario also checks the exact filesystem bytes and final LF from
 `publish-media` under lossy ASCII. Direct its result to `/dev/full` after
 a real local copy and require 70, `PUB_UNCERTAIN`, stage `result-record`
-and ENOSPC. Check both file contents and preserve the original source.
+and ENOSPC. Attribute the failed receipt to standard output and retain
+the advice to inspect the destination and recovery files. Check both file
+contents and preserve the original source.
 In the private roots and publication scenario, replace a valid plan and a
 local media source with writerless FIFOs at their respective opens. Guard
 against a blocking open before entering the kernel. Require a real open in

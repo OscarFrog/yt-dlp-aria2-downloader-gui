@@ -75,6 +75,14 @@ class MachineOutputError(OSError):
     """The helper could not deliver its reply to the calling process."""
 
 
+class PublicationHandlerError(OSError):
+    """A signal handler change failed without an earlier failure taking precedence."""
+
+    def __init__(self, number: int | None, stage: Literal["handler-registration", "handler-restoration"]) -> None:
+        super().__init__(number, "publication signal handler change failed")
+        self.stage = stage
+
+
 class PlanError(Exception):
     """Expected failure whose message contains only controlled diagnostic data."""
 
@@ -136,6 +144,7 @@ DIAGNOSTIC_ACTIONS = {
     "TEMPORARY_PRESERVED": "After consumers stop, inspect .yt-dlp-publish.*.partial in the destination before retrying.",
 }
 PUBLICATION_OPERATIONS = {
+    "handler-registration": "installing publication signal handlers",
     "source-directory": "opening the local source directory",
     "destination-directory": "opening the destination directory",
     "collision-check": "checking the destination for existing media",
@@ -168,7 +177,8 @@ def diagnostic_errno(number: object) -> int | str:
 
 def render_diagnostic(identifier: str, message: str, *, severity: str = "Error",
                       errno_number: object = None, io_failure: bool = False,
-                      publication: tuple | None = None, output_failure: bool = False) -> None:
+                      publication: tuple | None = None, output_failure: bool = False,
+                      stage: str | None = None) -> None:
     """Render controlled stderr data only; never select status or perform recovery."""
     if sys.stderr is None or getattr(sys.stderr, "closed", False) is True:
         return
@@ -180,14 +190,17 @@ def render_diagnostic(identifier: str, message: str, *, severity: str = "Error",
         stage = stage if stage in PUBLICATION_OPERATIONS else "unknown"
         fields.append(f"stage={stage}")
         message += " while " + PUBLICATION_OPERATIONS.get(stage, "performing an unknown publication operation")
+    handler_failure = stage in {"handler-registration", "handler-restoration"}
     number = diagnostic_errno(errno_number)
     if io_failure or errno_number is not None:
         fields.append(f"errno={number}")
         fields.append("code=" + errno.errorcode.get(number, "UNKNOWN"))
     details = " (" + ", ".join(fields) + ")" if fields else ""
     print(f"{severity}: [{identifier}] {message}{details}", file=sys.stderr)
-    if output_failure:
+    if output_failure or stage == "result-record":
         print("Cause: The helper could not write the result to standard output.", file=sys.stderr)
+    elif handler_failure:
+        print("Cause: The operating system could not change a signal handler.", file=sys.stderr)
     elif io_failure or errno_number is not None:
         causes = {
             errno.EIO: "The storage operation reported an input/output error.",
@@ -204,6 +217,11 @@ def render_diagnostic(identifier: str, message: str, *, severity: str = "Error",
     action = DIAGNOSTIC_ACTIONS[identifier]
     if output_failure:
         action = "Check the result channel and inspect existing files before retrying."
+    elif handler_failure and identifier == "PUB_IO":
+        action = "Keep the local source and report the stage and error code if the problem persists."
+    elif handler_failure and identifier == "IO_ERROR":
+        action = ("Inspect the published components before retrying." if stage == "handler-restoration"
+                  else "Report the signal handler error code if the problem persists.")
     elif identifier in {"IO_ERROR", "PUB_IO"}:
         action = {
             errno.ENOSPC: "Check available space and quotas on the storage involved; use a location with sufficient capacity.",
@@ -234,11 +252,16 @@ def report_error(error: PlanError | OSError, command: str) -> None:
     publication = getattr(error, "publication_diagnostic", None)
     uncertain = publication is not None and (publication[2] or publication[3])
     output_failure = isinstance(error, MachineOutputError) and publication is None
+    commit_stage = error.stage if command == "commit" and isinstance(error, PublicationHandlerError) else None
     if isinstance(error, OSError):
         identifier = "PUB_UNCERTAIN" if uncertain else "PUB_IO" if publication is not None else "IO_ERROR"
         if output_failure:
             message = ("components already published, result delivery failed"
                        if command == "commit" else "result delivery failed")
+        elif commit_stage == "handler-registration":
+            message = "signal handler registration failed before component publication"
+        elif commit_stage == "handler-restoration":
+            message = "components already published, signal handler restoration failed"
         else:
             message = "media publication failed" if publication is not None else "operating-system failure"
         number = error.errno
@@ -254,7 +277,7 @@ def report_error(error: PlanError | OSError, command: str) -> None:
     try:
         render_diagnostic(identifier, message, errno_number=number, io_failure=isinstance(error, OSError),
                           severity="Interrupted" if isinstance(error, PublicationInterrupted) else "Error",
-                          publication=publication, output_failure=output_failure)
+                          publication=publication, output_failure=output_failure, stage=commit_stage)
     except OSError as secondary:
         error.add_note(f"Reporting this failure also failed (errno {diagnostic_errno(secondary.errno)}).")
 
@@ -1958,6 +1981,15 @@ def share_media(args: argparse.Namespace) -> int:
     return 0
 
 
+def register_publication_handlers(handlers: dict, callback: Callable[[int, object], None]) -> None:
+    """Keep each successful registration available to the caller's finally block."""
+    for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        try:
+            handlers[number] = signal.signal(number, callback)
+        except OSError as error:
+            raise PublicationHandlerError(error.errno, "handler-registration") from error
+
+
 def restore_publication_handlers(
     handlers: dict, checkpoint: Callable[[], None], primary: BaseException | None,
 ) -> None:
@@ -1974,7 +2006,7 @@ def restore_publication_handlers(
                 except PublicationInterrupted as interrupted:
                     failure = interrupted
                 else:
-                    failure = OSError(secondary.errno, "publication handler restoration failed")
+                    failure = PublicationHandlerError(secondary.errno, "handler-restoration")
                     continue
             failure.add_note(f"Signal restoration also failed (errno {diagnostic_errno(secondary.errno)}).")
     if primary is None and failure is not None:
@@ -2000,7 +2032,7 @@ def publish_media(args: argparse.Namespace) -> int:
     expected_output = parse_identity(args.output_identity)
     expected_source = parse_identity(args.source_identity)
     requested_signal = 0
-    stage = "source-directory"
+    stage = "handler-registration"
     source_state = "unverified"
     publication_attempted = False
     published = False
@@ -2051,8 +2083,8 @@ def publish_media(args: argparse.Namespace) -> int:
     previous_handlers = {}
     publication_failure: BaseException | None = None
     try:
-        for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
-            previous_handlers[number] = signal.signal(number, remember_signal)
+        register_publication_handlers(previous_handlers, remember_signal)
+        stage = "source-directory"
         with directory_descriptor(source.parent, trusted_chain=True) as source_dir_fd:
             require_local_filesystem(source_dir_fd)
             stage = "destination-directory"
@@ -2646,10 +2678,7 @@ def commit_plan(args: argparse.Namespace) -> int:
     previous_handlers = {}
     publication_failure: BaseException | None = None
     try:
-        for signal_number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
-            previous_handlers[signal_number] = signal.signal(
-                signal_number, remember_signal
-            )
+        register_publication_handlers(previous_handlers, remember_signal)
         try:
             for source, destination in publications:
                 check_interruption()
