@@ -10507,10 +10507,11 @@ signal.pause()
         manager = self.root / 'reader.sh'
         manager.write_text(source.removesuffix('main "$@"\n') + r'''
 RUNTIME_ROOT=$1
-reader_status=$2
-requested_status=$3
+supervisor_status=$2
+reader_status=$3
+requested_status=$4
 create_runtime_temporary() { mktemp "$@"; }
-exec_timed() { return 0; }
+exec_timed() { return "$supervisor_status"; }
 exec_runtime_child() { return "$reader_status"; }
 run_child() { command "$@"; }
 retire_runtime_path() {
@@ -10522,13 +10523,14 @@ retire_runtime_path() {
 capture_bounded_timed_output result fixture 1 true
 ''', encoding='utf-8')
         failure = b'Error: unable to capture bounded output from fixture.\n'
-        for reader, request, status, diagnostic in (
-            ('143', '143', 143, b''),
-            ('143', '', 70, failure),
-            ('1', '143', 143, failure),
+        for producer, reader, request, status, diagnostic in (
+            ('0', '143', '143', 143, b''),
+            ('0', '143', '', 70, failure),
+            ('0', '1', '143', 143, failure),
+            ('17', '142', '', 17, b'Error: timed out draining output from fixture.\n'),
         ):
-            with self.subTest(reader=reader, request=request):
-                p = self.launch(['bash', str(manager), str(self.root), reader, request])
+            with self.subTest(producer=producer, reader=reader, request=request):
+                p = self.launch(['bash', str(manager), str(self.root), producer, reader, request])
                 streams = p.communicate(timeout=5)
                 self.assertEqual(p.returncode, status)
                 self.assertEqual(streams, (b'', diagnostic))
