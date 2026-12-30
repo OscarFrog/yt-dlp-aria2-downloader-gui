@@ -7104,7 +7104,7 @@ if first:
     trace = error.__traceback__
     if (kind == os.P_PID and options == (os.WEXITED | os.WNOHANG | os.WNOWAIT)
             and error.errno == errno.EACCES and trace is not None
-            and trace.tb_frame.f_code is module.supervise.__code__):
+            and trace.tb_frame.f_code is module.wait_until_collectible.__code__):
         print(pid)
 sys.exit(status)
 ''')
