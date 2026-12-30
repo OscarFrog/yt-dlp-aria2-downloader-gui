@@ -1387,16 +1387,13 @@ signal_worker_consumers_kill() {
 wait_for_worker_exit() {
     local attempts=$1
     local attempt
-    local status=0
-    local completed_pid=''
-    local replaced=false
-    local worker_alive=false
-    local group_alive=false
+    local worker_alive worker_replaced group_alive
+    local completed_pid wait_status
 
     for ((attempt = 0; attempt < attempts; attempt++)); do
         worker_alive=false
+        worker_replaced=false
         group_alive=false
-        replaced=false
 
         # Group presence remains a cleanup veto after signaling authority is
         # lost. A readable token can restore authority, but its absence cannot
@@ -1413,7 +1410,7 @@ wait_for_worker_exit() {
             if process_is_running "${WORKER_PID}" "${WORKER_PID_START_TIME}"; then
                 worker_alive=true
             elif (($? == 2)); then
-                replaced=true
+                worker_replaced=true
             fi
             # shellcheck disable=SC2310 # Check the possible session even after PID reuse.
             if [[ ${worker_alive} == false && -z ${WORKER_PGID} ]] \
@@ -1422,15 +1419,15 @@ wait_for_worker_exit() {
                 # Its possible session vetoes cleanup only for this probe.
                 group_alive=true
             elif [[ ${worker_alive} == false && ${group_alive} == false ]]; then
-                status=0
-                wait -p completed_pid "${WORKER_PID}" 2>/dev/null || status=$?
+                wait_status=0
+                wait -p completed_pid "${WORKER_PID}" 2>/dev/null || wait_status=$?
                 if [[ ${completed_pid:-} == "${WORKER_PID}" ]]; then
                     if [[ -z ${WAITED_WORKER_STATUS} ]]; then
-                        WAITED_WORKER_STATUS=${status}
+                        WAITED_WORKER_STATUS=${wait_status}
                     fi
-                elif [[ -v completed_pid ]] || ((status != 127)); then
+                elif [[ -v completed_pid ]] || ((wait_status != 127)); then
                     worker_alive=true
-                elif [[ ${replaced} == false ]]; then
+                elif [[ ${worker_replaced} == false ]]; then
                     # A missing result is not an exit code. Keep the PID
                     # unless the original worker is independently gone.
                     # shellcheck disable=SC2310 # An uncertain lookup vetoes cleanup.

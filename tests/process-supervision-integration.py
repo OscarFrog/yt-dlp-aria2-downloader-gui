@@ -6432,14 +6432,16 @@ done
 # Only Bash can supply the original result. A different direct child or
 # surviving session must veto wait even if the worker generation changed.
 (
+    # As in the engine mock, unset only the result in the caller's scope.
+    shopt -s localvar_unset
+    completed_pid=outer
     kill() { [[ $# == 3 && $1 == -0 && $2 == -- && $3 == "$expected_pid" ]] || exit 81; return 1; }
     wait() {
         [[ $# == 3 && $1 == -p && $3 == "$expected_pid" ]] || exit 82
         ((calls += 1))
-        # Unsetting the caller's local before printf -v would create a
-        # global result in this mock, unlike the builtin wait.
         case $outcome in
             interrupted) unset -v "$2"; return 143 ;;
+            retry) outcome=0; unset -v "$2"; return 143 ;;
             foreign) printf -v "$2" '%s' 900099; return 0 ;;
             lost|zombie|parent) unset -v "$2"; return 127 ;;
             *) printf -v "$2" '%s' "$3"; return "$outcome" ;;
@@ -6449,7 +6451,7 @@ done
         [[ $outcome == group || ( $outcome == early && $WORKER_PGID == 900001 && -z $WORKER_PGID_START_TIME ) ]]
     }
     expected_pid=900001
-    for outcome in direct group malformed parent interrupted foreign lost 127 143 0 early zombie; do
+    for outcome in direct group malformed parent interrupted retry foreign lost 127 143 0 early zombie; do
         WORKER_PGID=900003 WORKER_PGID_START_TIME=777
         WORKER_PID=$expected_pid WORKER_PID_START_TIME=12344 WAITED_WORKER_STATUS=''
         parent=1 ticks=12345 calls=0 pauses=0 result=0
@@ -6458,6 +6460,12 @@ done
         if [[ $outcome == parent ]]; then parent=1_7; fi
         write_gui_child 900001 "$parent" "$ticks"
         case $outcome in
+            retry)
+                wait_for_worker_exit 2 || exit 98
+                [[ $calls == 2 && $pauses == 1 && $WAITED_WORKER_STATUS == 0 && $completed_pid == outer &&
+                    -z $WORKER_PID && -z $WORKER_PID_START_TIME && -z $WORKER_PGID && -z $WORKER_PGID_START_TIME ]] || exit 99
+                printf 'retried\n'
+                continue ;;
             early) WORKER_PGID='' WORKER_PGID_START_TIME='' ;;
             zombie)
                 terminal=$(<900003/stat)
@@ -6555,7 +6563,7 @@ done
 ''', 'alive\ndirect\nfault\nfault\npinned TERM 900001\npinned KILL 900001\npinned KILL 900002\n'
                  'retained ZENITY_PID\nretained PROGRESS_MONITOR_PID\n'
                  'retained worker unknown\nretained worker 12345\nearly veto\ngroup veto\ncollected\ncollected\n'
-                 'worker generation\n'),
+                 'retried\nworker generation\n'),
             ('src/install-gui.sh', ('installer_helper_is_direct_child',), r'''
 installer_helper_is_direct_child 900001 child
 [[ $child == 12345 ]]
