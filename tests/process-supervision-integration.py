@@ -5361,6 +5361,13 @@ for terminal in Z X; do
         printf ' 12345\n'
     } >900003/stat
     process_is_running 900003 && exit 84
+    # Neither a foreign PID nor a bare terminal suffix confirms this worker's exit.
+    valid=$(<900003/stat)
+    for record in "${valid/#900003/900005}" "${valid##*) }"; do
+        printf '%s\n' "$record" >900003/stat
+        process_is_running 900003 || exit 78
+    done
+    printf '%s\n' "$valid" >900003/stat
 done
 printf 'alive\n'
 '''
@@ -5450,6 +5457,10 @@ printf '%s\n' "$valid" >900001/stat
 original=$(<900002/stat)
 printf '%s\n' "${original/#900002/900005}" >900002/stat
 process_is_running 900002 12344 || exit 122
+# Even matching start ticks cannot make another PID's terminal state ours.
+terminal=$(<900003/stat)
+printf '%s\n' "$terminal" >900002/stat
+process_is_running 900002 12345 || exit 79
 printf '%s\n' "$original" >900002/stat
 printf 'direct\n'
 ''' + failed_split + r'''

@@ -1036,21 +1036,19 @@ process_is_running() {
 
     # Do not let an unrelated replacement keep the GUI waiting. A different
     # direct child could own this number in Bash too, so never wait for it.
-    if [[ -r /proc/${pid}/stat ]]; then
-        if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
-            || [[ ${stat_record[0]-} != "${pid} ("*") "*$'\n' ]]; then
-            return 0
-        fi
-        IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
-        [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 0
-        if [[ -n ${expected_start} && ${fields[19]} != "${expected_start}" ]]; then
-            [[ ${expected_start} =~ ^[1-9][0-9]*$ &&
-                ${fields[1]} =~ ^(0|[1-9][0-9]*)$ && ${fields[1]} != "${BASHPID}" ]] || return 0
-            return 2
-        fi
-        [[ ${fields[0]} != Z && ${fields[0]} != X ]] || return 1
+    [[ -r /proc/${pid}/stat ]] || return 0
+    if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
+        || [[ ${stat_record[0]-} != "${pid} ("*") "*$'\n' ]]; then
+        return 0
     fi
-
+    IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
+    [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 0
+    if [[ -n ${expected_start} && ${fields[19]} != "${expected_start}" ]]; then
+        [[ ${expected_start} =~ ^[1-9][0-9]*$ &&
+            ${fields[1]} =~ ^(0|[1-9][0-9]*)$ && ${fields[1]} != "${BASHPID}" ]] || return 0
+        return 2
+    fi
+    [[ ${fields[0]} != Z && ${fields[0]} != X ]] || return 1
     return 0
 }
 

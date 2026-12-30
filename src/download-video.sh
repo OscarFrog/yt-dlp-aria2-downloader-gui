@@ -1251,22 +1251,19 @@ process_is_running() {
         return 1
     fi
 
-    if [[ -r /proc/${pid}/stat ]]; then
-        # Linux comm may contain LF. Read the entire NUL-free stat record before splitting.
-        if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
-            || [[ ${stat_record[0]-} != *$'\n' ]]; then
-            return 0
-        fi
-        IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
-        [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 0
-        if [[ -n ${expected_start} && ${fields[19]} != "${expected_start}" ]]; then
-            [[ ${expected_start} =~ ^[1-9][0-9]*$ && ${stat_record[0]} == "${pid} ("*") "* ]] || return 0
-            return 2
-        fi
-        [[ ${fields[0]} != Z && ${fields[0]} != X ]] || return 1
+    [[ -r /proc/${pid}/stat ]] || return 0
+    # Linux comm may contain LF. Read the entire NUL-free stat record before splitting.
+    if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
+        || [[ ${stat_record[0]-} != "${pid} ("*") "*$'\n' ]]; then
         return 0
     fi
-
+    IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
+    [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 0
+    if [[ -n ${expected_start} && ${fields[19]} != "${expected_start}" ]]; then
+        [[ ${expected_start} =~ ^[1-9][0-9]*$ ]] || return 0
+        return 2
+    fi
+    [[ ${fields[0]} != Z && ${fields[0]} != X ]] || return 1
     return 0
 }
 

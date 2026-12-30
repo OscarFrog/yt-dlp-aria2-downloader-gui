@@ -5628,8 +5628,11 @@ proof of absence or a changed generation before releasing tracking without
 a child status.
 The monitor and its fixture must continue observing a live worker even when
 its name looks like a zombie state, and stop on real Z or X states despite
-a successful simulated kill -0. Refuse the probe for a visible worker, a
-looping entry and a missing PID. Without a recorded generation, only
+a successful simulated kill -0. The engine, GUI, monitor and monitor fixture
+must keep observing a worker if the terminal record names another PID or
+lacks its PID and name. In the engine and GUI, also check an X record for
+another PID with matching start ticks. Refuse the probe for a visible worker,
+a looping entry and a missing PID. Without a recorded generation, only
 the missing PID permits a final drain in those cases. Exercise a stale
 generation on the live test parent and require the complete last record
 without a success verdict. Check the GUI passes the registered ticks and

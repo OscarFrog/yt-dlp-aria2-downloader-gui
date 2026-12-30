@@ -144,16 +144,14 @@ process_is_running() {
         process_directory_is_absent "/proc/${pid}" || return 0
         return 1
     fi
-    if [[ -r /proc/${pid}/stat ]]; then
-        if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
-            || [[ ${stat_record[0]-} != *$'\n' ]]; then
-            return 0
-        fi
-        process_state=${stat_record[0]##*) }
-        process_state=${process_state%% *}
-        [[ ${process_state} != Z && ${process_state} != X ]] || return 1
+    [[ -r /proc/${pid}/stat ]] || return 0
+    if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
+        || [[ ${stat_record[0]-} != "${pid} ("*") "*$'\n' ]]; then
         return 0
     fi
+    process_state=${stat_record[0]##*) }
+    process_state=${process_state%% *}
+    [[ ${process_state} != Z && ${process_state} != X ]] || return 1
     return 0
 }
 
