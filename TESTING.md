@@ -2994,6 +2994,9 @@ The automated suite checks, among other things:
   PID should trigger the collection diagnostic. After an interrupted wait
   with TERM pending, require a second wait on the same child and preserve
   status 143 without reporting the child's subsequent 137.
+  Simulate HUP during registration and again in a separate run just after
+  entering the waiting phase. Follow each with TERM. Require one cancellation
+  attempt on the registered helper, one wait and the first status, 129.
 - Start the wrapper with inherited Bash job control in a new session.
   Confirm its disposable launcher helper stays in the wrapper's process
   group and job control is disabled during the wait. Require `wait -p`
