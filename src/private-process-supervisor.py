@@ -353,6 +353,29 @@ def exec_private_session(command: list[str] | tuple[str, ...], owner: int,
         os._exit(127)
 
 
+def child_still_starting(pid: int) -> bool:
+    """An unreadable pinned child may still be waiting to call setsid."""
+    try:
+        fields = process_stat(Path(f'/proc/{pid}/stat'))
+        return fields[3] != str(pid) and fields[0] not in ('Z', 'X')
+    except (OSError, ValueError, IndexError):
+        return True
+
+
+def session_can_be_collected(session: int, *, leader_exited: bool) -> bool:
+    """Even an observed leader exit cannot release a session with live members."""
+    if session_alive(session):
+        return False
+    if leader_exited:
+        return True
+    # Without a wait event, verify the pinned child and all its threads.
+    try:
+        fields = process_stat(Path(f'/proc/{session}/stat'))
+        return process_quiescent(session, fields[19])
+    except (OSError, ValueError, IndexError):
+        return False
+
+
 def pause_before_poll(delay: float = POLL_INTERVAL) -> None:
     try:
         time.sleep(delay)
@@ -440,27 +463,9 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
                     continue
         handoff = False
         if starting:
-            # The direct child is pinned across this observation. A missing
-            # SID before setsid must never be treated as an empty session.
-            if leader is not None:
-                starting = False
-            else:
-                try:
-                    fields = process_stat(Path(f'/proc/{pid}/stat'))
-                    starting = fields[3] != str(pid) and fields[0] not in ('Z', 'X')
-                except (OSError, ValueError, IndexError):
-                    pass
+            starting = leader is None and child_still_starting(pid)
             handoff = not starting and escalation is not None
-        alive = starting or session_alive(session)
-        if leader is None and not alive:
-            try:
-                fields = process_stat(Path(f'/proc/{pid}/stat'))
-                # A failed waitid does not abandon the command. Complete SID
-                # quiescence plus its pinned, terminated child permits waitpid.
-                alive = not process_quiescent(pid, fields[19])
-            except (OSError, ValueError, IndexError):
-                alive = True
-        if not alive:
+        if not starting and session_can_be_collected(session, leader_exited=leader is not None):
             break
         now = time.monotonic()
         delivery = None
