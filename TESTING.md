@@ -3948,8 +3948,10 @@ The automated suite checks, among other things:
   in those two cases. Require status 143, no unpublished temporary and an
   intact ownership sentinel when the second record is interrupted.
 - temporary registration and retirement under process group cancellation.
-  Gate each of the three registration probes, both removal probes and the
-  removal itself. Require TERM status 143, C-locale stat, the full sequence
+  Gate the name and descriptor probes in that order during registration,
+  then both name checks and removal. Check the arguments and distinguish
+  device and inode on the name from device, inode and owner on the descriptor.
+  Require TERM status 143, C-locale stat, the full sequence
   exactly once, no surviving child and no remaining work directory.
   Inspect the removal process before it executes the real rm. Require
   ignored HUP, INT and TERM, no inherited update lock and no pending alarm.

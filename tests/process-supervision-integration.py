@@ -10353,7 +10353,7 @@ os.execv("/usr/bin/rm", ["rm", *sys.argv[1:]])
         source = (SOURCE_DIR / 'runtime-manager.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))
         manager.write_text(source.removesuffix('main "$@"\n') + r'''
-export HOME=$1 TARGET=$2 PATH="${1%/*}:$PATH"
+export HOME=$1 TARGET=$2 MANAGER_PID=$BASHPID PATH="${1%/*}:$PATH"
 initialize_runtime_layout() { return 0; }
 initialize_runtime_platform() { return 0; }
 prepare_runtime_storage() { return 0; }
@@ -10377,8 +10377,23 @@ main require
             tool.write_text(r'''#!/usr/bin/env bash
 set -eu
 tool=${0##*/}
-if [[ $tool == stat && $TARGET != probe && $LC_ALL != C ]]; then exit 90; fi
-printf '%s\n' "$tool" >>"$HOME/calls"
+step=$tool
+if [[ $TARGET != probe ]]; then
+    if [[ $tool == stat ]]; then
+        [[ $LC_ALL == C && $# == 4 && $3 == -- ]] || exit 90
+        if [[ $1 == -c && $2 == '%d:%i' && $4 == "$HOME/work" ]]; then
+            step=name
+        elif [[ $1 == -Lc && $2 == '%d:%i:%u' &&
+            $4 =~ ^/proc/${MANAGER_PID}/fd/[0123456789]+$ && $4 -ef $HOME/work ]]; then
+            step=descriptor
+        else
+            exit 91
+        fi
+    else
+        [[ $tool == rm && $# == 3 && $1 == -rf && $2 == -- && $3 == "$HOME/work" ]] || exit 92
+    fi
+fi
+printf '%s\n' "$step" >>"$HOME/calls"
 mapfile -t calls <"$HOME/calls"
 if [[ ${#calls[@]} == "$TARGET" || ($TARGET == probe && $tool == rm) ]]; then
     printf '%s\n' "$BASHPID" >"$HOME/ready"
@@ -10387,7 +10402,7 @@ fi
 exec "/usr/bin/$tool" "$@"
 ''', encoding='utf-8')
             tool.chmod(0o700)
-        registration = ['stat'] * 5 + ['rm']
+        registration = ['name', 'descriptor', 'name', 'name', 'rm']
         for index in [*range(1, len(registration) + 1), 'probe']:
             with self.subTest(call=index), ExitStack() as stack:
                 root = self.root / str(index)
