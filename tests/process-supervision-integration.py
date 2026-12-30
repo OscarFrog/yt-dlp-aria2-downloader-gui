@@ -10158,24 +10158,29 @@ spec.loader.exec_module(module)
 setsid, waitpid = os.setsid, os.waitpid
 marker = Path(sys.argv[2])
 live_fault = marker.name in ('live-fault', 'cancel-fault')
-if live_fault or marker.name in ('refused', 'cancelled', 'double-fault'):
+wait_for_marker = live_fault or marker.name == 'after'
+if wait_for_marker or marker.name in ('refused', 'cancelled', 'double-fault'):
     import errno
     import time
     probe = module.check_capabilities
     refusal = OSError(errno.EAGAIN, 'fork refused')
     original_mask = signal.pthread_sigmask
     owner = os.getpid()
-    def fail_restore(how, values):
+    def restore_mask(how, values):
         if how == signal.SIG_BLOCK and marker.name == 'cancel-fault':
             # Record SIGINT before blocking it. A merely pending signal is different.
             os.kill(owner, signal.SIGINT)
         if how == signal.SIG_SETMASK and os.getpid() == owner:
-            if live_fault:
+            if wait_for_marker:
+                # For 'after', arm the short timeout only once the child
+                # has published its post-setsid identity.
                 deadline = time.monotonic() + 3
                 while not marker.exists():
                     if time.monotonic() >= deadline:
-                        raise RuntimeError('missing child marker')
+                        raise TimeoutError('missing child marker')
                     time.sleep(.005)
+                if marker.name == 'after':
+                    return original_mask(how, values)
             print('restore', flush=True)
             raise PermissionError(errno.EPERM, 'private restore marker')
         return original_mask(how, values)
@@ -10186,10 +10191,10 @@ if live_fault or marker.name in ('refused', 'cancelled', 'double-fault'):
         raise refusal
     def admit():
         probe()
-        if not live_fault:
+        if not wait_for_marker:
             os.fork = deny
-        if live_fault or marker.name == 'double-fault':
-            signal.pthread_sigmask = fail_restore
+        if wait_for_marker or marker.name == 'double-fault':
+            signal.pthread_sigmask = restore_mask
     module.check_capabilities = admit
 if marker.name in ('refused', 'cancelled', 'double-fault'):
     previous = signal.pthread_sigmask(signal.SIG_BLOCK, [])
