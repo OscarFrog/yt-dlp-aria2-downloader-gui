@@ -1438,6 +1438,8 @@ errors, unavailable formats and streams that need FFmpeg receive useful
 categories; other messages receive a generic privacy notice. Categories describe a yt-dlp report, not an
 authenticated fact about the remote server. HTTP reasons, Generic identifiers,
 URLs and arbitrary suffixes never enter the emitted messages.
+The pipeline shell waits directly for the producer and the filter, including
+during graceful group cancellation. The filter keeps draining until EOF.
 The filter is embedded Python in the engine, using the existing Python runtime;
 there is no new installed helper or raw diagnostic log. Lines are limited to
 4096 bytes; output is limited to 64 messages (including a limit notice) and

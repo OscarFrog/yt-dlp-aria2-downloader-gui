@@ -2188,9 +2188,9 @@ PY_YTDLP_DIAGNOSTICS
         diagnostic_filter=$1
         shift
         exec 3>&1
-        {
-            "$@" 2>&1 1>&3 3>&-
-        } | (
+        # Keep the producer a direct child of the waiting shell. A brace
+        # group can die on a group signal before collecting its producer.
+        "$@" 2>&1 1>&3 3>&- | (
             # Ignore group cancellation until producer and descendants close
             # stderr, avoiding SIGPIPE in the producer cancellation handler.
             trap "" HUP INT TERM

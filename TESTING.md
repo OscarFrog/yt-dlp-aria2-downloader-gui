@@ -1357,6 +1357,13 @@ no count, zero, all but the last byte, or the complete count. Verify the
 write receipt, exact emitted bytes and filter status with producers exiting
 0 and 23. Also cover
 Unicode and control bytes, and HUP/INT/TERM through the engine supervisor.
+Use a separate private workspace and process observer per signal. The
+observer must find the producer alive before delivery. The producer must
+acknowledge the signal after draining its writes. On an eight-second
+timeout, retain the original failure and report whether the wrapper exited,
+the producer entered and finished its handler and the filter emitted its
+limit marker. Before rescue, require no live consumers and no adopted
+producer, even a zombie. Retire the private session before the next case.
 The process suite also injects `noglob` through `SHELLOPTS` and requires both
 entry points and a fresh child shell to find their own procfs stat records.
 Set `GLOBIGNORE='*'` before each entry point. Exercise the standalone

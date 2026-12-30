@@ -11904,15 +11904,18 @@ os._exit(0)
         producer = self.root / 'signal-producer.py'
         producer.write_text('''import os, signal, sys, time
 from pathlib import Path
-root = Path(__file__).parent
+root = Path(sys.argv[1])
 def stop(number, frame):
+    (root / "received").touch()
     for _ in range(10000):
         os.write(2, b"PRIVATE_SIGNAL\\n")
     (root / "handled").write_text(str(number))
     sys.exit(128 + number)
 for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
     signal.signal(number, stop)
-(root / "ready").write_text("yes")
+ready = root / "publishing"
+ready.write_text(str(os.getpid()), encoding="ascii")
+ready.replace(root / "ready")
 while True:
     time.sleep(.01)
 ''')
@@ -11934,27 +11937,38 @@ exit "$DOWNLOAD_STATUS"
 ''')
         for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
             with self.subTest(signal=number):
-                for name in ('ready', 'handled'):
-                    (self.root / name).unlink(missing_ok=True)
-                p = subprocess.Popen(['bash', str(supervised), str(engine_source), str(self.root),
-                                      str(SOURCE_DIR), sys.executable, str(producer)], stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, start_new_session=True)
+                # The engine launches a separate session. Give each signal
+                # its own workspace and authenticated multi-session rescue.
+                fixture = ProcessTests()
+                fixture.setUp()
                 try:
-                    deadline = time.monotonic() + 5
-                    while not (self.root / 'ready').exists() and time.monotonic() < deadline:
-                        time.sleep(.01)
-                    self.assertTrue((self.root / 'ready').exists())
+                    root = fixture.root
+                    p = fixture.launch(['bash', str(supervised), str(engine_source), str(root),
+                                        str(SOURCE_DIR), sys.executable, str(producer), str(root)])
+                    # Register the producer while its ancestry is still visible.
+                    key = fixture.wait_file('ready', p)
+                    self.assertTrue(key in fixture.sample_consumers()['live'], 'signal producer not observed')
                     p.send_signal(number)
-                    out, err = p.communicate(timeout=8)
+                    try:
+                        out, err = p.communicate(timeout=8)
+                    except subprocess.TimeoutExpired as error:
+                        limited = b'[YTDLP_DIAGNOSTIC_LIMIT]' in (error.stderr or b'')
+                        error.add_note(f'Wrapper exited={p.poll() is not None}, received={(root / "received").exists()}, '
+                                       f'handled={(root / "handled").exists()}, limited={limited}.')
+                        raise
                     self.assertEqual(p.returncode, 128 + number, 'signal status changed')
-                    self.assertEqual((self.root / 'handled').read_text(), str(int(number)))
+                    self.assertEqual((root / 'handled').read_text(), str(int(number)))
                     self.assertEqual(out, b'')
                     self.assertIn(b'[YTDLP_DIAGNOSTIC_LIMIT]', err)
                     self.assertNotIn(b'PRIVATE_', err)
+                    self.assertFalse(fixture.sample_consumers()['live'], 'signal left an active consumer')
+                    # A zombie is not a live consumer. The pipeline must
+                    # collect its producer before returning to the engine.
+                    with self.assertRaises(ChildProcessError):
+                        os.waitid(os.P_PID, int(key), os.WEXITED | os.WNOHANG | os.WNOWAIT)
                 finally:
-                    if p.poll() is None:
-                        os.killpg(p.pid, signal.SIGKILL)
-                    p.communicate(timeout=5)
+                    with observer.runner_fixture_cleanup():
+                        fixture.tearDown()
 
 
 class YtdlpRealDiagnosticTests(YtdlpDiagnosticFixture):
