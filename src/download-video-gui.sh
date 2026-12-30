@@ -978,7 +978,8 @@ worker_group_has_live_member() {
             fi
             IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || return 0
             ((${#process_fields[@]} > 19)) || return 0
-            [[ ${process_fields[3]} =~ ^(0|[123456789][0123456789]*)$ ]] || return 0
+            # The pattern matches invalid SIDs (empty, padded or containing non-digits).
+            [[ ${process_fields[3]} != @(""|0?*|*[!0123456789]*) ]] || return 0
             [[ ${process_stat[0]} == "${process_dir##*/} ("*") "* ]] || return 0
             [[ ${process_fields[3]} == "${WORKER_PGID}" ]] || continue
             [[ ${process_fields[19]} =~ ^[0123456789]+$ ]] || return 0
@@ -1352,7 +1353,8 @@ signal_worker_consumers_kill() {
         fi
         IFS=' ' read -r -a fields <<<"${process_stat[0]##*) }" || return 0
         ((${#fields[@]} >= 20)) || return 0
-        [[ ${fields[3]} =~ ^(0|[123456789][0123456789]*)$ ]] || return 0
+        # The pattern matches invalid SIDs (empty, padded or containing non-digits).
+        [[ ${fields[3]} != @(""|0?*|*[!0123456789]*) ]] || return 0
         [[ ${process_stat[0]} == "${process_pid} ("*") "* ]] || return 0
         [[ ${fields[3]} == "${WORKER_PGID}" ]] || continue
         # A terminal thread-group leader can still share open files with
