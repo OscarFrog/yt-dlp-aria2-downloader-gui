@@ -1772,16 +1772,15 @@ run_supervised_command() {
         # A failed allocator can still emit a name. Defer shutdown until EXIT
         # owns a successful allocation, then honour cancellation before launch.
         begin_signal_registration
-        if ! pending_record=$(mktemp \
-            --tmpdir="${OUTPUT_LOCK_ROOT}" \
-            '.worker-ready.XXXXXXXX') || [[ -z ${pending_record} ]]; then
-            finish_signal_registration
-            error 'unable to create the command-readiness file.'
-            return 0
-        fi
+        pending_record=$(mktemp --tmpdir="${OUTPUT_LOCK_ROOT}" \
+            '.worker-ready.XXXXXXXX') || pending_record=''
         # The empty file cannot match a PID. The wrapper replaces it atomically.
         DOWNLOAD_READY_FILE=${pending_record}
         finish_signal_registration
+        if [[ -z ${pending_record} ]]; then
+            error 'unable to create the command-readiness file.'
+            return 0
+        fi
 
         # The GUI has already placed this engine and every descendant in one
         # dedicated session. Do not create a nested session that the GUI could
@@ -1808,15 +1807,14 @@ run_supervised_command() {
         DOWNLOAD_WORKER_PID=$!
     else
         begin_signal_registration
-        if ! pending_record=$(mktemp \
-            --tmpdir="${OUTPUT_LOCK_ROOT}" \
-            '.worker-pgid.XXXXXXXX') || [[ -z ${pending_record} ]]; then
-            finish_signal_registration
+        pending_record=$(mktemp --tmpdir="${OUTPUT_LOCK_ROOT}" \
+            '.worker-pgid.XXXXXXXX') || pending_record=''
+        DOWNLOAD_PGID_FILE=${pending_record}
+        finish_signal_registration
+        if [[ -z ${pending_record} ]]; then
             error 'unable to create the command process-group file.'
             return 0
         fi
-        DOWNLOAD_PGID_FILE=${pending_record}
-        finish_signal_registration
 
         # Standalone CLI mode needs its own session so signals sent only to the
         # wrapper PID can be relayed to the complete command tree. The outer env

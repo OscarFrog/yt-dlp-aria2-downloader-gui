@@ -2851,9 +2851,12 @@ The automated suite checks, among other things:
 - process-group recovery when PGID-file publication is delayed;
 - immediate readiness-record removal in standalone-PGID and shared-session
   PID paths, including before an uncatchable worker crash. Exercise a failed
-  allocator emitting an unowned path, an empty reply, TERM during allocation
-  and failed removal in both modes. Check the original file and companion,
-  launch refusal, status and cleanup after the last removal attempt.
+  allocator emitting an unowned path with and without a pending TERM.
+  Require the allocation error and status 125 without TERM, or silent
+  cancellation and status 143 with TERM. Check both original files in
+  either case. Exercise an empty reply, TERM on successful allocation
+  and failed removal in both modes. Check launch refusal and cleanup
+  after the last removal attempt.
 - authenticated-descriptor publication and failure cleanup of the result-path
   file, including a deterministic temporary-inode replacement mutation;
 - rejection of non-sticky shared destination/result ancestors, safe fallback
