@@ -727,6 +727,18 @@ class ReviewQueue:
                 "groups": [self.groups[key] for key in order[:self.limit]]}
 
 
+def register_entries(rows, selection):
+    """SQLite can match field names and file paths without matching their spelling."""
+    if any(name != name.lower() for name, *_ in rows.description):
+        raise RegisterError("incompatible register column names")
+    for row in rows:
+        entry = dict(row)
+        name = entry.pop("fichier")
+        if name not in selection:
+            raise RegisterError("unexpected register path")
+        yield name, entry
+
+
 def read_register(database, digest, commit, tree, files, details=False, *, queue=None):
     """Return records from the exact standalone SQLite image identified by the caller."""
     if not (re.fullmatch(r"[0-9a-f]{64}", digest)
@@ -764,9 +776,7 @@ def read_register(database, digest, commit, tree, files, details=False, *, queue
             "ORDER BY fichier, ligne, colonne, id", files
         )
         identifiers = set()
-        for row in declarations:
-            entry = dict(row)
-            name = entry.pop("fichier")
+        for name, entry in register_entries(declarations, result):
             validate_record(entry, identifiers, ("qualifie",), ("compte",))
             if type(entry["fin"]) is not int or entry["fin"] < entry["ligne"]:
                 raise RegisterError("invalid declaration end")
@@ -783,9 +793,7 @@ def read_register(database, digest, commit, tree, files, details=False, *, queue
             "ORDER BY fichier, ligne, colonne, id", files
         )
         identifiers.clear()
-        for row in sites:
-            entry = dict(row)
-            name = entry.pop("fichier")
+        for name, entry in register_entries(sites, result):
             validate_record(entry, identifiers, ("porteur", "cible_textuelle"), ("auxiliaire", "supplement"))
             if entry["usage"] is not None and not isinstance(entry["usage"], str):
                 raise RegisterError("invalid recorded use")
