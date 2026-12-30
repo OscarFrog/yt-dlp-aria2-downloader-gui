@@ -203,27 +203,22 @@ cleanup() {
     local active_staging_metadata_safe=true
 
     if [[ -n ${DOWNLOAD_WORKER_PID} || -n ${DOWNLOAD_WORKER_PGID} ]]; then
-        if declare -F stop_download_worker >/dev/null 2>&1; then
-            # A descendant may still be using every private file after a
-            # bounded shutdown fails. Preserve state and, after admission, keep
-            # this reservation owner alive until the consumers have stopped.
-            # shellcheck disable=SC2310 # Failed quiescence selects preservation.
-            if ! stop_download_worker; then
-                engine_stderr 'Warning: command shutdown could not be confirmed; preserving active temporary files.'
-                if [[ ${RESOURCE_STATE_ACTIVE} == true ]]; then
-                    # An external tool may close inherited descriptors. Keep
-                    # the engine's historical shared lock too: an older engine
-                    # cannot understand our active ownership checkpoint.
-                    engine_stderr 'Warning: retaining reservation descriptors until consumers stop.'
-                    # shellcheck disable=SC2310 # Uncertain presence keeps this owner alive.
-                    while ! wait_for_download_exit 10; do :; done
-                else
-                    exit "${status}"
-                fi
+        # A descendant may still be using every private file after a
+        # bounded shutdown fails. Preserve state and, after admission, keep
+        # this reservation owner alive until the consumers have stopped.
+        # shellcheck disable=SC2310 # Failed quiescence selects preservation.
+        if ! stop_download_worker; then
+            engine_stderr 'Warning: command shutdown could not be confirmed; preserving active temporary files.'
+            if [[ ${RESOURCE_STATE_ACTIVE} == true ]]; then
+                # An external tool may close inherited descriptors. Keep
+                # the engine's historical shared lock too: an older engine
+                # cannot understand our active ownership checkpoint.
+                engine_stderr 'Warning: retaining reservation descriptors until consumers stop.'
+                # shellcheck disable=SC2310 # Uncertain presence keeps this owner alive.
+                while ! wait_for_download_exit 10; do :; done
+            else
+                exit "${status}"
             fi
-        else
-            engine_stderr 'Warning: command shutdown helper is unavailable; preserving active temporary files.'
-            exit "${status}"
         fi
     fi
     # A signal can interrupt the handoff immediately after the final worker
@@ -246,12 +241,7 @@ cleanup() {
             engine_stderr 'Warning: resource ownership checkpoint failed. This media may remain reserved in this folder.'
         fi
     fi
-    if [[ -n ${DOWNLOAD_PGID_FILE} ]]; then
-        rm -f -- "${DOWNLOAD_PGID_FILE}" "${DOWNLOAD_PGID_FILE}.tmp" || true
-    fi
-    if [[ -n ${DOWNLOAD_READY_FILE} ]]; then
-        rm -f -- "${DOWNLOAD_READY_FILE}" "${DOWNLOAD_READY_FILE}.tmp" || true
-    fi
+    cleanup_download_registration_files
     if [[ -n ${RUNTIME_ATTESTATION_TMP} ]]; then
         # A failed first removal can outlive the original directory entry.
         # shellcheck disable=SC2310 # The helper checks identity before each removal.
@@ -261,21 +251,13 @@ cleanup() {
         fi
     fi
     if [[ -n ${PATH_RECORD_TMP} ]]; then
-        if declare -F remove_owned_path_record_temp >/dev/null 2>&1; then
-            # shellcheck disable=SC2310 # Cleanup preserves a changed inode.
-            if ! remove_owned_path_record_temp "${PATH_RECORD_TMP}"; then
-                if [[ -n ${PRIVATE_ARIA2_METADATA} &&
-                    ${PATH_RECORD_TMP%/*} == "${PRIVATE_ARIA2_METADATA}" ]]; then
-                    active_staging_metadata_safe=false
-                fi
-                engine_stderr "Warning: preserving a changed temporary path record: ${PATH_RECORD_TMP}"
-            fi
-        else
+        # shellcheck disable=SC2310 # Cleanup preserves a changed inode.
+        if ! remove_owned_path_record_temp "${PATH_RECORD_TMP}"; then
             if [[ -n ${PRIVATE_ARIA2_METADATA} &&
                 ${PATH_RECORD_TMP%/*} == "${PRIVATE_ARIA2_METADATA}" ]]; then
                 active_staging_metadata_safe=false
             fi
-            engine_stderr "Warning: preserving an unverified temporary path record: ${PATH_RECORD_TMP}"
+            engine_stderr "Warning: preserving a changed temporary path record: ${PATH_RECORD_TMP}"
         fi
     fi
     if [[ -n ${PATH_RECORD_FD} ]]; then
@@ -285,14 +267,11 @@ cleanup() {
         if [[ ${HLS_REMUX_PUBLICATION_PENDING} == true ]]; then
             # A signal can interrupt publication before its failure handler.
             preserve_verified_hls_remux
-        elif declare -F remove_owned_hls_remux_temp >/dev/null 2>&1; then
+        else
             # shellcheck disable=SC2310 # Cleanup preserves a changed inode.
             if ! remove_owned_hls_remux_temp; then
                 MEDIA_WORKSPACE_CLEANUP_SAFE=false
             fi
-        else
-            MEDIA_WORKSPACE_CLEANUP_SAFE=false
-            engine_stderr "Warning: preserving an unverified temporary MKV remux: ${HLS_REMUX_TMP}"
         fi
     fi
     if [[ -n ${HLS_REMUX_FD} ]]; then
@@ -307,13 +286,10 @@ cleanup() {
     fi
     if [[ -n ${PRIVATE_ARIA2_METADATA} &&
         (-e ${PRIVATE_ARIA2_METADATA} || -L ${PRIVATE_ARIA2_METADATA}) ]]; then
-        if declare -F remove_active_private_aria2_sensitive_metadata \
-            >/dev/null 2>&1; then
-            # shellcheck disable=SC2310 # A changed identity is the preserve path.
-            if ! remove_active_private_aria2_sensitive_metadata; then
-                active_staging_metadata_safe=false
-                engine_stderr "Warning: preserving ambiguous private aria2 authentication metadata: ${PRIVATE_ARIA2_METADATA##*/}"
-            fi
+        # shellcheck disable=SC2310 # A changed identity is the preserve path.
+        if ! remove_active_private_aria2_sensitive_metadata; then
+            active_staging_metadata_safe=false
+            engine_stderr "Warning: preserving ambiguous private aria2 authentication metadata: ${PRIVATE_ARIA2_METADATA##*/}"
         fi
         # Identity changes are external state, even under a known basename.
         if [[ ${active_staging_metadata_safe} == true &&
@@ -352,8 +328,7 @@ request_shutdown() {
             DEFERRED_SIGNAL_NAME=${signal_name}
         else
             REGISTRATION_ESCALATION_REQUESTED=true
-            if [[ -n ${DOWNLOAD_WORKER_PID} || -n ${DOWNLOAD_WORKER_PGID} ]] \
-                && declare -F signal_download_worker >/dev/null 2>&1; then
+            if [[ -n ${DOWNLOAD_WORKER_PID} || -n ${DOWNLOAD_WORKER_PGID} ]]; then
                 signal_download_worker KILL
             fi
         fi
@@ -365,8 +340,7 @@ request_shutdown() {
         SHUTDOWN_REQUESTED=true
         DEFERRED_SIGNAL_NAME=''
         DEFERRED_SIGNAL_STATUS=''
-        if [[ -n ${DOWNLOAD_WORKER_PID} || -n ${DOWNLOAD_WORKER_PGID} ]] \
-            && declare -F signal_download_worker >/dev/null 2>&1; then
+        if [[ -n ${DOWNLOAD_WORKER_PID} || -n ${DOWNLOAD_WORKER_PGID} ]]; then
             signal_download_worker KILL
             return 0
         fi
@@ -374,8 +348,7 @@ request_shutdown() {
     fi
 
     if [[ ${SHUTDOWN_REQUESTED} == true ]]; then
-        if [[ -n ${DOWNLOAD_WORKER_PID} || -n ${DOWNLOAD_WORKER_PGID} ]] \
-            && declare -F signal_download_worker >/dev/null 2>&1; then
+        if [[ -n ${DOWNLOAD_WORKER_PID} || -n ${DOWNLOAD_WORKER_PGID} ]]; then
             signal_download_worker KILL
         fi
         return 0
@@ -383,8 +356,7 @@ request_shutdown() {
 
     SHUTDOWN_REQUESTED=true
     REQUESTED_EXIT_STATUS=${exit_status}
-    if [[ -n ${DOWNLOAD_WORKER_PID} || -n ${DOWNLOAD_WORKER_PGID} ]] \
-        && declare -F signal_download_worker >/dev/null 2>&1; then
+    if [[ -n ${DOWNLOAD_WORKER_PID} || -n ${DOWNLOAD_WORKER_PGID} ]]; then
         signal_download_worker "${signal_name}"
         return 0
     fi
@@ -412,8 +384,7 @@ finish_signal_registration() {
     DEFERRED_SIGNAL_NAME=''
     DEFERRED_SIGNAL_STATUS=''
     if [[ -n ${deferred_status} ]]; then
-        if [[ -n ${DOWNLOAD_WORKER_PID} || -n ${DOWNLOAD_WORKER_PGID} ]] \
-            && declare -F signal_download_worker >/dev/null 2>&1; then
+        if [[ -n ${DOWNLOAD_WORKER_PID} || -n ${DOWNLOAD_WORKER_PGID} ]]; then
             signal_download_worker "${deferred_name}"
             return 0
         fi
@@ -1325,7 +1296,6 @@ download_group_has_live_member() {
                 process_directory_is_absent "${process_path%/stat}" || return 0
                 continue
             fi
-            process_fields=()
             IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || return 0
             ((${#process_fields[@]} > 19)) || return 0
             # The pattern matches invalid SIDs (empty, padded or containing non-digits).
@@ -1962,7 +1932,6 @@ except OSError:
                         fi
                         process_pid=${process_path%/stat}
                         process_pid=${process_pid##*/}
-                        process_fields=()
                         # The pattern matches invalid SIDs (empty, padded or containing non-digits).
                         if ! IFS=" " read -r -a process_fields <<<"${process_stat[0]##*) }" \
                             || ((${#process_fields[@]} <= 19)) \
