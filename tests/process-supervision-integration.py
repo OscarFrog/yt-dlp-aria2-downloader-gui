@@ -7976,6 +7976,32 @@ write_stat() {
         printf ' %s\n' "$1"
     } >900001/stat
 }
+# Both children inherited the token and have the worker as their parent.
+# Only the first stayed in the worker's session.
+if [[ $1 == TERM && $2 == stable && $3 == member ]]; then
+    (
+        mkdir children
+        cd ./children
+        for child in 42010 42011; do
+            sid=$WORKER_PGID
+            if [[ $child == 42011 ]]; then sid=$child; fi
+            mkdir "$child"
+            printf 'YTDLP_ARIA2_GUI_WORKER_TOKEN=fixture\0' >"$child/environ"
+            {
+                printf '%s (child) S %s %s %s' "$child" "$WORKER_PGID" "$sid" "$sid"
+                printf ' 0%.0s' {1..15}
+                printf ' 12345\n'
+            } >"$child/stat"
+            status=0 member_start=old
+            process_has_worker_group_identity "$child" '' member_start || status=$?
+            if [[ $child == 42010 ]]; then
+                [[ $status == 0 && $member_start == 12345 ]] || exit 103
+            else
+                [[ $status == 1 && $member_start == old ]] || exit 104
+            fi
+        done
+    )
+fi
 mkdir 900001
 write_stat 12345
 scenario=$2
@@ -9263,6 +9289,7 @@ exit 93
         engine.write_text('''#!/bin/bash
 trap 'printf TERM >>"$1/requests"; exit 143' TERM
 trap 'printf CONT >>"$1/requests"' CONT
+echo 'worker started'
 printf S >&7
 while [[ ! -e $1/release ]]; do sleep .05; done
 ''', encoding='utf-8')
@@ -9272,7 +9299,8 @@ source "$1"
 FIXTURE_ROOT=$2
 SETSID_PROGRAM=$(command -v setsid) || exit 125
 TEMP_DIR=$2/session
-mkdir "${TEMP_DIR}" || exit 125
+STATE_DIR=$2/state
+mkdir -m 700 -- "${TEMP_DIR}" "${STATE_DIR}" || exit 125
 PGID_FILE=${TEMP_DIR}/pgid
 LOG_FILE=${TEMP_DIR}/engine.log
 WORKER_IDENTITY_TOKEN=session-handoff-token
@@ -9320,6 +9348,9 @@ exit 124
         self.assertEqual((self.root / 'requests').read_text(encoding='utf-8'), 'TERM')
         self.assertFalse((self.root / 'session').exists(), 'confirmed shutdown kept the private session')
         self.assertFalse(self.sample_consumers()['live'], 'the engine survived a confirmed cancellation')
+        logs = list((self.root / 'state').glob('download-*.log'))
+        self.assertEqual(len(logs), 1)
+        self.assertIn(b'worker started\n', logs[0].read_bytes())
 
     @staticmethod
     def hls_witness_module():
@@ -11851,54 +11882,63 @@ os.write(1, b"complete")
                     self.assertTrue(result.stderr == expected, 'unexpected filter output after observed write')
                     self.assert_private_result(result, producer if complete else 70)
 
+    @staticmethod
+    @contextmanager
+    def process_fixture():
+        """Own each diagnostic process tree through the verdict and cleanup."""
+        fixture = ProcessTests()
+        fixture.setUp()
+        try:
+            yield fixture
+        finally:
+            with observer.runner_fixture_cleanup():
+                fixture.tearDown()
+
     def test_descendant_holding_stderr_delays_completion_until_eof(self):
-        # Removing the hold also releases a late descendant during fixture cleanup.
-        hold = self.root / 'hold'
-        hold.touch(exist_ok=False)
         child = self.root / 'descendant.py'
-        child.write_text('''import os, time
+        child.write_text('''import os, sys, time
 from pathlib import Path
-root = Path(__file__).parent
+root = Path(sys.argv[1])
 if os.fork():
     os.write(2, b"PRIVATE_PARENT\\n")
-    (root / "producer-exited").write_text("yes")
     os._exit(23)
 os.close(1)
-(root / "child-ready").write_text("yes")
+# Only report readiness after the producer really exited.
+while os.getppid() != int(sys.argv[2]) and (root / "hold").exists():
+    time.sleep(.01)
+(root / "pending").write_text(str(os.getpid()))
+(root / "pending").replace(root / "child-ready")
 while (root / "hold").exists():
     time.sleep(.01)
 os.write(2, b"PRIVATE_DESCENDANT\\n")
 os._exit(0)
 ''')
-        # The independent parent marker proves early producer exit; the child
-        # retains only stderr, so stdout capture cannot create a false wait.
-        p = subprocess.Popen(['bash', str(self.wrapper), sys.executable, str(child)],
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-        try:
-            deadline = time.monotonic() + 5
-            while (not all((self.root / name).exists() for name in ('child-ready', 'producer-exited'))
-                   and time.monotonic() < deadline):
-                time.sleep(.01)
-            self.assertTrue((self.root / 'child-ready').exists(), 'descendant did not start')
-            self.assertTrue((self.root / 'producer-exited').exists())
-            # Observe after both sides of the fork are ready; a process that has
-            # merely not been scheduled yet is not evidence of waiting for EOF.
-            observation_end = time.monotonic() + .2
-            while time.monotonic() < observation_end:
+        with self.process_fixture() as fixture:
+            hold = fixture.root / 'hold'
+            hold.touch(exist_ok=False)
+            try:
+                p = fixture.launch(['bash', str(self.wrapper), sys.executable, str(child),
+                                    str(fixture.root), str(os.getpid())])
+                pid = int(fixture.wait_file('child-ready', p))
+                # The producer exits first. Record the blocked child before
+                # releasing it so teardown can reap this generation only.
+                fixture.remember_adoptee(pid)
+                self.assertIsNone(os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT))
+                # Observe after both sides of the fork are ready; a process that has
+                # merely not been scheduled yet is not evidence of waiting for EOF.
+                observation_end = time.monotonic() + .2
+                while time.monotonic() < observation_end:
+                    self.assertIsNone(p.poll(), 'pipeline returned before descendant EOF')
+                    time.sleep(.01)
                 self.assertIsNone(p.poll(), 'pipeline returned before descendant EOF')
-                time.sleep(.01)
-            self.assertIsNone(p.poll(), 'pipeline returned before descendant EOF')
-            hold.unlink()
-            out, err = p.communicate(timeout=5)
-            self.assertEqual(p.returncode, 23)
-            self.assertEqual(out, b'')
-            self.assertIn(b'[YTDLP_DIAGNOSTIC]', err)
-            self.assertNotIn(b'PRIVATE_', err)
-        finally:
-            hold.unlink(missing_ok=True)
-            if p.poll() is None:
-                os.killpg(p.pid, signal.SIGKILL)
-            p.communicate(timeout=5)
+                hold.unlink()
+                out, err = p.communicate(timeout=5)
+                self.assertEqual(p.returncode, 23)
+                self.assertEqual(out, b'')
+                self.assertIn(b'[YTDLP_DIAGNOSTIC]', err)
+                self.assertNotIn(b'PRIVATE_', err)
+            finally:
+                hold.unlink(missing_ok=True)
 
     def test_group_signals_preserve_final_drain_and_producer_status(self):
         producer = self.root / 'signal-producer.py'
@@ -11939,9 +11979,7 @@ exit "$DOWNLOAD_STATUS"
             with self.subTest(signal=number):
                 # The engine launches a separate session. Give each signal
                 # its own workspace and authenticated multi-session rescue.
-                fixture = ProcessTests()
-                fixture.setUp()
-                try:
+                with self.process_fixture() as fixture:
                     root = fixture.root
                     p = fixture.launch(['bash', str(supervised), str(engine_source), str(root),
                                         str(SOURCE_DIR), sys.executable, str(producer), str(root)])
@@ -11966,9 +12004,6 @@ exit "$DOWNLOAD_STATUS"
                     # collect its producer before returning to the engine.
                     with self.assertRaises(ChildProcessError):
                         os.waitid(os.P_PID, int(key), os.WEXITED | os.WNOHANG | os.WNOWAIT)
-                finally:
-                    with observer.runner_fixture_cleanup():
-                        fixture.tearDown()
 
 
 class YtdlpRealDiagnosticTests(YtdlpDiagnosticFixture):

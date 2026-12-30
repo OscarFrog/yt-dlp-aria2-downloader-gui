@@ -17,6 +17,7 @@ import time
 
 
 POLL_INTERVAL = 0.02
+SHUTDOWN_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
 
 
 def process_stat(path: Path) -> list[str]:
@@ -200,8 +201,7 @@ def check_admission_inventory() -> None:
 def probe_owned_child() -> None:
     """Probe pidfds, signals and collection on our disposable child."""
     descriptor = None
-    managed = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
-    mask = signal.pthread_sigmask(signal.SIG_BLOCK, managed)
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, SHUTDOWN_SIGNALS)
     pid = None
 
     def restore_mask():
@@ -404,8 +404,7 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
         if requested:
             force_requested = True
 
-    signals = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
-    for number in signals:
+    for number in SHUTDOWN_SIGNALS:
         signal.signal(number, remember)
     # Outer supervisors escalate a non-leaf with CONT, which cannot kill an
     # ordinary waiting parent. Duplicate graceful delivery from GUI and engine
@@ -414,7 +413,7 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
     # The child keeps these signals blocked until its dispositions and SID
     # are ready. The parent must remain cancellable during registration.
     owner = os.getpid()
-    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, SHUTDOWN_SIGNALS)
     try:
         pid = os.fork()
     except OSError as primary:
@@ -428,7 +427,7 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
             return 128 + requested
         raise
     if pid == 0:
-        exec_private_session(command, owner, signals, old_mask)
+        exec_private_session(command, owner, SHUTDOWN_SIGNALS, old_mask)
     session = pid
     mask_failure = None
     try:

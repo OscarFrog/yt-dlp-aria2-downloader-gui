@@ -6325,6 +6325,23 @@ mktemp() {
 }
 if [[ $2 == active ]]; then WORKER_PID=synthetic; ZENITY_PID=synthetic; fi
 trap cleanup EXIT
+if [[ $2 == state-mode ]]; then
+    STATE_DIR=$TEMP_DIR/state
+    mkdir -m 750 -- "$STATE_DIR"
+    retain_sanitized_log
+    # EXIT must not retry even though the directory is now private.
+    chmod 700 -- "$STATE_DIR"
+elif [[ $2 == state-stat ]]; then
+    stat() {
+        if [[ $# == 4 && $1 == -c && $2 == '%d:%i' && $4 == "$STATE_DIR" ]]; then
+            printf 'identity\n' >&3
+            return 74
+        fi
+        command stat "$@"
+    }
+elif [[ $2 == empty ]]; then
+    : >"$LOG_FILE"
+fi
 if [[ $2 == log-open ]]; then
     SCRIPT_DIR=$PWD
     ARTE_CATALOG_FILE=$TEMP_DIR/catalogue
@@ -6524,7 +6541,11 @@ exit 88
                     self.assertFalse(list(self.root.glob('zenity-capture.*')))
                     self.assertFalse(os.path.lexists(session.with_suffix('.handoff')))
                     self.assertNotIn(session, self.root.iterdir())
+            refused = b'Warning: unable to confirm the state directory for log retention.\n'
             for mode, status, events, warnings in (
+                ('state-mode', 7, b'TERM\n', refused),
+                ('state-stat', 7, b'TERM\nidentity\n', refused),
+                ('empty', 7, b'TERM\n', b''),
                 ('stopped', 7, b'TERM\nsnapshot\n', b'Warning: unable to create a private diagnostic snapshot.\n'),
                 ('active', 7, b'TERM\nworker\ngui\n',
                  worker + b'Warning: GUI child shutdown could not be confirmed.\n' + preserved),
@@ -6550,7 +6571,8 @@ exit 88
                             if present:
                                 self.assertTrue(os.path.samestat(os.fstat(original.fileno()), url.lstat()))
                                 self.assertEqual(original.read(), b'private fixture\n')
-                            self.assertEqual((result.returncode, result.stdout, present), (status, events, mode != 'stopped'))
+                            self.assertEqual((result.returncode, result.stdout, present),
+                                             (status, events, mode in ('active', 'cancel')))
                         if sink == 'normal':
                             self.assertEqual(result.stderr, warnings)
 
@@ -6563,6 +6585,14 @@ TEMP_DIR=$STATE_DIR/session
 LOG_FILE=$TEMP_DIR/live.log
 fault=$1
 exec 3>&1
+if [[ $fault == create ]]; then
+    mktemp() {
+        [[ $# == 2 && $1 == "--tmpdir=$TEMP_DIR" && $2 == session-diagnostic.XXXXXXXX ]] || exit 81
+        printf 'mktemp refused\n' >&2
+        printf '%s\n' "$STATE_DIR/foreign"
+        return 74
+    }
+fi
 rm() {
     if [[ $# == 3 && $1 == -f && $2 == -- && $3 == "$TEMP_DIR"/session-diagnostic.* ]]; then
         [[ -f $3 ]] || exit 81
@@ -6614,7 +6644,7 @@ tail() {
         # The producer crosses the limit after the caller inspected input.
         printf '%065536d\nKEPT\n' 0 >>"$path" || exit 93
         printf 'late\n' >&3
-    elif [[ $path == "$STATE_DIR/input" && ( $fault == copy || $fault == bound ) ]]; then
+    elif [[ $path == "$STATE_DIR/input" && ( $fault == create || $fault == copy || $fault == bound ) ]]; then
         printf 'read\n' >&3
         return 74
     fi
@@ -6685,7 +6715,7 @@ case $fault in
         trap 'handle_gui_signal 143' TERM
         retain_sanitized_log
         exit 96 ;;
-    append | append-lf | copy | bound | late | measure | malformed | oversize | trim | exact)
+    create | append | append-lf | copy | bound | late | measure | malformed | oversize | trim | exact)
         append_session_diagnostic "$STATE_DIR/input" 'Monitor diagnostic:'
         printf 'dialog\n'
         [[ $fault == append-lf ]] || cp -- "$LOG_FILE" "$STATE_DIR/observed"
@@ -6710,7 +6740,7 @@ exit 7
         sizes = {'prefix': 'open', 'extra': 'assembled', 'nul': 'assembled', 'grown': 'final'}
         bounds = ('measure', 'malformed', 'oversize', 'trim')
         interrupted = ('interrupt-copy', 'interrupt-filter', 'interrupt-filter-twice')
-        for fault in ('normal', 'pattern', 'append', 'append-lf', 'copy', 'bound', 'late', 'exact',
+        for fault in ('normal', 'pattern', 'create', 'append', 'append-lf', 'copy', 'bound', 'late', 'exact',
                       *bounds, *sizes, *warnings, *interrupted):
             with self.subTest(fault=fault):
                 state = self.root / fault
@@ -6759,6 +6789,12 @@ exit 7
                     self.assertTrue(payload.startswith(prefix))
                     self.assertNotIn(b'\170\150\141\155\163\164\145\162', payload.lower())
                     self.assertFalse(list(state.glob('.download-*.log.part')))
+                elif fault == 'create':
+                    self.assertEqual(result.stdout, b'dialog\n')
+                    self.assertEqual(result.stderr, b'mktemp refused\nWarning: unable to create a private session diagnostic.\n')
+                    self.assertEqual((state / 'observed').read_bytes(), b'diagnostic\n')
+                    self.assertTrue(os.path.samestat(original, foreign.lstat()))
+                    self.assertEqual(foreign.read_bytes(), b'preserve this content\n')
                 elif fault == 'late':
                     self.assertEqual((result.stdout, result.stderr), (b'late\nunlink\ndialog\n', b''))
                     self.assertEqual((state / 'observed').read_bytes(), b'diagnostic\n\nMonitor diagnostic:\nKEPT\n\n')
