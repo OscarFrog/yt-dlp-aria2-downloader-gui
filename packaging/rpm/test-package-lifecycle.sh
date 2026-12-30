@@ -54,7 +54,7 @@ require_rpm_lifecycle_environment() {
         exit 77
     }
     for command_name in \
-        cpio desktop-file-validate dirname dnf find grep mkdir mktemp \
+        cpio desktop-file-validate dnf find grep mkdir mktemp \
         install realpath rm rpm rpm2cpio rpmkeys sort; do
         command -v "${command_name}" >/dev/null 2>&1 || {
             printf 'Error: required command is absent: %s\n' \
@@ -65,23 +65,24 @@ require_rpm_lifecycle_environment() {
 }
 
 initialize_rpm_lifecycle_paths() {
-    local script_parent=''
+    local script=${BASH_SOURCE[0]}
 
-    if ! PACKAGE_PATH=$(realpath -e -- "${PACKAGE_INPUT}"); then
+    if ! PACKAGE_PATH=$(realpath -e -- "${PACKAGE_INPUT}" && printf '.'); then
         printf 'Error: unable to resolve RPM package: %s\n' \
             "${PACKAGE_INPUT}" >&2
         exit 2
     fi
+    PACKAGE_PATH=${PACKAGE_PATH%$'\n.'}
     readonly PACKAGE_PATH
     [[ -f ${PACKAGE_PATH} && ${PACKAGE_PATH} == *.rpm ]] || {
         printf 'Error: not a regular RPM package: %s\n' "${PACKAGE_PATH}" >&2
         exit 2
     }
 
-    script_parent=$(dirname -- "${BASH_SOURCE[0]}")
-    SCRIPT_DIR=$(cd -- "${script_parent}" && pwd -P)
-    readonly SCRIPT_DIR
-    PROJECT_DIR=$(cd -- "${SCRIPT_DIR}/../.." && pwd -P)
+    # Ignore CDPATH and preserve trailing newlines in the physical project path.
+    [[ ${script} == /* ]] || script="${PWD}/${script}"
+    PROJECT_DIR=$(cd -P -- "${script%/*}/../.." && pwd -P && printf '.')
+    PROJECT_DIR=${PROJECT_DIR%$'\n.'}
     readonly PROJECT_DIR
     # shellcheck source=tests/lib/package-lifecycle.sh
     source "${PROJECT_DIR}/tests/lib/package-lifecycle.sh"

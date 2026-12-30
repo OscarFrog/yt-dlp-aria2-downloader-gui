@@ -217,6 +217,61 @@ test_install_tree_source_identity() {
     done
 }
 
+test_rpm_path_identity() {
+    local project="${root}/rpm-project"$'\n'
+    local script='packaging/rpm/paths.sh'
+    local search='' phase=''
+    local -a probe=(env -C "${project}" HOME="${project}" bash "${script}")
+
+    mkdir -p -- "${project}/packaging/rpm" "${project}/tests/lib" "${project}/out"
+    : >"${project}/tests/lib/package-lifecycle.sh"
+    : >"${project}/tests/lib/package-runtime-preservation.sh"
+    : >"${project}/old.rpm"
+    : >"${project}/new.rpm"
+    : >"${project}/old.rpm"$'\n'
+    ln -s -- $'old.rpm\n' "${project}/alias.rpm"
+
+    # Keep the relative script location. Only the path helpers run.
+    sed -n '/^initialize_rpm_.*_paths() {$/,/^}$/p; /^initialize_rpm_output_directory() {$/,/^}$/p' \
+        "${PROJECT_DIR}/packaging/rpm/"{build-rpm,test-package-lifecycle,test-package-upgrade}.sh >"${project}/${script}"
+    cat >>"${project}/${script}" <<'RPM_PATHS'
+set -Eeuo pipefail
+CDPATH=$1
+case $2 in
+    build)
+        initialize_rpm_build_paths
+        OUTPUT_DIR=$'out\n'
+        initialize_rpm_output_directory
+        [[ ${RESOLVED_OUTPUT_DIR} -ef ${OUTPUT_DIR} ]]
+        ;;
+    lifecycle)
+        PACKAGE_INPUT=$3
+        initialize_rpm_lifecycle_paths
+        [[ ${PACKAGE_PATH} -ef $3 ]]
+        ;;
+    upgrade)
+        OLD_INPUT=$3
+        NEW_INPUT=$4
+        initialize_rpm_upgrade_paths
+        [[ ${OLD_PACKAGE} -ef $3 && ${NEW_PACKAGE} -ef $4 ]]
+        ;;
+esac
+[[ ${PROJECT_DIR} == /* && ${PROJECT_DIR} -ef . ]]
+RPM_PATHS
+    for search in '' .; do
+        for phase in build lifecycle upgrade; do
+            assert_status 0 "RPM ${phase} preserves path identity with CDPATH='${search}'" \
+                "${probe[@]}" "${search}" "${phase}" old.rpm new.rpm
+        done
+    done
+    assert_status 2 'RPM lifecycle rejects a target ending in LF' \
+        "${probe[@]}" '' lifecycle alias.rpm
+    assert_status 2 'RPM upgrade rejects a previous target ending in LF' \
+        "${probe[@]}" '' upgrade alias.rpm new.rpm
+    assert_status 2 'RPM upgrade rejects a current target ending in LF' \
+        "${probe[@]}" '' upgrade old.rpm alias.rpm
+}
+
 test_alternate_private_directory() {
     local alternate_root="${root}/libexec-case"
 
@@ -387,6 +442,7 @@ run_staging_checks() {
     test_rpm_version_check
     test_rejected_private_directories
     test_install_tree_source_identity
+    test_rpm_path_identity
     test_alternate_private_directory
     test_packaged_install_tree
     mkdir -- "${root}/.staging-checks-complete"

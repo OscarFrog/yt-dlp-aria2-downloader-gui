@@ -57,7 +57,7 @@ require_rpm_build_commands() {
     fi
 
     for command_name in \
-        basename cmp cp cpio desktop-file-validate dirname find git gzip mkdir \
+        basename cmp cp cpio desktop-file-validate find git gzip mkdir \
         mktemp realpath rm rpm2cpio rpmbuild stat; do
         command -v "${command_name}" >/dev/null 2>&1 || {
             printf 'Error: required command is absent: %s\n' \
@@ -68,12 +68,12 @@ require_rpm_build_commands() {
 }
 
 initialize_rpm_build_paths() {
-    local script_parent=''
+    local script=${BASH_SOURCE[0]}
 
-    script_parent=$(dirname -- "${BASH_SOURCE[0]}")
-    SCRIPT_DIR=$(cd -- "${script_parent}" && pwd -P)
-    readonly SCRIPT_DIR
-    PROJECT_DIR=$(cd -- "${SCRIPT_DIR}/../.." && pwd -P)
+    # Ignore CDPATH and preserve trailing newlines in the physical project path.
+    [[ ${script} == /* ]] || script="${PWD}/${script}"
+    PROJECT_DIR=$(cd -P -- "${script%/*}/../.." && pwd -P && printf '.')
+    PROJECT_DIR=${PROJECT_DIR%$'\n.'}
     readonly PROJECT_DIR
 }
 
@@ -111,7 +111,8 @@ validate_rpm_source_tree() {
 
 initialize_rpm_output_directory() {
     mkdir -p -- "${OUTPUT_DIR}"
-    RESOLVED_OUTPUT_DIR=$(realpath -m -- "${OUTPUT_DIR}")
+    RESOLVED_OUTPUT_DIR=$(realpath -m -- "${OUTPUT_DIR}" && printf '.')
+    RESOLVED_OUTPUT_DIR=${RESOLVED_OUTPUT_DIR%$'\n.'}
     readonly RESOLVED_OUTPUT_DIR
 }
 
@@ -165,8 +166,8 @@ publish_rpm_artifact() {
     local published_rpm=''
     local -a rpm_files=()
 
-    find "${topdir}/RPMS" -type f -name '*.rpm' -print >"${rpm_list_file}"
-    mapfile -t rpm_files <"${rpm_list_file}"
+    find "${topdir}/RPMS" -type f -name '*.rpm' -print0 >"${rpm_list_file}"
+    mapfile -d '' -t rpm_files <"${rpm_list_file}"
     ((${#rpm_files[@]} == 1)) || {
         printf 'Error: expected one RPM, found %d.\n' \
             "${#rpm_files[@]}" >&2
