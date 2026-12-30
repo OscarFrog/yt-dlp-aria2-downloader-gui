@@ -5554,11 +5554,13 @@ generation, PGID or SID, unexpected scope and group KILL. Simulate group
 refusal and a close failure after sending. Check exact transcripts for the
 CLI primary group and subgroup, GUI member, known and newly discovered
 leaders and wrapper. Only a definite refusal permits individual fallback
-to a group member. After refusal, a child reached via its token and
-also listed by the launcher must not receive the request twice. Check
-the distinct launcher fallback and the single request when the launcher
-itself is marked. Expose a separate child after the first discovery and
-refuse the launcher request. After a late close failure on the group or
+to a group member. Replace the launcher after a group refusal and require
+no direct fallback. After an individual attempt on a child identified by
+its token, forbid a second individual request. If that child starts a new
+session, require the first request to its new group. Check the distinct
+launcher fallback and the single request when the launcher itself is marked.
+Expose a separate child after the first discovery and refuse the launcher
+request. After a late close failure on the group or
 child, require registration without repeating delivery, even if only
 the SID changed. Check another marked member and a subgroup. Two definite
 refusals or a different child generation must allow group delivery.

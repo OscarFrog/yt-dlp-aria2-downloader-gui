@@ -1280,7 +1280,6 @@ signal_worker_gracefully() {
         fi
 
         # Only a refusal permits direct fallback after a group attempt.
-        # The launcher must still own the child at each attempt.
         for delivery_scope in "${child_scopes[@]}"; do
             group_option=()
             if [[ ${delivery_scope} == group ]]; then

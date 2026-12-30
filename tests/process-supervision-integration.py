@@ -5908,14 +5908,21 @@ signal_owned_process() {
     if [[ $# == 5 ]]; then
         [[ $1 == 900006 && $3 == 900006 && $5 == group ]] || exit 109
         printf 'new %s\n' "$outcome"
+        if [[ $outcome == replaced ]]; then
+            # A refusal does not authorize direct fallback through a replacement.
+            printf '%s\n' "${current_wrapper%12345}12346" >900005/stat
+            return 75
+        fi
         return "$outcome"
     fi
     [[ $# == 4 && ($1:$3 == 900006:900006 || $1:$3 == 900005:700000) ]] || exit 110
     printf 'direct %s\n' "$1"
 }
-for outcome in 75 1; do
+current_wrapper=$(<900005/stat)
+for outcome in 75 1 replaced; do
     signal_worker_tree TERM || exit 111
 done
+printf '%s\n' "$current_wrapper" >900005/stat
 mkdir 900004
 printf '%s\n' "${child/#900006/900004}" >900004/stat
 WORKER_PGID=900006 WORKER_PGID_START_TIME=12345
@@ -5967,6 +5974,22 @@ entered=${wrapper//700000/900005}
 WORKER_PGID=900005 marked_leader=900005
 printf '%s\n' "$entered" >900005/stat
 signal_worker_tree TERM
+# A marked child can call setsid after the token check. An individual
+# attempt must not suppress the first request to its new group.
+WORKER_PGID=700000 marked_leader=900006
+printf '%s\n' "$wrapper" >900005/stat
+printf '900006 ' >"$list"
+printf '%s\n' "${child/900006 900006/700002 700000}" >900006/stat
+signal_owned_process() {
+    local IFS=' '
+    printf 'handoff %s\n' "$*"
+    if [[ $1 == 900006 && $3 == 700000 ]]; then
+        printf '%s\n' "$child" >900006/stat
+    fi
+    [[ $3 == 900006 ]] || return 75
+}
+signal_worker_tree TERM
+: >"$list"
 # A direct refusal can mean that the launch child has just called setsid.
 # Only that transition permits one more pass, bounded by the new group.
 # A close failure after delivery (1) must never cause a second request.
@@ -6055,12 +6078,15 @@ done
 ''', '1 - -\nwrapper refused\n0 900006 12345\nchild group\n0 900006 12345\nchild group\n'
                  '1 - -\nwrapper refused\nfailed\n1 - -\nfailed\nwrapper refused\n'
                  'wrapper changed\nwrapper changed\nchild sent\nchild refused\nwrapper refused\n'
-                 'new 75\ndirect 900006\nnew 1\ndirect 900005\n'
+                 'new 75\ndirect 900006\nnew 1\ndirect 900005\nnew replaced\n'
                  'session 0\nsession 75\nfallback 900004\nfallback 900006\nsession 1\n'
                  'session 0\nfallback 900004\nsession 1\nfallback 900004\n'
                  'session 75\nfallback 900004\nfallback 900006\n'
                  'session 75\nfallback 900004\nfallback 900006\nfallback 900005\n'
                  'session 75\nfallback 900005\n'
+                 'handoff 700000 12345 700000 TERM group\n'
+                 'handoff 900006 12345 700000 TERM\n'
+                 'handoff 900006 12345 900006 TERM group\n'
                  'entered 700000 direct\nentered 900005 group\nentered registered 900005\n'
                  'refused 700000 direct\nrefused 900005 group\nrefused 900005 direct\n'
                  'refused registered 900005\ndelivered 700000 direct\ndelivered registered -\n'
