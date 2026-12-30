@@ -14,9 +14,12 @@ readonly PACKAGE_NAME='yt-dlp-aria2-downloader-gui'
 work_dir=''
 
 cleanup() {
+    local status=$? cleanup_status=0
+
     if [[ -n ${work_dir} ]]; then
-        rm -rf -- "${work_dir}"
+        rm -rf -- "${work_dir}" || cleanup_status=$?
     fi
+    exit "$((status != 0 ? status : cleanup_status))"
 }
 
 parse_rpm_build_arguments() {
@@ -57,7 +60,7 @@ require_rpm_build_commands() {
     fi
 
     for command_name in \
-        basename cmp cp cpio desktop-file-validate dirname find git gzip mkdir \
+        basename cmp cp cpio desktop-file-validate find git gzip mkdir \
         mktemp realpath rm rpm2cpio rpmbuild stat; do
         command -v "${command_name}" >/dev/null 2>&1 || {
             printf 'Error: required command is absent: %s\n' \
@@ -68,12 +71,12 @@ require_rpm_build_commands() {
 }
 
 initialize_rpm_build_paths() {
-    local script_parent=''
+    local script=${BASH_SOURCE[0]}
 
-    script_parent=$(dirname -- "${BASH_SOURCE[0]}")
-    SCRIPT_DIR=$(cd -- "${script_parent}" && pwd -P)
-    readonly SCRIPT_DIR
-    PROJECT_DIR=$(cd -- "${SCRIPT_DIR}/../.." && pwd -P)
+    # Ignore CDPATH and preserve trailing newlines in the physical project path.
+    [[ ${script} == /* ]] || script="${PWD}/${script}"
+    PROJECT_DIR=$(cd -P -- "${script%/*}/../.." && pwd -P && printf '.')
+    PROJECT_DIR=${PROJECT_DIR%$'\n.'}
     readonly PROJECT_DIR
 }
 
@@ -111,7 +114,8 @@ validate_rpm_source_tree() {
 
 initialize_rpm_output_directory() {
     mkdir -p -- "${OUTPUT_DIR}"
-    RESOLVED_OUTPUT_DIR=$(realpath -m -- "${OUTPUT_DIR}")
+    RESOLVED_OUTPUT_DIR=$(realpath -m -- "${OUTPUT_DIR}" && printf '.')
+    RESOLVED_OUTPUT_DIR=${RESOLVED_OUTPUT_DIR%$'\n.'}
     readonly RESOLVED_OUTPUT_DIR
 }
 
@@ -121,8 +125,17 @@ initialize_rpm_workspace() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
 
+    # Git and the RPM build phases change directories after allocation.
+    if [[ -n ${TMPDIR:-} && ${TMPDIR} != /* ]]; then
+        export TMPDIR="${PWD}/${TMPDIR}"
+    fi
     work_dir=$(mktemp -d)
     readonly work_dir
+    # rpmbuild reads _topdir only up to the first newline.
+    if [[ ${work_dir} == *$'\n'* ]]; then
+        (printf '%s\n' 'Error: the RPM build directory must not contain a newline. Check TMPDIR.' >&2) || :
+        exit 65
+    fi
 }
 
 prepare_rpmbuild_tree() {
@@ -165,8 +178,8 @@ publish_rpm_artifact() {
     local published_rpm=''
     local -a rpm_files=()
 
-    find "${topdir}/RPMS" -type f -name '*.rpm' -print >"${rpm_list_file}"
-    mapfile -t rpm_files <"${rpm_list_file}"
+    find "${topdir}/RPMS" -type f -name '*.rpm' -print0 >"${rpm_list_file}"
+    mapfile -d '' -t rpm_files <"${rpm_list_file}"
     ((${#rpm_files[@]} == 1)) || {
         printf 'Error: expected one RPM, found %d.\n' \
             "${#rpm_files[@]}" >&2

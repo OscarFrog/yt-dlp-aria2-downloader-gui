@@ -3200,6 +3200,20 @@ The automated suite checks, among other things:
   standard output open and once with it closed. Compare file contents,
   modes and link targets. The latter run must fail even when the trees
   match.
+- The staging suite exercises the path helpers of the RPM builder, lifecycle
+  and upgrade scripts without installing a package. A relative invocation
+  must find its own project by absolute path with or without `CDPATH`. Preserve
+  trailing newlines in the project and output directories. For all three RPM
+  inputs check the suffix of the resolved target, including through a symlink.
+  Recheck the builder with a real RPM in a private output directory and
+  compare the result with a sibling whose name lacks the final newline.
+- Resolve a relative `TMPDIR` from the starting directory before allocating
+  the workspace. Check this by running the builder outside the checkout.
+  Before invoking `rpmbuild`, reject a newline in the allocated workspace
+  with status 65. RPM would truncate its build directory at that boundary.
+  The staging test records the cleanup arguments with NUL separators and
+  checks the refusal with standard error open and closed. A cleanup error
+  must preserve a prior failure and supply its own status after success.
 - package install-tree layout, stable command symlinks, system desktop entry,
   dedicated hicolor icon, documentation permissions, positive inclusion of the
   native aria2 helper, and exclusion of tests, obsolete images, and the

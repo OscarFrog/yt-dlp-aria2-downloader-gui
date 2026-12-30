@@ -56,7 +56,7 @@ require_rpm_upgrade_environment() {
         exit 77
     }
     for command_name in \
-        desktop-file-validate dirname dnf grep mkdir mktemp realpath rm rmdir \
+        desktop-file-validate dnf grep mkdir mktemp realpath rm rmdir \
         install rpm rpmkeys sha256sum tar; do
         command -v "${command_name}" >/dev/null 2>&1 || {
             printf 'Error: required command is absent: %s\n' \
@@ -67,19 +67,21 @@ require_rpm_upgrade_environment() {
 }
 
 initialize_rpm_upgrade_paths() {
-    local script_parent=''
+    local script=${BASH_SOURCE[0]}
 
-    if ! OLD_PACKAGE=$(realpath -e -- "${OLD_INPUT}"); then
+    if ! OLD_PACKAGE=$(realpath -e -- "${OLD_INPUT}" && printf '.'); then
         printf 'Error: unable to resolve previous RPM package: %s\n' \
             "${OLD_INPUT}" >&2
         exit 2
     fi
+    OLD_PACKAGE=${OLD_PACKAGE%$'\n.'}
     readonly OLD_PACKAGE
-    if ! NEW_PACKAGE=$(realpath -e -- "${NEW_INPUT}"); then
+    if ! NEW_PACKAGE=$(realpath -e -- "${NEW_INPUT}" && printf '.'); then
         printf 'Error: unable to resolve current RPM package: %s\n' \
             "${NEW_INPUT}" >&2
         exit 2
     fi
+    NEW_PACKAGE=${NEW_PACKAGE%$'\n.'}
     readonly NEW_PACKAGE
     [[ -f ${OLD_PACKAGE} && ${OLD_PACKAGE} == *.rpm ]] || {
         printf 'Error: previous package is not a regular RPM file: %s\n' \
@@ -104,10 +106,10 @@ initialize_rpm_upgrade_paths() {
     RUNTIME_ROOT="${DATA_HOME}/yt-dlp-aria2-downloader/runtime"
     readonly RUNTIME_ROOT
 
-    script_parent=$(dirname -- "${BASH_SOURCE[0]}")
-    SCRIPT_DIR=$(cd -- "${script_parent}" && pwd -P)
-    readonly SCRIPT_DIR
-    PROJECT_DIR=$(cd -- "${SCRIPT_DIR}/../.." && pwd -P)
+    # Ignore CDPATH and preserve trailing newlines in the physical project path.
+    [[ ${script} == /* ]] || script="${PWD}/${script}"
+    PROJECT_DIR=$(cd -P -- "${script%/*}/../.." && pwd -P && printf '.')
+    PROJECT_DIR=${PROJECT_DIR%$'\n.'}
     readonly PROJECT_DIR
     # shellcheck source=tests/lib/package-lifecycle.sh
     source "${PROJECT_DIR}/tests/lib/package-lifecycle.sh"

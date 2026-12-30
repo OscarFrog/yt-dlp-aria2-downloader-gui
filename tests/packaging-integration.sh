@@ -131,6 +131,47 @@ RPM_PROBE
     done
 }
 
+test_rpm_workspace_refusal() {
+    local probe="${root}/rpm-workspace.sh"
+    local ordinary='/fixture/nom ordinaire/tmp.abc'
+    local workspace=$'/fixture/build\npart/tmp.fixture'
+    local expected="${root}/rpm-expected"
+    local receipt="${root}/rpm-cleanup"
+
+    # Exercise the allocation and EXIT trap without invoking the RPM toolchain.
+    sed -n '/^cleanup() {$/,/^}$/p; /^initialize_rpm_workspace() {$/,/^}$/p' \
+        "${PROJECT_DIR}/packaging/rpm/build-rpm.sh" >"${probe}"
+    cat >>"${probe}" <<'RPM_WORKSPACE'
+set -Eeuo pipefail
+PATH=/dev/null
+workspace=$1
+mktemp() { printf '%s\n' "${workspace:-${TMPDIR}/tmp.fixture}"; }
+rm_status=${2:-0}
+rm() { printf '%s\0' "$#" "$@" >&3; return "${rm_status}"; }
+[[ ${3:-} != closed ]] || exec 2>&-
+initialize_rpm_workspace
+RPM_WORKSPACE
+    assert_status_split 0 'RPM builder accepts an ordinary workspace' \
+        bash "${probe}" "${ordinary}" 3>/dev/null
+    assert_status 0 'RPM builder resolves a relative TMPDIR before allocation' \
+        env TMPDIR=work bash "${probe}" '' 3>"${receipt}"
+    printf '%s\0' 3 -rf -- "${PWD}/work/tmp.fixture" >"${expected}"
+    cmp -s -- "${expected}" "${receipt}" || fail 'RPM builder must keep the original working directory'
+    assert_status_split 65 'RPM builder rejects a newline in the allocated path' \
+        bash "${probe}" "${workspace}" 3>"${receipt}"
+    assert_equals '' "${ASSERT_STDOUT}" 'no RPM output on workspace refusal'
+    assert_equals 'Error: the RPM build directory must not contain a newline. Check TMPDIR.' \
+        "${ASSERT_STDERR}" 'RPM builder reports the workspace refusal'
+    printf '%s\0' 3 -rf -- "${workspace}" >"${expected}"
+    cmp -s -- "${expected}" "${receipt}" || fail 'RPM builder must clean only the allocated path once'
+    assert_status 65 'RPM workspace refusal survives a closed stderr' \
+        bash "${probe}" "${workspace}" 0 closed 3>/dev/null
+    assert_status 65 'RPM workspace refusal takes precedence over cleanup failure' \
+        bash "${probe}" "${workspace}" 7 3>/dev/null
+    assert_status 7 'RPM cleanup failure is reported after success' \
+        bash "${probe}" "${ordinary}" 7 3>/dev/null
+}
+
 test_rpm_version_check() {
     local stage="${root}/rpm-version"
     local spec="${PROJECT_DIR}/packaging/rpm/yt-dlp-aria2-downloader-gui.spec"
@@ -215,6 +256,61 @@ test_install_tree_source_identity() {
             "${ASSERT_STDERR}" 'only the second input is missing'
         [[ ! -e ${stage} && ! -L ${stage} ]] || fail 'Incomplete source created a staging directory.'
     done
+}
+
+test_rpm_path_identity() {
+    local project="${root}/rpm-project"$'\n'
+    local script='packaging/rpm/paths.sh'
+    local search='' phase=''
+    local -a probe=(env -C "${project}" HOME="${project}" bash "${script}")
+
+    mkdir -p -- "${project}/packaging/rpm" "${project}/tests/lib" "${project}/out"
+    : >"${project}/tests/lib/package-lifecycle.sh"
+    : >"${project}/tests/lib/package-runtime-preservation.sh"
+    : >"${project}/old.rpm"
+    : >"${project}/new.rpm"
+    : >"${project}/old.rpm"$'\n'
+    ln -s -- $'old.rpm\n' "${project}/alias.rpm"
+
+    # Keep the relative script location. Only the path helpers run.
+    sed -n '/^initialize_rpm_.*_paths() {$/,/^}$/p; /^initialize_rpm_output_directory() {$/,/^}$/p' \
+        "${PROJECT_DIR}/packaging/rpm/"{build-rpm,test-package-lifecycle,test-package-upgrade}.sh >"${project}/${script}"
+    cat >>"${project}/${script}" <<'RPM_PATHS'
+set -Eeuo pipefail
+CDPATH=$1
+case $2 in
+    build)
+        initialize_rpm_build_paths
+        OUTPUT_DIR=$'out\n'
+        initialize_rpm_output_directory
+        [[ ${RESOLVED_OUTPUT_DIR} -ef ${OUTPUT_DIR} ]]
+        ;;
+    lifecycle)
+        PACKAGE_INPUT=$3
+        initialize_rpm_lifecycle_paths
+        [[ ${PACKAGE_PATH} -ef $3 ]]
+        ;;
+    upgrade)
+        OLD_INPUT=$3
+        NEW_INPUT=$4
+        initialize_rpm_upgrade_paths
+        [[ ${OLD_PACKAGE} -ef $3 && ${NEW_PACKAGE} -ef $4 ]]
+        ;;
+esac
+[[ ${PROJECT_DIR} == /* && ${PROJECT_DIR} -ef . ]]
+RPM_PATHS
+    for search in '' .; do
+        for phase in build lifecycle upgrade; do
+            assert_status 0 "RPM ${phase} preserves path identity with CDPATH='${search}'" \
+                "${probe[@]}" "${search}" "${phase}" old.rpm new.rpm
+        done
+    done
+    assert_status 2 'RPM lifecycle rejects a target ending in LF' \
+        "${probe[@]}" '' lifecycle alias.rpm
+    assert_status 2 'RPM upgrade rejects a previous target ending in LF' \
+        "${probe[@]}" '' upgrade alias.rpm new.rpm
+    assert_status 2 'RPM upgrade rejects a current target ending in LF' \
+        "${probe[@]}" '' upgrade old.rpm alias.rpm
 }
 
 test_alternate_private_directory() {
@@ -383,10 +479,12 @@ run_staging_checks() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
     test_rpm_build_target_refusal
+    test_rpm_workspace_refusal
     test_rpm_transaction_routing
     test_rpm_version_check
     test_rejected_private_directories
     test_install_tree_source_identity
+    test_rpm_path_identity
     test_alternate_private_directory
     test_packaged_install_tree
     mkdir -- "${root}/.staging-checks-complete"
