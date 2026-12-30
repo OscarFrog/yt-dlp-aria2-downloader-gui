@@ -6355,16 +6355,22 @@ process_is_session_group_leader 900001 '' unknown false || status=$?
 ZENITY_PID=900001
 PROGRESS_MONITOR_PID='' PROGRESS_MONITOR_START_TIME=''
 signal_owned_process() {
-    [[ $# == 4 && $3 == 700000 ]] || exit 117
-    [[ ( $1 == 900001 && $2 == 12345 ) || ( $1 == 900002 && $2 == 67890 ) ]] || exit 118
+    [[ $# == 4 ]] || exit 117
+    [[ ( $1 == 900001 && $2 == 12345 && $3 == 700000 ) ||
+       ( $1 == 900002 && $2 == 67890 && $3 == 700002 ) ]] || exit 118
     printf 'pinned %s %s\n' "$4" "$1"
     return 1
 }
-# Distinct start times catch a mix-up between child slots. Keep the SID
-# different from both PIDs and their process group. Never retry by number.
+# Distinct start times and sessions expose stale values from the first child.
+# Keep both SIDs distinct from the PIDs and process groups.
 write_gui_child() {
     {
-        printf '%s (gui) Z\nchild) S %s 700001 700000' "$1" "$2"
+        printf '%s (gui) Z\nchild) S %s' "$1" "$2"
+        if [[ $1 == 900002 ]]; then
+            printf ' 700003 700002'
+        else
+            printf ' 700001 700000'
+        fi
         printf ' 0%.0s' {1..15}
         printf ' %s\n' "$3"
     } >"$1/stat"

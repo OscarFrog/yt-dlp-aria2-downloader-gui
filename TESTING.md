@@ -2985,8 +2985,9 @@ The automated suite checks, among other things:
   failure and destination advice in both cases;
 - folder-chooser fallback behavior on Zenity 4;
 - distinguish a missing `setsid --wait` option from a failed search after
-  matching it. Keep status 1 in the engine and 127 in the GUI, including
-  when the GUI must report the error on stderr.
+  matching it. Also reject a failed help command that prints a valid option.
+  Keep status 1 in the engine and 127 in the GUI, including when the GUI
+  must report the error on stderr.
 - minimum versions, suffixed yt-dlp versions, required capabilities, and
   behavior under a hostile inherited locale. At the direct HTTPS threshold
   for aria2 with GnuTLS, exercise mixed-case prereleases and build metadata

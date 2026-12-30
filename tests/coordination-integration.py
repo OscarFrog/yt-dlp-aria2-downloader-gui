@@ -386,7 +386,7 @@ exit 7
                     self.assertEqual((result.returncode, result.stdout, result.stderr), (7, events, b''))
 
     def test_setsid_search_error_is_not_a_missing_option(self):
-        """A search failure after finding --wait must not blame the setsid build."""
+        """Distinguish a missing option from failure of the help command or its search."""
         actor = r'''
 fault=$1
 setsid() {
@@ -395,10 +395,12 @@ setsid() {
         printf '%s\n' '  -x, --extra   mentions --wait only in a description'
     else
         printf '%s\n' '  -w, --wait    wait for the command'
+        # Valid output cannot establish support when the help command fails.
+        [[ $fault != help ]] || return 1
     fi
 }
 grep() {
-    if [[ $fault == missing ]]; then command grep "$@"; return; fi
+    if [[ $fault != search ]]; then command grep "$@"; return; fi
     command grep "$@" || exit 82
     return 2
 }
@@ -421,7 +423,8 @@ exit 86
             self.assertTrue(source.endswith('main "$@"\n'))
             script = source.removesuffix('main "$@"\n') + actor
             for fault, message in (('missing', 'this version of setsid does not support --wait.'),
-                                   ('search', 'unable to inspect setsid capabilities.')):
+                                   ('search', 'unable to inspect setsid capabilities.'),
+                                   ('help', 'unable to inspect setsid capabilities.')):
                 with self.subTest(role=role, fault=fault), tempfile.TemporaryDirectory() as work:
                     if role == 'gui':
                         # Use the real signal library so GUI startup reaches the setsid probe.
