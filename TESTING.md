@@ -2573,6 +2573,11 @@ sequential internally.
 
 The project pins the upstream `mvdan/sh` `shfmt` release and its Linux
 amd64 SHA-256 digest in `scripts/dev-tools/shfmt-pin.env`.
+The bootstrap and the local doctor require one assignment per key.
+They validate the entire value after the first `=`, including any trailing
+separator. Blank lines and lines starting with `#` are ignored. The last
+assignment can end at EOF without a newline. The Bash syntax collector also
+counts empty or malformed digest entries when checking for duplicates.
 
 Check formatting without modifying files:
 
@@ -2585,6 +2590,10 @@ Apply the canonical format:
 ```bash
 ./scripts/format-shell.sh
 ```
+
+Both commands apply to the entire shell inventory. They and the formatter
+bootstrap reject arguments with status 64 before reading inputs or fetching
+tools. This also prevents a filename or `--help` from starting a full rewrite.
 
 The project contract is `shfmt -i 4 -ci -bn`, with simplification disabled.
 `tests/run-all.sh` performs the non-mutating check automatically. If the
@@ -6233,6 +6242,10 @@ All five source workflows, including `qualification.yml`, are mandatory; the
 former optional extended-qualification flag no longer changes this contract.
 By default, the generated Markdown report is written below `qualification-evidence/`, an ignored local output.
 Supply a third path to place it in a separately managed evidence archive.
+Quote paths containing spaces. Relative paths start at the repository root.
+Before collecting evidence, the script rejects extra arguments with status 64
+and directories or paths ending in a slash with status 65. It creates the
+parent directory only when writing the report.
 
 For each workflow the collector takes the first eligible run in GitHub's
 newest-first list of the last 20 successes on `main`. It accepts
@@ -6247,6 +6260,7 @@ yt-dlp`, even for manual dispatches. For historical timer runs,
 `verify-schedule` requires the pinned job to have been skipped.
 The verifier checks the selected event, canonical repository, main branch,
 workflow path, source identity and exact attempt twice around job inspection.
+Every reported step in an executed job must have a nonblank text name.
 All required steps of each executed job must occur exactly once and succeed,
 including prerequisites, media checks, shared GUI/CLI tests and evidence
 uploads. The report records the verified attempt and source tree.

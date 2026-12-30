@@ -484,8 +484,9 @@ def collectors(args, languages, stack):
             build_inputs = []
             if language == "bash":
                 pin = read_regular(SCRIPTS.parent / "dev-tools/shfmt-pin.env", 4096)
-                pins = re.findall(rb"^SHFMT_LINUX_AMD64_SHA256=([a-f0-9]{64})$", pin, re.M)
-                if len(pins) != 1:
+                # Count malformed assignments too, including a bare key.
+                pins = re.findall(rb"^SHFMT_LINUX_AMD64_SHA256(?:=(.*))?$", pin, re.M)
+                if len(pins) != 1 or not re.fullmatch(rb"[a-f0-9]{64}", pins[0]):
                     raise RegisterError("invalid repository shfmt pin")
                 digest = pins[0].decode("ascii")
                 executable = args.shfmt

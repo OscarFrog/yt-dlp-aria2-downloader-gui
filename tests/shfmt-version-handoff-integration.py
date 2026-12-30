@@ -477,6 +477,21 @@ class ShfmtVersionHandoffTests(unittest.TestCase):
         self.assertEqual((self.runtime / "output").read_text(), "update=false\n")
         self.assertEqual(self.git(self.seed, "diff", "--name-only").stdout, "")
 
+    def test_invalid_current_pin_cannot_become_a_noop(self):
+        self.env["MOCK_UPSTREAM"] = CURRENT_PIN
+        pin = self.seed / PIN_PATH
+        original = pin.read_text(encoding="utf-8")
+        current = f"SHFMT_VERSION={CURRENT_PIN}"
+        for entry in ("", "SHFMT_VERSION", "SHFMT_VERSION=", "SHFMT_VERSION=invalid",
+                      current + "=", current + "=extra", current + "\nSHFMT_VERSION",
+                      current + "\nSHFMT_VERSION=", current + "\n" + current):
+            with self.subTest(entry=entry):
+                pin.write_text(original.replace(current, entry, 1), encoding="utf-8")
+                result = self.run_step("Detect latest stable shfmt release", self.seed, success=False)
+                self.assertEqual(result.returncode, 65)
+                self.assertIn("invalid current shfmt pin", result.stderr)
+                self.assertFalse((self.runtime / "output").exists())
+
     def test_api_failure_cannot_become_a_current_pin_noop(self):
         self.env["MOCK_UPSTREAM"] = CURRENT_PIN
         for suffix in ("/releases/latest", f"/git/ref/tags/v{CURRENT_PIN}",

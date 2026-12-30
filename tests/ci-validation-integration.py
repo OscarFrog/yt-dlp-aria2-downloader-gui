@@ -338,6 +338,8 @@ class ProofTests(unittest.TestCase):
         path = "actions/runs/100/attempts/1/jobs?per_page=100&page=1"
         original = copy.deepcopy(self.jobs())
         variants = [original[:-1], original + [original[0]],
+                    [dict(original[0], name=None), *original[1:]],
+                    [dict(original[0], name=32), *original[1:]],
                     [dict(job, name="unrelated") if index == 0 else job for index, job in enumerate(original)],
                     [dict(job, conclusion="skipped") if index == 0 else job for index, job in enumerate(original)],
                     [dict(job, run_id=999) if index == 0 else job for index, job in enumerate(original)]]
@@ -381,6 +383,8 @@ class ProofTests(unittest.TestCase):
         original = copy.deepcopy(job["steps"])
         variants = [[], [{"name": "Set up job", "status": "completed", "conclusion": "success"}],
                     original + [original[0]]]
+        for name in (None, 42, "", " ", []):
+            variants.append(original + [dict(original[0], name=name)])
         for status, conclusion in (("completed", "failure"), ("completed", "skipped"),
                                    ("in_progress", None)):
             variants.append([dict(step, status=status, conclusion=conclusion)
@@ -778,6 +782,15 @@ class ScheduledProofTests(unittest.TestCase):
                 self.assertEqual((result.skipped, result.expectedFailures), ([], []))
                 self.assertEqual(case.api.calls.count("actions/runs/600"), 2)
 
+    def test_additional_steps_must_have_a_name(self):
+        step = {"name": "Post checkout", "status": "completed", "conclusion": "success"}
+        self.jobs[1]["steps"].extend([step, step.copy()])
+        self.verifier.current_stable(600, SOURCE, "schedule")
+        for name in (None, 42, "", " ", []):
+            with (self.subTest(name=name), patch.dict(step, name=name),
+                  self.assertRaisesRegex(CHECK.Refusal, "Invalid qualification step name")):
+                self.verifier.current_stable(600, SOURCE, "schedule")
+
     def test_required_weekly_steps_must_each_succeed_exactly_once(self):
         original = copy.deepcopy(self.jobs[1]["steps"])
         for name in sorted(SCHEDULED_STEPS):
@@ -997,11 +1010,68 @@ class ScheduleDateTests(unittest.TestCase):
     def setUpClass(cls):
         source = (PROJECT / "scripts/release/release-evidence-qualification.sh").read_text(encoding="utf-8")
         functions = []
-        for name in ("fail_qualification", "select_latest_tool_run", "assert_tool_run_fresh"):
+        for name in ("fail_qualification", "usage", "parse_qualification_arguments",
+                     "select_latest_tool_run", "assert_tool_run_fresh"):
             start = source.index(name + "() {\n")
             end = source.index("\n}\n", start) + 3
             functions.append(source[start:end])
         cls.functions = "\n".join(functions)
+
+    def test_report_path_accepts_one_optional_argument(self):
+        script = "set -Eeuo pipefail\n" + self.functions + r"""
+DEFAULT_MAX_SCHEDULE_AGE_DAYS=14
+parse_qualification_arguments tag sha report age "$@"
+printf '%s' "$report"
+"""
+        for extras, code, output in (
+                ([], 0, ""), ([""], 0, ""), (["two words.md"], 0, "two words.md"),
+                (["two", "words.md"], 64, ""), (["one.md", ""], 64, "")):
+            with self.subTest(arguments=extras):
+                result = subprocess.run(
+                    ["/usr/bin/bash", "-c", script, "input", "v1.2.3", "0" * 40, *extras],
+                    env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual((result.returncode, result.stdout), (code, output))
+                if code:
+                    self.assertTrue(result.stderr.startswith("Usage: scripts/release/"))
+                else:
+                    self.assertEqual(result.stderr, "")
+
+    def test_report_directory_is_rejected_before_collection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "scripts/release/release-evidence-qualification.sh"
+            script.parent.mkdir(parents=True)
+            shutil.copyfile(PROJECT / script.relative_to(root), script)
+            caller = root / "caller"
+            caller.mkdir()
+            (caller / "only-here").mkdir()
+            (root / "existing.md").write_bytes(b"keep")
+            work = root / "work"
+            work.mkdir()
+            for name in ("gh", "git"):
+                tool = root / name
+                tool.write_text('#!/bin/sh\nprintf "%s\\n" "${0##*/}" >>"$JOURNAL"\necho invalid\n', encoding="ascii")
+                tool.chmod(0o755)
+            journal = root / "calls"
+            env = {"PATH": str(root) + os.pathsep + os.defpath, "JOURNAL": str(journal), "TMPDIR": str(work)}
+            for path, is_directory in (("scripts", True), ("absent/", True), (str(caller), True),
+                                       ("only-here", False), ("existing.md", False), ("new/name.md", False),
+                                       ("", False), (None, False)):
+                with self.subTest(path=path):
+                    journal.write_bytes(b"")
+                    args = ["/usr/bin/bash", str(script), "v1.2.3", "0" * 40]
+                    if path is not None:
+                        args.append(path)
+                    result = subprocess.run(args, cwd=caller, env=env, capture_output=True, timeout=5)
+                    expected = (b"FAIL: REPORT_FILE must name a file, not a directory.\n" if is_directory
+                                else b"FAIL: unable to resolve GitHub repository nameWithOwner.\n")
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (65, b"", expected))
+                    self.assertEqual(journal.read_bytes(), b"" if is_directory else b"gh\n")
+                    self.assertEqual(list(work.iterdir()), [])
+                    self.assertEqual((root / "existing.md").read_bytes(), b"keep")
+                    for directory in ("absent", "new", "qualification-evidence"):
+                        self.assertFalse((root / directory).exists())
 
     @staticmethod
     def run_record(**changes):
@@ -2653,6 +2723,38 @@ class ProcessExitObservationTests(unittest.TestCase):
 class VersionBoundaryTests(unittest.TestCase):
     """Replay real workflow scripts with inert remote-read fixtures, never GitHub."""
 
+    def test_fedora_media_cleans_only_an_allocated_workspace(self):
+        # Exercise the entry point with a fixed platform and no package tools.
+        fixture = r"""
+source() { [[ $1 == /etc/os-release ]] || exit 97; ID=fedora VERSION_ID=45; }
+uname() { printf '%s\n' x86_64; }
+rpm() { printf '%s\n' x86_64; }
+mktemp() {
+    [[ $1 == -d ]] || exit 74
+    printf '%s\n' "$TMPDIR/bootstrap"
+    [[ $FAIL != allocation ]] || return 72
+    [[ ! -e $TMPDIR/bootstrap ]] || exit 74
+    /usr/bin/mkdir -- "$TMPDIR/bootstrap"
+}
+mkdir() { return 73; }
+rm() {
+    [[ $* == "-rf -- $TMPDIR/bootstrap" ]] || exit 75
+    /usr/bin/rmdir -- "$TMPDIR/bootstrap"
+}
+builtin source "$0"
+"""
+        for failure, status in (("allocation", 72), ("setup", 73)):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                decoy = Path(tmp) / "bootstrap"
+                if failure == "allocation":
+                    # An unsuccessful allocator can still print a path we do not own.
+                    decoy.mkdir()
+                result = subprocess.run(["/usr/bin/bash", "--norc", "-c", fixture, PROJECT / "scripts/ci-fedora-media.sh"],
+                                        env={"PATH": tmp, "TMPDIR": tmp, "FAIL": failure},
+                                        capture_output=True, timeout=5, check=False)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (status, b"", b""))
+                self.assertEqual(list(Path(tmp).iterdir()), [decoy] if failure == "allocation" else [])
+
     def test_release_rpm_inventory_preserves_and_sorts_one_nevra_per_line(self):
         step = self.step("release.yml", "Record resolved release dependency versions")
         lines = [line.strip() for line in step.splitlines() if "rpm -qa" in line]
@@ -2844,12 +2946,20 @@ exit 71
                     executable.write_text(stub, encoding="ascii")
                     executable.chmod(0o700)
                 source = self.step(workflow, step_name)
-                p = subprocess.run(["/usr/bin/bash", "-c", source], cwd=root,
+                p = subprocess.run(["/usr/bin/bash", "--norc", "-c", source], cwd=root,
                                    env={"PATH": tmp, "TRACE": str(trace), "RUNNER_TEMP": tmp},
                                    capture_output=True, timeout=2, check=False)
                 self.assertEqual(p.returncode, 71, step_name)
                 self.assertTrue(trace.is_file() and trace.read_bytes() == expected,
                                 "unexpected provisioning trace")
+
+    def test_fedora_media_refuses_arguments_before_provisioning(self):
+        for argument in ("--help", ""):
+            with self.subTest(argument=argument), tempfile.TemporaryDirectory() as empty:
+                result = subprocess.run(["/usr/bin/bash", "--", PROJECT / "scripts/ci-fedora-media.sh", argument],
+                                        env={"PATH": empty}, capture_output=True, timeout=5, check=False)
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (64, b"", b"Usage: scripts/ci-fedora-media.sh\n"))
 
     def test_fedora_media_identity_tracks_installed_rpm_and_rejects_substitution(self):
         source = (PROJECT / "scripts/ci-fedora-media.sh").read_text()
@@ -2868,7 +2978,8 @@ rpm() {
   [[ $# == 5 && $1 == -qf && $2 == --qf && $4 == -- &&
      ( $5 == "$CHECK_BIN/ffmpeg" || $5 == "$CHECK_BIN/ffprobe" ) ]] || return 83
   case $3 in
-    '%{NAME}') printf '%s' "$PKG" ;;
+    '%{NAME}')
+      if [[ $5 == "$CHECK_BIN/ffprobe" ]]; then printf '%s' "$PROBE_PKG"; else printf '%s' "$PKG"; fi ;;
     '%{NEVRA}') printf 'ffmpeg-10.2-1.fc45.x86_64' ;;
     '%{VERSION}') printf '10.2' ;;
     *) return 83 ;;
@@ -2881,27 +2992,33 @@ dnf() {
 }
 verify_media
 """
-            for pkg, origin, version, status, probes in (
-                    ("ffmpeg", "rpmfusion-free", "10.2", 0, b"ffmpeg\nffprobe\n"),
-                    ("ffmpeg", "rpmfusion-free-updates", "10.2", 0, b"ffmpeg\nffprobe\n"),
-                    ("ffmpeg-free", "updates", "10.2", 65, b""),
-                    ("ffmpeg-free", "rpmfusion-free", "10.2", 65, b""),
-                    ("ffmpeg", "rpmfusion-free-updates-testing", "10.2", 65, b""),
-                    ("ffmpeg", "rpmfusion-free", "10.20", 65, b"ffmpeg\n")):
-                with self.subTest(pkg=pkg, origin=origin, version=version):
+            wrong_package = "Error: {} comes from RPM package ffmpeg-free, expected ffmpeg.\n"
+            both = ("ffmpeg", "ffprobe")
+            for pkg, probe_pkg, origin, version, probes, verified, error in (
+                    ("ffmpeg", "ffmpeg", "rpmfusion-free", "10.2", b"ffmpeg\nffprobe\n", both, ""),
+                    ("ffmpeg", "ffmpeg", "rpmfusion-free-updates", "10.2", b"ffmpeg\nffprobe\n", both, ""),
+                    ("ffmpeg-free", "ffmpeg-free", "updates", "10.2", b"", (), wrong_package.format("ffmpeg")),
+                    ("ffmpeg-free", "ffmpeg-free", "rpmfusion-free", "10.2", b"", (), wrong_package.format("ffmpeg")),
+                    ("ffmpeg", "ffmpeg-free", "rpmfusion-free", "10.2", b"ffmpeg\n", ("ffmpeg",),
+                     wrong_package.format("ffprobe")),
+                    ("ffmpeg", "ffmpeg", "rpmfusion-free-updates-testing", "10.2", b"", (),
+                     "Error: unapproved origin for ffmpeg-10.2-1.fc45.x86_64: rpmfusion-free-updates-testing\n"),
+                    ("ffmpeg", "ffmpeg", "rpmfusion-free", "10.20", b"ffmpeg\n", (),
+                     "Error: ffmpeg reports 10.20-1.fc45, RPM version is 10.2.\n")):
+                with self.subTest(pkg=pkg, probe_pkg=probe_pkg, origin=origin, version=version):
                     journal = root / "probes"
                     journal.write_bytes(b"")
-                    env = dict(os.environ, PKG=pkg, ORIGIN=origin, VERSION=version, CHECK_BIN=str(root),
-                               PATH=str(root) + os.pathsep + os.defpath, CHECK_TOOLS=str(journal))
+                    env = dict(os.environ, PKG=pkg, PROBE_PKG=probe_pkg, ORIGIN=origin, VERSION=version,
+                               CHECK_BIN=str(root), PATH=str(root) + os.pathsep + os.defpath, CHECK_TOOLS=str(journal))
                     result = subprocess.run(["bash", "-c", body + fixture], env=env, timeout=5,
                                             capture_output=True, text=True)
-                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertEqual(result.returncode, 65 if error else 0, result.stderr)
+                    self.assertEqual(result.stderr, error)
                     self.assertEqual(journal.read_bytes(), probes)
-                    if status == 0:
-                        self.assertEqual(result.stdout.splitlines(), [
-                            f"{tool}: 10.2-1.fc45; RPM ffmpeg-10.2-1.fc45.x86_64; repository {origin}"
-                            for tool in ("ffmpeg", "ffprobe")
-                        ])
+                    self.assertEqual(result.stdout.splitlines(), [
+                        f"{tool}: 10.2-1.fc45; RPM ffmpeg-10.2-1.fc45.x86_64; repository {origin}"
+                        for tool in verified
+                    ])
 
     def test_pinned_engine_installation_preserves_hashes_and_pip_failure(self):
         lock = "scripts/dev-tools/yt-dlp-requirements.txt"
@@ -3687,7 +3804,15 @@ class PassiveDiagnosticsTests(unittest.TestCase):
         helper = self.helper
         accepted = b"Mock scenario: config-crlf"
         self.assertEqual(helper.selected_line(accepted), accepted.decode())
+        for label in (b"failed-download-close", b"failed-download-view", b"failed-download-silent-filter",
+                      b"gui-directory-download-video.sh", b"gui-directory-progress-monitor.sh"):
+            line = b"Mock scenario: " + label
+            self.assertEqual(helper.selected_line(line), line.decode())
         for line in (b"Mock scenario: secret-token-valid-alnum",
+                     b"Mock scenario: failed-download", b"Mock scenario: failed-download-other",
+                     b"Mock scenario: gui-directory-other.sh", b"Mock scenario: failed-download-view ",
+                     b"Mock scenario: failed-download-view\xff", b"Payload unknown.sh: " + b"a" * 64,
+                     b"Payload private-process-signals.sh: " + b"a" * 63,
                      accepted + b"-secret-token", accepted + b" secret-token",
                      b"Payload secret-token: " + b"a" * 64,
                      b"Payload download-video.sh: " + b"x" * 64):
@@ -3697,6 +3822,7 @@ class PassiveDiagnosticsTests(unittest.TestCase):
             (b"FAIL: https://private.invalid/?secret-token", "failure-diagnostic-present"),
             (b"Installed helper contract passed: /secret-token", "installed-helper-contract-passed"),
             (b"Payload download-video.sh: " + b"a" * 64, "installed-payload-checked"),
+            (b"Payload private-process-signals.sh: " + b"a" * 64, "installed-payload-checked"),
         ):
             self.assertEqual(helper.selected_line(line), expected)
             self.assertNotIn("secret-token", helper.selected_line(line))
@@ -5224,6 +5350,24 @@ class BashSyntaxTests(unittest.TestCase):
                          [(owner["id"], "return", 2), (owner["id"], "exit", 3),
                           (owner["id"], "return", 4)])
 
+    def test_malformed_digest_cannot_hide_beside_a_valid_pin(self):
+        (self.root / "sample.sh").write_bytes(b":\n")
+        tools = self.root / "scripts/review"
+        tools.mkdir(parents=True)
+        for name in ("review-contracts.py", "review-bash.py"):
+            shutil.copyfile(PROJECT / "scripts/review" / name, tools / name)
+        pin = tools.parent / "dev-tools/shfmt-pin.env"
+        pin.parent.mkdir()
+        assignment = b"SHFMT_LINUX_AMD64_SHA256"
+        valid = assignment + b"=" + b"0" * 64
+        command = [sys.executable, "-IB", str(tools / "review-contracts.py"), "scan", "--", "sample.sh"]
+        for malformed in (assignment, assignment + b"=", valid + b"="):
+            with self.subTest(malformed=malformed):
+                pin.write_bytes(malformed + b"\n" + valid)
+                result = subprocess.run(command, cwd=self.root, capture_output=True, timeout=15)
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (65, b"", b"Error: invalid repository shfmt pin.\n"))
+
     def test_requires_the_pinned_executable_before_parsing(self):
         (self.root / "sample.sh").write_bytes(b":\n")
         candidate = self.root / "different-tool"
@@ -6042,6 +6186,11 @@ class IncrementalSyntaxTests(unittest.TestCase):
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii")
         changed["records_sha256"] = hashlib.sha256(encoded).hexdigest()
         self.compare_receipts(wider, error=b"conflicting scans for identical inputs")
+        # A new collector can change records even when the source bytes are identical.
+        changed["collector_sha256"] = row["collector_sha256"]
+        self.assertEqual(self.compare_receipts(wider)["changes"], {
+            source.name: {"reopen": ["collector_sha256"],
+                          "sections": {"sites": {"before": [[0, 1]], "after": [[0, 1]]}}}})
         self.compare_receipts(updated, override="0" * 64, error=b"baseline digest mismatch")
         updated["files"]["z.py"] = {}
         self.compare_receipts(updated, error=b"invalid snapshot language")
@@ -6291,6 +6440,36 @@ class RustSyntaxTests(unittest.TestCase):
         reader = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(reader)
         return reader
+
+    def test_rust_build_timeout_collects_silent_and_still_running_workers(self):
+        reader = self.review_module("review-contracts")
+        spawn = subprocess.Popen
+        children = []
+
+        def remember_child(*args, **kwargs):
+            child = spawn(*args, **kwargs)
+            children.append(child)
+            return child
+
+        # Expire only the reader's clock. Cover select first, then wait after a complete frame and EOF.
+        for phase, ticks, publish in (("select", [0, 4.95], ""),
+                                      ("wait", [0, 0, 0, 5], "os.write(1, bytes(8))\nos.close(1)\n")):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
+                parser = Path(directory) / "parser"
+                parser.write_text("#!/usr/bin/python3 -IS\nimport os, time\n" + publish + "time.sleep(2)\n",
+                                  encoding="ascii")
+                parser.chmod(0o700)
+                children.clear()
+                with (parser.open("rb") as stream, patch.object(reader, "time") as clock,
+                      patch.object(reader.subprocess, "Popen", side_effect=remember_child)):
+                    clock.monotonic.side_effect = ticks
+                    with self.assertRaisesRegex(reader.RegisterError, "^Rust build inspection timed out$"):
+                        reader.verify_rust_build(stream.fileno(), [b""])
+                    self.assertEqual(clock.monotonic.call_count, len(ticks))
+                    child, = children
+                    self.assertEqual(child.returncode, -9)
+                    self.assertTrue(child.stdout.closed)
+                    os.fstat(stream.fileno())
 
     def test_duplicate_rust_site_does_not_replace_a_call_with_the_same_start(self):
         backend = self.review_module("review-rust")

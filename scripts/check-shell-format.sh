@@ -17,6 +17,11 @@ main() {
     local shfmt_version=''
     local -a shfmt_flags=(-i 4 -ci -bn)
 
+    if (($# != 0)); then
+        printf 'Usage: scripts/check-shell-format.sh\n' >&2
+        return 64
+    fi
+
     script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
     project_dir=$(cd -- "${script_dir}/.." && pwd -P)
     project_files="${project_dir}/tests/lib/project-files.sh"

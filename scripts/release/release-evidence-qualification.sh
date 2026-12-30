@@ -241,11 +241,16 @@ parse_qualification_arguments() {
     local sha_output_variable=$2
     local report_output_variable=$3
     local age_output_variable=$4
-    local parsed_tag=${5:-}
-    local parsed_sha=${6:-}
-    local parsed_report=${7:-}
+    shift 4
+    local parsed_tag=${1:-}
+    local parsed_sha=${2:-}
+    local parsed_report=${3:-}
     local parsed_age=${MAX_SCHEDULE_AGE_DAYS:-${DEFAULT_MAX_SCHEDULE_AGE_DAYS}}
 
+    if (($# > 3)); then
+        usage >&2
+        return 64
+    fi
     if [[ ${parsed_tag} == -h || ${parsed_tag} == --help ]]; then
         usage
         exit 0
@@ -539,15 +544,15 @@ resolve_qualification_report() {
     local tag=$2
     local output_variable=$3
     local resolved_report=${requested_report}
-    local report_dir=''
 
     if [[ -z ${resolved_report} ]]; then
         resolved_report="${PROJECT_DIR}/qualification-evidence/release-${tag}.md"
     elif [[ ${resolved_report} != /* ]]; then
         resolved_report="${PROJECT_DIR}/${resolved_report}"
     fi
-    report_dir=$(dirname -- "${resolved_report}")
-    mkdir -p -- "${report_dir}"
+    if [[ ${resolved_report} == */ || -d ${resolved_report} ]]; then
+        fail_qualification 'REPORT_FILE must name a file, not a directory.'
+    fi
     printf -v "${output_variable}" '%s' "${resolved_report}"
 }
 
@@ -594,8 +599,10 @@ write_qualification_report() {
     local shfmt_run=${13}
     local qualified_tree='' qualified_pr='' qualified_runs=''
     local workflow='' run_id='' run_attempt='' source_commit=''
-    local verification_date=''
+    local verification_date='' report_dir=''
 
+    report_dir=$(dirname -- "${report_file}")
+    mkdir -p -- "${report_dir}"
     verification_date=$(date --iso-8601=seconds)
     qualified_tree=$(jq -er '.tree' <<<"${content_qualification}")
     qualified_pr=$(jq -er '.pull_request' <<<"${content_qualification}")
@@ -650,6 +657,7 @@ main() {
     require_qualification_commands
     initialize_qualification_workspace \
         public_dir inventory_file actual_inventory_file
+    resolve_qualification_report "${report_file}" "${tag}" report_file
     resolve_release_identity "${tag}" "${expected_sha}" repo
     collect_exact_sha_runs "${repo}" "${expected_sha}" release_run
     collect_content_qualification "${repo}" "${expected_sha}" content_qualification
@@ -659,7 +667,6 @@ main() {
         release_url release_immutable release_published_at
     collect_tool_runs \
         "${repo}" "${max_tool_age_days}" real_tools_run shfmt_run
-    resolve_qualification_report "${report_file}" "${tag}" report_file
     write_qualification_report \
         "${tag}" "${expected_sha}" "${repo}" \
         "${release_url}" "${release_immutable}" "${release_published_at}" \

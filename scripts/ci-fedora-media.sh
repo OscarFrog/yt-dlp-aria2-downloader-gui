@@ -23,14 +23,11 @@ provision_media() (
     readonly rpmfusion_fingerprint=E9A491A3DE247814E7E067EAE06F8ECDD651FF2E
     readonly rpmfusion_id=rpmfusion-free-release:0:45:noarch
     bootstrap_dir=$(mktemp -d)
-    gpg_home=$(mktemp -d)
-    key_listing=$(mktemp)
+    trap 'rm -rf -- "${bootstrap_dir}"' EXIT
+    gpg_home="${bootstrap_dir}/gnupg"
+    key_listing="${bootstrap_dir}/key-listing"
     rpm_keyring="${bootstrap_dir}/rpm-keyring"
-    trap 'rm -rf -- "${bootstrap_dir}" "${gpg_home}"; rm -f -- "${key_listing}"' EXIT
-
-    chmod 700 -- "${gpg_home}"
-    mkdir -p -- "${rpm_keyring}"
-    chmod 700 -- "${rpm_keyring}"
+    mkdir -m 700 -- "${gpg_home}" "${rpm_keyring}"
 
     local -a fedora=(--repo=fedora --repo=updates)
     local -a media_repos=("${fedora[@]}" --repo=rpmfusion-free --repo=rpmfusion-free-updates)
@@ -113,19 +110,27 @@ provision_media() (
     dnf distro-sync --assumeyes "${media_repos[@]}" --best aria2 ffmpeg
 )
 
+media_identity_error() {
+    # Preserve the verification status even when the log sink is closed.
+    (printf 'Error: %s\n' "$1" >&2) || :
+}
+
 verify_media() {
     local tool path package nevra origin version reported
     for tool in ffmpeg ffprobe; do
         path=$(type -P "${tool}")
         package=$(rpm -qf --qf '%{NAME}' -- "${path}")
-        [[ ${package} == ffmpeg ]] || return 65
+        if [[ ${package} != ffmpeg ]]; then
+            media_identity_error "${tool} comes from RPM package ${package}, expected ffmpeg."
+            return 65
+        fi
         nevra=$(rpm -qf --qf '%{NEVRA}' -- "${path}")
         version=$(rpm -qf --qf '%{VERSION}' -- "${path}")
         origin=$(dnf repoquery --installed --queryformat '%{from_repo}' "${nevra}")
         case ${origin} in
             rpmfusion-free | rpmfusion-free-updates) ;;
             *)
-                printf 'Error: unapproved origin for %s: %s\n' "${nevra}" "${origin}" >&2
+                media_identity_error "unapproved origin for ${nevra}: ${origin}"
                 return 65
                 ;;
         esac
@@ -133,7 +138,7 @@ verify_media() {
         case ${reported} in
             "${version}" | "${version}"-* | "${version}"+* | "${version}"~*) ;;
             *)
-                printf 'Error: %s reports %s, RPM version is %s.\n' "${tool}" "${reported}" "${version}" >&2
+                media_identity_error "${tool} reports ${reported}, RPM version is ${version}."
                 return 65
                 ;;
         esac
@@ -142,6 +147,11 @@ verify_media() {
 }
 
 main() {
+    if (($# != 0)); then
+        printf 'Usage: scripts/ci-fedora-media.sh\n' >&2
+        return 64
+    fi
+
     provision_media
     verify_media
 }

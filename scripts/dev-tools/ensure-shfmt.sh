@@ -71,26 +71,31 @@ read_pin() {
     local pin_file=$1
     local version_variable=$2
     local amd64_variable=$3
+    local line=''
     local key=''
     local value=''
     local pin_version=''
     local pin_amd64_sha=''
 
-    while IFS='=' read -r key value || [[ -n ${key} ]]; do
+    # IFS splitting drops a trailing '='. A bare key must still have an empty value.
+    while IFS= read -r line || [[ -n ${line} ]]; do
+        key=${line%%=*}
+        value=${line#"${key}"}
+        value=${value#=}
         case ${key} in
             '' | \#*)
                 continue
                 ;;
             SHFMT_VERSION)
-                [[ -z ${pin_version} ]] || {
-                    fail 'duplicate SHFMT_VERSION in shfmt pin file'
+                [[ -z ${pin_version} && -n ${value} ]] || {
+                    fail 'empty or duplicate SHFMT_VERSION in shfmt pin file'
                     return $?
                 }
                 pin_version=${value}
                 ;;
             SHFMT_LINUX_AMD64_SHA256)
-                [[ -z ${pin_amd64_sha} ]] || {
-                    fail 'duplicate SHFMT_LINUX_AMD64_SHA256 in shfmt pin file'
+                [[ -z ${pin_amd64_sha} && -n ${value} ]] || {
+                    fail 'empty or duplicate SHFMT_LINUX_AMD64_SHA256 in shfmt pin file'
                     return $?
                 }
                 pin_amd64_sha=${value}
@@ -310,6 +315,11 @@ main() {
     local binary=''
     local cache_lock=''
     local cache_lock_fd=''
+
+    if (($# != 0)); then
+        printf 'Usage: scripts/dev-tools/ensure-shfmt.sh\n' >&2
+        return 64
+    fi
 
     trap cleanup EXIT
     trap 'exit_on_shfmt_signal 129' HUP
