@@ -4526,7 +4526,7 @@ execute_selected_transport() {
                     exit "${commit_status}"
                 fi
 
-                error 'unable to publish the completed aria2 transfer.'
+                error 'unable to confirm publication of the aria2 transfer.'
                 exit 65
             fi
 

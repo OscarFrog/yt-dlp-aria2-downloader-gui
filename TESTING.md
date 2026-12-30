@@ -2935,7 +2935,9 @@ The automated suite checks, among other things:
   WNOWAIT through all live subgroups; engine force escalation freezes an
   authenticated target through a pidfd, then checks every thread's stopped
   state, identity and children in two stable inventories before leaf KILL or
-  parent CONT;
+  parent CONT. A foreign record missing the start field blocks the final
+  KILL of the session leader. A complete foreign record need not supply
+  numeric start ticks;
 - both entry points must load the adjacent signal library. Remove the group
   and thread checks one at a time from a loadable copy. Require status 66 and
   a diagnostic before Zenity or any media command runs;
@@ -2985,8 +2987,9 @@ The automated suite checks, among other things:
   failure and destination advice in both cases;
 - folder-chooser fallback behavior on Zenity 4;
 - distinguish a missing `setsid --wait` option from a failed search after
-  matching it. Keep status 1 in the engine and 127 in the GUI, including
-  when the GUI must report the error on stderr.
+  matching it. Also reject a failed help command that prints a valid option.
+  Keep status 1 in the engine and 127 in the GUI, including when the GUI
+  must report the error on stderr.
 - minimum versions, suffixed yt-dlp versions, required capabilities, and
   behavior under a hostile inherited locale. At the direct HTTPS threshold
   for aria2 with GnuTLS, exercise mixed-case prereleases and build metadata
@@ -5542,7 +5545,9 @@ Refuse the parent mask restoration separately after fork refusal and after
 a real child stalls before setsid. Check the original fork exception by
 identity in the first case. In the second, require the injection marker,
 the child's actual KILL wait result before the original timeout, status 69,
-an allowlisted diagnostic and no surviving consumer. With SIGINT already
+an allowlisted diagnostic and no surviving consumer. For mask restoration
+and lost status after the command fork, require the exact diagnostic warning
+that the command may have run. With SIGINT already
 recorded before blocking, require the same collection followed by 130.
 Check the timed supervisor's second poll with a controlled clock. A successful
 wait without an exit event can defer the census only after registration.
@@ -5952,7 +5957,9 @@ with and without ownership under `ascii:ignore` and `utf-16` stdout settings.
 That scenario also checks the exact filesystem bytes and final LF from
 `publish-media` under lossy ASCII. Direct its result to `/dev/full` after
 a real local copy and require 70, `PUB_UNCERTAIN`, stage `result-record`
-and ENOSPC. Check both file contents and preserve the original source.
+and ENOSPC. Attribute the failed receipt to standard output and retain
+the advice to inspect the destination and recovery files. Check both file
+contents and preserve the original source.
 In the private roots and publication scenario, replace a valid plan and a
 local media source with writerless FIFOs at their respective opens. Guard
 against a blocking open before entering the kernel. Require a real open in

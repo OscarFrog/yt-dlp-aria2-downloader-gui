@@ -934,6 +934,9 @@ If the final `waitpid` fails while the child is still owned, one consuming
 ownership immediately. A missing status is a supervision failure (69),
 subject to the existing precedence of cancellation, mask failure and expiry.
 No signal or new session lookup follows a collection failure.
+After the command fork, a mask or collection failure can occur even if the
+command has already run. Its diagnostic distinguishes that possibility from
+a refusal during the capability probe.
 
 Monotonic TERM/KILL deadlines govern timed commands. A failed polling sleep
 falls back to a delay without descriptors. If both delays fail, the helper
@@ -1132,6 +1135,9 @@ ASCII independently of the locale, preserving arbitrary bytes in the unused proc
 surrogate escapes. A name truncated inside a multibyte character is not a
 failure to read its session/start identity. Actual read errors and invalid
 identity fields retain their admission refusal or post-admission shutdown veto.
+The Python cleanup checks require a complete record even for an unrelated
+process. Only the timed helper's session census also requires decimal start
+ticks for processes outside the target session.
 Admission refusals expose only an allowlisted builtin exception category and a
 bounded numeric errno, never the exception message, pathname or procfs content.
 
@@ -1635,7 +1641,10 @@ use status 2. Neither help nor invalid usage runs a transfer handler.
 When writing a machine reply fails outside media publication, the helper
 keeps `IO_ERROR`, errno and status 70, and identifies the output channel.
 For `commit` the components were already published before that write.
-A failed `publish-media` receipt keeps its publication context and advice.
+A failed `publish-media` receipt identifies standard output as the failed
+channel and keeps its publication context and recovery advice. Handler
+registration failures precede publication. A handler restoration failure
+can follow a completed transfer. Neither failure diagnoses a storage fault.
 
 Human diagnostics are separate from these machine interfaces. Stable bracketed
 identifiers classify important failures without changing their numeric status.

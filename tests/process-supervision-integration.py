@@ -4676,6 +4676,25 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
         exec(compile(tree, filename, 'exec'), namespace)
         return namespace
 
+    def test_escalation_requires_complete_foreign_records(self):
+        path = Path('/fixture/102/stat')
+        prefix = '102 (foreign) S 1 102 102' + ' 0' * 15
+        for filename, code in self.escalation_sources():
+            namespace = self.process_predicates(code, filename)
+            namespace['process_paths'] = lambda: [path]
+            scan = namespace['other_session_members_quiescent']
+            with self.subTest(target=filename), mock.patch.object(Path, 'read_text', autospec=True) as read:
+                # A plausible foreign SID cannot excuse a missing start field.
+                read.return_value = prefix + '\n'
+                with self.assertRaises(OSError):
+                    scan(101, 101)
+                read.assert_called_once()
+                # A complete foreign record needs no start tick comparison.
+                read.reset_mock()
+                read.return_value = prefix + ' invalid\n'
+                self.assertIs(scan(101, 101), True)
+                self.assertEqual([call.args[0] for call in read.call_args_list], [path, path])
+
     def test_procfs_enumeration_failure_is_unknown(self):
         module = self.supervisor_module()
         namespaces = []
@@ -4938,7 +4957,9 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                 else:
                     fallback.assert_not_called()
                 if case == 'lost status':
-                    self.assertIn(f'cause=OSError errno={errno.ECHILD}', errors.getvalue())
+                    self.assertEqual(errors.getvalue(),
+                                     'Error: process supervision failed. The command may have run. '
+                                     f'cause=OSError errno={errno.ECHILD}\n')
                 else:
                     self.assertEqual(errors.getvalue(), '')
                 observation = mock.call(os.P_PID, 42000, os.WEXITED | os.WNOHANG | os.WNOWAIT)
@@ -5091,10 +5112,12 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                 diagnostic = errors.getvalue()
                 if case == 'mask and wait':
                     self.assertEqual(diagnostic,
-                                     'Error: required Linux process supervision capabilities are unavailable. '
+                                     'Error: process supervision failed. The command may have run. '
                                      f'cause=PermissionError errno={errno.EPERM}\n')
                 elif missing or expected == 69:
-                    self.assertIn(f'cause=OSError errno={errno.ECHILD if missing else errno.EIO}', diagnostic)
+                    self.assertEqual(diagnostic,
+                                     'Error: process supervision failed. The command may have run. '
+                                     f'cause=OSError errno={errno.ECHILD if missing else errno.EIO}\n')
                     self.assertNotIn('private', diagnostic)
                     self.assertNotIn('secondary', diagnostic)
                 else:
@@ -5127,7 +5150,7 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                     patches.enter_context(mock.patch.object(os, 'fork', fork))
                     patches.enter_context(mock.patch.object(signal, 'pidfd_send_signal', send))
                     report = patches.enter_context(mock.patch.object(
-                        module, 'report_capability_error', wraps=module.report_capability_error))
+                        module, 'report_supervision_error', wraps=module.report_supervision_error))
                     if failure == 'procfs':
                         patches.enter_context(denied_procfs_enumeration(denied))
                     else:
@@ -6351,16 +6374,22 @@ process_is_session_group_leader 900001 '' unknown false || status=$?
 ZENITY_PID=900001
 PROGRESS_MONITOR_PID='' PROGRESS_MONITOR_START_TIME=''
 signal_owned_process() {
-    [[ $# == 4 && $3 == 700000 ]] || exit 117
-    [[ ( $1 == 900001 && $2 == 12345 ) || ( $1 == 900002 && $2 == 67890 ) ]] || exit 118
+    [[ $# == 4 ]] || exit 117
+    [[ ( $1 == 900001 && $2 == 12345 && $3 == 700000 ) ||
+       ( $1 == 900002 && $2 == 67890 && $3 == 700002 ) ]] || exit 118
     printf 'pinned %s %s\n' "$4" "$1"
     return 1
 }
-# Distinct start times catch a mix-up between child slots. Keep the SID
-# different from both PIDs and their process group. Never retry by number.
+# Distinct start times and sessions expose stale values from the first child.
+# Keep both SIDs distinct from the PIDs and process groups.
 write_gui_child() {
     {
-        printf '%s (gui) Z\nchild) S %s 700001 700000' "$1" "$2"
+        printf '%s (gui) Z\nchild) S %s' "$1" "$2"
+        if [[ $1 == 900002 ]]; then
+            printf ' 700003 700002'
+        else
+            printf ' 700001 700000'
+        fi
         printf ' 0%.0s' {1..15}
         printf ' %s\n' "$3"
     } >"$1/stat"
@@ -10318,7 +10347,7 @@ sys.exit(module.supervise([sys.executable, '-c', 'raise SystemExit(83)'],
                     expected = b'restore\n' + expected
                 self.assertEqual(out, expected)
                 if phase == 'live-fault':
-                    self.assertEqual(err, b'Error: required Linux process supervision capabilities are unavailable. '
+                    self.assertEqual(err, b'Error: process supervision failed. The command may have run. '
                                           b'cause=PermissionError errno=1\n')
                 else:
                     self.assertEqual(err, b'')

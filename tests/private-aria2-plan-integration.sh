@@ -2936,6 +2936,8 @@ for stage in ("source-directory", "source-open", "source-validation"):
         status, stdout, stderr = publish_result(args)
     assert status == (65 if stage == "source-validation" else 70) and not stdout
     assert f"stage={stage}" in stderr and "source has not been verified" in stderr
+    if stage == "source-directory":
+        assert "storage operation reported an input/output error" in stderr
     assert "The local source passed the copy checks" not in stderr
     assert "No new final name was published by this attempt." in stderr
     assert secret not in stderr and "PRIVATE_FILENAME_TOKEN" not in stderr
@@ -2994,6 +2996,22 @@ for boundary in ("temporary-close", "source-close", "handler-restoration"):
         unchanged(snapshots)
         assert (output / source.name).read_bytes() == snapshots[0][1]
 
+# Refuse the second handler before opening the source. Restore the first one.
+source, output, args, snapshots = guarded_case("registration-fault")
+refusal = OSError(errno.EIO, "PRIVATE_REGISTER")
+with patch.object(signal, "signal", side_effect=[signal.SIG_DFL, refusal, None]) as change, \
+        patch.object(module, "directory_descriptor") as directory:
+    status, stdout, stderr = publish_result(args)
+    directory.assert_not_called()
+assert [item.args[0] for item in change.call_args_list] == [signal.SIGHUP, signal.SIGINT, signal.SIGHUP]
+change.assert_called_with(signal.SIGHUP, signal.SIG_DFL)
+assert status == 70 and not stdout and "PRIVATE_REGISTER" not in stderr
+assert "[PUB_IO]" in stderr and "code=EIO" in stderr and "stage=handler-registration" in stderr
+assert "could not change a signal handler" in stderr and "Keep the local source" in stderr
+assert "No new final name was published" in stderr
+unchanged(snapshots)
+assert list(output.iterdir()) == [snapshots[1][0]]
+
 # A failed restoration must not mask a collision or certify a completed copy.
 for collision in (True, False):
     source, output, args, snapshots = guarded_case(f"restore-fault-{collision}")
@@ -3026,6 +3044,8 @@ for collision in (True, False):
         assert "[DESTINATION_EXISTS]" in stderr and "stage=collision-check" in stderr
     else:
         assert "[PUB_UNCERTAIN]" in stderr and "code=EIO" in stderr and "stage=handler-restoration" in stderr
+        assert "could not change a signal handler" in stderr
+        assert "Inspect the destination and local recovery files" in stderr
         assert final.read_bytes() == snapshots[0][1]
 
 # Remove or break the diagnostic sink before the real interpreter starts.
@@ -5296,6 +5316,8 @@ with open('/dev/full', 'wb', buffering=0) as sink:
                             env=dict(os.environ, PYTHONUNBUFFERED='0', PYTHONIOENCODING='utf-8'))
 assert failed.returncode == 70 and b'[PUB_UNCERTAIN]' in failed.stderr, (failed.returncode, failed.stderr)
 assert b'stage=result-record' in failed.stderr and b'errno=28' in failed.stderr
+assert failed.stderr.splitlines()[1] == b'Cause: The helper could not write the result to standard output.'
+assert b'Action: Inspect the destination and local recovery files' in failed.stderr
 assert b'A destination result may already exist' in failed.stderr and os.fsencode(assembled.name) not in failed.stderr
 assert list(no_receipt.iterdir()) == [no_receipt / assembled.name]
 assert (no_receipt / assembled.name).read_bytes() == source_before[0]
@@ -6054,7 +6076,7 @@ spec = importlib.util.spec_from_file_location('late_commit_signal', helper)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 for number, restore_fault in ((0, False), (signal.SIGHUP, False), (signal.SIGINT, False),
-                              (signal.SIGTERM, False), (signal.SIGHUP, True)):
+                              (signal.SIGTERM, False), (signal.SIGHUP, True), (0, True)):
     output = root / f"{number}-{restore_fault}"
     output.mkdir(mode=0o700)
     staging = output / 'staging'
@@ -6071,7 +6093,7 @@ for number, restore_fault in ((0, False), (signal.SIGHUP, False), (signal.SIGINT
         'items': [{'staging_name': source.name, 'destination': str(destination)}],
     }))
     manifest.chmod(0o600)
-    if not number:
+    if not number and not restore_fault:
         original_manifest = manifest.read_text()
         invalid = [('version', 2.0, 'unsupported transfer manifest version')]
         for field in ('output_identity', 'staging_identity'):
@@ -6100,6 +6122,26 @@ for number, restore_fault in ((0, False), (signal.SIGHUP, False), (signal.SIGINT
                     or (source.stat().st_dev, source.stat().st_ino) != identity):
                 raise AssertionError(f'invalid manifest {field} leaked data or changed a component')
         manifest.write_text(original_manifest)
+
+        # A failed restore of the first handler must not hide the second registration failure.
+        changes = [signal.SIG_DFL, OSError(errno.EIO, "PRIVATE_REGISTER"), OSError(errno.ENOSPC, "PRIVATE_RESTORE")]
+        stderr = io.StringIO()
+        with tempfile.TemporaryFile() as stdout, patch.object(signal, 'signal', side_effect=changes) as change, \
+                patch.object(module, 'publish_without_overwrite') as publish, \
+                patch.object(sys, 'argv', [str(helper), 'commit', '--manifest', str(manifest)]), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            status = module.main()
+            stdout.seek(0)
+            assert status == 70 and not stdout.read()
+        publish.assert_not_called()
+        assert [item.args[0] for item in change.call_args_list] == [signal.SIGHUP, signal.SIGINT, signal.SIGHUP]
+        change.assert_called_with(signal.SIGHUP, signal.SIG_DFL)
+        diagnostic = stderr.getvalue()
+        assert '[IO_ERROR] signal handler registration failed before component publication' in diagnostic
+        assert 'code=EIO' in diagnostic and 'could not change a signal handler' in diagnostic
+        assert 'Report the signal handler error code' in diagnostic and 'already published' not in diagnostic
+        assert 'PRIVATE_' not in diagnostic and 'ENOSPC' not in diagnostic and 'storage' not in diagnostic
+        assert not os.path.lexists(destination) and (source.stat().st_dev, source.stat().st_ino) == identity
     original = signal.signal
     handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)}
     delivered = []
@@ -6108,6 +6150,8 @@ for number, restore_fault in ((0, False), (signal.SIGHUP, False), (signal.SIGINT
     def restore(sig, handler):
         if handler is handlers[sig]:
             attempts.append(sig)
+            if restore_fault and not number and sig == signal.SIGHUP:
+                raise OSError(errno.EIO, "PRIVATE_RESTORE")
             if sig == number and not delivered:
                 if signal.getsignal(sig) is handler:
                     raise AssertionError("commit signal handler was not installed")
@@ -6128,18 +6172,23 @@ for number, restore_fault in ((0, False), (signal.SIGHUP, False), (signal.SIGINT
         unrestored = {sig for sig in handlers if signal.getsignal(sig) is not handlers[sig]}
         stdout.seek(0)
         summary = stdout.buffer.read()
-    expected = 128 + number if number else 0
+    expected = 128 + number if number else 70 if restore_fault else 0
     if status != expected:
         raise AssertionError(f'late signal {number} returned {status}, expected {expected}: {stderr.getvalue()}')
-    if summary != (b'' if number else b'published_count=1\n'):
+    if summary != (b'' if expected else b'published_count=1\n'):
         raise AssertionError('unexpected commit summary for late signal case')
     if destination.read_bytes() != b'synthetic committed component\n' or source.exists():
         raise AssertionError('late cancellation rolled back committed content')
     if (destination.stat().st_dev, destination.stat().st_ino) != identity:
         raise AssertionError('late cancellation replaced the committed inode')
-    if len(attempts) != 3 or set(attempts) != set(handlers) or unrestored != ({number} if restore_fault else set()):
+    if len(attempts) != 3 or set(attempts) != set(handlers) or unrestored != ({signal.SIGHUP} if restore_fault else set()):
         raise AssertionError(f'incomplete commit handler cleanup: {attempts}, {unrestored}')
-    if restore_fault and ('[PUB_INTERRUPTED]' not in stderr.getvalue() or 'PRIVATE_RESTORE' in stderr.getvalue()):
+    diagnostic = stderr.getvalue()
+    if restore_fault and not number:
+        assert '[IO_ERROR] components already published, signal handler restoration failed' in diagnostic
+        assert 'code=EIO' in diagnostic and 'could not change a signal handler' in diagnostic
+        assert 'Inspect the published components' in diagnostic and 'PRIVATE_RESTORE' not in diagnostic
+    elif restore_fault and ('[PUB_INTERRUPTED]' not in diagnostic or 'PRIVATE_RESTORE' in diagnostic):
         raise AssertionError('restoration failure masked an earlier commit signal')
     if number and delivered != [number]:
         raise AssertionError('late-signal boundary was not exercised')
