@@ -5550,6 +5550,10 @@ conversion would recover the expected ID. Resume an already stopped parent
 on refusal and close every acquired pidfd. For a well-formed SID change
 with unchanged start ticks, require both direct and escalation helpers
 to close the pidfd without sending even the first signal.
+In the GUI model, give two children the same worker token and parent.
+Require the member to publish its start ticks. A child in a new session
+must be refused without changing the output, even though its parent ID
+matches the worker's session ID.
 In both PGID recovery paths and the GUI's TERM fallback, start with a
 missing procfs children file. Require silent discovery failure and only
 the authenticated wrapper fallback in the GUI. Keep the error redirection

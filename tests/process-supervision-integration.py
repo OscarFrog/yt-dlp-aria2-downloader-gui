@@ -7976,6 +7976,32 @@ write_stat() {
         printf ' %s\n' "$1"
     } >900001/stat
 }
+# Both children inherited the token and have the worker as their parent.
+# Only the first stayed in the worker's session.
+if [[ $1 == TERM && $2 == stable && $3 == member ]]; then
+    (
+        mkdir children
+        cd ./children
+        for child in 42010 42011; do
+            sid=$WORKER_PGID
+            if [[ $child == 42011 ]]; then sid=$child; fi
+            mkdir "$child"
+            printf 'YTDLP_ARIA2_GUI_WORKER_TOKEN=fixture\0' >"$child/environ"
+            {
+                printf '%s (child) S %s %s %s' "$child" "$WORKER_PGID" "$sid" "$sid"
+                printf ' 0%.0s' {1..15}
+                printf ' 12345\n'
+            } >"$child/stat"
+            status=0 member_start=old
+            process_has_worker_group_identity "$child" '' member_start || status=$?
+            if [[ $child == 42010 ]]; then
+                [[ $status == 0 && $member_start == 12345 ]] || exit 103
+            else
+                [[ $status == 1 && $member_start == old ]] || exit 104
+            fi
+        done
+    )
+fi
 mkdir 900001
 write_stat 12345
 scenario=$2

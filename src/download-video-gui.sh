@@ -894,13 +894,17 @@ process_has_worker_group_identity() {
     local process_state=''
     local -a process_fields=()
 
-    [[ ${pid} =~ ^[1-9][0-9]*$ &&
-        ${WORKER_PGID} =~ ^[1-9][0-9]*$ ]] || return 1
+    # Both IDs must be positive. The SID inventory also accepts zero.
+    [[ ${pid} != @(""|0*|*[!0123456789]*) &&
+        ${WORKER_PGID} != @(""|0*|*[!0123456789]*) ]] || return 1
     [[ -r /proc/${pid}/stat ]] || return 1
     if ! { mapfile -d '' -n 1 process_stat <"/proc/${pid}/stat"; } 2>/dev/null \
         || [[ ${process_stat[0]-} != *$'\n' ]]; then
         return 1
     fi
+    # Every rejected record returns 1. Skip the split if the number is absent.
+    # A parent can share that number, so still check the exact SID below.
+    [[ ${process_stat[0]} == *" ${WORKER_PGID} "* ]] || return 1
     # A member's comm can span lines. Keep the stricter token-only
     # leader check from process_is_session_group_leader.
     [[ ${pid} != "${WORKER_PGID}" || ${process_stat[0]%$'\n'} != *$'\n'* ]] || return 1
@@ -1233,25 +1237,27 @@ signal_worker_gracefully() {
     # must independently prove the inherited token and unchanged identity.
     local process_dir process_pid member_start=''
     local -a process_fields=() process_stat=()
-    for process_dir in /proc/[0-9]*; do
-        process_pid=${process_dir##*/}
-        # shellcheck disable=SC2310 # Token plus revalidated session identity grants authority.
-        process_has_worker_group_identity "${process_pid}" '' member_start || continue
-        if ! { mapfile -d '' -n 1 process_stat <"${process_dir}/stat"; } 2>/dev/null \
-            || [[ ${process_stat[0]-} != *$'\n' ]]; then
-            continue
-        fi
-        IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || continue
-        # A second stat may be short or describe a replacement without the token.
-        [[ ${process_fields[19]:-} == "${member_start}" ]] || continue
-        [[ ${group_status} == 75 || ${process_fields[2]} != "${WORKER_PGID}" ]] || continue
-        [[ -z ${prior["${process_pid}:${member_start}"]-} ]] || continue
-        # shellcheck disable=SC2310 # Recheck immediately before individual delivery.
-        if process_has_worker_group_identity "${process_pid}" "${member_start}"; then
-            attempted[${process_pid}]=${member_start}
-            signal_owned_process "${process_pid}" "${member_start}" "${WORKER_PGID}" "${signal_name}" || true
-        fi
-    done
+    if [[ -n ${WORKER_PGID} ]]; then
+        for process_dir in /proc/[0-9]*; do
+            process_pid=${process_dir##*/}
+            # shellcheck disable=SC2310 # Token plus revalidated session identity grants authority.
+            process_has_worker_group_identity "${process_pid}" '' member_start || continue
+            if ! { mapfile -d '' -n 1 process_stat <"${process_dir}/stat"; } 2>/dev/null \
+                || [[ ${process_stat[0]-} != *$'\n' ]]; then
+                continue
+            fi
+            IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || continue
+            # A second stat may be short or describe a replacement without the token.
+            [[ ${process_fields[19]:-} == "${member_start}" ]] || continue
+            [[ ${group_status} == 75 || ${process_fields[2]} != "${WORKER_PGID}" ]] || continue
+            [[ -z ${prior["${process_pid}:${member_start}"]-} ]] || continue
+            # shellcheck disable=SC2310 # Recheck immediately before individual delivery.
+            if process_has_worker_group_identity "${process_pid}" "${member_start}"; then
+                attempted[${process_pid}]=${member_start}
+                signal_owned_process "${process_pid}" "${member_start}" "${WORKER_PGID}" "${signal_name}" || true
+            fi
+        done
+    fi
 
     # Only refusal or an unavailable group permits fallback. A late close
     # failure after delivery must never cause a duplicate request.
@@ -1329,15 +1335,17 @@ signal_worker_consumers_kill() {
     local process_dir process_pid leader_start='' member_start=''
     local -a fields=() process_stat=()
 
-    for process_dir in /proc/[0-9]*; do
-        process_pid=${process_dir##*/}
-        [[ ${process_pid} != "${WORKER_PGID}" && ${process_pid} != "${WORKER_PID}" ]] || continue
-        # shellcheck disable=SC2310 # Token and start identity authenticate each target.
-        if process_has_worker_group_identity "${process_pid}" '' member_start \
-            && process_has_worker_group_identity "${process_pid}" "${member_start}"; then
-            escalate_owned_process "${process_pid}" "${member_start}" "${WORKER_PGID}" || true
-        fi
-    done
+    if [[ -n ${WORKER_PGID} ]]; then
+        for process_dir in /proc/[0-9]*; do
+            process_pid=${process_dir##*/}
+            [[ ${process_pid} != "${WORKER_PGID}" && ${process_pid} != "${WORKER_PID}" ]] || continue
+            # shellcheck disable=SC2310 # Token and start identity authenticate each target.
+            if process_has_worker_group_identity "${process_pid}" '' member_start \
+                && process_has_worker_group_identity "${process_pid}" "${member_start}"; then
+                escalate_owned_process "${process_pid}" "${member_start}" "${WORKER_PGID}" || true
+            fi
+        done
+    fi
     # All deliveries above have been attempted. Any remaining or uncertain
     # consumer vetoes leader retirement, even without a readable token.
     for process_dir in /proc/[0-9]*; do
