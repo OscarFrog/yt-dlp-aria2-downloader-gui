@@ -915,6 +915,11 @@ that child with `waitid(WNOWAIT)`, including after early leader exit. This
 unreaped session leader authenticates signaling across every process group in
 the private SID. Each target is attached to a pidfd before PID/start/SID
 membership is revalidated and the signal is delivered through that descriptor.
+Once registration is complete, a successful nonblocking wait with no exit
+event can defer the next inventory for at most one poll interval, shortened
+to the time left before the deadline. This observation alone never authorizes
+delivery or collection. A failed wait, a pending request, escalation or expiry
+keeps the normal session checks.
 Observed live members or unreadable/malformed process state veto return. The
 helper requires two complete inventories with unchanged private-session member
 identities and no live member before reaping its direct child and returning.

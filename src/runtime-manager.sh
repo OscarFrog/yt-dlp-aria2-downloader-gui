@@ -697,9 +697,7 @@ capture_bounded_timed_output_impl() {
     local +x captured_output=''
     local capture_size=''
     local LC_ALL=C read_status=0
-    local producer_status=0
-    local limiter_status=0
-    local -a pipeline_status=()
+    local producer_status=0 limiter_status=0
 
     capture_file=$(create_runtime_temporary \
         --tmpdir="${RUNTIME_ROOT}" '.runtime-probe.XXXXXXXX' 2>/dev/null) || {
@@ -729,10 +727,9 @@ signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
 signal.setitimer(signal.ITIMER_REAL, float(sys.argv[1]) + 6)
 os.execlp("head", "head", "-c", sys.argv[2])
 ' "${seconds}" "$((RUNTIME_PROBE_MAX_BYTES + 1))" >"${capture_file}"
-        pipeline_status=("${PIPESTATUS[@]}")
-    } 2>/dev/null || pipeline_status=(70 70)
-    producer_status=${pipeline_status[0]}
-    limiter_status=${pipeline_status[1]}
+        # Read both statuses in one command before Bash replaces PIPESTATUS.
+        producer_status=${PIPESTATUS[0]} limiter_status=${PIPESTATUS[1]}
+    } 2>/dev/null || producer_status=70 limiter_status=70
 
     capture_size=$(run_child stat -c '%s' -- "${capture_file}" 2>/dev/null) || {
         error "unable to inspect the bounded output from ${probe_name}."

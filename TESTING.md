@@ -5502,6 +5502,12 @@ identity in the first case. In the second, require the injection marker,
 the child's actual KILL wait result before the original timeout, status 69,
 an allowlisted diagnostic and no surviving consumer. With SIGINT already
 recorded before blocking, require the same collection followed by 130.
+Check the timed supervisor's second poll with a controlled clock. A successful
+wait without an exit event can defer the census only after registration.
+Require the normal 20 ms pause in steady state and shorten it to 6 ms when
+6 ms remain. Check the inventory at expiry, after a failed wait and on a
+cancellation received while reading the clock. Require a final inventory
+before collection in every case.
 During timed command retirement, refuse the polling sleep after TERM and
 after KILL. Interrupt the first fallback delay. Require both fallback calls,
 the original escalation deadline, one final collection and status 137 for
