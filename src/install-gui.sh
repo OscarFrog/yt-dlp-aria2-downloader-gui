@@ -15,7 +15,7 @@ readonly APP_ID='yt-dlp-aria2-downloader'
 readonly SCRIPT_NAME="${0##*/}"
 INSTALLER_HELPER_PID=''
 INSTALLER_HELPER_PHASE=idle
-INSTALLER_REQUESTED_SIGNAL=''
+INSTALLER_DEFERRED_SIGNAL=''
 INSTALLER_REQUESTED_EXIT_STATUS=''
 
 # A failed diagnostic must not replace the refusal. Only the writer may
@@ -226,7 +226,7 @@ request_installer_shutdown() {
     INSTALLER_REQUESTED_EXIT_STATUS=${exit_status}
 
     case ${INSTALLER_HELPER_PHASE} in
-        starting) INSTALLER_REQUESTED_SIGNAL=${signal_name} ;;
+        starting) INSTALLER_DEFERRED_SIGNAL=${signal_name} ;;
         waiting) cancel_registered_installer_helper ;;
         *) exit "${exit_status}" ;;
     esac
@@ -246,7 +246,9 @@ run_private_launcher_helper() {
     INSTALLER_HELPER_PID=$!
     INSTALLER_HELPER_PHASE=waiting
 
-    if [[ -n ${INSTALLER_REQUESTED_SIGNAL} ]]; then
+    # During the waiting phase the handler already tries cancellation.
+    # Only a signal deferred during registration needs an attempt here.
+    if [[ -n ${INSTALLER_DEFERRED_SIGNAL} ]]; then
         cancel_registered_installer_helper
     fi
 

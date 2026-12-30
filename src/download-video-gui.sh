@@ -978,7 +978,8 @@ worker_group_has_live_member() {
             fi
             IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || return 0
             ((${#process_fields[@]} > 19)) || return 0
-            [[ ${process_fields[3]} =~ ^(0|[123456789][0123456789]*)$ ]] || return 0
+            # The pattern matches invalid SIDs (empty, padded or containing non-digits).
+            [[ ${process_fields[3]} != @(""|0?*|*[!0123456789]*) ]] || return 0
             [[ ${process_stat[0]} == "${process_dir##*/} ("*") "* ]] || return 0
             [[ ${process_fields[3]} == "${WORKER_PGID}" ]] || continue
             [[ ${process_fields[19]} =~ ^[0123456789]+$ ]] || return 0
@@ -1279,7 +1280,6 @@ signal_worker_gracefully() {
         fi
 
         # Only a refusal permits direct fallback after a group attempt.
-        # The launcher must still own the child at each attempt.
         for delivery_scope in "${child_scopes[@]}"; do
             group_option=()
             if [[ ${delivery_scope} == group ]]; then
@@ -1352,7 +1352,8 @@ signal_worker_consumers_kill() {
         fi
         IFS=' ' read -r -a fields <<<"${process_stat[0]##*) }" || return 0
         ((${#fields[@]} >= 20)) || return 0
-        [[ ${fields[3]} =~ ^(0|[123456789][0123456789]*)$ ]] || return 0
+        # The pattern matches invalid SIDs (empty, padded or containing non-digits).
+        [[ ${fields[3]} != @(""|0?*|*[!0123456789]*) ]] || return 0
         [[ ${process_stat[0]} == "${process_pid} ("*") "* ]] || return 0
         [[ ${fields[3]} == "${WORKER_PGID}" ]] || continue
         # A terminal thread-group leader can still share open files with
@@ -1452,9 +1453,10 @@ stop_worker() {
     # Missing identity can also give status 1. Probe liveness before waiting.
     # shellcheck disable=SC2310
     if ! worker_tree_alive; then
-        # Only the early-exit verdict allows a fresh observation before
-        # giving up on the child's status. Both attempts require quiescence.
-        if [[ ${startup_status} == 1 ]]; then
+        # Recheck an early exit or a registered worker after a transient
+        # veto. Both attempts require quiescence before collection.
+        if [[ ${startup_status} == 1 ||
+            (-z ${startup_status} && -n ${WORKER_PID} && -n ${WORKER_PGID}) ]]; then
             exit_checks=2
         fi
         # shellcheck disable=SC2310

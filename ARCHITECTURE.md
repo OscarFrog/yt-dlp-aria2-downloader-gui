@@ -413,6 +413,9 @@ claiming post-return immutability.
    the session in two complete, matching inventories. ESRCH for the original
    group allows empty inventories. Any remaining members must be revalidated
    as zombies. Neither observation grants permission to signal the group.
+   During ordinary cleanup, if the tree appears inactive and both worker
+   and group IDs remain registered, repeat an inconclusive exit check once.
+   A second veto keeps the identities and private resources intact.
 7. Require a successful worker and a private record naming a valid final path.
    A no-fork worker may finish before the GUI observes its group. If startup
    reports an early exit and the tree appears inactive, the GUI can repeat
@@ -1435,6 +1438,8 @@ errors, unavailable formats and streams that need FFmpeg receive useful
 categories; other messages receive a generic privacy notice. Categories describe a yt-dlp report, not an
 authenticated fact about the remote server. HTTP reasons, Generic identifiers,
 URLs and arbitrary suffixes never enter the emitted messages.
+The pipeline shell waits directly for the producer and the filter, including
+during graceful group cancellation. The filter keeps draining until EOF.
 The filter is embedded Python in the engine, using the existing Python runtime;
 there is no new installed helper or raw diagnostic log. Lines are limited to
 4096 bytes; output is limited to 64 messages (including a limit notice) and

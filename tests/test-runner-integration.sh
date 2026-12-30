@@ -2147,8 +2147,9 @@ import time
 root = Path(sys.argv[1])
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 if len(sys.argv) > 2:
-    (root / "descendant").write_text(str(os.getpid()))
     try:
+        # The parent can send INT as soon as the PID becomes visible.
+        (root / "descendant").write_text(str(os.getpid()))
         while True:
             time.sleep(0.01)
     except KeyboardInterrupt:

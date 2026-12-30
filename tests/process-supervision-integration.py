@@ -5496,6 +5496,19 @@ done
 process_is_session_group_leader 900001 "$BASHPID" leader false
 process_is_direct_child_of 900001 "$BASHPID" child false
 [[ $leader == 12345 && $child == 12345 ]]
+# A failed local declaration must not let an inherited S hide the
+# terminal state of 900003. Its parent is the outer fixture shell.
+fixture_parent=$BASHPID
+(
+    readonly process_state=S
+    kill() { exit 125; }
+    rc=0 start=old sid=old
+    read_direct_child_start probe 900003 "$fixture_parent" start false sid 2>/dev/null || rc=$?
+    [[ $rc == 1 && $start == old && $sid == old ]] || exit 126
+    rc=0
+    read_session_leader_start 900003 "$fixture_parent" start false any 2>/dev/null || rc=$?
+    [[ $rc == 1 && $start == old ]] || exit 127
+)
 status=0
 read_session_leader_start 900001 "$BASHPID" unchanged false invalid || status=$?
 [[ $status == 2 && ! -v unchanged ]] || exit 123
@@ -5908,14 +5921,21 @@ signal_owned_process() {
     if [[ $# == 5 ]]; then
         [[ $1 == 900006 && $3 == 900006 && $5 == group ]] || exit 109
         printf 'new %s\n' "$outcome"
+        if [[ $outcome == replaced ]]; then
+            # A refusal does not authorize direct fallback through a replacement.
+            printf '%s\n' "${current_wrapper%12345}12346" >900005/stat
+            return 75
+        fi
         return "$outcome"
     fi
     [[ $# == 4 && ($1:$3 == 900006:900006 || $1:$3 == 900005:700000) ]] || exit 110
     printf 'direct %s\n' "$1"
 }
-for outcome in 75 1; do
+current_wrapper=$(<900005/stat)
+for outcome in 75 1 replaced; do
     signal_worker_tree TERM || exit 111
 done
+printf '%s\n' "$current_wrapper" >900005/stat
 mkdir 900004
 printf '%s\n' "${child/#900006/900004}" >900004/stat
 WORKER_PGID=900006 WORKER_PGID_START_TIME=12345
@@ -5967,6 +5987,22 @@ entered=${wrapper//700000/900005}
 WORKER_PGID=900005 marked_leader=900005
 printf '%s\n' "$entered" >900005/stat
 signal_worker_tree TERM
+# A marked child can call setsid after the token check. An individual
+# attempt must not suppress the first request to its new group.
+WORKER_PGID=700000 marked_leader=900006
+printf '%s\n' "$wrapper" >900005/stat
+printf '900006 ' >"$list"
+printf '%s\n' "${child/900006 900006/700002 700000}" >900006/stat
+signal_owned_process() {
+    local IFS=' '
+    printf 'handoff %s\n' "$*"
+    if [[ $1 == 900006 && $3 == 700000 ]]; then
+        printf '%s\n' "$child" >900006/stat
+    fi
+    [[ $3 == 900006 ]] || return 75
+}
+signal_worker_tree TERM
+: >"$list"
 # A direct refusal can mean that the launch child has just called setsid.
 # Only that transition permits one more pass, bounded by the new group.
 # A close failure after delivery (1) must never cause a second request.
@@ -6055,12 +6091,15 @@ done
 ''', '1 - -\nwrapper refused\n0 900006 12345\nchild group\n0 900006 12345\nchild group\n'
                  '1 - -\nwrapper refused\nfailed\n1 - -\nfailed\nwrapper refused\n'
                  'wrapper changed\nwrapper changed\nchild sent\nchild refused\nwrapper refused\n'
-                 'new 75\ndirect 900006\nnew 1\ndirect 900005\n'
+                 'new 75\ndirect 900006\nnew 1\ndirect 900005\nnew replaced\n'
                  'session 0\nsession 75\nfallback 900004\nfallback 900006\nsession 1\n'
                  'session 0\nfallback 900004\nsession 1\nfallback 900004\n'
                  'session 75\nfallback 900004\nfallback 900006\n'
                  'session 75\nfallback 900004\nfallback 900006\nfallback 900005\n'
                  'session 75\nfallback 900005\n'
+                 'handoff 700000 12345 700000 TERM group\n'
+                 'handoff 900006 12345 700000 TERM\n'
+                 'handoff 900006 12345 900006 TERM group\n'
                  'entered 700000 direct\nentered 900005 group\nentered registered 900005\n'
                  'refused 700000 direct\nrefused 900005 group\nrefused 900005 direct\n'
                  'refused registered 900005\ndelivered 700000 direct\ndelivered registered -\n'
@@ -9091,6 +9130,28 @@ if [[ $case_name == cleanup ]]; then
     wait_for_worker_exit() { printf 'cleanup %s\n' "$1"; return 1; }
     stop_worker && exit 94
     exit 0
+elif [[ $case_name == registered-* ]]; then
+    # Simulate the initial tree check too. An unexpected presence there
+    # would switch to signaling instead of testing inactive cleanup.
+    WORKER_PID=900001 WORKER_PID_START_TIME=123 WORKER_PGID=900001 WORKER_PGID_START_TIME=123
+    case $case_name in
+        registered-pid-only) WORKER_PGID='' WORKER_PGID_START_TIME='' ;;
+        registered-group-only) WORKER_PID='' WORKER_PID_START_TIME='' ;;
+    esac
+    worker_group_is_absent() {
+        (( ++checks ))
+        [[ ${FUNCNAME[2]} == worker_tree_alive || ( $case_name == registered-retry && $checks == 3 ) ]]
+    }
+    wait() {
+        [[ $# == 3 && $1 == -p && $3 == 900001 && $checks == 3 ]] || exit 95
+        printf -v "$2" '%s' "$3" || exit 96
+        return 65
+    }
+    status=0
+    stop_worker || status=$?
+    printf '%s %s %s %s %s %s\n' "$checks" "${WORKER_PID:--}" "${WORKER_PID_START_TIME:--}" \
+        "${WORKER_PGID:--}" "${WORKER_PGID_START_TIME:--}" "${WAITED_WORKER_STATUS:--}"
+    exit "$status"
 fi
 start_download_worker
 exit 93
@@ -9104,6 +9165,10 @@ exit 93
                 ('2', 1, 'retained 1\n' + unknown),
                 ('3', 1, 'retained 1\n' + unknown),
                 ('4', 1, 'retained 1\n' + unknown),
+                ('registered-pid-only', 1, '1 900001 123 - - -\n'),
+                ('registered-group-only', 1, '2 - - 900001 123 -\n'),
+                ('registered-retry', 0, '3 - - - - 65\n'),
+                ('registered-retained', 1, '3 900001 123 900001 123 -\n'),
                 ('cleanup', 0, 'cleanup 1\n'),
                 ('persistent', 1, 'retained 2\n' + unknown)):
             with self.subTest(case=case):
@@ -10093,24 +10158,29 @@ spec.loader.exec_module(module)
 setsid, waitpid = os.setsid, os.waitpid
 marker = Path(sys.argv[2])
 live_fault = marker.name in ('live-fault', 'cancel-fault')
-if live_fault or marker.name in ('refused', 'cancelled', 'double-fault'):
+wait_for_marker = live_fault or marker.name == 'after'
+if wait_for_marker or marker.name in ('refused', 'cancelled', 'double-fault'):
     import errno
     import time
     probe = module.check_capabilities
     refusal = OSError(errno.EAGAIN, 'fork refused')
     original_mask = signal.pthread_sigmask
     owner = os.getpid()
-    def fail_restore(how, values):
+    def restore_mask(how, values):
         if how == signal.SIG_BLOCK and marker.name == 'cancel-fault':
             # Record SIGINT before blocking it. A merely pending signal is different.
             os.kill(owner, signal.SIGINT)
         if how == signal.SIG_SETMASK and os.getpid() == owner:
-            if live_fault:
+            if wait_for_marker:
+                # For 'after', arm the short timeout only once the child
+                # has published its post-setsid identity.
                 deadline = time.monotonic() + 3
                 while not marker.exists():
                     if time.monotonic() >= deadline:
-                        raise RuntimeError('missing child marker')
+                        raise TimeoutError('missing child marker')
                     time.sleep(.005)
+                if marker.name == 'after':
+                    return original_mask(how, values)
             print('restore', flush=True)
             raise PermissionError(errno.EPERM, 'private restore marker')
         return original_mask(how, values)
@@ -10121,10 +10191,10 @@ if live_fault or marker.name in ('refused', 'cancelled', 'double-fault'):
         raise refusal
     def admit():
         probe()
-        if not live_fault:
+        if not wait_for_marker:
             os.fork = deny
-        if live_fault or marker.name == 'double-fault':
-            signal.pthread_sigmask = fail_restore
+        if wait_for_marker or marker.name == 'double-fault':
+            signal.pthread_sigmask = restore_mask
     module.check_capabilities = admit
 if marker.name in ('refused', 'cancelled', 'double-fault'):
     previous = signal.pthread_sigmask(signal.SIG_BLOCK, [])
@@ -11834,15 +11904,18 @@ os._exit(0)
         producer = self.root / 'signal-producer.py'
         producer.write_text('''import os, signal, sys, time
 from pathlib import Path
-root = Path(__file__).parent
+root = Path(sys.argv[1])
 def stop(number, frame):
+    (root / "received").touch()
     for _ in range(10000):
         os.write(2, b"PRIVATE_SIGNAL\\n")
     (root / "handled").write_text(str(number))
     sys.exit(128 + number)
 for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
     signal.signal(number, stop)
-(root / "ready").write_text("yes")
+ready = root / "publishing"
+ready.write_text(str(os.getpid()), encoding="ascii")
+ready.replace(root / "ready")
 while True:
     time.sleep(.01)
 ''')
@@ -11864,27 +11937,38 @@ exit "$DOWNLOAD_STATUS"
 ''')
         for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
             with self.subTest(signal=number):
-                for name in ('ready', 'handled'):
-                    (self.root / name).unlink(missing_ok=True)
-                p = subprocess.Popen(['bash', str(supervised), str(engine_source), str(self.root),
-                                      str(SOURCE_DIR), sys.executable, str(producer)], stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, start_new_session=True)
+                # The engine launches a separate session. Give each signal
+                # its own workspace and authenticated multi-session rescue.
+                fixture = ProcessTests()
+                fixture.setUp()
                 try:
-                    deadline = time.monotonic() + 5
-                    while not (self.root / 'ready').exists() and time.monotonic() < deadline:
-                        time.sleep(.01)
-                    self.assertTrue((self.root / 'ready').exists())
+                    root = fixture.root
+                    p = fixture.launch(['bash', str(supervised), str(engine_source), str(root),
+                                        str(SOURCE_DIR), sys.executable, str(producer), str(root)])
+                    # Register the producer while its ancestry is still visible.
+                    key = fixture.wait_file('ready', p)
+                    self.assertTrue(key in fixture.sample_consumers()['live'], 'signal producer not observed')
                     p.send_signal(number)
-                    out, err = p.communicate(timeout=8)
+                    try:
+                        out, err = p.communicate(timeout=8)
+                    except subprocess.TimeoutExpired as error:
+                        limited = b'[YTDLP_DIAGNOSTIC_LIMIT]' in (error.stderr or b'')
+                        error.add_note(f'Wrapper exited={p.poll() is not None}, received={(root / "received").exists()}, '
+                                       f'handled={(root / "handled").exists()}, limited={limited}.')
+                        raise
                     self.assertEqual(p.returncode, 128 + number, 'signal status changed')
-                    self.assertEqual((self.root / 'handled').read_text(), str(int(number)))
+                    self.assertEqual((root / 'handled').read_text(), str(int(number)))
                     self.assertEqual(out, b'')
                     self.assertIn(b'[YTDLP_DIAGNOSTIC_LIMIT]', err)
                     self.assertNotIn(b'PRIVATE_', err)
+                    self.assertFalse(fixture.sample_consumers()['live'], 'signal left an active consumer')
+                    # A zombie is not a live consumer. The pipeline must
+                    # collect its producer before returning to the engine.
+                    with self.assertRaises(ChildProcessError):
+                        os.waitid(os.P_PID, int(key), os.WEXITED | os.WNOHANG | os.WNOWAIT)
                 finally:
-                    if p.poll() is None:
-                        os.killpg(p.pid, signal.SIGKILL)
-                    p.communicate(timeout=5)
+                    with observer.runner_fixture_cleanup():
+                        fixture.tearDown()
 
 
 class YtdlpRealDiagnosticTests(YtdlpDiagnosticFixture):

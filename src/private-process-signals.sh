@@ -29,22 +29,15 @@ PY_PROCESS_ABSENCE
     [[ ${absent} == 1 ]]
 }
 
+# Both readers must reject failed local declarations. A caller's readonly
+# variable could otherwise substitute its value for an observed field.
 # Publish the start time only after checking the whole session-leader record.
 # The caller selects which process names it can accept without a parent.
 read_session_leader_start() {
     (($# == 5)) || return 2
     [[ $5 == any || $5 == single-line-without-parent ]] || return 2
-    local pid=$1
-    local expected_parent=$2
-    local output_variable=$3
-    local allow_zombie=$4
-    local -a stat_record=()
-    local process_state=''
-    local process_parent=''
-    local process_group=''
-    local process_session=''
-    local process_start_time=''
-    local -a process_fields=()
+    local pid=$1 expected_parent=$2 output_variable=$3 allow_zombie=$4 || return 1
+    local -a stat_record=() process_fields=() || return 1
 
     # A negative kill target is trusted only after proving the complete Linux
     # session-leader identity that was adopted from the current worker tree.
@@ -57,16 +50,12 @@ read_session_leader_start() {
     [[ $5 == any || -n ${expected_parent} || ${stat_record[0]%$'\n'} != *$'\n'* ]] || return 1
     IFS=' ' read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
     ((${#process_fields[@]} > 19)) || return 1
-    process_state=${process_fields[0]}
-    process_parent=${process_fields[1]}
-    process_group=${process_fields[2]}
-    process_session=${process_fields[3]}
-    process_start_time=${process_fields[19]}
+    local process_state=${process_fields[0]} process_parent=${process_fields[1]} \
+        process_group=${process_fields[2]} process_session=${process_fields[3]} \
+        process_start_time=${process_fields[19]} || return 1
 
     [[ ${process_state} != X ]] || return 1
-    if [[ ${allow_zombie} != true && ${process_state} == Z ]]; then
-        return 1
-    fi
+    [[ ${allow_zombie} == true || ${process_state} != Z ]] || return 1
     [[ ${process_group} == "${pid}" && ${process_session} == "${pid}" ]] \
         || return 1
     [[ -z ${expected_parent} || ${process_parent} == "${expected_parent}" ]] \
@@ -82,8 +71,8 @@ read_session_leader_start() {
 read_direct_child_start() {
     (($# == 5 || $# == 6)) || return 2
     [[ $1 == stat || $1 == probe ]] || return 2
-    local pid=$2 expected_parent=$3 output_variable=$4 allow_zombie=$5
-    local -a stat_record=() process_fields=()
+    local pid=$2 expected_parent=$3 output_variable=$4 allow_zombie=$5 || return 1
+    local -a stat_record=() process_fields=() || return 1
 
     [[ ${pid} =~ ^[1-9][0-9]*$ && ${expected_parent} =~ ^[1-9][0-9]*$ ]] \
         || return 1
@@ -94,8 +83,8 @@ read_direct_child_start() {
     fi
     IFS=' ' read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
     ((${#process_fields[@]} > 19)) || return 1
-    local process_state=${process_fields[0]} process_parent=${process_fields[1]}
-    local process_start_time=${process_fields[19]}
+    local process_state=${process_fields[0]} process_parent=${process_fields[1]} \
+        process_start_time=${process_fields[19]} || return 1
 
     [[ ${process_parent} == "${expected_parent}" && ${process_state} != X ]] || return 1
     [[ ${allow_zombie} == true || ${process_state} != Z ]] || return 1

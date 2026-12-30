@@ -2974,7 +2974,20 @@ with tempfile.TemporaryDirectory(dir=sys.argv[2]) as work:
     # Exercise interrupted and missing waits without starting a helper.
     before, after = (root / "install-gui.sh").read_text(encoding="utf-8").split(
         '    python3 -I -B "${PRIVATE_LAUNCHER_HELPER}" "$@" &\n    INSTALLER_HELPER_PID=$!')
-    actor = before + "    INSTALLER_HELPER_PID=900001" + after[:after.index('\nmain "$@"')] + r'''
+    # Inject on either side of the handoff, before the deferred cancellation check.
+    handoff = "    INSTALLER_HELPER_PHASE=waiting\n"
+    registered, waiting = after[:after.index('\nmain "$@"')].split(handoff)
+    actor = before + r'''    if [[ $scenario == starting ]]; then request_installer_shutdown HUP 129; fi
+    INSTALLER_HELPER_PID=900001''' + registered + handoff + r'''    if [[ $scenario == waiting ]]; then
+        request_installer_shutdown HUP 129
+        ((stops == 1)) || exit 84
+    fi
+    if [[ $scenario == starting || $scenario == waiting ]]; then request_installer_shutdown TERM 143; fi
+''' + waiting + r'''
+terminate_installer_helper_if_child() {
+    [[ $INSTALLER_HELPER_PHASE == waiting && $INSTALLER_HELPER_PID == 900001 ]] || exit 85
+    ((++stops))
+}
 installer_stderr() { printf '%s %s\n' "$scenario" "$@" >&2; }
 wait() {
     [[ $# == 3 && $1 == -p && $3 == 900001 && $INSTALLER_HELPER_PHASE == waiting ]] || exit 81
@@ -2983,20 +2996,21 @@ wait() {
         collected:1) printf -v "$2" '%s' "$3"; return 127 ;;
         missing:1) return 127 ;;
         interrupted:1) INSTALLER_REQUESTED_EXIT_STATUS=143; return 143 ;;
+        starting:1 | waiting:1) ((stops == 1)) || exit 86; printf -v "$2" '%s' "$3"; return 143 ;;
         interrupted:2) printf -v "$2" '%s' "$3"; return 137 ;;
         *) exit 82 ;;
     esac
 }
-for scenario in collected missing interrupted; do
-    calls=0 status=0 INSTALLER_REQUESTED_EXIT_STATUS=''
+for scenario in collected missing interrupted starting waiting; do
+    calls=0 stops=0 status=0 INSTALLER_REQUESTED_EXIT_STATUS='' INSTALLER_DEFERRED_SIGNAL=''
     run_private_launcher_helper uninstall || status=$?
     [[ -z $INSTALLER_HELPER_PID && $INSTALLER_HELPER_PHASE == idle ]] || exit 83
-    printf '%s %s %s\n' "$scenario" "$calls" "$status"
+    printf '%s %s %s %s\n' "$scenario" "$calls" "$status" "$stops"
 done
 '''
     result = subprocess.run(["bash", "-s"], cwd=work, input=actor.encode("utf-8"), capture_output=True, timeout=5)
     if (result.returncode, result.stdout, result.stderr) != (
-            0, b"collected 1 1\nmissing 1 1\ninterrupted 2 143\n",
+            0, b"collected 1 1 0\nmissing 1 1 0\ninterrupted 2 143 0\nstarting 1 129 1\nwaiting 1 129 1\n",
             b"missing Error: unable to collect the launcher helper status.\n"):
         raise RuntimeError(("helper collection", result))
 
@@ -3107,7 +3121,7 @@ PY_STOPPED_HELPER
         source "$1"
         INSTALLER_HELPER_PHASE=starting
         request_installer_shutdown TERM 143
-        [[ ${INSTALLER_REQUESTED_SIGNAL} == TERM ]] || exit 98
+        [[ ${INSTALLER_DEFERRED_SIGNAL} == TERM ]] || exit 98
         INSTALLER_HELPER_PID=$2
         INSTALLER_HELPER_PHASE=waiting
         terminate_installer_helper_if_child || true
