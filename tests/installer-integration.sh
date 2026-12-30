@@ -3124,7 +3124,14 @@ PY_STOPPED_HELPER
         [[ ${INSTALLER_DEFERRED_SIGNAL} == TERM ]] || exit 98
         INSTALLER_HELPER_PID=$2
         INSTALLER_HELPER_PHASE=waiting
-        terminate_installer_helper_if_child || true
+        probes=0 result=0
+        mapfile() {
+            ((++probes))
+            builtin mapfile "$@"
+        }
+        python3() { exit 97; }
+        terminate_installer_helper_if_child || result=$?
+        [[ $probes == 1 && $result == 1 ]]
     ' bash "${installer_source_copy}" "${decoy_pid}" || registration_status=$?
     # Force one read failure, then require a fresh check of the actual
     # non-child. A signal in the waiting phase must return to the wait.
@@ -3208,7 +3215,7 @@ PY_STOPPED_HELPER
     kill -TERM -- "${decoy_pid}" 2>/dev/null || true
     wait "${decoy_pid}" 2>/dev/null || true
     assert_equals 0 "${registration_status}" \
-        'installer ignores a deferred signal for a retained non-child PID'
+        'installer rejects a retained non-child PID after one read without starting the sender'
     assert_equals 0 "${waiting_status}" \
         'installer rechecks a failed observation without abandoning the first signal or wait'
     assert_equals 0 "${identity_status}" \
