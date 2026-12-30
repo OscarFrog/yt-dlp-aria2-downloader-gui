@@ -6186,6 +6186,11 @@ class IncrementalSyntaxTests(unittest.TestCase):
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii")
         changed["records_sha256"] = hashlib.sha256(encoded).hexdigest()
         self.compare_receipts(wider, error=b"conflicting scans for identical inputs")
+        # A new collector can change records even when the source bytes are identical.
+        changed["collector_sha256"] = row["collector_sha256"]
+        self.assertEqual(self.compare_receipts(wider)["changes"], {
+            source.name: {"reopen": ["collector_sha256"],
+                          "sections": {"sites": {"before": [[0, 1]], "after": [[0, 1]]}}}})
         self.compare_receipts(updated, override="0" * 64, error=b"baseline digest mismatch")
         updated["files"]["z.py"] = {}
         self.compare_receipts(updated, error=b"invalid snapshot language")
@@ -6435,6 +6440,36 @@ class RustSyntaxTests(unittest.TestCase):
         reader = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(reader)
         return reader
+
+    def test_rust_build_timeout_collects_silent_and_still_running_workers(self):
+        reader = self.review_module("review-contracts")
+        spawn = subprocess.Popen
+        children = []
+
+        def remember_child(*args, **kwargs):
+            child = spawn(*args, **kwargs)
+            children.append(child)
+            return child
+
+        # Expire only the reader's clock. Cover select first, then wait after a complete frame and EOF.
+        for phase, ticks, publish in (("select", [0, 4.95], ""),
+                                      ("wait", [0, 0, 0, 5], "os.write(1, bytes(8))\nos.close(1)\n")):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
+                parser = Path(directory) / "parser"
+                parser.write_text("#!/usr/bin/python3 -IS\nimport os, time\n" + publish + "time.sleep(2)\n",
+                                  encoding="ascii")
+                parser.chmod(0o700)
+                children.clear()
+                with (parser.open("rb") as stream, patch.object(reader, "time") as clock,
+                      patch.object(reader.subprocess, "Popen", side_effect=remember_child)):
+                    clock.monotonic.side_effect = ticks
+                    with self.assertRaisesRegex(reader.RegisterError, "^Rust build inspection timed out$"):
+                        reader.verify_rust_build(stream.fileno(), [b""])
+                    self.assertEqual(clock.monotonic.call_count, len(ticks))
+                    child, = children
+                    self.assertEqual(child.returncode, -9)
+                    self.assertTrue(child.stdout.closed)
+                    os.fstat(stream.fileno())
 
     def test_duplicate_rust_site_does_not_replace_a_call_with_the_same_start(self):
         backend = self.review_module("review-rust")

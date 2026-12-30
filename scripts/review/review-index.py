@@ -655,7 +655,9 @@ def compare_scans(args):
                 if old["records_sha256"] != new["records_sha256"]:
                     raise contracts.RegisterError("conflicting scans for identical inputs")
                 continue
-        changed[name] = {"reopen": reasons, "sections": changed_sections(old, new)}
+        # A new collector still reopens the file even when its verified records match.
+        same_records = old.get("records_sha256") == new.get("records_sha256")
+        changed[name] = {"reopen": reasons, "sections": {} if same_records else changed_sections(old, new)}
     if args.expect_changed is not None and sorted(args.expect_changed) != sorted(changed):
         raise contracts.RegisterError("changed selection differs from the expected paths")
     removed = before.keys() - after.keys()
