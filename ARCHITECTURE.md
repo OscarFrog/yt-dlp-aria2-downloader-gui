@@ -913,6 +913,8 @@ Until the private SID or leader exit is
 observed, only the unreaped direct child can be targeted through its pidfd.
 On handoff, newly created descendants receive the outstanding request.
 A successful direct delivery excludes that leader from this one replay.
+A fresh cancellation during timeout delivery targets the whole session,
+even if it repeats TERM.
 Registration never restarts the grace period or limits KILL. The helper pins
 that child with `waitid(WNOWAIT)`, including after early leader exit. This
 unreaped session leader authenticates signaling across every process group in
