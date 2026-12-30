@@ -4087,9 +4087,7 @@ read_arte_subtitle_record() {
     local -a keys=()
 
     # 32 ASCII keys of at most 96 bytes, 31 commas and one LF.
-    if IFS= read -r -d '' -n 3105 record; then
-        return 0
-    elif (($? != 1)) || [[ ${record} != *$'\n' ]]; then
+    if IFS= read -r -d '' -n 3105 record || (($? != 1)) || [[ ${record} != *$'\n' ]]; then
         return 0
     fi
     record=${record%$'\n'}
@@ -4963,9 +4961,7 @@ read_media_temp_name() {
         *) return 1 ;;
     esac
 
-    if IFS= read -r -d '' -n 65536 record; then
-        return 1
-    elif (($? != 1)) || [[ ${record} != *$'\n' ]]; then
+    if IFS= read -r -d '' -n 65536 record || (($? != 1)) || [[ ${record} != *$'\n' ]]; then
         return 1
     fi
     record=${record%$'\n'}
