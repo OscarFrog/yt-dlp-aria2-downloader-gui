@@ -9,7 +9,7 @@
 set -euo pipefail
 
 main() {
-    local script_dir=''
+    local script=''
     local project_dir=''
     local project_files=''
     local ensure_shfmt=''
@@ -22,8 +22,11 @@ main() {
         return 64
     fi
 
-    script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-    project_dir=$(cd -- "${script_dir}/.." && pwd -P)
+    # Ignore CDPATH and protect trailing newlines in the physical project path.
+    script=${BASH_SOURCE[0]}
+    [[ ${script} == /* ]] || script="${PWD}/${script}"
+    project_dir=$(cd -P -- "${script%/*}/.." && pwd -P && printf '.')
+    project_dir=${project_dir%$'\n.'}
     project_files="${project_dir}/tests/lib/project-files.sh"
     ensure_shfmt="${project_dir}/scripts/dev-tools/ensure-shfmt.sh"
 

@@ -2595,6 +2595,11 @@ Both commands apply to the entire shell inventory. They and the formatter
 bootstrap reject arguments with status 64 before reading inputs or fetching
 tools. This also prevents a filename or `--help` from starting a full rewrite.
 
+The bootstrap suite invokes both commands by relative path with a trailing
+newline in the project directory name. A recording formatter checks the
+physical working directory, mode, flags and inventory with an empty,
+current-directory or competing `CDPATH`.
+
 The project contract is `shfmt -i 4 -ci -bn`, with simplification disabled.
 `tests/run-all.sh` performs the non-mutating check automatically. If the
 pinned upstream binary is absent from the local managed tool directory, the

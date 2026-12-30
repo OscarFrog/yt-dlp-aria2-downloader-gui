@@ -294,6 +294,39 @@ class ShfmtBootstrapTests(unittest.TestCase):
                     child = self.start_process(["bash", "--", str(script), argument], env=self.env)
                     self.assertEqual(self.finish(child, 64), ("", f"Usage: scripts/{name}\n"))
 
+    def test_formatter_tools_keep_physical_project_root(self):
+        project = self.base / "project\n"
+        other = self.base / "project"
+        (other / "scripts").mkdir(parents=True)
+        inventory = project / "tests/lib/project-files.sh"
+        inventory.parent.mkdir(parents=True)
+        inventory.write_text("ALL_SHELL_FILES=('test file.sh')\n", encoding="ascii")
+        bootstrap = project / "scripts/dev-tools/ensure-shfmt.sh"
+        bootstrap.parent.mkdir(parents=True)
+        bootstrap.write_text('printf "%s\\n" "${BOOTSTRAP_TEST_ASSET:?}"\n', encoding="ascii")
+        bootstrap.chmod(0o700)
+        # Record the working directory and arguments without formatting any file.
+        self.asset.write_text(
+            "#!/usr/bin/env bash\n"
+            "if [[ $1 == --version ]]; then printf 'v9.8.7\\n'; exit; fi\n"
+            "printf '%s\\0' \"${PWD}\" \"$@\" >\"${BOOTSTRAP_TEST_CALLS:?}\"\n",
+            encoding="ascii",
+        )
+        self.asset.chmod(0o700)
+        for name, mode in (("format-shell.sh", "-w"), ("check-shell-format.sh", "-d")):
+            shutil.copyfile(ROOT / "scripts" / name, project / "scripts" / name)
+            expected = (str(project.resolve()), mode, "-i", "4", "-ci", "-bn", "--", "test file.sh", "")
+            for search in ("", ".", str(other)):
+                with self.subTest(script=name, cdpath=search):
+                    self.calls.unlink(missing_ok=True)
+                    child = self.start_process(
+                        ["env", "-C", str(project), "bash", "--", f"scripts/{name}"],
+                        env=dict(self.env, CDPATH=search),
+                    )
+                    _, stderr = child.communicate(timeout=10)
+                    self.assertEqual((child.returncode, stderr), (0, ""))
+                    self.assertEqual(self.calls.read_bytes(), b"\0".join(map(os.fsencode, expected)))
+
     def test_warm_cache_keeps_verified_inode_without_download(self):
         receipt = self.base / "curl-argv"
         self.finish(self.start({"BOOTSTRAP_TEST_RECORD_ARGV": "1"}))
