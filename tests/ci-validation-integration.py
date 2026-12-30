@@ -4706,6 +4706,23 @@ class ContractRegisterTests(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout), (65, b""))
         self.assertIn(b"ambiguous decision ID", result.stderr)
 
+    def test_query_refuses_incompatible_column_names_and_paths(self):
+        image = self.database.read_bytes()
+        for table in ("declarations", "sites"):
+            for column, path, reason in (("Fichier", "t.py", b"incompatible register column names"),
+                                         ("fichier", "T.py", b"unexpected register path")):
+                with self.subTest(table=table, path=path):
+                    self.database.write_bytes(image)
+                    with contextlib.closing(sqlite3.connect(self.database)) as db:
+                        db.execute(f"ALTER TABLE {table} RENAME TO original")
+                        db.execute("ALTER TABLE original RENAME COLUMN fichier TO path")
+                        db.execute(f"CREATE VIEW {table} AS SELECT path COLLATE NOCASE AS {column}, * FROM original")
+                        db.commit()
+                    digest = hashlib.sha256(self.database.read_bytes()).hexdigest()
+                    result = self.invoke("t.sh", path, digest=digest)
+                    self.assertEqual((result.returncode, result.stdout), (65, b""))
+                    self.assertEqual(result.stderr, b"Error: " + reason + b".\n")
+
     def test_numeric_flags_require_integer_storage(self):
         with contextlib.closing(sqlite3.connect(self.database)) as db:
             db.execute("UPDATE sites SET auxiliaire = 1.0 WHERE id = 'helper'")
