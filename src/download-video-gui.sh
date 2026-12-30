@@ -1453,9 +1453,10 @@ stop_worker() {
     # Missing identity can also give status 1. Probe liveness before waiting.
     # shellcheck disable=SC2310
     if ! worker_tree_alive; then
-        # Only the early-exit verdict allows a fresh observation before
-        # giving up on the child's status. Both attempts require quiescence.
-        if [[ ${startup_status} == 1 ]]; then
+        # Recheck an early exit or a registered worker after a transient
+        # veto. Both attempts require quiescence before collection.
+        if [[ ${startup_status} == 1 ||
+            (-z ${startup_status} && -n ${WORKER_PID} && -n ${WORKER_PGID}) ]]; then
             exit_checks=2
         fi
         # shellcheck disable=SC2310

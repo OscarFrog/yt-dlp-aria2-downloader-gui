@@ -4136,6 +4136,8 @@ Veto the first group observation and require the second to recover status
 65. With both observations inconclusive, require the missing-catalogue
 diagnostic and leave collection to EXIT. Verify the final worker status,
 the progress events and the absence of a published catalogue in both cases.
+On a cleanup mismatch, show the expected and observed statuses and whether
+the engine recorded its refusal.
 For the delayed reader, require a wait for the registered Zenity PID after
 the first confirmed exit, without another probe.
 For a stalled analysis dialog, require 21 observations across 20 pauses
@@ -5633,7 +5635,11 @@ track selection.
 For an early exit with status 73, confirm collection on the first clear
 observation or after a single inconclusive one. Two consecutive vetoes must
 retain the worker without calling wait. A technical startup failure keeps
-the single observation. None of these inactive-tree cases may send a signal.
+the single observation, as does a PID or group ID alone during ordinary
+cleanup. For an inactive registered worker, veto the first
+group check after the tree probe. Collect status 65 on a clear second
+check. Two vetoes must retain both IDs and start ticks without waiting.
+None of these inactive-tree cases may send a signal.
 For both the engine and GUI, distinguish an interrupted wait from an
 attributed child status 143. Within one polling loop, interrupt the first
 wait without a PID, then collect the registered child at status 0 after one

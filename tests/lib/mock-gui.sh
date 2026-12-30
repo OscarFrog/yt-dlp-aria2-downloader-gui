@@ -2834,8 +2834,10 @@ wait_for_arte_catalogue
         # Both absent-catalogue engines return naturally. Reap looping workers after TERM.
         worker_status = {'missing': 65, 'empty': 0}.get(engine_mode, 143)
         cleanup = f'{expected} 0 0 {worker_status}\n'.encode('ascii')
-        if (session / 'analysis-cleanup').read_bytes() != cleanup:
-            raise AssertionError(f'analysis-{name}: unconfirmed cleanup or missing worker status')
+        actual = (session / 'analysis-cleanup').read_bytes()
+        if actual != cleanup:
+            refused = (session / 'catalogue.refused').is_file()
+            raise AssertionError(f'analysis-{name}: expected cleanup {cleanup!r}, got {actual!r}, refused={refused}')
         if engine_mode in ('missing', 'empty') and (not (session / 'catalogue.refused').is_file()
                                                     or os.path.lexists(session / 'catalogue.json')):
             raise AssertionError('analysis-missing: engine refusal was not observed')

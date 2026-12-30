@@ -413,6 +413,9 @@ claiming post-return immutability.
    the session in two complete, matching inventories. ESRCH for the original
    group allows empty inventories. Any remaining members must be revalidated
    as zombies. Neither observation grants permission to signal the group.
+   During ordinary cleanup, if the tree appears inactive and both worker
+   and group IDs remain registered, repeat an inconclusive exit check once.
+   A second veto keeps the identities and private resources intact.
 7. Require a successful worker and a private record naming a valid final path.
    A no-fork worker may finish before the GUI observes its group. If startup
    reports an early exit and the tree appears inactive, the GUI can repeat

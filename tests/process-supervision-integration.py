@@ -9130,6 +9130,28 @@ if [[ $case_name == cleanup ]]; then
     wait_for_worker_exit() { printf 'cleanup %s\n' "$1"; return 1; }
     stop_worker && exit 94
     exit 0
+elif [[ $case_name == registered-* ]]; then
+    # Simulate the initial tree check too. An unexpected presence there
+    # would switch to signaling instead of testing inactive cleanup.
+    WORKER_PID=900001 WORKER_PID_START_TIME=123 WORKER_PGID=900001 WORKER_PGID_START_TIME=123
+    case $case_name in
+        registered-pid-only) WORKER_PGID='' WORKER_PGID_START_TIME='' ;;
+        registered-group-only) WORKER_PID='' WORKER_PID_START_TIME='' ;;
+    esac
+    worker_group_is_absent() {
+        (( ++checks ))
+        [[ ${FUNCNAME[2]} == worker_tree_alive || ( $case_name == registered-retry && $checks == 3 ) ]]
+    }
+    wait() {
+        [[ $# == 3 && $1 == -p && $3 == 900001 && $checks == 3 ]] || exit 95
+        printf -v "$2" '%s' "$3" || exit 96
+        return 65
+    }
+    status=0
+    stop_worker || status=$?
+    printf '%s %s %s %s %s %s\n' "$checks" "${WORKER_PID:--}" "${WORKER_PID_START_TIME:--}" \
+        "${WORKER_PGID:--}" "${WORKER_PGID_START_TIME:--}" "${WAITED_WORKER_STATUS:--}"
+    exit "$status"
 fi
 start_download_worker
 exit 93
@@ -9143,6 +9165,10 @@ exit 93
                 ('2', 1, 'retained 1\n' + unknown),
                 ('3', 1, 'retained 1\n' + unknown),
                 ('4', 1, 'retained 1\n' + unknown),
+                ('registered-pid-only', 1, '1 900001 123 - - -\n'),
+                ('registered-group-only', 1, '2 - - 900001 123 -\n'),
+                ('registered-retry', 0, '3 - - - - 65\n'),
+                ('registered-retained', 1, '3 900001 123 900001 123 -\n'),
                 ('cleanup', 0, 'cleanup 1\n'),
                 ('persistent', 1, 'retained 2\n' + unknown)):
             with self.subTest(case=case):
