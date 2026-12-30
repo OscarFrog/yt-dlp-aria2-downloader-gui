@@ -817,12 +817,10 @@ def validator_process_fields(pid: str) -> list[str] | None:
             continue
         # A partial SID can look like a different, valid session. Keep
         # embedded newlines in comm and require the complete kernel record.
-        if not raw.startswith(f"{pid} (") or not raw.endswith("\n"):
+        _, separator, tail = raw.rpartition(") ")
+        if not raw.startswith(f"{pid} (") or not separator or not raw.endswith("\n"):
             raise LauncherError(message)
-        record = raw.rsplit(") ", 1)
-        if len(record) != 2:
-            raise LauncherError(message)
-        fields = record[1].split()
+        fields = tail.split()
         if len(fields) < 20 or not fields[19].isdecimal():
             raise LauncherError(message)
         if fields[2].isdecimal() and fields[3].isdecimal():

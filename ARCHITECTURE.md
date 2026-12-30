@@ -1111,9 +1111,11 @@ records in both shutdown inventories. A newline in an unrelated name cannot
 keep a session alive. An incomplete record for a still-present process or
 a failed field split vetoes cleanup even if some fields look usable.
 Before comparing session IDs as strings, the Bash inventories require ASCII
-decimal digits with no leading zero except for the single value 0. An
-ambiguous SID also vetoes GUI leader retirement. A valid foreign SID excludes
-the process without consulting its start ticks. For session members, the
+decimal digits with no leading zero except for the single value 0.
+The three inventories and the GUI's final check before retiring the leader
+require the scanned PID and a parenthesized name at the start of each record.
+Only then can a foreign session exclude a process without checking its start
+ticks. An ambiguous observation blocks retirement. For session members, the
 process and each thread must supply decimal start ticks even when repeated
 reads agree. The engine skips individual delivery and escalation for a
 member whose start ticks are malformed.
@@ -1151,6 +1153,8 @@ Discovery binds the direct session leader to the launch ticks captured at
 registration. For a forked session the child has its own ticks. The parent
 must still match the launch before discovery and after the child probe.
 Neither a marker nor a child list can restore a missing launch identity.
+Both launchers assign the authenticated group and start ticks in a single
+shell command so a trap cannot observe the group without its generation.
 An unreadable identity does not authorize a blocking wait on a live child.
 The GUI checks the possible no-fork session even if publication never
 completed, without turning that observation into permission to signal.

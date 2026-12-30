@@ -3145,6 +3145,7 @@ The automated suite checks, among other things:
   or changed session must prevent delivery without any numeric fallback.
   Simulate a cut SID, a missing start tick, a mismatched PID and malformed
   ticks alongside intact foreign and local members with a multiline name.
+  Reject a missing name separator even when the whole line looks like 20 fields.
   A short record must never establish that the group is empty. ESRCH and
   the kernel reap tuple share a single retry. Check the observed calls and
   file closure for confirmation, disappearance and repeated uncertainty.
@@ -5348,7 +5349,7 @@ controlled consumers; real-media cycles are qualified separately:
 | Launch identity and early exit | Exercise the engine and GUI with a direct or forked session and distinct parent and child start ticks. Check discovery with a published group marker and via the child list when the marker is absent or still empty. Reject a partial list after a failed read. Require the original launch, reject missing, stale and changing identities, and witness the replacement. Cover urgent discovery and both GUI fallback targets. A live child before setsid must veto a blocking wait. A possible session after early exit must veto GUI cleanup without granting signal authority. In the engine, a replacement at the launched PID must end both registration polls before their first delay and keep the collected status 23. |
 | GUI cancellation while the worker enters its session | Hold the real launch child before `setsid`, request TERM during registration and release the child after the GUI read its SID. Require refusal 75 for the launcher, one TERM to the new group, a single receipt in the engine fixture, status 143, no survivor and removal of the private session. The model checks a refused repeat, an unchanged session, a replacement, a session already entered and a close failure after delivery. Only a refusal with an authenticated new session permits the repeat. |
 | Bash quiescence decisions | A private procfs model changes an enumerated parent to a zombie and adds a live child before its stat is read; GUI session reuse, GUI observation and the CLI sentinel retain supervision. Removing the second inventory fails each oracle without creating or signaling the modeled processes. After glob expansion and after a failed read, a directory lookup loop vetoes cleanup and GUI leader retirement while an independently confirmed disappearance permits it |
-| Bash session and start fields | Keep malformed ticks stable across reads and vary the member and task independently. Require all three inventories to retain supervision for either fault and for malformed or zero-padded SIDs. A foreign SID, including 0, permits release even if foreign ticks are unusable. Check that bad member ticks suppress individual TERM and KILL and that uncertain consumer SIDs veto GUI leader retirement. |
+| Bash session and start fields | Keep malformed ticks stable across reads and vary the member and task independently. Require all three inventories to retain supervision for either fault and for malformed or zero-padded SIDs. Replace the record of a live member with the complete record of a different PID in another session. All three readers must retain supervision. With the correct PID, a foreign SID, including 0, permits release even if foreign ticks are unusable. Check that bad member ticks suppress individual TERM and KILL and that uncertain consumer SIDs or a mismatched PID veto GUI leader retirement. |
 
 The orphan control starts a marked worker in another session, waits for its
 parent to exit, and requires the real Zenity harness verdict to fail before
@@ -5597,9 +5598,11 @@ For each GUI child slot, a refused signal-zero probe with a visible process
 or a terminal leader with a live sibling must exhaust both shutdown phases
 without entering wait. Confirm collection after all tasks terminate or
 the process directory disappears.
-At the first observable Bash command boundary, require the GUI worker PGID
-and start time together. Exercise marker and recovery paths for direct and
-supervised workers. A stale direct worker must publish neither field.
+At the first observable Bash command boundary, require the worker PGID
+and start time together in both launchers. Exercise the engine's marker,
+child list and urgent discovery paths before delivery. Check GUI marker
+and recovery paths for direct and supervised workers. A stale direct worker
+must publish neither field.
 Exercise the GUI worker wait before PGID publication with missing ticks
 and an unreadable identity. Refuse the signal-zero probe with a live worker,
 a non-directory entry and an absent PID. Only the last permits collection

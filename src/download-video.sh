@@ -1329,12 +1329,12 @@ download_group_has_live_member() {
             IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || return 0
             ((${#process_fields[@]} > 19)) || return 0
             [[ ${process_fields[3]} =~ ^(0|[123456789][0123456789]*)$ ]] || return 0
-            [[ ${process_fields[3]} == "${session_id}" ]] || continue
-            [[ ${process_fields[19]} =~ ^[0123456789]+$ ]] || return 0
-            [[ ${process_fields[0]} == Z || ${process_fields[0]} == X ]] || return 0
             process_pid=${process_path%/stat}
             process_pid=${process_pid##*/}
             [[ ${process_stat[0]} == "${process_pid} ("*") "* ]] || return 0
+            [[ ${process_fields[3]} == "${session_id}" ]] || continue
+            [[ ${process_fields[19]} =~ ^[0123456789]+$ ]] || return 0
+            [[ ${process_fields[0]} == Z || ${process_fields[0]} == X ]] || return 0
             # shellcheck disable=SC2310 # Any live task or uncertain read vetoes cleanup.
             process_threads_are_quiescent "${process_pid}" "${process_fields[19]}" || return 0
             members+="${process_path}:${process_fields[19]} "
@@ -1442,8 +1442,7 @@ recover_download_pgid() {
                     # shellcheck disable=SC2310 # A numeric parent alone cannot authenticate a forked session.
                     download_worker_is_current false || return 1
                 fi
-                DOWNLOAD_WORKER_PGID=${candidate}
-                DOWNLOAD_WORKER_PGID_START_TIME=${candidate_start_time}
+                DOWNLOAD_WORKER_PGID=${candidate} DOWNLOAD_WORKER_PGID_START_TIME=${candidate_start_time}
                 return 0
             fi
         fi
@@ -1463,8 +1462,7 @@ recover_download_pgid() {
             "${candidate}" "${DOWNLOAD_WORKER_PID}" \
             candidate_start_time false \
             && download_worker_is_current false; then
-            DOWNLOAD_WORKER_PGID=${candidate}
-            DOWNLOAD_WORKER_PGID_START_TIME=${candidate_start_time}
+            DOWNLOAD_WORKER_PGID=${candidate} DOWNLOAD_WORKER_PGID_START_TIME=${candidate_start_time}
             return 0
         fi
     done
@@ -1551,8 +1549,7 @@ signal_download_worker() {
                 "${DOWNLOAD_WORKER_PID}" "${BASHPID}" \
                 candidate_start_time false \
             && [[ ${candidate_start_time} == "${DOWNLOAD_WORKER_START_TIME}" ]]; then
-            DOWNLOAD_WORKER_PGID=${DOWNLOAD_WORKER_PID}
-            DOWNLOAD_WORKER_PGID_START_TIME=${candidate_start_time}
+            DOWNLOAD_WORKER_PGID=${DOWNLOAD_WORKER_PID} DOWNLOAD_WORKER_PGID_START_TIME=${candidate_start_time}
         fi
     fi
 
@@ -1962,18 +1959,18 @@ except OSError:
                             inventory_self_seen=true
                             continue
                         fi
+                        process_pid=${process_path%/stat}
+                        process_pid=${process_pid##*/}
                         process_fields=()
                         if ! IFS=" " read -r -a process_fields <<<"${process_stat[0]##*) }" \
                             || ((${#process_fields[@]} <= 19)) \
-                            || [[ ! ${process_fields[3]} =~ ^(0|[123456789][0123456789]*)$ ]]; then
+                            || [[ ! ${process_fields[3]} =~ ^(0|[123456789][0123456789]*)$ ]] \
+                            || [[ ${process_stat[0]} != "${process_pid} ("*") "* ]]; then
                             group_member_alive=true
                             break
                         fi
                         [[ ${process_fields[3]} == "$$" ]] || continue
-                        process_pid=${process_path%/stat}
-                        process_pid=${process_pid##*/}
-                        if [[ ${process_stat[0]} != "${process_pid} ("*") "* ]] \
-                            || [[ ! ${process_fields[19]} =~ ^[0123456789]+$ ]] \
+                        if [[ ! ${process_fields[19]} =~ ^[0123456789]+$ ]] \
                             || [[ ${process_fields[0]} != Z && ${process_fields[0]} != X ]]; then
                             group_member_alive=true
                             break
