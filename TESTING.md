@@ -3596,7 +3596,10 @@ The automated suite checks, among other things:
   warnings, exact ordinary diagnostics and the original exit status;
 - the same suite runs the GUI EXIT trap with those sinks and closed stderr.
   A failed log snapshot must still allow removal of the private URL after
-  shutdown. With two simulated active children, require both stop attempts
+  shutdown. Refuse an unsafe state directory and a failed identity read.
+  Require one warning on readable stderr and no snapshot or retry after
+  restoring private permissions. An empty log must remain silent.
+  With two simulated active children, require both stop attempts
   and preserve the original URL inode and bytes if shutdown is uncertain.
   Simulate dialog cancellation with an unconfirmed worker and require the
   notification and status 130. Check event order and normal warnings separately.
@@ -3612,8 +3615,11 @@ The automated suite checks, among other things:
   Pair this with the `gui-progress` mock group. Invalid audio and subtitle
   replies must reach the validator with the exact selected bytes and retain
   its fixed diagnostic after a successful reply open;
-- in that GUI case, fail the private diagnostic unlink after a successful
-  append, both input read failures, missing, malformed or excessive
+- in that GUI case, fail snapshot creation after returning a foreign path.
+  Require the original diagnostic followed by the application warning,
+  no input read and an unchanged foreign inode and contents. Fail the
+  private diagnostic unlink after a successful append, both input read
+  failures, missing, malformed or excessive
   snapshot sizes and a failed trim. Check the log is intact on refusal.
   Keep all 64 KiB at the limit. Grow the input during capture and require
   only complete tail lines after the cut. Require the exact live log bytes,

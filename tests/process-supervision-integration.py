@@ -9289,6 +9289,7 @@ exit 93
         engine.write_text('''#!/bin/bash
 trap 'printf TERM >>"$1/requests"; exit 143' TERM
 trap 'printf CONT >>"$1/requests"' CONT
+echo 'worker started'
 printf S >&7
 while [[ ! -e $1/release ]]; do sleep .05; done
 ''', encoding='utf-8')
@@ -9298,7 +9299,8 @@ source "$1"
 FIXTURE_ROOT=$2
 SETSID_PROGRAM=$(command -v setsid) || exit 125
 TEMP_DIR=$2/session
-mkdir "${TEMP_DIR}" || exit 125
+STATE_DIR=$2/state
+mkdir -m 700 -- "${TEMP_DIR}" "${STATE_DIR}" || exit 125
 PGID_FILE=${TEMP_DIR}/pgid
 LOG_FILE=${TEMP_DIR}/engine.log
 WORKER_IDENTITY_TOKEN=session-handoff-token
@@ -9346,6 +9348,9 @@ exit 124
         self.assertEqual((self.root / 'requests').read_text(encoding='utf-8'), 'TERM')
         self.assertFalse((self.root / 'session').exists(), 'confirmed shutdown kept the private session')
         self.assertFalse(self.sample_consumers()['live'], 'the engine survived a confirmed cancellation')
+        logs = list((self.root / 'state').glob('download-*.log'))
+        self.assertEqual(len(logs), 1)
+        self.assertIn(b'worker started\n', logs[0].read_bytes())
 
     @staticmethod
     def hls_witness_module():

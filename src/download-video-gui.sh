@@ -1825,9 +1825,12 @@ retain_sanitized_log_impl() {
         ! -L ${LOG_FILE} ]] || return 0
     LOG_RETENTION_ATTEMPTED=true
     # shellcheck disable=SC2310 # Failure keeps the private live log unexposed.
-    validate_private_state_directory resolved_state || return 0
-    state_identity=$(stat -c '%d:%i' -- "${resolved_state}" 2>/dev/null) \
-        || return 0
+    if ! validate_private_state_directory resolved_state \
+        || ! state_identity=$(stat -c '%d:%i' \
+            -- "${resolved_state}" 2>/dev/null); then
+        gui_cleanup_warning 'unable to confirm the state directory for log retention.'
+        return 0
+    fi
 
     log_snapshot=$(mktemp --tmpdir="${TEMP_DIR}" log-snapshot.XXXXXX) || {
         gui_cleanup_warning 'unable to create a private diagnostic snapshot.'
@@ -2133,7 +2136,10 @@ append_session_diagnostic() {
         || return 0
 
     diagnostic_snapshot=$(mktemp \
-        --tmpdir="${TEMP_DIR}" session-diagnostic.XXXXXXXX) || return 0
+        --tmpdir="${TEMP_DIR}" session-diagnostic.XXXXXXXX) || {
+        gui_cleanup_warning 'unable to create a private session diagnostic.'
+        return 0
+    }
     # A producer may still append after an unconfirmed stop. Only the copy
     # can tell us whether the tail could start inside a line.
     if ! tail -c "$((ZENITY_CAPTURE_MAX_BYTES + 1))" \
