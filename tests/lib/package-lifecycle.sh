@@ -9,8 +9,52 @@
 readonly PACKAGE_DESKTOP_FILE='/usr/share/applications/yt-dlp-aria2-downloader.desktop'
 readonly PACKAGE_ICON_FILE='/usr/share/icons/hicolor/scalable/apps/yt-dlp-aria2-downloader.svg'
 
+# Keep RPM diagnostics separate from the query result, even on success.
+read_test_rpm() {
+    local diagnostic
+    {
+        diagnostic=$(LC_ALL=C rpm "$@" 2>&1 >&3 3>&- && printf '.') || return $?
+    } 3>&1
+    [[ ${diagnostic} == . ]] || return 65
+}
+
+# Require a positive database witness before accepting an absent test RPM.
+assert_test_rpm_absent() {
+    local package_name=$1 present_message=$2 rows='' status=65
+
+    # Keep the final record boundary and reject partial output or diagnostics.
+    if rows=$(read_test_rpm -qa --qf '%{NAME}\n' -- rpm "${package_name}" && printf '.'); then
+        if builtin test "${rows}" = $'rpm\n.'; then
+            return 0
+        fi
+        if builtin test "${rows}" = $'rpm\n'"${package_name}"$'\n.' \
+            || builtin test "${rows}" = "${package_name}"$'\nrpm\n.'; then
+            printf 'Error: %s\n' "${present_message}" >&2 || :
+            return 65
+        fi
+    else
+        status=$?
+    fi
+    printf 'Error: unable to confirm absence of RPM %s.\n' "${package_name}" >&2 || :
+    return "${status}"
+}
+
+# A successful first installation can outlive a failed private-stage cleanup.
+# Only undo the exact package whose absence and successful install we witnessed.
+undo_test_rpm_install() {
+    local package_name=$1 expected=$2 installed=''
+
+    if ! installed=$(read_test_rpm -q --qf '%{NEVRA}\n' -- "${package_name}" && printf '.') \
+        || ! builtin test "${installed}" = "${expected}"$'\n.'; then
+        printf '%s\n' 'Error: unable to confirm the installed test RPM for cleanup.' >&2
+        return 65
+    fi
+    dnf remove --assumeyes "${expected}" >&2
+}
+
 # Test-only transaction on a private copy. Signed inputs are authenticated
 # against the checkout's release certificate before DNF rechecks that copy.
+# Pass the name only for a fresh installation. Upgrades already have an owner.
 package_test_install_rpm() (
     local package=$1
     local allow_unsigned=$2
@@ -18,6 +62,7 @@ package_test_install_rpm() (
     local state=''
     local local_check=True
     local transaction_status cleanup_status
+    local fresh_name=${3:-} candidate='' installed_by_test=''
     local -a verifier=()
 
     umask 077
@@ -27,7 +72,12 @@ package_test_install_rpm() (
         rm -rf -- "${stage}" || {
             cleanup_status=$?
             printf "Error: unable to remove the private RPM stage (status %d).\n" "${cleanup_status}" >&2 || :
-            ((transaction_status != 0)) || transaction_status=${cleanup_status}
+            if ((transaction_status == 0)); then
+                transaction_status=${cleanup_status}
+                if [[ -n ${installed_by_test} ]]; then
+                    undo_test_rpm_install "${fresh_name}" "${installed_by_test}" || :
+                fi
+            fi
         }
         exit "${transaction_status}"
     ' EXIT
@@ -57,8 +107,19 @@ package_test_install_rpm() (
             exit 65
             ;;
     esac
+    if [[ -n ${fresh_name} ]]; then
+        # shellcheck disable=SC2310 # The assertion checks rpm status explicitly.
+        assert_test_rpm_absent "${fresh_name}" \
+            "${fresh_name} is already installed." || exit $?
+        candidate=$(LC_ALL=C rpm -qp --qf '%{NAME} %{NEVRA}\n' -- "${stage}/package.rpm") || exit 65
+        if ! builtin test "${candidate%% *}" = "${fresh_name}" || [[ ${candidate} != *" "?* ]]; then
+            printf '%s\n' 'Error: unexpected test RPM identity.' >&2
+            exit 65
+        fi
+    fi
     dnf install --assumeyes --allowerasing --setopt=install_weak_deps=False \
-        "--setopt=localpkg_gpgcheck=${local_check}" "${stage}/package.rpm"
+        "--setopt=localpkg_gpgcheck=${local_check}" "${stage}/package.rpm" || exit $?
+    installed_by_test=${candidate#* }
 )
 
 # Query the installed RPM database independently of the artifact filename.

@@ -100,6 +100,205 @@ test_rpm_transaction_routing() {
         'package_test_install_rpm "${OLD_PACKAGE}" false' 'previous immutable RPM always requires its signature'
 }
 
+test_rpm_first_install_cleanup() {
+    local driver="${root}/cleanup-driver.sh" journal="${root}/cleanup-events"
+    local phase='' script='' scenario='' expected='' code=0
+    local empty_bin="${root}/empty-bin"
+    local name=yt-dlp-aria2-downloader-gui diagnostic=''
+    local cleanup_message='Error: unable to remove the private RPM stage (status 43).'
+    local -a scenarios=()
+
+    # Run the actual callers with errexit, their exit traps and a private empty PATH.
+    # A failed transaction and a failed stage cleanup can return the same status.
+    mkdir -- "${empty_bin}"
+    for phase in install_initial_rpm reinstall_and_remove_rpm install_previous_rpm; do
+        script=lifecycle
+        [[ ${phase} != install_previous_rpm ]] || script=upgrade
+        sed -n -e '/^cleanup() {$/,/^}$/p' -e "/^${phase}() {$/,/^}$/p" \
+            "${PROJECT_DIR}/packaging/rpm/test-package-${script}.sh" >"${driver}"
+        cat >>"${driver}" <<'RPM_CLEANUP'
+set -Eeuo pipefail
+source "$1"
+phase=$2 scenario=$3 journal=$4
+PACKAGE_NAME=$5
+PROJECT_DIR=/fixture PACKAGE_PATH=fixture.rpm OLD_PACKAGE=fixture.rpm
+identity=${PACKAGE_NAME}-1.2.3-1.fc45.x86_64
+WORK_DIR='' ALLOW_UNSIGNED_DEV=false package_installed=false
+package_runtime_fixture_cleanup() { :; }
+mktemp() { printf '/fixture/stage\n'; }
+mkdir() { :; }
+install() { :; }
+rpmkeys() { :; }
+rpm() {
+    case $1 in
+        -qa)
+            [[ $# == 6 && $2 == --qf && $3 == '%{NAME}\n' && $4 == -- && $5 == rpm && $6 == "$PACKAGE_NAME" && ${LC_ALL:-} == C ]] || return 92
+            case $scenario in
+                present) printf 'rpm\n%s\n' "$PACKAGE_NAME" ;;
+                partial) printf 'rpm\n'; return 66 ;;
+                absence-stderr) printf 'rpm\n' >&2 ;;
+                absence-split) printf rpm; printf '\n' >&2 ;;
+                truncated) printf rpm ;;
+                empty) return 0 ;;
+                *) printf 'rpm\n' ;;
+            esac ;;
+        -qp)
+            if [[ $3 == *NEVRA* ]]; then printf '%s %s\n' "$PACKAGE_NAME" "$identity"
+            else printf 'signed\n'; fi ;;
+        -q)
+            case $scenario in
+                changed) printf 'other\n' ;;
+                identity-stderr) printf '%s\n' "$identity" >&2 ;;
+                identity-split) printf '%s' "$identity"; printf '\n' >&2 ;;
+                identity-stderr-lf) printf '%s\n' "$identity"; printf '\n' >&2 ;;
+                identity-truncated) printf '%s' "$identity" ;;
+                identity-extra-lf) printf '%s\n\n' "$identity" ;;
+                *) printf '%s\n' "$identity" ;;
+            esac ;;
+        *) return 93 ;;
+    esac
+}
+rm() { printf 'stage\n' >>"$journal"; return 43; }
+dnf() {
+    printf '%s\n' "$1" >>"$journal"
+    case $1 in
+        install) [[ $scenario != failed ]] || return 43 ;;
+        remove) [[ $# == 3 && $2 == --assumeyes && $3 == "$identity" ]] || printf 'wrong target\n' >>"$journal"
+                return 37 ;;
+        *) return 94 ;;
+    esac
+}
+trap cleanup EXIT
+"$phase"
+RPM_CLEANUP
+        scenarios=(installed failed changed present partial truncated empty)
+        # One caller covers the shared reader's stream and record boundaries.
+        if [[ ${phase} == install_initial_rpm ]]; then
+            scenarios+=(absence-stderr absence-split identity-stderr identity-split
+                identity-stderr-lf identity-truncated identity-extra-lf)
+        fi
+        for scenario in "${scenarios[@]}"; do
+            code=43
+            diagnostic=${cleanup_message}
+            expected=$'install\nstage'
+            case ${scenario} in
+                failed) : ;;
+                changed | identity-*) diagnostic+=$'\nError: unable to confirm the installed test RPM for cleanup.' ;;
+                installed) expected+=$'\nremove' ;;
+                present | partial | truncated | empty | absence-*)
+                    expected=stage
+                    code=65
+                    diagnostic="Error: unable to confirm absence of RPM ${name}."
+                    if [[ ${scenario} == partial ]]; then
+                        code=66
+                    elif [[ ${scenario} == present ]]; then
+                        diagnostic="Error: ${name} is already installed."
+                    fi
+                    diagnostic+=$'\n'${cleanup_message}
+                    ;;
+                *) fail "Unknown RPM cleanup scenario: ${scenario}" ;;
+            esac
+            : >"${journal}"
+            assert_status_split "${code}" "${phase} ${scenario}" \
+                env -i PATH="${empty_bin}" /usr/bin/bash --noprofile --norc "${driver}" \
+                "${SCRIPT_DIR}/lib/package-lifecycle.sh" "${phase}" "${scenario}" "${journal}" "${name}"
+            assert_equals '' "${ASSERT_STDOUT}" 'RPM cleanup has no result data'
+            assert_equals "${diagnostic}" "${ASSERT_STDERR}" "${phase} ${scenario} diagnostics"
+            assert_equals "${expected}" "$(<"${journal}")" "${phase} ${scenario} cleanup order and ownership"
+        done
+    done
+}
+
+assert_rpm_absence_case() {
+    local phase=$1 stage=$2 scenario=$3 code=$4 events=$5 diagnostic=${6:-}
+    local journal="${root}/absence-events" label="${stage} ${scenario}"
+
+    : >"${journal}"
+    assert_status_split "${code}" "${label}" \
+        env -i PATH="${root}/absence-bin" /usr/bin/bash --noprofile --norc "${root}/absence-driver.sh" \
+        "${SCRIPT_DIR}/lib/package-lifecycle.sh" "${phase}" "${stage}" "${scenario}" "${journal}"
+    assert_equals '' "${ASSERT_STDOUT}" "${label} output"
+    assert_equals "${diagnostic}" "${ASSERT_STDERR}" "${label} diagnostic"
+    assert_equals "${events}" "$(<"${journal}")" "${label} order"
+}
+
+test_rpm_absence_checks() {
+    local driver="${root}/absence-driver.sh" phase script stage present events
+    local -a stages
+
+    # Reject an incomplete answer before preparation or any check of the removed files.
+    mkdir -- "${root}/absence-bin"
+    for phase in validate_rpm_initial_state validate_rpm_upgrade_initial_state remove_rpm remove_upgraded_rpm; do
+        script=lifecycle
+        [[ ${phase} != *upgrade* ]] || script=upgrade
+        sed -n -e '/^cleanup() {$/,/^}$/p' -e "/^${phase}() {$/,/^}$/p" \
+            "${PROJECT_DIR}/packaging/rpm/test-package-${script}.sh" >"${driver}"
+        cat >>"${driver}" <<'RPM_ABSENCE'
+set -Eeuo pipefail
+source "$1"
+phase=$2 stage=$3 scenario=$4 journal=$5 PACKAGE_NAME=fixture
+WORK_DIR='' package_installed=false
+package_runtime_fixture_cleanup() { :; }
+note() { printf '%s\n' "$1" >>"$journal"; }
+dnf() {
+    note remove
+    if [[ $scenario == refused ]]; then
+        [[ ! -v retried ]] || return 41
+        retried=yes
+        return 37
+    fi
+}
+assert_runtime_removed() { note runtime; [[ $scenario != runtime ]] || return 33; }
+assert_rpm_payload_absent() { note paths; return 39; }
+assert_package_paths_absent() { note paths; return 39; }
+rpm() {
+    note query
+    [[ $# == 6 && $1 == -qa && $2 == --qf && $3 == '%{NAME}\n' && $4 == -- && $5 == rpm && $6 == "$PACKAGE_NAME" ]] || return 92
+    [[ $package_installed == false && ${LC_ALL:-} == C ]] || return 93
+    if [[ $scenario == present ]]; then printf '%s\n' "$PACKAGE_NAME"; fi
+    printf 'rpm\n'
+    [[ $scenario != partial ]] || return 66
+}
+if [[ $phase == remove_* ]]; then
+    package_installed=true
+    trap cleanup EXIT
+fi
+"$phase" "$stage"
+RPM_ABSENCE
+        case ${phase} in
+            validate_rpm_initial_state)
+                stages=(before)
+                present='fixture is already installed.'
+                ;;
+            validate_rpm_upgrade_initial_state)
+                stages=(upgrade)
+                present='fixture must not be installed before the upgrade test.'
+                ;;
+            remove_rpm) stages=('initial removal' 'reinstall/removal') ;;
+            remove_upgraded_rpm) stages=('upgrade/removal') ;;
+            *) fail "Unknown RPM phase: ${phase}" ;;
+        esac
+        for stage in "${stages[@]}"; do
+            events=query
+            if [[ ${phase} == remove_* ]]; then
+                present="RPM remains installed after ${stage}."
+                events=$'remove\nquery'
+                if [[ ${phase} == remove_upgraded_rpm ]]; then
+                    events=$'remove\nruntime\nquery'
+                    assert_rpm_absence_case "${phase}" "${stage}" runtime 33 $'remove\nruntime'
+                fi
+                assert_rpm_absence_case "${phase}" "${stage}" refused 37 $'remove\nremove'
+                assert_rpm_absence_case "${phase}" "${stage}" paths 39 "${events}"$'\npaths'
+            else
+                assert_rpm_absence_case "${phase}" "${stage}" absent 0 query
+            fi
+            assert_rpm_absence_case "${phase}" "${stage}" partial 66 "${events}" \
+                'Error: unable to confirm absence of RPM fixture.'
+            assert_rpm_absence_case "${phase}" "${stage}" present 65 "${events}" "Error: ${present}"
+        done
+    done
+}
+
 test_rpm_build_target_refusal() {
     local target=''
     local probe_status
@@ -481,6 +680,8 @@ run_staging_checks() {
     test_rpm_build_target_refusal
     test_rpm_workspace_refusal
     test_rpm_transaction_routing
+    test_rpm_first_install_cleanup
+    test_rpm_absence_checks
     test_rpm_version_check
     test_rejected_private_directories
     test_install_tree_source_identity
