@@ -387,30 +387,77 @@ def pause_before_poll(delay: float = POLL_INTERVAL) -> None:
             select.select([], [], [], delay)
 
 
+class _SessionShutdown:
+    """Remember cancellation and escalation for one command without retaining its PID."""
+
+    __slots__ = ('grace', 'requested', 'pending', 'force_requested',
+                 'escalation', 'timed_out', 'queued', 'kill_sent')
+
+    def __init__(self, grace: float) -> None:
+        self.grace = grace
+        self.requested = 0
+        self.pending = False
+        self.force_requested = False
+        self.escalation: float | None = None
+        self.timed_out = False
+        self.queued: int | None = None
+        self.kill_sent = False
+
+    def remember(self, number: int, _frame) -> None:
+        if not self.requested:
+            self.requested = number
+        self.pending = True
+
+    def force(self, _number, _frame) -> None:
+        if self.requested:
+            self.force_requested = True
+
+    def deliver(self, pid: int, now: float, deadline: float, *, starting: bool, handoff: bool) -> None:
+        """Deliver a pending request, timeout or escalation without extending the first grace period."""
+        delivery = None
+        skip_leader = False
+        if self.pending:
+            delivery = self.requested
+            # A request received during delivery needs another pass.
+            self.pending = False
+            if self.escalation is None:
+                self.escalation = now + self.grace
+        elif self.escalation is None and now >= deadline:
+            self.timed_out = True
+            delivery = signal.SIGTERM
+            self.escalation = now + self.grace
+        elif handoff:
+            # Descendants may have appeared after our pre-setsid sample.
+            # Include the leader only if the direct request did not reach it.
+            delivery = self.requested or signal.SIGTERM
+            skip_leader = self.queued == delivery
+        if self.escalation is not None and (now >= self.escalation or self.force_requested):
+            delivery = signal.SIGKILL
+            skip_leader = False
+        if delivery is None:
+            return
+        if starting:
+            # The child can complete setsid concurrently. Keep the original
+            # grace and check the whole session even after an early exit.
+            sent = signal_starting_child(pid, delivery)
+            if sent:
+                self.queued = delivery
+        else:
+            sent = signal_session(pid, delivery, skip_leader=skip_leader)
+        if sent and delivery == signal.SIGKILL:
+            self.kill_sent = True
+
+
 def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float) -> int:
     if status := capability_status():
         return status
-    requested = 0
-    pending = False
-    force_requested = False
-
-    def remember(number, _frame):
-        nonlocal requested, pending
-        if not requested:
-            requested = number
-        pending = True
-
-    def force(_number, _frame):
-        nonlocal force_requested
-        if requested:
-            force_requested = True
-
+    shutdown = _SessionShutdown(grace)
     for number in SHUTDOWN_SIGNALS:
-        signal.signal(number, remember)
+        signal.signal(number, shutdown.remember)
     # Outer supervisors escalate a non-leaf with CONT, which cannot kill an
     # ordinary waiting parent. Duplicate graceful delivery from GUI and engine
     # must not shorten the command's TERM grace period.
-    signal.signal(signal.SIGCONT, force)
+    signal.signal(signal.SIGCONT, shutdown.force)
     # The child keeps these signals blocked until its dispositions and SID
     # are ready. The parent must remain cancellable during registration.
     owner = os.getpid()
@@ -424,12 +471,11 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
             signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
         except OSError:
             primary.add_note('signal mask restoration failed after fork refusal')
-        if requested:
-            return 128 + requested
+        if shutdown.requested:
+            return 128 + shutdown.requested
         raise
     if pid == 0:
         exec_private_session(command, owner, SHUTDOWN_SIGNALS, old_mask)
-    session = pid
     mask_failure = None
     try:
         signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
@@ -439,10 +485,6 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
         mask_failure = error
     deadline = time.monotonic() + (0 if mask_failure is not None else seconds)
     starting = True
-    escalation = None
-    timed_out = False
-    queued = None
-    kill_sent = False
     while True:
         # WNOWAIT pins the direct child's PID even after early leader exit.
         # A pinned session leader authenticates signaling its private session;
@@ -456,49 +498,18 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
         else:
             # A running child can only postpone the census. Always scan
             # on handoff, cancellation, expiry and before collection.
-            if leader is None and not starting and escalation is None:
+            if leader is None and not starting and shutdown.escalation is None:
                 remaining = deadline - time.monotonic()
-                if remaining > 0 and not pending:
+                if remaining > 0 and not shutdown.pending:
                     pause_before_poll(min(POLL_INTERVAL, remaining))
                     continue
         handoff = False
         if starting:
             starting = leader is None and child_still_starting(pid)
-            handoff = not starting and escalation is not None
-        if not starting and session_can_be_collected(session, exit_confirmed=leader is not None):
+            handoff = not starting and shutdown.escalation is not None
+        if not starting and session_can_be_collected(pid, exit_confirmed=leader is not None):
             break
-        now = time.monotonic()
-        delivery = None
-        skip_leader = False
-        if pending:
-            delivery = requested
-            # A request received during delivery needs another pass.
-            pending = False
-            if escalation is None:
-                escalation = now + grace
-        elif escalation is None and now >= deadline:
-            timed_out = True
-            delivery = signal.SIGTERM
-            escalation = now + grace
-        elif handoff:
-            # Descendants may have appeared after our pre-setsid sample.
-            # Include the leader only if the direct request did not reach it.
-            delivery = requested or signal.SIGTERM
-            skip_leader = queued == delivery
-        if escalation is not None and (now >= escalation or force_requested):
-            delivery = signal.SIGKILL
-            skip_leader = False
-        if delivery is not None:
-            if starting:
-                # The child can complete setsid concurrently. Keep the original
-                # grace and check the whole session even after an early exit.
-                sent = signal_starting_child(pid, delivery)
-                if sent:
-                    queued = delivery
-            else:
-                sent = signal_session(session, delivery, skip_leader=skip_leader)
-            if sent and delivery == signal.SIGKILL:
-                kill_sent = True
+        shutdown.deliver(pid, time.monotonic(), deadline, starting=starting, handoff=handoff)
         # If KILL cannot stop an uninterruptible consumer, stay alive and keep
         # inherited resource reservations. Returning would authorize cleanup.
         pause_before_poll()
@@ -509,13 +520,13 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
         if mask_failure is None:
             report_supervision_error(error, after_fork=True)
         result = 69
-    if requested:
-        return 128 + requested
+    if shutdown.requested:
+        return 128 + shutdown.requested
     if mask_failure is not None:
         report_supervision_error(mask_failure, after_fork=True)
         return 69
-    if timed_out:
-        return 137 if kill_sent else 124
+    if shutdown.timed_out:
+        return 137 if shutdown.kill_sent else 124
     return result
 
 

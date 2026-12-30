@@ -4068,8 +4068,10 @@ runpy.run_path(script, run_name='__main__')
         premature = self.root / 'premature-supervisor.py'
         source = supervisor.read_text()
         self.assertEqual(source.count('            delivery = signal.SIGKILL\n'), 1)
+        # Exit the helper itself. Returning from the delivery method
+        # would leave the supervisor polling the still-live consumer.
         premature.write_text(source.replace('            delivery = signal.SIGKILL\n',
-                                             '            return 137\n'))
+                                             '            raise SystemExit(137)\n'))
         cases = ((False, False, False), (True, False, False),
                  (False, True, False), (True, True, False), (False, True, True))
         for orphan, expire, mutant in cases:
