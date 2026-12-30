@@ -198,6 +198,37 @@ def check_admission_inventory() -> None:
     (own / 'children').read_text()
 
 
+def retire_probe_child(pid: int) -> None:
+    """Stop and reap the disposable probe while we still own its PID."""
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError as primary:
+        # The pidfd path may already have observed exit without
+        # reaping. A failed kill cannot justify a blocking wait.
+        try:
+            os.waitpid(pid, os.WNOHANG)
+        except OSError:
+            primary.add_note('capability probe nonblocking reap failed')
+        raise
+    try:
+        os.waitpid(pid, 0)
+    except ChildProcessError:
+        # ECHILD ends our ownership. Never look up that PID again.
+        raise
+    except OSError as primary:
+        # WNOWAIT may have left an exit available. Make one consuming
+        # attempt without blocking or turning failed admission into success.
+        try:
+            event = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG)
+        except OSError:
+            event = None
+        if event is None or event.si_pid != pid:
+            primary.add_note('capability probe collection unconfirmed')
+        raise
+
+
 def probe_owned_child() -> None:
     """Probe pidfds, signals and collection on our disposable child."""
     descriptor = None
@@ -234,35 +265,8 @@ def probe_owned_child() -> None:
                 os.close(descriptor)
 
         def retire_child():
-            if not owned:
-                return
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except OSError as primary:
-                # The pidfd path may already have observed exit without
-                # reaping. A failed kill cannot justify a blocking wait.
-                try:
-                    os.waitpid(pid, os.WNOHANG)
-                except OSError:
-                    primary.add_note('capability probe nonblocking reap failed')
-                raise
-            try:
-                os.waitpid(pid, 0)
-            except ChildProcessError:
-                # ECHILD ends our ownership. Never look up that PID again.
-                raise
-            except OSError as primary:
-                # WNOWAIT may have left an exit available. Make one consuming
-                # attempt without blocking or turning failed admission into success.
-                try:
-                    event = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG)
-                except OSError:
-                    event = None
-                if event is None or event.si_pid != pid:
-                    primary.add_note('capability probe collection unconfirmed')
-                raise
+            if owned:
+                retire_probe_child(pid)
 
         with probe_cleanup('pidfd close', close_descriptor), probe_cleanup('child retirement', retire_child):
             descriptor = os.pidfd_open(pid)
