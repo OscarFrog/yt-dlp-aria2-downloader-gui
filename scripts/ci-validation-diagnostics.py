@@ -23,8 +23,10 @@ LOG_NAMES = ("mock-gui-state.log", "packaging.log")
 SCENARIOS = frozenset("""
 config-byte-limit config-crlf config-device-symlink-fallback config-fifo-fallback
 config-line-limit config-overlong-fallback config-oversized-fallback
-config-without-final-newline failed-download file-selection-fallback
+config-without-final-newline failed-download-close failed-download-silent-filter
+failed-download-view file-selection-fallback
 file-selection-oversized-diagnostic gui-final-probe-diagnostic
+gui-directory-download-video.sh gui-directory-progress-monitor.sh
 gui-independent-inside-result gui-independent-outside-result
 gui-missing-final-result-validation gui-runtime-preparation-diagnostic
 gui-sanitization-failure hostile-state-directory inconsistent-result
@@ -37,7 +39,7 @@ state-directory-error sticky-tmpdir-accepted unsafe-home-fallback-refused
 unsafe-tmpdir-fallback unsafe-xdg-home-fallback
 """.split())
 PAYLOAD_NAMES = frozenset(("private-process-supervisor.py", "private-aria2-plan.py",
-                           "download-video.sh", "runtime-manager.sh"))
+                           "private-process-signals.sh", "download-video.sh", "runtime-manager.sh"))
 # FULL, termination grace, then a bounded final drain. Sample zero is immediate.
 MAX_SECONDS = 10 * 60 + 10 + 20
 MAX_SAMPLES = MAX_SECONDS + 1

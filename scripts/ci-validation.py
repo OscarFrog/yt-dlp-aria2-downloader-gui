@@ -130,6 +130,13 @@ def require(condition, message):
         raise Refusal(message)
 
 
+def qualification_names(records, kind):
+    """Check names before counting them. Callers decide which repeats are allowed."""
+    names = [record["name"] for record in records]
+    require(all(isinstance(name, str) and name.strip() for name in names), f"Invalid qualification {kind} name.")
+    return names
+
+
 def oid(value):
     require(isinstance(value, str) and OID.fullmatch(value), "Invalid Git object identity.")
     return value
@@ -307,7 +314,7 @@ class Verifier:
         jobs = self.pages(
             f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs", "jobs",
         )
-        names = [job["name"] for job in jobs]
+        names = qualification_names(jobs, "job")
         require(len(names) == len(set(names)), "Duplicate qualification job identities.")
         identities = [name for name in names if name.startswith(IDENTITY_PREFIX)]
         require(len(identities) == 1, "Exactly one GitHub source identity job is required.")
@@ -325,7 +332,7 @@ class Verifier:
             require(job["conclusion"] == "success", "A required qualification job did not succeed.")
             steps = job["steps"]
             require(isinstance(steps, list) and steps, "Required qualification step metadata is empty.")
-            step_names = [step["name"] for step in steps]
+            step_names = qualification_names(steps, "step")
             mandatory = required_steps(job["name"])
             require(all(step_names.count(name) == 1 for name in mandatory),
                     "Required qualification steps are missing or duplicated.")
@@ -428,7 +435,7 @@ class Verifier:
         jobs = self.pages(f"actions/runs/{run_id}/attempts/{run['run_attempt']}/jobs", "jobs")
         identity = IDENTITY_PREFIX + sha
         pinned = "Fedora 45 shared destination (pinned yt-dlp)"
-        names = [job["name"] for job in jobs]
+        names = qualification_names(jobs, "job")
         require(len(names) == 3 and set(names) == {identity, SCHEDULED_JOB, pinned},
                 "Current-stable qualification job inventory is incomplete or changed.")
         for job in jobs:
@@ -442,7 +449,7 @@ class Verifier:
             require(job["conclusion"] == "success", "A tool qualification job did not succeed.")
             steps = job["steps"]
             require(isinstance(steps, list) and steps, "Current-stable qualification step metadata is empty.")
-            step_names = [step["name"] for step in steps]
+            step_names = qualification_names(steps, "step")
             require(all(step_names.count(name) == 1 for name in required_steps(job["name"])),
                     "Required tool qualification steps are missing or duplicated.")
             require(all(step["status"] == "completed" and step["conclusion"] == "success" for step in steps),

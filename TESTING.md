@@ -6256,6 +6256,7 @@ yt-dlp`, even for manual dispatches. For historical timer runs,
 `verify-schedule` requires the pinned job to have been skipped.
 The verifier checks the selected event, canonical repository, main branch,
 workflow path, source identity and exact attempt twice around job inspection.
+Every reported step in an executed job must have a nonblank text name.
 All required steps of each executed job must occur exactly once and succeed,
 including prerequisites, media checks, shared GUI/CLI tests and evidence
 uploads. The report records the verified attempt and source tree.

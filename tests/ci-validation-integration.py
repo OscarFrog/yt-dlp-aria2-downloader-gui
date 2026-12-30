@@ -338,6 +338,8 @@ class ProofTests(unittest.TestCase):
         path = "actions/runs/100/attempts/1/jobs?per_page=100&page=1"
         original = copy.deepcopy(self.jobs())
         variants = [original[:-1], original + [original[0]],
+                    [dict(original[0], name=None), *original[1:]],
+                    [dict(original[0], name=32), *original[1:]],
                     [dict(job, name="unrelated") if index == 0 else job for index, job in enumerate(original)],
                     [dict(job, conclusion="skipped") if index == 0 else job for index, job in enumerate(original)],
                     [dict(job, run_id=999) if index == 0 else job for index, job in enumerate(original)]]
@@ -381,6 +383,8 @@ class ProofTests(unittest.TestCase):
         original = copy.deepcopy(job["steps"])
         variants = [[], [{"name": "Set up job", "status": "completed", "conclusion": "success"}],
                     original + [original[0]]]
+        for name in (None, 42, "", " ", []):
+            variants.append(original + [dict(original[0], name=name)])
         for status, conclusion in (("completed", "failure"), ("completed", "skipped"),
                                    ("in_progress", None)):
             variants.append([dict(step, status=status, conclusion=conclusion)
@@ -777,6 +781,15 @@ class ScheduledProofTests(unittest.TestCase):
                 self.assertEqual(result.testsRun, 1)
                 self.assertEqual((result.skipped, result.expectedFailures), ([], []))
                 self.assertEqual(case.api.calls.count("actions/runs/600"), 2)
+
+    def test_additional_steps_must_have_a_name(self):
+        step = {"name": "Post checkout", "status": "completed", "conclusion": "success"}
+        self.jobs[1]["steps"].extend([step, step.copy()])
+        self.verifier.current_stable(600, SOURCE, "schedule")
+        for name in (None, 42, "", " ", []):
+            with (self.subTest(name=name), patch.dict(step, name=name),
+                  self.assertRaisesRegex(CHECK.Refusal, "Invalid qualification step name")):
+                self.verifier.current_stable(600, SOURCE, "schedule")
 
     def test_required_weekly_steps_must_each_succeed_exactly_once(self):
         original = copy.deepcopy(self.jobs[1]["steps"])
@@ -3734,7 +3747,15 @@ class PassiveDiagnosticsTests(unittest.TestCase):
         helper = self.helper
         accepted = b"Mock scenario: config-crlf"
         self.assertEqual(helper.selected_line(accepted), accepted.decode())
+        for label in (b"failed-download-close", b"failed-download-view", b"failed-download-silent-filter",
+                      b"gui-directory-download-video.sh", b"gui-directory-progress-monitor.sh"):
+            line = b"Mock scenario: " + label
+            self.assertEqual(helper.selected_line(line), line.decode())
         for line in (b"Mock scenario: secret-token-valid-alnum",
+                     b"Mock scenario: failed-download", b"Mock scenario: failed-download-other",
+                     b"Mock scenario: gui-directory-other.sh", b"Mock scenario: failed-download-view ",
+                     b"Mock scenario: failed-download-view\xff", b"Payload unknown.sh: " + b"a" * 64,
+                     b"Payload private-process-signals.sh: " + b"a" * 63,
                      accepted + b"-secret-token", accepted + b" secret-token",
                      b"Payload secret-token: " + b"a" * 64,
                      b"Payload download-video.sh: " + b"x" * 64):
@@ -3744,6 +3765,7 @@ class PassiveDiagnosticsTests(unittest.TestCase):
             (b"FAIL: https://private.invalid/?secret-token", "failure-diagnostic-present"),
             (b"Installed helper contract passed: /secret-token", "installed-helper-contract-passed"),
             (b"Payload download-video.sh: " + b"a" * 64, "installed-payload-checked"),
+            (b"Payload private-process-signals.sh: " + b"a" * 64, "installed-payload-checked"),
         ):
             self.assertEqual(helper.selected_line(line), expected)
             self.assertNotIn("secret-token", helper.selected_line(line))
