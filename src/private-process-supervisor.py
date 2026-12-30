@@ -362,11 +362,11 @@ def child_still_starting(pid: int) -> bool:
         return True
 
 
-def session_can_be_collected(session: int, *, leader_exited: bool) -> bool:
+def session_can_be_collected(session: int, *, exit_confirmed: bool) -> bool:
     """Even an observed leader exit cannot release a session with live members."""
     if session_alive(session):
         return False
-    if leader_exited:
+    if exit_confirmed:
         return True
     # Without a wait event, verify the pinned child and all its threads.
     try:
@@ -465,7 +465,7 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
         if starting:
             starting = leader is None and child_still_starting(pid)
             handoff = not starting and escalation is not None
-        if not starting and session_can_be_collected(session, leader_exited=leader is not None):
+        if not starting and session_can_be_collected(session, exit_confirmed=leader is not None):
             break
         now = time.monotonic()
         delivery = None

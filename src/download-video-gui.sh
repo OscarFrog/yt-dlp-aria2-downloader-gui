@@ -1195,12 +1195,12 @@ signal_worker_gracefully() {
     local -n prior=$2
     local prior_scope=''
     local children_file
-    local candidate
-    local signaled_target=false
-    local group_status=75 child_status wrapper_status
+    local candidate delivery_scope
+    local child_delivery_confirmed=false
+    local group_status=75 wrapper_status
     local -A attempted=()
     local candidate_start_time='' candidate_sid='' wrapper_sid=''
-    local -a child_pids=()
+    local -a child_pids=() child_scopes=() group_option=()
 
     if [[ -n ${WORKER_PGID} && -n ${WORKER_PGID_START_TIME:-} ]]; then
         prior_scope=${prior["${WORKER_PGID}:${WORKER_PGID_START_TIME}"]-}
@@ -1263,6 +1263,7 @@ signal_worker_gracefully() {
         [[ ${candidate} =~ ^[1-9][0-9]*$ ]] || continue
 
         candidate_start_time=''
+        child_scopes=(direct)
         # shellcheck disable=SC2310 # Each branch authenticates the current child before signaling.
         if process_is_session_group_leader \
             "${candidate}" "${WORKER_PID}" candidate_start_time false; then
@@ -1270,46 +1271,42 @@ signal_worker_gracefully() {
             # A second group send could hit members already handled
             # by token. Only a previously unknown leader is eligible.
             if [[ ${candidate} != "${WORKER_PGID}" ]]; then
-                [[ -z ${prior["${candidate}:${candidate_start_time}"]-} ]] || continue
-                # shellcheck disable=SC2310 # Revalidate the launcher after the child probe.
-                worker_pid_is_current false || continue
-                child_status=0
-                # shellcheck disable=SC2310 # Refusal permits direct delivery to this child.
-                signal_owned_process "${candidate}" "${candidate_start_time}" \
-                    "${candidate_sid}" "${signal_name}" group || child_status=$?
-                if [[ ${child_status} == 0 ]]; then
-                    signaled_target=true
-                    continue
-                elif [[ ${child_status} != 75 ]]; then
-                    prior["${candidate}:${candidate_start_time}"]=group
-                    continue
-                fi
+                child_scopes=(group direct)
             fi
         elif ! process_is_direct_child_of \
             "${candidate}" "${WORKER_PID}" candidate_start_time false candidate_sid; then
             continue
         fi
-        # shellcheck disable=SC2310 # Recheck the launcher before direct fallback.
-        if [[ ${attempted[${candidate}]-} != "${candidate_start_time}" ]] \
-            && [[ -z ${prior["${candidate}:${candidate_start_time}"]-} ]] \
-            && worker_pid_is_current false; then
-            child_status=0
-            # shellcheck disable=SC2310 # Only refusal rules out a previous delivery.
-            signal_owned_process "${candidate}" "${candidate_start_time}" \
-                "${candidate_sid}" "${signal_name}" || child_status=$?
-            if [[ ${child_status} == 0 ]]; then
-                signaled_target=true
-            elif [[ ${child_status} != 75 ]]; then
-                prior["${candidate}:${candidate_start_time}"]=direct
+
+        # Only a refusal permits direct fallback after a group attempt.
+        # The launcher must still own the child at each attempt.
+        for delivery_scope in "${child_scopes[@]}"; do
+            group_option=()
+            if [[ ${delivery_scope} == group ]]; then
+                group_option=(group)
+            elif [[ ${attempted[${candidate}]-} == "${candidate_start_time}" ]]; then
+                break
             fi
-        fi
+            [[ -z ${prior["${candidate}:${candidate_start_time}"]-} ]] || break
+            # shellcheck disable=SC2310 # Recheck the launcher before each request.
+            worker_pid_is_current false || break
+            # shellcheck disable=SC2310 # A late failure may follow delivery.
+            if signal_owned_process "${candidate}" "${candidate_start_time}" \
+                "${candidate_sid}" "${signal_name}" "${group_option[@]}"; then
+                child_delivery_confirmed=true
+                break
+            elif (($? != 75)); then
+                prior["${candidate}:${candidate_start_time}"]=${delivery_scope}
+                break
+            fi
+        done
     done
 
     # Skip the launcher after a successful child fallback or an attempt on
     # the launcher itself. A token attempt on another PID proves neither.
     # KILL has already passed control to the engine or checked consumers above.
     # shellcheck disable=SC2310 # The launch identity gates direct-PID fallback delivery.
-    if [[ ${signaled_target} == false && -n ${WORKER_PID} ]] \
+    if [[ ${child_delivery_confirmed} == false && -n ${WORKER_PID} ]] \
         && [[ ${attempted[${WORKER_PID}]-} != "${WORKER_PID_START_TIME}" ]] \
         && worker_pid_is_current false wrapper_sid; then
         wrapper_status=0
