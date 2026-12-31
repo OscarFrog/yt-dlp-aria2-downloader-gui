@@ -2436,55 +2436,56 @@ prune_old_logs_impl() {
     for log_file in \
         "${resolved_state}"/download-*.log \
         "${resolved_state}"/.download-*.log.part; do
-        [[ -f ${log_file} && ! -L ${log_file} ]] || continue
-        file_name=${log_file##*/}
-        case ${file_name} in
-            download-*.log)
-                # Compatibility: releases before atomic publication used a
-                # broader final basename. Ownership and identity checks below
-                # retain the previous 15-day cleanup without trusting links.
-                ;;
-            .download-*.log.part)
-                [[ ${file_name} =~ ^\.download-[0-9]{8}-[0-9]{6}-[[:alnum:]]{8}\.log\.part$ ]] \
-                    || continue
-                ;;
-            *) continue ;;
-        esac
+        if [[ -f ${log_file} && ! -L ${log_file} ]]; then
+            file_name=${log_file##*/}
+            case ${file_name} in
+                download-*.log)
+                    # Compatibility: releases before atomic publication used a
+                    # broader final basename. Ownership and identity checks below
+                    # retain the previous 15-day cleanup without trusting links.
+                    ;;
+                .download-*.log.part)
+                    [[ ${file_name} =~ ^\.download-[0-9]{8}-[0-9]{6}-[[:alnum:]]{8}\.log\.part$ ]] \
+                        || continue
+                    ;;
+                *) continue ;;
+            esac
 
-        file_metadata=$(stat -c '%d:%i:%u:%a:%Y' -- "${log_file}" 2>/dev/null) \
-            || file_metadata=''
-        if ! IFS=: read -r file_device file_inode file_owner file_mode modified_time <<<"${file_metadata}" \
-            || [[ ${file_metadata} != "${file_device}:${file_inode}:${file_owner}:${file_mode}:${modified_time}" ||
-                ! ${file_device} =~ ^[0-9]+$ || ! ${file_inode} =~ ^[0-9]+$ ||
-                ${file_owner} != "${EUID}" || ${file_mode} != 600 ]]; then
-            # Legacy basenames can contain private text and line breaks.
-            gui_cleanup_warning 'preserving an ambiguous retained log.'
-            continue
-        fi
-        if [[ ! ${modified_time} =~ ^[0-9]{1,16}$ ]]; then
-            gui_cleanup_warning 'invalid timestamp for retained log.'
-            continue
-        fi
-
-        if ((10#${modified_time} <= cutoff)); then
-            # Revalidate both the containing directory and target inode after
-            # the observation window. Preserve anything replaced or ambiguous.
-            # shellcheck disable=SC2310 # Failure preserves external state.
-            if ! validate_private_state_directory resolved_state \
-                || ! state_identity_after=$(stat -c '%d:%i' \
-                    -- "${resolved_state}" 2>/dev/null) \
-                || [[ ${state_identity_after} != "${state_identity}" ]]; then
-                gui_cleanup_warning 'state changed during log cleanup; stopping.'
-                return 0
-            fi
-            file_metadata_after=$(stat -c '%d:%i:%u:%a:%Y' \
-                -- "${log_file}" 2>/dev/null) || file_metadata_after=''
-            if [[ ${file_metadata_after} != "${file_metadata}" ]]; then
-                gui_cleanup_warning 'preserving a replaced retained log.'
+            file_metadata=$(stat -c '%d:%i:%u:%a:%Y' -- "${log_file}" 2>/dev/null) \
+                || file_metadata=''
+            if ! IFS=: read -r file_device file_inode file_owner file_mode modified_time <<<"${file_metadata}" \
+                || [[ ${file_metadata} != "${file_device}:${file_inode}:${file_owner}:${file_mode}:${modified_time}" ||
+                    ! ${file_device} =~ ^[0-9]+$ || ! ${file_inode} =~ ^[0-9]+$ ||
+                    ${file_owner} != "${EUID}" || ${file_mode} != 600 ]]; then
+                # Legacy basenames can contain private text and line breaks.
+                gui_cleanup_warning 'preserving an ambiguous retained log.'
                 continue
             fi
-            if ! rm -f -- "${log_file}" 2>/dev/null; then
-                gui_cleanup_warning 'unable to remove expired log.'
+            if [[ ! ${modified_time} =~ ^[0-9]{1,16}$ ]]; then
+                gui_cleanup_warning 'invalid timestamp for retained log.'
+                continue
+            fi
+
+            if ((10#${modified_time} <= cutoff)); then
+                # Revalidate both the containing directory and target inode after
+                # the observation window. Preserve anything replaced or ambiguous.
+                # shellcheck disable=SC2310 # Failure preserves external state.
+                if ! validate_private_state_directory resolved_state \
+                    || ! state_identity_after=$(stat -c '%d:%i' \
+                        -- "${resolved_state}" 2>/dev/null) \
+                    || [[ ${state_identity_after} != "${state_identity}" ]]; then
+                    gui_cleanup_warning 'state changed during log cleanup; stopping.'
+                    return 0
+                fi
+                file_metadata_after=$(stat -c '%d:%i:%u:%a:%Y' \
+                    -- "${log_file}" 2>/dev/null) || file_metadata_after=''
+                if [[ ${file_metadata_after} != "${file_metadata}" ]]; then
+                    gui_cleanup_warning 'preserving a replaced retained log.'
+                    continue
+                fi
+                if ! rm -f -- "${log_file}" 2>/dev/null; then
+                    gui_cleanup_warning 'unable to remove expired log.'
+                fi
             fi
         fi
     done
