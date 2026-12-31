@@ -2974,23 +2974,23 @@ normalize_path_record() {
     local candidate=''
     local final_path=''
     local record_size=''
-    local bytes=0
+    local bytes=0 read_status=0
 
     # Bash read discards NUL. Count the bytes and actual LF delimiters so
     # a shortened record cannot silently name a different existing file.
     [[ -f ${record_file} && -s ${record_file} ]] || return 1
     record_size=$(LC_ALL=C stat -Lc '%s' -- "${record_file}" 2>/dev/null) || return 1
     # A loop's status loses the final read error, even with errexit.
-    while :; do
-        IFS= read -r candidate || {
-            (($? == 1)) || return 1
-            break
-        }
+    while
+        IFS= read -r candidate || read_status=$?
+        ((read_status == 0))
+    do
         bytes=$((bytes + ${#candidate} + 1))
         if [[ -n ${candidate} ]]; then
             final_path=${candidate}
         fi
     done <"${record_file}" || return 1
+    ((read_status == 1)) || return 1
     if [[ -n ${candidate} ]]; then
         bytes=$((bytes + ${#candidate}))
         final_path=${candidate}
