@@ -995,10 +995,11 @@ worker_group_has_live_member() {
             fi
         done
         [[ ${inventory_self_seen} == true ]] || return 0
-        if [[ ${observation} == 2 && ${members} != "${previous_members}" ]]; then
+        if [[ ${observation} == 1 ]]; then
+            previous_members=${members}
+        elif [[ ${members} != "${previous_members}" ]]; then
             return 0
         fi
-        previous_members=${members}
     done
     return 1
 }

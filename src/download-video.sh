@@ -1315,10 +1315,11 @@ download_group_has_live_member() {
             fi
         done
         [[ ${inventory_self_seen} == true ]] || return 0
-        if [[ ${observation} == 2 && ${members} != "${previous_members}" ]]; then
+        if [[ ${observation} == 1 ]]; then
+            previous_members=${members}
+        elif [[ ${members} != "${previous_members}" ]]; then
             return 0
         fi
-        previous_members=${members}
     done
     return 1
 }
@@ -1962,11 +1963,11 @@ except OSError:
                     done
                     [[ ${inventory_self_seen} == true ]] || group_member_alive=true
                     [[ ${group_member_alive} == false ]] || break
-                    if [[ ${observation} == 2 && ${members} != "${previous_members}" ]]; then
+                    if [[ ${observation} == 1 ]]; then
+                        previous_members=${members}
+                    elif [[ ${members} != "${previous_members}" ]]; then
                         group_member_alive=true
-                        break
                     fi
-                    previous_members=${members}
                 done
                 [[ ${group_member_alive} == true ]] || break
                 # This separate shell uses errexit. A timer fault must not
