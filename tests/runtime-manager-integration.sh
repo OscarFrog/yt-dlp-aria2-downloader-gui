@@ -591,6 +591,10 @@ exit 7
     entries = (occupied, directory, dangling, linked, fifo, loop)
     identities = [path.lstat() for path in entries]
     lookup = r'''source "$1" || exit 78
+# Bash can drop a pending HUP at a loop-ending continue. Watch the two
+# lookup functions on real paths, without depending on source line numbers.
+declare -ft validate_runtime_path_chain publish_activation_previous || exit 79
+trap '[[ $BASH_COMMAND != continue ]] || exit 80' DEBUG
 resolved_home=untouched active_target=untouched
 chain_status=0 home_status=0 current_status=0 previous_status=0 recovery_status=0
 validate_runtime_path_chain "$2/child" || chain_status=$?
@@ -986,6 +990,8 @@ fi
             expected = ('73', '73', '1', '1', '1', 'untouched', 'untouched')
         result = subprocess.run(['bash', '-c', lookup, 'bash', str(source), str(parent)],
                                 capture_output=True, timeout=5)
+        if result.returncode == 80:
+            raise AssertionError('runtime lookup reached a continue that can drop HUP')
         if result.returncode or result.stdout != b''.join(os.fsencode(value) + b'\0' for value in expected):
             raise AssertionError(f'unexpected runtime lookup result for {errno.errorcode[expected_errno]}')
 
