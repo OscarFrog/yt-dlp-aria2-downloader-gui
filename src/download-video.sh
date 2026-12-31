@@ -2495,8 +2495,9 @@ report_abandoned_private_aria2_staging() {
         restore_failglob=true
     fi
     for candidate in "${OUTPUT_DIR}"/.yt-dlp-aria2.????????; do
-        [[ -e ${candidate} || -L ${candidate} ]] || continue
-        engine_stderr "Warning: preserving legacy staging for manual inspection: ${candidate##*/}"
+        if [[ -e ${candidate} || -L ${candidate} ]]; then
+            engine_stderr "Warning: preserving legacy staging for manual inspection: ${candidate##*/}"
+        fi
     done
     if [[ ${restore_failglob} == true ]]; then
         shopt -s failglob
