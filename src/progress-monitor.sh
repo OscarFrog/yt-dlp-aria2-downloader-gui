@@ -69,12 +69,10 @@ PY_MONITOR_ABSENCE
 sanitize_integer() {
     local integer_output=$1
     local integer_text=${2:-0}
-    if [[ ${integer_text} =~ ^[0-9]{1,16}$ ]] \
-        && ((10#${integer_text} <= MAX_SAFE_COUNTER)); then
-        printf -v "${integer_output}" '%d' "$((10#${integer_text}))"
-    else
-        printf -v "${integer_output}" '%d' 0
-    fi
+    [[ ${integer_text} =~ ^[0-9]{1,16}$ ]] || integer_text=0
+    integer_text=$((10#${integer_text}))
+    ((integer_text <= MAX_SAFE_COUNTER)) || integer_text=0
+    printf -v "${integer_output}" '%d' "${integer_text}"
 }
 
 parse_aria_size() {
@@ -119,13 +117,10 @@ parse_aria_size() {
 
 sanitize_percent() {
     local percent_output=$1
-    local value
-    local integer_part
+    local value=${2:-}
 
-    value=${2:-}
     if [[ ${value} =~ ^[[:space:]]*([0-9]{1,3})([.][0-9]{1,6})?[[:space:]]*(%[[:space:]]*)?$ ]]; then
-        integer_part=${BASH_REMATCH[1]}
-        value=$((10#${integer_part}))
+        value=$((10#${BASH_REMATCH[1]}))
         if ((value > 100)); then
             value=100
         fi
@@ -503,7 +498,8 @@ calculate_download_percent() {
         fi
     done
 
-    if [[ ${all_totals_known} == true ]] && ((total_blocks || sum_total)); then
+    if [[ ${all_totals_known} == true ]]; then
+        # At least one item is present and every total is positive.
         # Divide 100 * received by total. Only exceptionally large transfers
         # need two-word subtraction, bounded by the displayed 100 percent.
         value=0
@@ -544,7 +540,7 @@ update_stable_download_display() {
     local global_percent
     local candidate
 
-    if ((percent >= 0 && percent > ${ITEM_PERCENT[${key}]:-0})); then
+    if ((percent > ${ITEM_PERCENT[${key}]:-0})); then
         ITEM_PERCENT[${key}]=${percent}
     fi
     if ((downloaded > ${ITEM_DOWNLOADED[${key}]:-0})); then
@@ -556,9 +552,6 @@ update_stable_download_display() {
 
     calculate_download_percent global_percent
     candidate=$((DOWNLOAD_START + global_percent * (DOWNLOAD_END - DOWNLOAD_START) / 100))
-    if ((candidate > DOWNLOAD_END)); then
-        candidate=${DOWNLOAD_END}
-    fi
     if ((candidate > stable_percent)); then
         stable_percent=${candidate}
     fi
@@ -720,13 +713,9 @@ handle_aria_progress() {
     [[ -n ${key} ]] || return 0
     phase='downloading'
     if ((planned_items <= 0)); then
-        if [[ ${PROFILE} == video ]]; then
+        planned_items=${seen_items}
+        if [[ ${PROFILE} == video ]] && ((planned_items < 2)); then
             planned_items=2
-        else
-            planned_items=1
-        fi
-        if ((seen_items > planned_items)); then
-            planned_items=${seen_items}
         fi
     fi
 
