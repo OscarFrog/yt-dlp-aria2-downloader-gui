@@ -340,8 +340,9 @@ Codex may inspect Git and GitHub, create work branches, commit and push through
 the tracked pre-push hook, open PRs, run and supervise CI, review diffs, and
 correct findings within the assigned scope. This includes post-publication
 documentation alignment. Use Fedora 45 x86_64 for application qualification
-and select local checks for the changed contract. All protected PR checks
-still apply. Preserve existing local edits and retain source branches.
+and select local checks under [Validation discipline](#validation-discipline).
+All protected PR checks still apply. Preserve existing local edits and retain
+source branches.
 
 The following conditions govern a squash merge.
 

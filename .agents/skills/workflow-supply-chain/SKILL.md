@@ -34,7 +34,8 @@ Changes to protections, keys or secrets require specific authorization.
 
 ## Validate
 
-Run focused static and integration checks for the affected jobs.
+For workflow changes, run `./scripts/check-workflows.sh` from the repository
+root. Run focused static and integration checks for the affected jobs.
 Apply [Validation discipline](../../../AGENTS.md#validation-discipline)
 for the shared FULL decision, including any maintainer limit on local scope.
 Run `git diff --check` and inspect staged and unstaged changes.

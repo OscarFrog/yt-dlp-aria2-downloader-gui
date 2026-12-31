@@ -399,7 +399,7 @@ When modifying shell code:
 2. apply canonical formatting;
 3. inspect the diff so formatting does not hide unintended behavior changes;
 4. run the non-mutating formatting check;
-5. run the repository validation suite;
+5. follow [Validation discipline](AGENTS.md#validation-discipline) for the required checks.
 6. review failures instead of weakening the checks merely to obtain green CI.
 
 Avoid unrelated whole-file or repository-wide formatting churn unless the task

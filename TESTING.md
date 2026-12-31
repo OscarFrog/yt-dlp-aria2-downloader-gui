@@ -97,10 +97,10 @@ and imports when the change crosses a boundary.
 | Documentation or inventories | Both READMEs, relevant source of truth, `REPOSITORY_FILES.md` | `./test-static.sh`; inspect links in installed documentation as well as GitHub |
 
 Run cheap coherence, syntax and formatting checks before focused integration.
-Use `--fast --jobs 4` for broader development feedback and `--full --jobs 4`
-for final review, after failures are diagnosed. Both profiles include the same
-static checks; running fast immediately before full is not an extra environment
-qualification. Reuse a successful doctor diagnosis while its environment stays
+Use `--fast --jobs 4` for broader development feedback. When full validation
+is required, run `--full --jobs 4` after diagnosing failures. Both profiles
+include the same static checks. Running fast immediately before full adds
+no environment qualification. Reuse a successful doctor diagnosis while its environment stays
 unchanged. A sandbox-denied loopback bind requires an authorized environment
 change, not repeated identical test runs. External GitHub reads still need
 their own authorized network access; a hermetic full pass does not check live
