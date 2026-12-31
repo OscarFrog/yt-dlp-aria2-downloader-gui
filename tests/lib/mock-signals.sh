@@ -798,14 +798,19 @@ entrypoint = 'main "$@"\n'
 assert source.endswith(entrypoint)
 library = (project / "private-process-signals.sh").read_text(encoding="utf-8")
 absence_probe = library.split("<<'PY_GROUP_ABSENT'\n", 1)[1].split("\nPY_GROUP_ABSENT", 1)[0]
-for outcome, expected_status in (
-    (None, 1),
-    (ProcessLookupError(errno.ESRCH, "fixture missing group"), 0),
-    (PermissionError(errno.EPERM, "fixture permission denied"), 1),
-    (OSError(errno.EIO, "fixture unexpected probe failure"), 1),
+# Simulate a complete inventory with one observer outside the target group.
+row = "102 (observer) R 1 102 102" + " 0" * 15 + " 14\n"
+for outcome, expected_status, expected_scans in (
+    (None, 1, 1),
+    (ProcessLookupError(errno.ESRCH, "fixture missing group"), 0, 2),
+    (PermissionError(errno.EPERM, "fixture permission denied"), 1, 0),
+    (OSError(errno.EIO, "fixture unexpected probe failure"), 1, 0),
 ):
-    with mock.patch.object(sys, "argv", ["group-absence-fixture", "424242"]), \
-         mock.patch("os.kill", side_effect=outcome) as probe:
+    with (mock.patch.object(sys, "argv", ["group-absence-fixture", "424242"]),
+          mock.patch.object(os, "kill", side_effect=outcome) as probe,
+          mock.patch.object(os, "getpid", return_value=102),
+          mock.patch.object(Path, "iterdir", return_value=[Path("/proc/102")]) as inventory,
+          mock.patch.object(Path, "read_text", return_value=row)):
         try:
             exec(compile(absence_probe, "group-absence-fixture", "exec"), {})
         except SystemExit as result:
@@ -813,6 +818,7 @@ for outcome, expected_status in (
         else:
             raise AssertionError("group absence probe did not return its status")
         probe.assert_called_once_with(-424242, 0)
+        assert inventory.call_count == expected_scans, (outcome, inventory.call_count)
 source_copy = root / "lost-leader-engine-functions.sh"
 source_copy.write_text(source[:-len(entrypoint)] + library, encoding="utf-8")
 source_copy.chmod(0o600)
