@@ -2052,10 +2052,12 @@ except OSError:
 # Each supervised capture opens its target before admission. Redirecting
 # the call in a conditional would disable errexit throughout supervision.
 # Bash restores the extra FD after the call, so the parent still owns it.
+# Use command exec so a failed redirection cannot bypass status handling
+# when the caller exports POSIXLY_CORRECT.
 close_supervised_capture() {
     local capture_fd=$1
 
-    if ! { exec {capture_fd}>&-; } 2>/dev/null; then
+    if ! { command exec {capture_fd}>&-; } 2>/dev/null; then
         engine_stderr 'Warning: unable to close the private command output.'
         if ((DOWNLOAD_STATUS == 0)); then
             DOWNLOAD_STATUS=74
@@ -3455,7 +3457,7 @@ initialize_runtime_dependencies() {
         RUNTIME_ATTESTATION_IDENTITY=${BASH_REMATCH[1]}
         RUNTIME_ATTESTATION_TMP=${pending_attestation}
         finish_signal_registration
-        if ! { exec {attestation_fd}>"${RUNTIME_ATTESTATION_TMP}"; } 2>/dev/null; then
+        if ! { command exec {attestation_fd}>"${RUNTIME_ATTESTATION_TMP}"; } 2>/dev/null; then
             error 'unable to open the private runtime attestation file.'
             exit 70
         fi
@@ -4255,7 +4257,7 @@ plan_selected_transport() {
         --ffmpeg-location "${PRIVATE_ARIA2_METADATA}"
     )
 
-    if ! { exec {plan_fd}>"${PRIVATE_ARIA2_PLAN}"; } 2>/dev/null; then
+    if ! { command exec {plan_fd}>"${PRIVATE_ARIA2_PLAN}"; } 2>/dev/null; then
         error 'unable to open the private transfer plan.'
         exit 13
     fi
@@ -5186,11 +5188,11 @@ open_publication_record() {
     set -C
     # Silence the open failure, leaving EXIT diagnostics visible during
     # the subsequent identity checks.
-    { exec {publication_fd}>"${record}"; } 2>/dev/null || return 1
+    { command exec {publication_fd}>"${record}"; } 2>/dev/null || return 1
     # shellcheck disable=SC2310 # Only the file just created may be retired by EXIT.
     if ! get_path_identity created_identity "${record}" regular-file \
         || [[ ! ${record} -ef /proc/${BASHPID}/fd/${publication_fd} ]]; then
-        exec {publication_fd}>&- || :
+        command exec {publication_fd}>&- || :
         return 1
     fi
     PUBLICATION_RECORD_IDENTITY=${created_identity}

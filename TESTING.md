@@ -3439,16 +3439,19 @@ The automated suite checks, among other things:
   both on a retry and when a replacement must survive. Refuse the identity
   check once after parsing. Require status 1 and a path-free diagnostic
   even when EXIT then removes the original attestation successfully.
-  Refuse each private capture before worker launch by substituting a
-  directory. Require 70 for runtime attestation, 13 for planning and 73
-  for publication even with a stale worker status. Check the publication
-  error event, recovery advice and the original local file. Repeat the
-  publication refusal with a hard link to that file and a dangling symlink.
-  Neither may change the source or create the missing target. After a
-  successful worker write, substitute an identical receipt on another inode
-  and require 73 even if closing the capture also fails. Check the original
+  Check the following capture failures in both ordinary and POSIX Bash.
+  Before worker launch, substitute a directory for the runtime attestation
+  and transfer plan. Require 70 and 13 respectively. For publication, refuse
+  an occupied receipt name (directory, hard link to the media or dangling
+  symlink). Also move the metadata directory after media validation to force
+  an actual open failure. Require 73 despite a stale worker status, the
+  publication error event, recovery advice and an intact local file.
+  On the move, check the exact diagnostic, the missing parent and the empty
+  relocated directory. No case may create the dangling link's target.
+  After a successful worker write, substitute an identical receipt on another
+  inode and require 73 even if the close double also fails. Check the original
   descriptor identity, unchanged result path and metadata cleanup veto.
-  With the original receipt intact, fail only the close after a successful
+  With the original receipt intact, simulate only a close failure after a
   worker write. Require the warning, status 74, an unchanged result path,
   recovery advice and removal of the authenticated receipt without a veto.
   Exercise usage,

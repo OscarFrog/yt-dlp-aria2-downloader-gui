@@ -3395,9 +3395,16 @@ exit 87
                     self.assertIn(b'unable to confirm removal of the private runtime attestation', result.stderr)
 
     def test_capture_open_failure_precedes_worker_admission(self):
+        for option in ('+o', '-o'):
+            with self.subTest(posix=option == '-o'):
+                self._check_capture_failures(option)
+
+    def _check_capture_failures(self, mode):
         source = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))
         actor = r'''
+# The caller may already export POSIXLY_CORRECT. Select the mode before sourcing.
+set "$4" posix
 source ./engine
 DOWNLOAD_STATUS=39
 run_supervised_ytdlp() { exit 81; }
@@ -3429,9 +3436,16 @@ case $1 in
         MEDIA_WORKSPACE=$PWD PATH_RECORD_FD_PATH=record MACHINE_PROGRESS=true MODE=video
         printf '%s\n' "$PWD/clip.mkv" >record
         get_path_identity PRIVATE_ARIA2_METADATA_IDENTITY "$PRIVATE_ARIA2_METADATA" directory || exit 89
-        trap 'if ! remove_active_private_aria2_sensitive_metadata; then printf "sweep vetoed\n" >&2; fi' EXIT
-        validate_final_media_file() { [[ $# == 2 && $1 == "$PWD/clip.mkv" && $2 == video ]] || exit 85; }
         fault=$3
+        if [[ $fault != moved ]]; then
+            trap 'if ! remove_active_private_aria2_sensitive_metadata; then printf "sweep vetoed\n" >&2; fi' EXIT
+        fi
+        validate_final_media_file() {
+            [[ $# == 2 && $1 == "$PWD/clip.mkv" && $2 == video ]] || exit 85
+            if [[ $fault == moved ]]; then
+                mv -- metadata held || exit 93
+            fi
+        }
         if [[ $fault == replaced* || $fault == close ]]; then
             run_supervised_command() {
                 [[ $4 == fixture && $5 == publish-media ]] || exit 90
@@ -3444,7 +3458,14 @@ case $1 in
                 fi
                 DOWNLOAD_STATUS=0
                 if [[ $fault == *close ]]; then
-                    exec() { printf '%s\n' "$DOWNLOAD_STATUS" >close-attempt; return 1; }
+                    # A POSIX shell cannot override the special builtin exec.
+                    command() {
+                        if [[ $# == 1 && $1 == exec && ${FUNCNAME[1]} == close_supervised_capture ]]; then
+                            printf '%s\n' "$DOWNLOAD_STATUS" >close-attempt
+                            return 1
+                        fi
+                        builtin command "$@"
+                    }
                 fi
             }
             normalize_path_record() { exit 91; }
@@ -3460,6 +3481,7 @@ exit 86
             ('runtime', '', 70, b'unable to open the private runtime attestation file.', b'admitted\n'),
             ('plan', '', 13, b'unable to open the private transfer plan.', b''),
             ('publish', 'directory', 73, refusal, events),
+            ('publish', 'moved', 73, refusal, events),
             ('publish', 'alias', 73, refusal, events),
             ('publish', 'dangling', 73, refusal, events),
             ('publish', 'replaced', 73, b'unable to record the published media destination.', events),
@@ -3481,7 +3503,7 @@ exit 86
                         receipt.hardlink_to(media)
                     elif fault == 'dangling':
                         receipt.symlink_to(root / 'missing')
-                result = subprocess.run(['bash', '-c', actor, 'fixture', stage, str(PROJECT), fault], cwd=root,
+                result = subprocess.run(['bash', '-c', actor, 'fixture', stage, str(PROJECT), fault, mode], cwd=root,
                                         stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
                 self.assertTrue(os.path.samestat(original, media.stat()))
                 self.assertEqual(media.read_bytes(), b'preserve')
@@ -3490,7 +3512,7 @@ exit 86
                 self.assertEqual(result.stdout, output)
                 self.assertIn(b'Error: ' + message + b'\n', result.stderr)
                 if stage == 'publish':
-                    self.assertEqual(b'sweep vetoed\n' in result.stderr, fault != 'close')
+                    self.assertEqual(b'sweep vetoed\n' in result.stderr, fault not in ('close', 'moved'))
                     self.assertEqual((root / 'record').read_bytes(), os.fsencode(media) + b'\n')
                     if fault.endswith('close'):
                         expected = b'0\n' if fault == 'close' else b'73\n'
@@ -3507,6 +3529,14 @@ exit 86
                             self.assertFalse(os.path.lexists(receipt))
                         elif fault == 'directory':
                             self.assertTrue(receipt.is_dir())
+                        elif fault == 'moved':
+                            self.assertEqual(
+                                result.stderr,
+                                b'Error: ' + refusal + b'\nMedia passed validation before publication. '
+                                b'Recheck the local recovery location before use: ' + os.fsencode(media) + b'\n',
+                            )
+                            self.assertFalse(os.path.lexists(receipt.parent))
+                            self.assertEqual(os.listdir(root / 'held'), [])
                         elif fault == 'alias':
                             self.assertTrue(receipt.samefile(media))
                         else:
