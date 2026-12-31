@@ -986,7 +986,7 @@ acquire_output_lock() {
             return 73
         fi
         begin_signal_registration
-        if ! exec {lock_fd}>>"${lock_file}"; then
+        if ! command exec {lock_fd}>>"${lock_file}"; then
             finish_signal_registration
             error 'unable to open the destination lock.'
             return 73
@@ -1162,7 +1162,7 @@ acquire_resource_reservations() {
                 return 73
             fi
             begin_signal_registration
-            if ! exec {resource_fd}>>"${lock_path}"; then
+            if ! command exec {resource_fd}>>"${lock_path}"; then
                 finish_signal_registration
                 error "${reservation_error}"
                 return 73
