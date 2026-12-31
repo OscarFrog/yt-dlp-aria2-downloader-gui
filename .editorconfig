@@ -17,6 +17,12 @@ keep_padding = false
 function_next_line = false
 minify = false
 
+[.githooks/pre-push]
+indent_style = space
+indent_size = 4
+binary_next_line = true
+switch_case_indent = true
+
 [*.py]
 indent_style = space
 indent_size = 4
