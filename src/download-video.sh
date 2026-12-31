@@ -3116,7 +3116,7 @@ parse_arguments() {
             --)
                 shift
                 POSITIONAL_ARGUMENTS+=("$@")
-                break
+                return 0
                 ;;
             -*)
                 # An unsupported spelling may contain a request URL or
