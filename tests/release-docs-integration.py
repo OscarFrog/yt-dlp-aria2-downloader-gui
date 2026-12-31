@@ -604,6 +604,20 @@ class ReleaseDocsReplay(unittest.TestCase):
         self.assertEqual([line.strip() for line in upload.splitlines() if line.lstrip().startswith("path:")],
                          ["path: ${{ runner.temp }}/release-docs-candidate/"])
 
+    def test_preparation_stops_when_differences_cannot_be_read(self):
+        sha = self.initialize_git_source()
+        fake_bin = self.root / "diff-bin"
+        fake_bin.mkdir()
+        fake_git = fake_bin / "git"
+        fake_git.write_text('#!/bin/bash\n[[ $1 != diff ]] || exit 128\nexec "${REAL_GIT}" "$@"\n')
+        fake_git.chmod(0o700)
+        self.git_environment.update(
+            REAL_GIT=shutil.which("git"),
+            PATH=str(fake_bin) + os.pathsep + os.environ["PATH"])
+        result = self.run_preparation(sha)
+        self.assertEqual(result.returncode, 128, result.stderr)
+        self.assertNotIn("update=", (self.root / "prepare-output").read_text())
+
     def test_candidate_upload_refuses_incomplete_substituted_and_unsafe_inputs(self):
         self.initialize_git_source()
         with (self.base / "README.md").open("a") as readme:
