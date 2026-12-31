@@ -278,11 +278,9 @@ handle_gui_signal() {
         *) ;;
     esac
 
-    if [[ ${SIGNAL_REGISTRATION_ACTIVE} == true ||
-        -n ${DEFERRED_SIGNAL_STATUS} ]]; then
-        if [[ -z ${DEFERRED_SIGNAL_STATUS} ]]; then
-            DEFERRED_SIGNAL_STATUS=$1
-        fi
+    [[ -z ${DEFERRED_SIGNAL_STATUS} ]] || return 0
+    if [[ ${SIGNAL_REGISTRATION_ACTIVE} == true ]]; then
+        DEFERRED_SIGNAL_STATUS=$1
         return 0
     fi
 

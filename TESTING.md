@@ -2833,6 +2833,9 @@ The automated suite checks, among other things:
 - TERM during the GUI HUP handler, with and without registration active.
   Check both handler entries, the deferred status when applicable, and
   exit status 129 with empty output.
+- TERM after the GUI clears the registration flag but before it replays
+  HUP. Require the TERM handler to return to the pending HUP and the GUI
+  to exit with status 129 and empty output.
 - TERM once EXIT is running, before it calls the GUI cleanup function.
   Expect status 143 and one worker stop attempt. Preserve the session file
   and warnings on unconfirmed shutdown, otherwise remove the session.
