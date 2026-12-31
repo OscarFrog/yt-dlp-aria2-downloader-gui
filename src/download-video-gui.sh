@@ -273,17 +273,23 @@ resolve_runtime_tmpdir() {
 }
 
 handle_gui_signal() {
-    local status=$1
+    # EXIT owns the result during cleanup. If another signal interrupts
+    # this handler, let the first invocation finish choosing the status.
+    case ${FUNCNAME[1]-} in
+        cleanup | handle_gui_signal) return 0 ;;
+        *) ;;
+    esac
 
     if [[ ${SIGNAL_REGISTRATION_ACTIVE} == true ||
         -n ${DEFERRED_SIGNAL_STATUS} ]]; then
         if [[ -z ${DEFERRED_SIGNAL_STATUS} ]]; then
-            DEFERRED_SIGNAL_STATUS=${status}
+            DEFERRED_SIGNAL_STATUS=$1
         fi
         return 0
     fi
 
-    exit "${status}"
+    # EXIT cannot restart if a signal arrives just before its cleanup call.
+    cleanup "$1"
 }
 
 begin_signal_registration() {
@@ -2203,7 +2209,7 @@ remove_temporary_zenity_diagnostic() {
 }
 
 cleanup() {
-    local status=$?
+    local status=${1:-$?}
 
     # Ignore termination before disarming EXIT, while we still own children.
     trap '' HUP INT TERM
