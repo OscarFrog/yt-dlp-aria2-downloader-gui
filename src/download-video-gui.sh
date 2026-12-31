@@ -3513,7 +3513,9 @@ select_arte_tracks() {
     if [[ -n ${subtitle_notice} ]]; then
         information+=$'\n\n'"${subtitle_notice}"
     fi
-    while :; do
+    # Discard the audio reply. Only a conflicting subtitle choice needs a retry.
+    choice=()
+    while ((${#choice[@]} == 0)) || [[ ${subtitle_mode} == conflict ]]; do
         subtitle_rows=()
         checked=FALSE
         if [[ "|${selected_subtitles}|" == *"|${none_id}|"* ]]; then
@@ -3541,14 +3543,13 @@ select_arte_tracks() {
             "${rows_file}" choice "${state}" subtitles "${choice_file}"
         subtitle_mode=${choice[0]}
         selected_subtitles=${choice[1]}
-        if [[ ${subtitle_mode} != conflict ]]; then
-            break
+        if [[ ${subtitle_mode} == conflict ]]; then
+            # Preserve all checked rows on conflict, including No subtitles. A
+            # highlighted row is never a choice; only Zenity's checkbox IDs count.
+            # Hide the default label during the retry. Keep the recommendation
+            # for update_arte_choice, which checks that the track is still selected.
+            information='Subtitles: choose No subtitles OR subtitle tracks, not both. Uncheck one of these choices, then Continue.'
         fi
-        # Preserve all checked rows on conflict, including No subtitles. A
-        # highlighted row is never a choice; only Zenity's checkbox IDs count.
-        # Hide the default label during the retry. Keep the recommendation
-        # for update_arte_choice, which checks that the track is still selected.
-        information='Subtitles: choose No subtitles OR subtitle tracks, not both. Uncheck one of these choices, then Continue.'
     done
     update_arte_choice "${state}" "${draft}" custom "${subtitle_mode}" \
         "${selected_audio}" "${selected_subtitles}" "${default_audio}" "${default_subtitle}"
