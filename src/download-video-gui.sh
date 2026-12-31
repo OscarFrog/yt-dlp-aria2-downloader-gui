@@ -3566,6 +3566,7 @@ start_download_worker() {
 
     WORKER_ENGINE_SUPERVISION=true
     begin_signal_registration
+    # Append so a late worker write cannot overwrite a GUI diagnostic.
     # shellcheck disable=SC2016 # Expanded by the intentionally nested shell.
     YTDLP_ARIA2_GUI_WORKER_TOKEN="${WORKER_IDENTITY_TOKEN}" \
         YTDLP_ARIA2_GUI_TAIL_NOTICE=true \
@@ -3577,7 +3578,7 @@ start_download_worker() {
         printf "%s\n" "$$" >"${pgid_temporary}" || exit 125
         mv -Tf -- "${pgid_temporary}" "${pgid_file}" || exit 125
         exec "$@"
-    ' bash "${PGID_FILE}" "${COMMAND[@]}" >"${LOG_FILE}" 2>&1 &
+    ' bash "${PGID_FILE}" "${COMMAND[@]}" >>"${LOG_FILE}" 2>&1 &
     WORKER_PID=$!
     # The direct-child start time is captured before deferred signals are
     # replayed, so cleanup never grants a recycled PID fallback authority.

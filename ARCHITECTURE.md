@@ -482,6 +482,9 @@ claiming post-return immutability.
 
 `LOG_FILE` always identifies the private live session log;
 `RETAINED_LOG_FILE` identifies a separate sanitized point-in-time snapshot.
+The worker appends to the initially empty log so that a late write cannot
+overwrite a diagnostic appended by the GUI. Writes from the two producers
+can still interleave.
 Retention does not unlink or retarget the live path. If worker or GUI-child
 shutdown remains unconfirmed, cleanup preserves the session and live log, so
 later producer writes remain accessible by the same path. Only confirmed
