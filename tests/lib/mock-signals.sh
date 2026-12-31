@@ -3541,7 +3541,7 @@ os._exit(7)
                 code = 0
             except SystemExit as error:
                 code = error.code
-        return code, out.getvalue().strip(), err.getvalue()
+        return code, out.getvalue(), err.getvalue()
 
     before = set(os.listdir('/proc/self/fd'))
     with contextlib.ExitStack() as stack:
@@ -3565,8 +3565,9 @@ os._exit(7)
             stack.callback(os.close, fd)
             return fd
         anchor, outsider = anchor_for(child), anchor_for(other)
-        code, ticket, _ = invoke('capture', anchor, '', 0)
-        assert code == 0
+        code, record, _ = invoke('capture', anchor, '', 0)
+        ticket, separator, extra = record.partition('\n')
+        assert (code, separator, extra) == (0, '\n', ''), (case, 'invalid-capture-record')
         ticks = int(ticket.split(':', 1)[0])
         name = case.removeprefix('delivery-')
         number = getattr(errno, name, None)
@@ -3593,7 +3594,8 @@ os._exit(7)
             ticks += 1
         with patch.object(signal, 'pidfd_send_signal', dispatch), patch.object(os, 'kill', numeric_signal):
             code, output, log = invoke('signal-' + sig.name[3:], handle, ticket, ticks)
-        assert not numeric and not output, (case, 'numeric-signal-fallback', numeric)
+        assert not numeric, (case, 'numeric-signal-fallback', numeric)
+        assert not output, (case, 'unexpected-signal-output', len(output))
         if name in ('HUP', 'INT', 'TERM'):
             assert code == 0 and attempted == [(anchor, sig)] and child.wait(timeout=2) == 128 + sig, (case, code)
         else:
