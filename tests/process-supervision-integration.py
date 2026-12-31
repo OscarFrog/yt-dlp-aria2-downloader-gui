@@ -5935,13 +5935,17 @@ wait_for_download_registration() {
     return 1
 }
 wait_for_download_exit() {
+    [[ -n $DOWNLOAD_READY_FILE ]] || exit 93
     DOWNLOAD_WAITED_STATUS=0
     wait "$DOWNLOAD_WORKER_PID" || DOWNLOAD_WAITED_STATUS=$?
+    DOWNLOAD_SESSION_ID='' DOWNLOAD_WORKER_PGID='' DOWNLOAD_WORKER_PGID_START_TIME=''
+    DOWNLOAD_WORKER_PID='' DOWNLOAD_WORKER_START_TIME=''
 }
 error() { printf 'error %s\n' "$*"; }
 stop_download_worker() { exit 91; }
 run_supervised_command bash -c 'exit 23'
 printf 'status %s\n' "$DOWNLOAD_STATUS"
+[[ -z $DOWNLOAD_WORKER_PID && -z $DOWNLOAD_WORKER_PGID && -z $DOWNLOAD_READY_FILE ]] || exit 94
 ''', 'delay\npgid launched\npgid replaced\n'
                  'delay\nready launched\nready replaced\nstatus 23\n'),
             ('src/download-video.sh', direct + ('recover_download_pgid', 'download_worker_is_current',

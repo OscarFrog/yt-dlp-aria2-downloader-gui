@@ -339,33 +339,34 @@ validate_runtime_path_chain() {
     for component in "${components[@]}"; do
         [[ -n ${component} ]] || continue
         current_path+="/${component}"
-        [[ -e ${current_path} || -L ${current_path} ]] || continue
-        if [[ -L ${current_path} || ! -d ${current_path} || ! -x ${current_path} ]]; then
-            error "managed-runtime path component is not a safe directory: ${current_path}"
-            return 73
-        fi
-        if ! metadata=$(LC_ALL=C stat -c '%u:%a' -- "${current_path}" 2>/dev/null) \
-            || [[ ${metadata} != *:* ]]; then
-            if [[ ${2:-required} != optional ]]; then
-                error 'unable to inspect managed-runtime directory ownership or permissions.'
-            fi
-            return 73
-        fi
-        owner=${metadata%%:*}
-        mode=${metadata#*:}
-        if [[ ${owner} != "${root_owner}" && ${owner} != "${EUID}" ]]; then
-            error "managed-runtime path component has an unexpected owner: ${current_path}"
-            return 73
-        fi
-        if [[ ! ${mode} =~ ^[01234567]{3,4}$ ]]; then
-            error "unable to validate managed-runtime path permissions: ${current_path}"
-            return 73
-        fi
-        mode_value=$((8#${mode}))
-        if ((mode_value & 0022)); then
-            if [[ ${owner} != "${root_owner}" ]] || ((! (mode_value & 01000))); then
-                error "managed-runtime path component is replaceable by another user: ${current_path}"
+        if [[ -e ${current_path} || -L ${current_path} ]]; then
+            if [[ -L ${current_path} || ! -d ${current_path} || ! -x ${current_path} ]]; then
+                error "managed-runtime path component is not a safe directory: ${current_path}"
                 return 73
+            fi
+            if ! metadata=$(LC_ALL=C stat -c '%u:%a' -- "${current_path}" 2>/dev/null) \
+                || [[ ${metadata} != *:* ]]; then
+                if [[ ${2:-required} != optional ]]; then
+                    error 'unable to inspect managed-runtime directory ownership or permissions.'
+                fi
+                return 73
+            fi
+            owner=${metadata%%:*}
+            mode=${metadata#*:}
+            if [[ ${owner} != "${root_owner}" && ${owner} != "${EUID}" ]]; then
+                error "managed-runtime path component has an unexpected owner: ${current_path}"
+                return 73
+            fi
+            if [[ ! ${mode} =~ ^[01234567]{3,4}$ ]]; then
+                error "unable to validate managed-runtime path permissions: ${current_path}"
+                return 73
+            fi
+            mode_value=$((8#${mode}))
+            if ((mode_value & 0022)); then
+                if [[ ${owner} != "${root_owner}" ]] || ((! (mode_value & 01000))); then
+                    error "managed-runtime path component is replaceable by another user: ${current_path}"
+                    return 73
+                fi
             fi
         fi
     done
@@ -928,8 +929,7 @@ publish_activation_previous() {
     local inspection=''
 
     [[ -d ${root} && ! -L ${root} && -x ${root} ]] || return 1
-    for target in "${old_target}" "${previous_before}"; do
-        [[ -n ${target} ]] || continue
+    for target in ${old_target:+"${old_target}"} ${previous_before:+"${previous_before}"}; do
         runtime_target_is_safe "${target}" || return 1
         if [[ ! -L ${root}/${target} && -d ${root}/${target} ]]; then
             publish_runtime_link "${root}" previous "${target}"

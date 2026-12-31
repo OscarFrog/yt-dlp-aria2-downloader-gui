@@ -2005,22 +2005,26 @@ except OSError:
     fi
     finish_signal_registration
 
+    # Poll in batches so a shutdown request can interrupt a long job.
+    # Keep the leader identity while descendants can still use the session.
+    # shellcheck disable=SC2310 # Bounded predicates keep long jobs responsive.
+    if [[ ${registration_ready} == true ]]; then
+        while [[ ${SHUTDOWN_REQUESTED} != true ]] && ! wait_for_download_exit 10; do :; done
+        if [[ ${SHUTDOWN_REQUESTED} == true ]]; then
+            # A request before or during polling gets the same grace period.
+            # Keep tracking the worker if the final wait is inconclusive.
+            # shellcheck disable=SC2310
+            if ! wait_for_download_exit 100; then
+                signal_download_worker KILL
+                # shellcheck disable=SC2310
+                wait_for_download_exit 30 || true
+            fi
+        fi
     # A command may fail before its readiness marker appears. Preserve the real
     # command status instead of converting a legitimate fast failure into the
     # internal startup status 125.
-    if [[ ${registration_ready} != true ]]; then
-        # shellcheck disable=SC2310
-        if ! process_is_running "${DOWNLOAD_WORKER_PID}" "${DOWNLOAD_WORKER_START_TIME}" \
-            && wait_for_download_exit 1; then
-            if [[ ${SHUTDOWN_REQUESTED} == true ]]; then
-                DOWNLOAD_STATUS=${REQUESTED_EXIT_STATUS:-143}
-            else
-                DOWNLOAD_STATUS=${DOWNLOAD_WAITED_STATUS:-125}
-            fi
-            cleanup_download_registration_files
-            return 0
-        fi
-
+    elif process_is_running "${DOWNLOAD_WORKER_PID}" "${DOWNLOAD_WORKER_START_TIME}" \
+        || ! wait_for_download_exit 1; then
         if [[ ${SHUTDOWN_REQUESTED} != true ]]; then
             if [[ ${REUSE_CURRENT_SESSION} == true ]]; then
                 error 'unable to confirm command readiness.'
@@ -2030,30 +2034,10 @@ except OSError:
         fi
         # shellcheck disable=SC2310
         stop_download_worker || true
-        if [[ -n ${REQUESTED_EXIT_STATUS} ]]; then
-            DOWNLOAD_STATUS=${REQUESTED_EXIT_STATUS}
-        elif [[ ${DOWNLOAD_WAITED_STATUS} =~ ^[0-9]+$ ]]; then
-            DOWNLOAD_STATUS=${DOWNLOAD_WAITED_STATUS}
-        fi
-        if [[ -z ${DOWNLOAD_WORKER_PID} && -z ${DOWNLOAD_WORKER_PGID} ]]; then
-            cleanup_download_registration_files
-        fi
-        return 0
     fi
 
-    # Poll in batches so a shutdown request can interrupt a long job.
-    # Keep the leader identity while descendants can still use the session.
-    # shellcheck disable=SC2310 # Bounded predicates keep long jobs responsive.
-    while [[ ${SHUTDOWN_REQUESTED} != true ]] && ! wait_for_download_exit 10; do :; done
+    # A shutdown request during the last wait takes priority over the child status.
     if [[ ${SHUTDOWN_REQUESTED} == true ]]; then
-        # A request before or during polling gets the same grace period.
-        # Keep tracking the worker if the final wait is inconclusive.
-        # shellcheck disable=SC2310
-        if ! wait_for_download_exit 100; then
-            signal_download_worker KILL
-            # shellcheck disable=SC2310
-            wait_for_download_exit 30 || true
-        fi
         DOWNLOAD_STATUS=${REQUESTED_EXIT_STATUS:-143}
     else
         DOWNLOAD_STATUS=${DOWNLOAD_WAITED_STATUS:-125}
