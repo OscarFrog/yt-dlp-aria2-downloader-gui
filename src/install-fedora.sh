@@ -35,12 +35,22 @@ STAGE_REGISTRATION_ACTIVE=false
 REQUESTED_EXIT_STATUS=''
 
 request_shutdown() {
-    local status=$1
+    # Preserve the result on entry to either EXIT handler. A second signal
+    # can also interrupt the first handler before it records the status.
+    case ${FUNCNAME[1]-} in
+        cleanup | cleanup_rpm_fusion | request_shutdown) return 0 ;;
+        *) ;;
+    esac
 
     [[ -z ${REQUESTED_EXIT_STATUS} ]] || return 0
-    REQUESTED_EXIT_STATUS=${status}
+    REQUESTED_EXIT_STATUS=$1
     [[ ${STAGE_REGISTRATION_ACTIVE} == true ]] && return 0
-    exit "${REQUESTED_EXIT_STATUS}"
+    # EXIT cannot restart if a signal arrives just before its cleanup call.
+    local cleanup_owner=${2:-application}
+    case ${cleanup_owner} in
+        fusion) cleanup_rpm_fusion "${root_stage:-}" "${bootstrap_root:-}" "${REQUESTED_EXIT_STATUS}" ;;
+        *) cleanup "${REQUESTED_EXIT_STATUS}" ;;
+    esac
 }
 
 finish_stage_registration() {
@@ -157,7 +167,7 @@ stage_root_file() {
 }
 
 cleanup() {
-    local cleanup_status=$?
+    local cleanup_status=${1:-$?}
 
     trap '' HUP INT TERM
     trap - EXIT
@@ -629,7 +639,7 @@ validate_rpm_fusion_release_identity() {
 }
 
 cleanup_rpm_fusion() {
-    local status=$?
+    local status=${3:-$?}
     local stage=$1 bootstrap=$2
 
     trap '' HUP INT TERM
@@ -715,9 +725,9 @@ enable_rpm_fusion() {
         local rpm_verify_keyring=''
 
         trap 'cleanup_rpm_fusion "${root_stage:-}" "${bootstrap_root:-}"' EXIT
-        trap 'request_shutdown 129' HUP
-        trap 'request_shutdown 130' INT
-        trap 'request_shutdown 143' TERM
+        trap 'request_shutdown 129 fusion' HUP
+        trap 'request_shutdown 130 fusion' INT
+        trap 'request_shutdown 143 fusion' TERM
         STAGE_REGISTRATION_ACTIVE=true
         # A failed allocator can still emit a name. EXIT owns only successful allocations.
         if ! pending_bootstrap=$(mktemp -d) || [[ -z ${pending_bootstrap} ]]; then

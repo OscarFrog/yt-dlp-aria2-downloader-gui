@@ -870,7 +870,7 @@ for slot in ('application', 'rpmfusion', 'bootstrap'):
                     failure.add_note(f'Staging recovery failed: {secondary}')
                 raise
 
-# Exercise the other two EXIT status combinations without allocating a stage.
+# Check EXIT status and cleanup ownership without allocating a stage.
 cleanup_probe = r'''
 source "$1"
 root_result=$2
@@ -885,18 +885,33 @@ rm() {
     printf 'local\n'
     return "${local_result}"
 }
-trap 'cleanup_rpm_fusion synthetic-root synthetic-local' EXIT
+# Model a TERM request at the start of EXIT. Check removals as well as
+# status 143. The registered phase exercises the actual signal traps.
+case $5 in
+    application)
+        ROOT_APPLICATION_STAGE=synthetic-root
+        trap 'request_shutdown 143; cleanup' EXIT ;;
+    fusion)
+        root_stage=synthetic-root
+        bootstrap_root=synthetic-local
+        trap 'request_shutdown 143 fusion; cleanup_rpm_fusion "$root_stage" "$bootstrap_root"' EXIT ;;
+    normal) trap 'cleanup_rpm_fusion synthetic-root synthetic-local' EXIT ;;
+    *) exit 98 ;;
+esac
 exit "$4"
 '''
-for initial, privileged, local, expected, diagnostic in (
-    (0, 0, 42, 70, b'Error: unable to remove the RPM Fusion verification directory.\n'),
-    (73, 42, 0, 73, b'Error: unable to remove root-owned RPM Fusion staging.\n'),
+both = b'root\nlocal\n'
+for owner, initial, privileged, local, expected, removals, diagnostic in (
+    ('normal', 0, 0, 42, 70, both, b'Error: unable to remove the RPM Fusion verification directory.\n'),
+    ('normal', 73, 42, 0, 73, both, b'Error: unable to remove root-owned RPM Fusion staging.\n'),
+    ('application', 73, 0, 0, 143, b'root\n', b''),
+    ('fusion', 73, 0, 0, 143, both, b''),
 ):
     result = subprocess.run(['bash', '-c', cleanup_probe, 'bash', str(library.absolute()),
-                             str(privileged), str(local), str(initial)],
+                             str(privileged), str(local), str(initial), owner],
                             cwd=root, capture_output=True, timeout=10, check=False)
-    if (result.returncode, result.stdout, result.stderr) != (expected, b'root\nlocal\n', diagnostic):
-        raise RuntimeError(('RPM Fusion cleanup priority', initial, result.returncode, result.stdout, result.stderr))
+    if (result.returncode, result.stdout, result.stderr) != (expected, removals, diagnostic):
+        raise RuntimeError(('staging cleanup', owner, initial, result.returncode, result.stdout, result.stderr))
 print('Fedora staging acquisition, registration, repeated signals, chmod and cleanup failures passed.')
 PY_STAGING_SIGNALS
 }
