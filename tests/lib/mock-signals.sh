@@ -3939,7 +3939,7 @@ test_mock_signal_cli_pre_env_registration() {
     local +x pre_env_ticket
     local cli_engine_pid cli_engine_start_time cli_engine_status continue_marker delay_marker
     local elapsed_milliseconds first_handler_returned_marker mode runtime_signal_log signal_finished_at
-    local observed_ms observer_status _ signal_started_at kernel_version
+    local observed_ms observer_status _ signal_started_at kernel_version signal_send_returned_at
     local parent_pid=${BASHPID}
     local registration_path
     local -a registration_leftovers=()
@@ -4063,7 +4063,7 @@ test_mock_signal_cli_pre_env_registration() {
         printf 'Pre-env mode=%s phase=escalation-delay-observed monotonic=%s pid=%s start=%s\n' \
             "${mode}" "${signal_finished_at}" "${cli_engine_pid}" "${cli_engine_start_time}"
         send_mock_pre_env_signal INT "${cli_engine_pid}" "${cli_engine_start_time}" \
-            "${signal_finished_at}" 10 "pre-env-${mode}" "${runtime_signal_log}"
+            "${signal_finished_at}" 10 "pre-env-escalate-${mode}" "${runtime_signal_log}"
         # Standard signals can coalesce while pending. Confirm return from the
         # first handler before sending the second INT that requests escalation.
         wait_for_mock_pre_env_marker "${cli_engine_pid}" "${cli_engine_start_time}" \
@@ -4075,7 +4075,9 @@ test_mock_signal_cli_pre_env_registration() {
         # Measure escalation from its trigger, after the first-handler barrier.
         read -r signal_started_at signal_finished_at </proc/uptime
         send_mock_pre_env_signal INT "${cli_engine_pid}" "${cli_engine_start_time}" \
-            "${signal_started_at}" 2 "pre-env-${mode}" "${runtime_signal_log}"
+            "${signal_started_at}" 2 "pre-env-escalate-${mode}" "${runtime_signal_log}"
+        # Sample the clock after the sender returns. Only the trap can confirm delivery.
+        read -r signal_send_returned_at _ </proc/uptime || signal_send_returned_at=unavailable
         observed_ms=''
         observer_status=0
         # shellcheck disable=SC2310 # Failure is explicitly preserved by this predicate.
@@ -4089,9 +4091,9 @@ test_mock_signal_cli_pre_env_registration() {
         reap_mock_pre_env_child "${cli_engine_pid}" "${cli_engine_start_time}" \
             cli_engine_status "pre-env-escalate-${mode}" observer_status "${signal_started_at}" 2 elapsed_milliseconds
         # Report only after the final timing check, without affecting its verdict.
-        (printf 'Pre-env escalation %s start_s=%s observed_ms=%s total_ms=%s\n' \
+        (printf 'Pre-env escalation %s start_s=%s observed_ms=%s total_ms=%s sender_return_s=%s\n' \
             "${mode}" "${signal_started_at}" "${observed_ms:-unavailable}" \
-            "${elapsed_milliseconds:-unavailable}") 2>/dev/null || :
+            "${elapsed_milliseconds:-unavailable}" "${signal_send_returned_at}") 2>/dev/null || :
         if ((observer_status != 0)); then
             fail "pre-env-escalate ${mode} observation failed with status ${observer_status}; child=${cli_engine_status}."
         fi
@@ -4099,6 +4101,9 @@ test_mock_signal_cli_pre_env_registration() {
             "pre-env escalation ${mode} preserves first SIGINT status"
         ((pre_env_elapsed_ns < 2000000000)) \
             || fail "Pre-env escalation ${mode} took ${elapsed_milliseconds}ms."
+        assert_file_contains "${runtime_signal_log%.log}.trace" \
+            "phase=escalated-INT parent=${cli_engine_pid} active=true deferred=INT deferred_status=130 escalation=true " \
+            "pre-env escalation ${mode} handled the repeated INT"
         shopt -s nullglob
         registration_leftovers=(
             "${RUNTIME_DIR}/yt-dlp-aria2-downloader-${EUID}"/.worker-pgid.*

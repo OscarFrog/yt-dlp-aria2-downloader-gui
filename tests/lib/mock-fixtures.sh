@@ -38,10 +38,12 @@ acknowledgement = r'''        if [[ -n ${DEFERRED_SIGNAL_STATUS} &&
             -n ${MOCK_DEFERRED_SIGNAL_RETURNED_MARKER:-} &&
             ! -e ${MOCK_DEFERRED_SIGNAL_RETURNED_MARKER} ]]; then
             mock_trace_pre_env handler-return-observed
-            printf '%s\n' "${DEFERRED_SIGNAL_STATUS}" \
-                >"${MOCK_DEFERRED_SIGNAL_RETURNED_MARKER}.tmp"
-            mv -Tf -- "${MOCK_DEFERRED_SIGNAL_RETURNED_MARKER}.tmp" \
-                "${MOCK_DEFERRED_SIGNAL_RETURNED_MARKER}"
+            if printf '%s\n' "${DEFERRED_SIGNAL_STATUS}" \
+                >"${MOCK_DEFERRED_SIGNAL_RETURNED_MARKER}.tmp" \
+                && mv -Tf -- "${MOCK_DEFERRED_SIGNAL_RETURNED_MARKER}.tmp" \
+                    "${MOCK_DEFERRED_SIGNAL_RETURNED_MARKER}"; then
+                mock_trace_pre_env handler-marker-published
+            fi
         fi
 '''
 registration_poll = "    for ((attempt = 0; attempt < 500; attempt++)); do\n"
@@ -52,10 +54,15 @@ if source.count(registration_poll) != 1 or registration_poll not in body:
 calls = [line.strip() for line in source.splitlines() if line.strip().startswith(f"if {waiter} ")]
 if calls != [f"if {waiter} ready; then", f"if {waiter} pgid; then"]:
     raise SystemExit("expected both engine registration modes in launch order")
-source = source.replace(registration_poll, registration_poll + acknowledgement)
+# Keep the registration sample independent of the exit loop's own attempt.
+frame = "    local mock_pre_env_mode=${registration_mode} mock_pre_env_turn=''\n"
+sample = "        mock_pre_env_turn=${attempt}\n"
+source = source.replace(registration_poll, frame + registration_poll + sample + acknowledgement)
 # Only the private pre-env fixture enables this bounded, builtin-only trace.
 # Never record argv, environment contents, or private authentication tokens.
 trace_function = r'''
+unset -v mock_pre_env_mode mock_pre_env_turn
+
 mock_trace_pre_env() {
     [[ -n ${MOCK_PRE_ENV_TRACE:-} ]] || return 0
     local phase=$1
@@ -66,13 +73,14 @@ mock_trace_pre_env() {
     read -r observed_time unused </proc/uptime || observed_time=unavailable
     [[ -z ${DOWNLOAD_READY_FILE} || ! -f ${DOWNLOAD_READY_FILE} ]] || ready_state=present
     [[ -z ${DOWNLOAD_PGID_FILE} || ! -f ${DOWNLOAD_PGID_FILE} ]] || pgid_state=present
-    printf 'phase=%s monotonic=%s parent=%s active=%s deferred=%s deferred_status=%s escalation=%s shutdown=%s requested=%s pid=%s start=%s pgid=%s pgid_start=%s ready=%s pgid_file=%s\n' \
-        "${phase}" "${observed_time}" "${BASHPID}" "${SIGNAL_REGISTRATION_ACTIVE}" \
+    printf 'phase=%s parent=%s active=%s deferred=%s deferred_status=%s escalation=%s monotonic=%s shutdown=%s requested=%s pid=%s start=%s pgid=%s pgid_start=%s mode=%s turn=%s ready=%s pgid_file=%s\n' \
+        "${phase}" "${BASHPID}" "${SIGNAL_REGISTRATION_ACTIVE}" \
         "${DEFERRED_SIGNAL_NAME}" "${DEFERRED_SIGNAL_STATUS}" \
-        "${REGISTRATION_ESCALATION_REQUESTED}" "${SHUTDOWN_REQUESTED}" \
+        "${REGISTRATION_ESCALATION_REQUESTED}" "${observed_time}" "${SHUTDOWN_REQUESTED}" \
         "${REQUESTED_EXIT_STATUS}" "${DOWNLOAD_WORKER_PID}" \
         "${DOWNLOAD_WORKER_START_TIME}" "${DOWNLOAD_WORKER_PGID}" \
-        "${DOWNLOAD_WORKER_PGID_START_TIME}" "${ready_state}" "${pgid_state}" \
+        "${DOWNLOAD_WORKER_PGID_START_TIME}" "${mock_pre_env_mode-}" "${mock_pre_env_turn-}" \
+        "${ready_state}" "${pgid_state}" \
         >>"${MOCK_PRE_ENV_TRACE}"
 }
 
@@ -84,7 +92,10 @@ exit_body = source.partition("\nwait_for_download_exit() {\n")[2].partition("\n}
 if exit_poll not in exit_body:
     raise SystemExit("expected the engine exit polling loop in wait_for_download_exit")
 probes = (
-    (handler_entry, handler_entry + "    mock_trace_pre_env request-entry\n", 1),
+    (handler_entry, handler_entry + '    mock_trace_pre_env "request-entry-${signal_name}"\n', 1),
+    ("            REGISTRATION_ESCALATION_REQUESTED=true\n",
+     "            REGISTRATION_ESCALATION_REQUESTED=true\n"
+     '            mock_trace_pre_env "escalated-${signal_name}"\n', 1),
     (needle, needle + "            mock_trace_pre_env deferred-recorded\n", 1),
     ("    SIGNAL_REGISTRATION_ACTIVE=false\n",
      "    mock_trace_pre_env finish-entry\n    SIGNAL_REGISTRATION_ACTIVE=false\n", 1),
