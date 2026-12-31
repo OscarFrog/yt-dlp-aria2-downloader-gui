@@ -6407,6 +6407,13 @@ mv -- 900004 gone
 mv -- 900004 unsearchable
 wait_for_download_exit 1
 [[ -z $DOWNLOAD_WORKER_PID && -z $DOWNLOAD_WORKER_PGID && -z $DOWNLOAD_WAITED_STATUS ]] || exit 101
+# Correct text from a failed lookup must not prove absence.
+python3() { printf 'absent\n'; return "$probe_status"; }
+probe_status=2 result=0
+private_paths_are_absent ./900004 || result=$?
+[[ $result == 1 ]] || exit 120
+probe_status=0
+private_paths_are_absent ./900004
 ''', 'held\nwait interrupted\nheld\nwait foreign\nheld\n'
                  'wait 23\nwait 143\nwait 127\nwait 0\nwait retry\nheld\nwait 0\n'
                  'inventory 900004 900004\nheld\ninventory 900004 900004\nwait 0\n'

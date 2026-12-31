@@ -31,7 +31,7 @@ process_is_running() {
         # This monitor also runs standalone. Only a confirmed missing entry
         # permits the final drain after a failed presence probe.
         local absent=''
-        if ! absent=$(
+        absent=$(
             python3 -I -S -B - "/proc/${pid}" 2>/dev/null <<'PY_MONITOR_ABSENCE'
 import os
 import sys
@@ -45,9 +45,7 @@ except OSError:
 else:
     print(0)
 PY_MONITOR_ABSENCE
-        ); then
-            return 2
-        fi
+        ) || return 2
         case ${absent} in
             0) return 0 ;;
             1) return 1 ;;

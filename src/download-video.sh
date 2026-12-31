@@ -2179,7 +2179,7 @@ PY_YTDLP_DIAGNOSTICS
 private_paths_are_absent() {
     (($# > 0)) || return 2
     local result=''
-    if ! result=$(
+    result=$(
         python3 -I -S -B - "$@" <<'PY_PRIVATE_ABSENCE'
 import os
 import sys
@@ -2194,9 +2194,7 @@ for path in sys.argv[1:]:
     raise SystemExit(1)
 print("absent")
 PY_PRIVATE_ABSENCE
-    ); then
-        return 1
-    fi
+    ) || return 1
     [[ ${result} == absent ]]
 }
 
