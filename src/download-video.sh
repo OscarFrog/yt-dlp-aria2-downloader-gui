@@ -628,11 +628,10 @@ check_ytdlp_capabilities() {
     fi
     # Only the leftmost option column declares switches. Wrapped examples
     # can begin with an exact option name much farther to the right.
-    while :; do
-        IFS= read -r line || {
-            help_status=$?
-            break
-        }
+    while
+        IFS= read -r line || help_status=$?
+        ((help_status == 0))
+    do
         help_bytes=$((help_bytes + ${#line} + 1))
         if [[ ${line} == *--* && ${line} =~ ^([[:blank:]]*)(-[^,[:space:]]+,[[:blank:]]+)?(--[a-z0-9-]+)([=[:space:]]|$) ]]; then
             if ((column < 0 || ${#BASH_REMATCH[1]} < column)); then
