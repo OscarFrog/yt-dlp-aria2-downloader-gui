@@ -543,7 +543,6 @@ read_zenity_capture_identity() {
 # may retry only the same directory, never a replacement at that name.
 remove_zenity_capture() {
     local identity=''
-    local removed=false
 
     [[ -n ${ZENITY_CAPTURE_DIR} ]] || return 0
     if [[ ${CLEANUP_DONE} != true ]]; then
@@ -556,14 +555,13 @@ remove_zenity_capture() {
     elif rm -rf -- "${ZENITY_CAPTURE_DIR}" 2>/dev/null; then
         ZENITY_CAPTURE_DIR=''
         ZENITY_CAPTURE_IDENTITY=''
-        removed=true
     else
         gui_cleanup_warning 'unable to remove the private Zenity capture.'
     fi
     if [[ ${CLEANUP_DONE} != true ]]; then
         finish_signal_registration
     fi
-    [[ ${removed} == true ]]
+    [[ -z ${ZENITY_CAPTURE_DIR} ]]
 }
 
 # Count bytes, not characters, and never admit a partial or NUL-delimited reply.
@@ -2178,7 +2176,6 @@ append_session_diagnostic() {
 
 remove_temporary_zenity_diagnostic() {
     local diagnostic_dir=${ZENITY_DIAGNOSTIC_DIR}
-    local removed=false
 
     [[ -n ${diagnostic_dir} ]] || return 0
     if [[ ${CLEANUP_DONE} != true ]]; then
@@ -2196,7 +2193,6 @@ remove_temporary_zenity_diagnostic() {
         if zenity_diagnostic_matches_registration && rmdir -- "${diagnostic_dir}" 2>/dev/null; then
             ZENITY_DIAGNOSTIC_DIR=''
             ZENITY_DIAGNOSTIC_DIR_IDENTITY=''
-            removed=true
         else
             gui_cleanup_warning 'unable to remove the private Zenity diagnostic directory.'
         fi
@@ -2204,7 +2200,7 @@ remove_temporary_zenity_diagnostic() {
     if [[ ${CLEANUP_DONE} != true ]]; then
         finish_signal_registration
     fi
-    [[ ${removed} == true ]]
+    [[ -z ${ZENITY_DIAGNOSTIC_DIR} ]]
 }
 
 cleanup() {
@@ -3878,7 +3874,6 @@ discard_success_log() {
         return 0
     fi
 
-    retain_sanitized_log
     return 1
 }
 
@@ -3910,7 +3905,7 @@ show_success_dialog() {
     success_status=${ZENITY_STATUS}
     # A failed dialog can leave a button label on stdout.
     if ((success_status == 0 || success_status == 1)); then
-        # shellcheck disable=SC2310 # Failure retains a safe diagnostic for the warning dialog.
+        # shellcheck disable=SC2310 # On failure, let the warning dialog retain the log.
         if ! discard_success_log; then
             show_error_with_log \
                 'Cleanup warning' \

@@ -3608,7 +3608,12 @@ The automated suite checks, among other things:
   dialog, preservation of the dialog and shell statuses, absence of the input
   in diagnostics, refusal to overwrite a persistent registration and survival
   of a replacement directory. Check all three completion buttons even with
-  a retained log available. Pair New download and a stale View log reply
+  a retained log available. Refuse live log removal for each button.
+  Require one sanitized mode-0600 log with the complete footer and a
+  warning before the original action. Put the media in a subdirectory
+  to distinguish its parent from the chosen output directory. On restart,
+  require removal of the session before the same process runs the fixture.
+  Pair New download and a stale View log reply
   with statuses 0, 1, 5 and a technical failure. Only 0 and 1 allow actions.
   A stale reply must never reopen the dialog. On failure
   require the matching diagnostic and the unchanged live log. Check capture
@@ -3711,7 +3716,13 @@ The automated suite checks, among other things:
   injection, phase-specific warning, no advertised log and the foreign inode
   and bytes at the original name. Also reject an unexpected prefix on the
   same inode, extra payload before a valid footer and growth after the
-  final footer read. Require one clean publication in the undisturbed control;
+  final footer read. Require one clean publication in the undisturbed control.
+  Interrupt the snapshot copy, window trim and redaction with TERM.
+  Simulate an oversized snapshot. Have the first trim process send TERM
+  to the GUI after partial output. Require two size checks and two trims,
+  status 143, one warning and a single sanitized log containing the
+  complete lines from the retry and the exact footer. Reject a partial
+  publication or a leftover staging file.
 - `WorkspaceCleanupTests` checks that a filesystem root and a final `..`
   return 65 with `CLEANUP_PRESERVED` before any parent lookup. A valid child
   reaches the injected parent I/O error and returns 70 with `IO_ERROR`;
