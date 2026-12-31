@@ -1004,7 +1004,6 @@ worker_group_has_live_member() {
 }
 
 worker_group_is_absent() {
-    [[ ${WORKER_PGID} =~ ^[1-9][0-9]*$ ]] || return 1
     # Losing the token revokes signaling authority, not cleanup ownership.
     process_group_is_absent "${WORKER_PGID}"
 }

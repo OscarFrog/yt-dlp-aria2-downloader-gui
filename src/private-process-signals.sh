@@ -337,6 +337,7 @@ PY_ESCALATE_OWNED
 # to send a real signal to a possibly recycled group.
 process_group_is_absent() {
     (($# == 1)) || return 1
+    [[ $1 =~ ^[123456789][0123456789]*$ ]] || return 1
     python3 -I -S -B - "$1" <<'PY_GROUP_ABSENT'
 import os
 from pathlib import Path

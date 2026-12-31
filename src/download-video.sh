@@ -1324,7 +1324,6 @@ download_group_has_live_member() {
 }
 
 download_group_is_absent() {
-    [[ ${DOWNLOAD_WORKER_PGID} =~ ^[1-9][0-9]*$ ]] || return 1
     process_group_is_absent "${DOWNLOAD_WORKER_PGID}"
 }
 
