@@ -6341,6 +6341,18 @@ outcome=retry
 wait_for_download_exit 2
 [[ -z $DOWNLOAD_WORKER_PID && -z $DOWNLOAD_WORKER_START_TIME && -z $DOWNLOAD_WORKER_PGID &&
     $DOWNLOAD_WAITED_STATUS == 0 && $completed_pid == outer ]] || exit 118
+# A live member delays the first wait until a fresh inventory in the same call.
+(
+    DOWNLOAD_WORKER_PID=900004 DOWNLOAD_WORKER_START_TIME=12344 DOWNLOAD_WAITED_STATUS=''
+    outcome=0 inventories=0
+    download_group_has_live_member() {
+        printf 'inventory %s %s\n' "$DOWNLOAD_WORKER_PID" "$DOWNLOAD_WORKER_PGID"
+        (( ++inventories == 1 ))
+    }
+    wait_for_download_exit 2
+    [[ -z $DOWNLOAD_WORKER_PID && -z $DOWNLOAD_WORKER_START_TIME && -z $DOWNLOAD_WORKER_PGID &&
+        $DOWNLOAD_WAITED_STATUS == 0 ]] || exit 119
+)
 # Retain the GUI-owned session across an interrupted wait.
 REUSE_CURRENT_SESSION=true DOWNLOAD_SESSION_ID=700000
 DOWNLOAD_WORKER_PID=900004 DOWNLOAD_WORKER_START_TIME=12344 DOWNLOAD_WAITED_STATUS=''
@@ -6397,6 +6409,7 @@ wait_for_download_exit 1
 [[ -z $DOWNLOAD_WORKER_PID && -z $DOWNLOAD_WORKER_PGID && -z $DOWNLOAD_WAITED_STATUS ]] || exit 101
 ''', 'held\nwait interrupted\nheld\nwait foreign\nheld\n'
                  'wait 23\nwait 143\nwait 127\nwait 0\nwait retry\nheld\nwait 0\n'
+                 'inventory 900004 900004\nheld\ninventory 900004 900004\nwait 0\n'
                  'wait interrupted\nheld\nwait 23\n'
                  'wait unavailable\nheld\nwait unavailable\nwait unavailable\nheld\n'
                  'held\nwait unavailable\n'),
