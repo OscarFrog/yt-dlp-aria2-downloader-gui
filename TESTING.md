@@ -5746,7 +5746,9 @@ without entering wait. Confirm collection after all tasks terminate or
 the process directory disappears.
 At the first observable Bash command boundary, require the worker PGID
 and start time together in both launchers. Exercise the engine's marker,
-child list and urgent discovery paths before delivery. Check GUI marker
+child list and urgent discovery paths before delivery. With an empty marker
+and no listed child, a direct session leader alone must leave registration
+unconfirmed and both group fields unchanged. Check GUI marker
 and recovery paths for direct and supervised workers. A stale direct worker
 must publish neither field.
 Exercise the GUI worker wait before PGID publication with missing ticks

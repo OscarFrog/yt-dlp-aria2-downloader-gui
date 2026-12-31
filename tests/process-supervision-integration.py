@@ -5856,6 +5856,13 @@ discover() {
 ''' + generation + r'''
 process_is_direct_child_of 900005 "$BASHPID" ticks false
 [[ $fired == true && $ticks == 12345 ]] || exit 118
+# A direct leader alone cannot establish readiness before publication.
+printf '%s\n' "$wrapper" >900005/stat
+: >"$list"
+: >empty
+record=empty case=original ticks=12345 status=0
+discover
+[[ $status == 1 && $actual == '- -' ]] || exit 120
 ''', admissions),
             ('src/download-video-gui.sh', direct + ('recover_worker_pgid', 'worker_pid_is_current',
                                                 'wait_for_worker_pgid', 'process_directory_is_absent'), r'''
