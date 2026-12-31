@@ -834,11 +834,10 @@ parse_managed_runtime_attestation() {
             # Measure the same open capture that supplies the records.
             if size=$(stat -Lc '%s' -- /proc/self/fd/0) \
                 && [[ ${size} =~ ^[0-9]{1,5}$ ]] && ((size < 65536)); then
-                while :; do
-                    IFS= read -r line || {
-                        read_status=$?
-                        break
-                    }
+                while
+                    IFS= read -r line || read_status=$?
+                    ((read_status == 0))
+                do
                     fields+=("${line}")
                     bytes=$((bytes + ${#line} + 1))
                     if ((${#fields[@]} > 5)); then
@@ -4044,11 +4043,10 @@ prepare_arte_selection() {
     python3 -I -B "${ARTE_TRACKS_HELPER}" verified-summary --plan "${selected_plan}" \
         --expectation "${ARTE_EXPECTATION}" --options "${options}" >"${arguments}"
     # mapfile also accepts a final field missing its NUL terminator.
-    while :; do
-        IFS= LC_ALL=C read -r -d '' argument || {
-            read_status=$?
-            break
-        }
+    while
+        IFS= LC_ALL=C read -r -d '' argument || read_status=$?
+        ((read_status == 0))
+    do
         if [[ -z ${argument} ]] || ((${#arte_options[@]} >= 6)); then
             arte_options=()
             break
@@ -4199,11 +4197,10 @@ read_transport_classification() {
     PRIVATE_TRANSFER_COUNT=''
     # Read the complete reply before freezing either decision. A later
     # record can contradict a valid-looking pair of fields.
-    while :; do
-        IFS= read -r classification_line || {
-            read_status=$?
-            break
-        }
+    while
+        IFS= read -r classification_line || read_status=$?
+        ((read_status == 0))
+    do
         consumed=$((consumed + ${#classification_line} + 1))
         case ${classification_line} in
             transport=*)
