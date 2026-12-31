@@ -9580,7 +9580,7 @@ exit 93
         # Like the engine, act on CONT only after a graceful request.
         engine = self.root / 'engine.sh'
         engine.write_text('''#!/bin/bash
-trap 'printf TERM >>"$1/requests"; exit 143' TERM
+trap 'printf TERM >>"$1/requests"; echo "worker stopping" >&2; exit 143' TERM
 trap 'printf CONT >>"$1/requests"' CONT
 echo 'worker started'
 printf S >&7
@@ -9608,6 +9608,8 @@ signal_owned_process() {
     if [[ ! -e ${FIXTURE_ROOT}/deliveries ]]; then
         printf G >&8 || exit 125
         IFS= read -r -t 10 -N 1 -u 7 started || exit 125
+        # The worker's final stderr write must follow this GUI diagnostic.
+        echo 'GUI diagnostic' >>"${LOG_FILE}" || exit 125
     fi
     deliver_signal "$@" || delivery_status=$?
     if [[ $3 == "${WORKER_PID}" ]]; then
@@ -9643,7 +9645,9 @@ exit 124
         self.assertFalse(self.sample_consumers()['live'], 'the engine survived a confirmed cancellation')
         logs = list((self.root / 'state').glob('download-*.log'))
         self.assertEqual(len(logs), 1)
-        self.assertIn(b'worker started\n', logs[0].read_bytes())
+        retained = logs[0].read_bytes()
+        self.assertIn(b'worker started\nGUI diagnostic\n', retained)
+        self.assertIn(b'worker stopping\n', retained)
 
     @staticmethod
     def hls_witness_module():

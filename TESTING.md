@@ -2818,6 +2818,9 @@ The automated suite checks, among other things:
 - for completion dialog statuses 5 and 42, check the saved file type and
   exact bytes, the success status and the diagnostic confirming the save.
   Ignore any action printed by the failed dialog and check log retention.
+- during GUI cancellation, append a diagnostic after the worker signals
+  readiness. Verify that the retained log contains both that diagnostic and
+  the worker's final stderr line, with exit status 143 and no surviving worker.
 - preservation of the live log's path and inode while a real producer writes
   after an error snapshot and shutdown remains unconfirmed; the snapshot stays
   separate and sanitized, and confirmed cleanup removes the private session
