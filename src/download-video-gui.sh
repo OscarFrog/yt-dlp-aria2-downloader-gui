@@ -1394,20 +1394,20 @@ signal_worker_consumers_kill() {
 wait_for_worker_exit() {
     local attempts=$1
     local attempt
-    local worker_alive worker_replaced group_alive
+    local keep_tracking worker_replaced
     local completed_pid wait_status
 
     for ((attempt = 0; attempt < attempts; attempt++)); do
-        worker_alive=false
+        # Each probe may delay collection, never clear an earlier veto.
+        keep_tracking=false
         worker_replaced=false
-        group_alive=false
 
         # Group presence remains a cleanup veto after signaling authority is
         # lost. A readable token can restore authority, but its absence cannot
         # establish that descendants have stopped using private resources.
         # shellcheck disable=SC2310 # Observation is deliberately independent of authority.
         if [[ -n ${WORKER_PGID} ]] && worker_group_may_be_alive; then
-            group_alive=true
+            keep_tracking=true
         fi
 
         if [[ -n ${WORKER_PID} ]]; then
@@ -1415,17 +1415,19 @@ wait_for_worker_exit() {
             # but a live child can still block wait. Only probe liveness here.
             # shellcheck disable=SC2310 # Lack of group presence alone is insufficient.
             if process_is_running "${WORKER_PID}" "${WORKER_PID_START_TIME}"; then
-                worker_alive=true
+                keep_tracking=true
             elif (($? == 2)); then
                 worker_replaced=true
             fi
+            # An earlier group veto implies a recorded PGID.
+            # This probe only covers an unpublished session.
             # shellcheck disable=SC2310 # Check the possible session even after PID reuse.
-            if [[ ${worker_alive} == false && -z ${WORKER_PGID} ]] \
+            if [[ ${keep_tracking} == false && -z ${WORKER_PGID} ]] \
                 && WORKER_PGID=${WORKER_PID} WORKER_PGID_START_TIME='' worker_group_may_be_alive; then
                 # The no-fork leader can exit before publishing its PGID.
                 # Its possible session vetoes cleanup only for this probe.
-                group_alive=true
-            elif [[ ${worker_alive} == false && ${group_alive} == false ]]; then
+                keep_tracking=true
+            elif [[ ${keep_tracking} == false ]]; then
                 wait_status=0
                 wait -p completed_pid "${WORKER_PID}" 2>/dev/null || wait_status=$?
                 if [[ ${completed_pid:-} == "${WORKER_PID}" ]]; then
@@ -1433,17 +1435,17 @@ wait_for_worker_exit() {
                         WAITED_WORKER_STATUS=${wait_status}
                     fi
                 elif [[ -v completed_pid ]] || ((wait_status != 127)); then
-                    worker_alive=true
+                    keep_tracking=true
                 elif [[ ${worker_replaced} == false ]]; then
                     # A missing result is not an exit code. Keep the PID
                     # unless the original worker is independently gone.
                     # shellcheck disable=SC2310 # An uncertain lookup vetoes cleanup.
-                    process_directory_is_absent "/proc/${WORKER_PID}" || worker_alive=true
+                    process_directory_is_absent "/proc/${WORKER_PID}" || keep_tracking=true
                 fi
             fi
         fi
 
-        if [[ ${worker_alive} == false && ${group_alive} == false ]]; then
+        if [[ ${keep_tracking} == false ]]; then
             WORKER_PID=''
             WORKER_PID_START_TIME=''
             WORKER_PGID=''
