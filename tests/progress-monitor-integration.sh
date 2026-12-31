@@ -895,13 +895,16 @@ EOF_OVERSIZED
     # ID. Restoring a repeated message must not finish the second slot.
     event='YTDLP_PROGRESS_V2|m|x|finished|0|0|0|0|0|100%||'
     expected=$(map_download_to_zenity "${VIDEO_FALLBACK_WEIGHT_VALUE}")
-    for scenario in oversized diagnostic; do
+    for scenario in oversized diagnostic 'ARIA2_PLAN|0' 'YTDLP_PLAN_V2|2|a'; do
         {
             printf '%s\n' 'YTDLP_PLAN|m|v+a|v|a' "${event}"
             if [[ ${scenario} == oversized ]]; then
                 head -c 1048577 /dev/zero | tr '\0' 'X'
+                printf 'diagnostic\n'
+            else
+                printf '%s\n' "${scenario}"
             fi
-            printf 'diagnostic\n%s\n' "${event}"
+            printf '%s\n' "${event}"
         } >"${oversized_log}"
         assert_status_split 0 "repeated completion ${scenario}" \
             timeout 5s bash "${probe}" "${oversized_log}" 1 "${TEST_ROOT}/absent" video "${TEST_ROOT}"

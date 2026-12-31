@@ -2272,7 +2272,9 @@ The reader pads missing PLAN/V2/legacy/postprocess fields with empty strings;
 surplus parsed fields make it ignore that record. ARIA2_PLAN and duration
 require two parsed fields. Splitting uses Bash `read -a`, including its handling
 of a trailing empty field; this is not a general escaped-delimiter format.
-Unknown lines, consecutive duplicates and malformed count records are ignored.
+Unknown lines and malformed plan counts leave the last progress event intact.
+A repeated completion across either kind of record cannot claim another slot.
+Consecutive duplicates are ignored.
 CR becomes a line boundary. Records exceeding 1 MiB are discarded with a
 generic progress warning. `out_time_us=N` advances only an active FFmpeg phase
 with a positive denominator; other FFmpeg keys are ignored. No progress record

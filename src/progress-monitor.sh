@@ -319,15 +319,11 @@ apply_plan() {
     fi
 }
 
-# V2 is an exact bounded list; validate the whole record before changing state.
+# The caller checked the count. Validate all IDs before changing the plan.
 set_multistream_plan() {
-    local count=$1
-    shift
     local format_id key
     local -a accepted_ids=()
 
-    [[ ${count} =~ ^([1-9]|1[0-6])$ ]] || return 0
-    (($# == count)) || return 0
     for format_id in "$@"; do
         sanitize_identifier "${format_id}"
         [[ -n ${SANITIZED_IDENTIFIER} ]] || return 0
@@ -697,7 +693,6 @@ handle_aria_plan() {
     local count_text=$1
     local slot weighted=false
     local -a slots=()
-    [[ ${count_text} =~ ^([1-9]|1[0-6])$ ]] || return 0
     for ((slot = 0; slot < count_text; slot++)); do
         slots+=('')
     done
@@ -862,6 +857,7 @@ process_line() {
         ARIA2_PLAN\|*)
             IFS='|' read -r -a fields <<<"${line}"
             ((${#fields[@]} == 2)) || return 0
+            [[ ${fields[1]} =~ ^([1-9]|1[0-6])$ ]] || return 0
             handle_aria_plan "${fields[1]}"
             ;;
         YTDLP_PLAN\|*)
@@ -873,7 +869,8 @@ process_line() {
         YTDLP_PLAN_V2\|*)
             IFS='|' read -r -a fields <<<"${line}"
             ((${#fields[@]} >= 3 && ${#fields[@]} <= 18)) || return 0
-            set_multistream_plan "${fields[@]:1}"
+            [[ ${fields[1]} == "$((${#fields[@]} - 2))" ]] || return 0
+            set_multistream_plan "${fields[@]:2}"
             ;;
         YTDLP_PROGRESS_V2\|*)
             IFS='|' read -r -a fields <<<"${line}"

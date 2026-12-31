@@ -2783,7 +2783,9 @@ The automated suite checks, among other things:
   a late two-item plan and two unequal sizes without a plan. Exact byte
   weighting needs a known total for each expected item.
 - late native, exact Unicode and count-only plans bind prior observations to
-  component positions; mixed GIDs, byte totals, repeated and conflicting plans
+  component positions. Replay a completion across an invalid aria2 count and
+  a V2 count mismatch. Neither may advance another slot.
+  Mixed GIDs, byte totals, repeated and conflicting plans
   exercise stable numbering and weighting. With Bash `nocasematch` both on
   and off, compare the complete output for an unselected case variant,
   distinct IDs differing only in case, and an incorrectly cased speed unit;
