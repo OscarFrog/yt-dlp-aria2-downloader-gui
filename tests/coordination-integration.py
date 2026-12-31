@@ -2267,14 +2267,20 @@ esac
             ('progress', b'info\n', b'failure The progress dialog exited with status 70. '
                                     b'Check the destination folder before retrying. The file may already be there.\n'),
         ):
-            for mode in ('cancel', 'refused'):
-                with self.subTest(stage=stage, mode=mode), tempfile.TemporaryDirectory() as work:
+            for mode, posix in (('cancel', False), ('refused', False), ('cancel', True), ('refused', True)):
+                with (self.subTest(stage=stage, mode=mode, posix=posix),
+                      tempfile.TemporaryDirectory() as work):
                     root = Path(work)
                     (root / 'catalogue').touch()
                     (root / 'monitor').write_bytes(b'exit 0\n')
                     os.mkfifo(root / 'channel', 0o600)
+                    env = os.environ.copy()
+                    if posix:
+                        env['POSIXLY_CORRECT'] = '1'
+                    else:
+                        env.pop('POSIXLY_CORRECT', None)
                     result = subprocess.run(['bash', '-s', '--', stage, mode], input=actor.encode(),
-                                            cwd=work, capture_output=True, timeout=10)
+                                            cwd=work, env=env, capture_output=True, timeout=10)
                     pid, code = (root / 'collected').read_bytes().split()
                     self.assertRegex(pid, rb'^[1-9][0-9]*$')
                     opened = root / 'opened'
@@ -2329,7 +2335,7 @@ exit 85
 '''
         channels = ['absent/channel', 'absent', 'regular', 'link']
         if os.geteuid() != 0:
-            channels.append('readonly')
+            channels.extend(('readonly', 'readonly-posix'))
         for channel in channels:
             with self.subTest(channel=channel), tempfile.TemporaryDirectory() as work:
                 path = Path(work) / channel
@@ -2338,13 +2344,14 @@ exit 85
                 if channel == 'link':
                     os.mkfifo(path.with_name('fifo'), 0o600)
                     path.symlink_to('fifo')
-                if channel == 'readonly':
+                if channel in ('readonly', 'readonly-posix'):
                     os.mkfifo(path, 0o400)
                     os.close(os.open(path, os.O_RDONLY | os.O_NONBLOCK))
                     with self.assertRaises(PermissionError):
                         os.close(os.open(path, os.O_RDWR | os.O_NONBLOCK))
+                env = dict(os.environ, POSIXLY_CORRECT='1') if channel == 'readonly-posix' else None
                 result = subprocess.run(['bash', '-s', '--', channel], cwd=work, input=actor.encode(),
-                                        capture_output=True, timeout=10, check=False)
+                                        env=env, capture_output=True, timeout=10, check=False)
                 if channel == 'regular':
                     self.assertEqual(path.read_bytes(), b'preserve')
                     self.assertEqual((result.returncode, result.stdout, result.stderr),
@@ -2387,6 +2394,7 @@ reap_gui_children
         actor = source.removesuffix('main "$@"\n') + r'''
 source "$1"
 outcome=$2
+dialog_pauses=0
 WORKER_PID=900001 WORKER_PID_START_TIME=12345
 PROGRESS_PIPE=$PWD/progress PROGRESS_MONITOR=$PWD/monitor PROGRESS_PROFILE=video
 PROGRESS_DIALOG_ERROR_FILE=$PWD/dialog.err PROGRESS_MONITOR_ERROR_FILE=$PWD/monitor.err
@@ -2396,11 +2404,19 @@ exec_zenity() {
     IFS= read -r line && [[ $line == 100 ]] || exit 81
     if IFS= read -r line || [[ -n $line ]]; then exit 82; fi
     printf 'dialog\n' >dialog || exit 83
+    if [[ ${outcome} == 0 ]]; then printf 'dialog diagnostic\n' >&2 || exit 90; fi
 }
 sleep() {
     # Release healthy producers only after the dialog has been collected
     # and the first post-dialog probe has observed the live monitor.
-    if [[ $outcome != stalled && ! -e released ]]; then
+    if [[ ${outcome} == pause-failed ]]; then
+        # Count only the dialog's retries. Keep both shutdown timers intact.
+        if [[ ${FUNCNAME[1]-} == run_progress_dialog ]]; then
+            printf 'pause\n'
+            ((dialog_pauses += 1))
+            if ((dialog_pauses == 1)); then return 37; fi
+        fi
+    elif [[ ${outcome} != stalled && ! -e released ]]; then
         [[ -z $ZENITY_PID && -n $PROGRESS_MONITOR_PID && -f dialog ]] || exit 84
         printf '%s\n' "$outcome" 1<>gate || exit 88
         printf 'released\n' >released || exit 89
@@ -2436,12 +2452,14 @@ if [[ $code == missing || $code == late ]]; then exit 0; fi
 exit "$code"
 '''
         advice = 'Check the destination folder before retrying. The file may already be there.\n'
+        unconfirmed = 'stop\nCould not confirm progress monitor exit after the dialog closed. ' + advice
         for outcome, receipt, status, stdout in (
             ('0', '0', 0, 'result 0\n'),
             ('missing', 'missing', 1, 'The download worker exit status is unavailable. ' + advice),
             ('late', 'late', 1, 'timeout\nstop\nWorker shutdown could not be confirmed within the time limit. ' + advice),
             ('42', '42', 1, 'stop\nThe progress monitor failed with status 42. ' + advice),
-            ('stalled', 'term', 1, 'stop\nCould not confirm progress monitor exit after the dialog closed. ' + advice),
+            ('stalled', 'term', 1, unconfirmed),
+            ('pause-failed', 'term', 1, 'pause\n' + unconfirmed),
         ):
             with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as work:
                 root = Path(work).resolve()
@@ -2460,7 +2478,7 @@ exit "$code"
                 )
                 self.assertEqual((root / 'dialog').read_bytes(), b'dialog\n')
                 self.assertEqual((root / 'receipt').read_bytes(), (receipt + '\n').encode())
-                self.assertEqual((root / 'released').exists(), outcome != 'stalled')
+                self.assertEqual((root / 'released').exists(), outcome not in ('stalled', 'pause-failed'))
                 if published:
                     self.assertEqual(media.read_bytes(), b'complete')
                     self.assertEqual(record.read_bytes(), os.fsencode(media) + b'\n')
@@ -2469,7 +2487,8 @@ exit "$code"
                     self.assertFalse(record.exists())
                 self.assertEqual((completed.returncode, completed.stdout, completed.stderr), (status, stdout.encode(), b''))
                 self.assertEqual((root / 'monitor.err').read_bytes(), b'')
-                self.assertEqual((root / 'dialog.err').read_bytes(), b'')
+                diagnostic = b'dialog diagnostic\n' if outcome == '0' else b''
+                self.assertEqual((root / 'dialog.err').read_bytes(), diagnostic)
 
     def test_late_cancel_preserves_collected_worker_errors(self):
         """Only Cancel can reconcile a saved file, and it cannot override a worker error."""
@@ -2516,61 +2535,68 @@ show_error_with_log() {
 }
 run_zenity_capture() { [[ $2 == --info ]] || exit 85; printf '%s\n' "$4"; }
 run_progress_dialog
+# The file may move after a late Cancel was reconciled with a published path.
+if [[ ${4} == moved ]]; then mv -T -- video.mkv moved.mkv || exit 88; fi
 handle_worker_result
 '''
-        with tempfile.TemporaryDirectory() as work:
-            root = Path(work).resolve()
-            os.mkfifo(root / 'channel', 0o600)
-            media = root / 'video.mkv'
-            media.write_bytes(b'media')
-            record = root / 'result'
-            cancel = '--text=The download was canceled.'
-            uncertain = (
-                '--text=Cancellation was requested, but process shutdown could not be confirmed.'
-                ' Active private temporary files will be preserved until shutdown is confirmed.'
-            )
-            advice = ' Check the destination folder before retrying. The file may already be there.'
-            timeout = 'The progress dialog timed out.' + advice
-            failed = 'The progress dialog exited with status 42.' + advice
-            uncertain_timeout = (
-                'The progress dialog timed out and process shutdown could not be confirmed.'
-                ' Active private temporary files will be preserved until shutdown is confirmed.' + advice
-            )
-            for dialog, status, published, monitor_state, expected, message in (
-                (1, '0', True, 'stopped', 0, 'success'),
-                (1, '143', True, 'stopped', 0, 'success'),
-                (1, '13', True, 'stopped', 13, 'error 13'),
-                (1, '73', True, 'stopped', 73, 'error 73'),
-                (1, 'missing', True, 'stopped', 130, cancel),
-                (1, '143', False, 'stopped', 130, cancel),
-                (1, '73', False, 'stopped', 130, cancel),
-                (1, '0', False, 'stopped', 1, 'unconfirmed'),
-                (1, '0', True, 'unconfirmed', 130, uncertain),
-                (1, '143', True, 'unconfirmed', 130, uncertain),
-                (5, '0', True, 'stopped', 1, timeout),
-                (5, '143', True, 'stopped', 1, timeout),
-                (42, '0', True, 'stopped', 1, failed),
-                (42, '143', True, 'stopped', 1, failed),
-                (5, '0', True, 'unconfirmed', 1, uncertain_timeout),
-                (42, '0', True, 'unconfirmed', 1, failed),
-            ):
-                with self.subTest(dialog=dialog, status=status, published=published, monitor=monitor_state):
-                    if published:
-                        record.write_bytes(os.fsencode(media) + b'\n')
-                    else:
-                        record.unlink(missing_ok=True)
-                    result = subprocess.run(
-                        ['bash', '-s', '--', status, monitor_state, str(dialog)], input=actor.encode('utf-8'),
-                        cwd=root, capture_output=True, timeout=10, check=False,
-                    )
-                    events = f'monitor\ncollected {status}\n{message}\n'.encode('ascii')
-                    warning = b'Warning: progress monitor shutdown could not be confirmed.\n'
-                    stderr = warning if monitor_state == 'unconfirmed' else b''
-                    self.assertEqual((result.returncode, result.stdout, result.stderr), (expected, events, stderr))
-                    self.assertEqual(media.read_bytes(), b'media')
-                    self.assertEqual(record.exists(), published)
-                    if published:
-                        self.assertEqual(record.read_bytes(), os.fsencode(media) + b'\n')
+        cancel = '--text=The download was canceled.'
+        uncertain = (
+            '--text=Cancellation was requested, but process shutdown could not be confirmed.'
+            ' Active private temporary files will be preserved until shutdown is confirmed.'
+        )
+        advice = ' Check the destination folder before retrying. The file may already be there.'
+        timeout = 'The progress dialog timed out.' + advice
+        failed = 'The progress dialog exited with status 42.' + advice
+        uncertain_timeout = (
+            'The progress dialog timed out and process shutdown could not be confirmed.'
+            ' Active private temporary files will be preserved until shutdown is confirmed.' + advice
+        )
+        for dialog, status, publication, monitor_state, expected, message in (
+            (1, '0', 'saved', 'stopped', 0, 'success'),
+            (1, '143', 'saved', 'stopped', 0, 'success'),
+            (1, '0', 'moved', 'stopped', 1, 'unconfirmed'),
+            (1, '143', 'moved', 'stopped', 1, 'unconfirmed'),
+            (1, '13', 'saved', 'stopped', 13, 'error 13'),
+            (1, '73', 'saved', 'stopped', 73, 'error 73'),
+            (1, 'missing', 'saved', 'stopped', 130, cancel),
+            (1, '143', 'no-receipt', 'stopped', 130, cancel),
+            (1, '73', 'no-receipt', 'stopped', 130, cancel),
+            (1, '0', 'no-receipt', 'stopped', 1, 'unconfirmed'),
+            (1, '0', 'saved', 'unconfirmed', 130, uncertain),
+            (1, '143', 'saved', 'unconfirmed', 130, uncertain),
+            (5, '0', 'saved', 'stopped', 1, timeout),
+            (5, '143', 'saved', 'stopped', 1, timeout),
+            (5, '143', 'no-receipt', 'stopped', 1, timeout),
+            (42, '0', 'saved', 'stopped', 1, failed),
+            (42, '143', 'saved', 'stopped', 1, failed),
+            (5, '0', 'saved', 'unconfirmed', 1, uncertain_timeout),
+            (42, '0', 'saved', 'unconfirmed', 1, failed),
+        ):
+            with (self.subTest(dialog=dialog, status=status, publication=publication, monitor=monitor_state),
+                  tempfile.TemporaryDirectory() as work):
+                root = Path(work).resolve()
+                os.mkfifo(root / 'channel', 0o600)
+                media = root / 'video.mkv'
+                media.write_bytes(b'media')
+                record = root / 'result'
+                published = publication != 'no-receipt'
+                if published:
+                    record.write_bytes(os.fsencode(media) + b'\n')
+                result = subprocess.run(
+                    ['bash', '-s', '--', status, monitor_state, str(dialog), publication],
+                    input=actor.encode('utf-8'), cwd=root, capture_output=True, timeout=10, check=False,
+                )
+                events = f'monitor\ncollected {status}\n{message}\n'.encode('ascii')
+                warning = b'Warning: progress monitor shutdown could not be confirmed.\n'
+                stderr = warning if monitor_state == 'unconfirmed' else b''
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (expected, events, stderr))
+                moved = root / 'moved.mkv'
+                kept, absent = (moved, media) if publication == 'moved' else (media, moved)
+                self.assertEqual(kept.read_bytes(), b'media')
+                self.assertFalse(os.path.lexists(absent))
+                self.assertEqual(os.path.lexists(record), published)
+                if published:
+                    self.assertEqual(record.read_bytes(), os.fsencode(media) + b'\n')
 
     def test_completion_actions_require_a_valid_dialog_status(self):
         actor = gui_dialog_functions() + r'''
@@ -2821,6 +2847,7 @@ mktemp() {
     path="$parent/${template%XXXXXXXX}abcdefgh"
     case $fault in
         failure) printf '%s\n' "$target" || return 88; status=73 ;;
+        signal-failure) status=73 ;;
         failed-valid) command mktemp "$@" || return 88; status=73 ;;
         empty) : ;;
         outside) printf '%s\n' "$target" ;;
@@ -2844,7 +2871,7 @@ mktemp() {
         *) return 87 ;;
     esac || return 88
     printf 'inject %s %s\n' "$kind" "$fault" >&3 || return 85
-    if [[ $fault == signal ]]; then kill -TERM "$$" || return 90; fi
+    if [[ ${fault} == signal || ${fault} == signal-failure ]]; then kill -TERM "$$" || return 90; fi
     return "$status"
 }
 prepare_gui_session
@@ -2853,7 +2880,8 @@ printf 'prepared\n'
 '''
         for stage, message in (('directory', b'Unable to create the temporary working directory.\n'),
                                ('log', b'Unable to create the private live diagnostic log.\n')):
-            faults = ('failure', 'failed-valid', 'empty', 'outside', 'link', 'extra-lf', 'mode', 'signal', 'valid')
+            faults = ('failure', 'failed-valid', 'empty', 'outside', 'link', 'extra-lf', 'mode', 'signal',
+                      'signal-failure', 'valid')
             if stage == 'log':
                 faults += ('hard-link', 'nonempty')
             for fault in faults:
@@ -2878,6 +2906,10 @@ printf 'prepared\n'
                     if fault == 'valid':
                         status = 0
                         events += b'prepared\ndirectory\nlog\n'
+                    elif fault == 'signal-failure':
+                        # Replay TERM before showing an error or registering any further path.
+                        status = 143
+                        events += b'deferred 143\n' + (b'directory\n' if stage == 'log' else b'')
                     elif fault == 'signal':
                         status = 143
                         events += b'deferred 143\ndirectory\n' + (b'log\n' if stage == 'log' else b'')

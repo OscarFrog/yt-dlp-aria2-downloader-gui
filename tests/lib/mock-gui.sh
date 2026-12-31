@@ -2669,6 +2669,10 @@ wait_for_arte_catalogue
             expected = f'message {reason}\nno child\n'.encode('ascii')
             if result.returncode != 1 or result.stdout != expected or result.stderr:
                 raise AssertionError(f'analysis dialog launched without a channel: {result.returncode} {result.stdout!r}')
+            posix = subprocess.run(result.args, env={**os.environ, 'POSIXLY_CORRECT': '1'},
+                                   capture_output=True, timeout=5, check=False)
+            if posix.returncode != 1 or posix.stdout != expected or posix.stderr:
+                raise AssertionError(f'analysis channel error lost in POSIX mode: {posix.returncode} {posix.stdout!r}')
             reader, writer = os.pipe()
             os.close(reader)
             try:

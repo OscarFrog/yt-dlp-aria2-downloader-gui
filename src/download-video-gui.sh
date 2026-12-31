@@ -278,11 +278,9 @@ handle_gui_signal() {
         *) ;;
     esac
 
-    if [[ ${SIGNAL_REGISTRATION_ACTIVE} == true ||
-        -n ${DEFERRED_SIGNAL_STATUS} ]]; then
-        if [[ -z ${DEFERRED_SIGNAL_STATUS} ]]; then
-            DEFERRED_SIGNAL_STATUS=$1
-        fi
+    [[ -z ${DEFERRED_SIGNAL_STATUS} ]] || return 0
+    if [[ ${SIGNAL_REGISTRATION_ACTIVE} == true ]]; then
+        DEFERRED_SIGNAL_STATUS=$1
         return 0
     fi
 
@@ -668,10 +666,11 @@ run_zenity_capture() {
 
     begin_signal_registration
     # Bash can return 1 for a redirection failure before Zenity runs.
-    # Reserve 1 for the dialog and keep private open diagnostics local.
+    # Use command exec so a failed redirect reaches exit 70 even in POSIX
+    # mode. Reserve 1 for the dialog and keep private open diagnostics local.
     (
-        exec 2>/dev/null || exit 70
-        exec >"${output_file}" 2>"${error_file}" || exit 70
+        command exec 2>/dev/null || exit 70
+        command exec >"${output_file}" 2>"${error_file}" || exit 70
         exec_zenity "$@"
     ) &
     ZENITY_PID=$!
@@ -3150,14 +3149,14 @@ wait_for_arte_catalogue() {
     # Keep both ends open across fork. Even a ready catalogue can finish
     # before the child opens stdin. Close its inherited writer only after
     # that redirection, so the reader retains the records and can see EOF.
-    if ! { exec {PROGRESS_CHANNEL_FD}<>"${PROGRESS_PIPE}"; } 2>/dev/null; then
+    if ! { command exec {PROGRESS_CHANNEL_FD}<>"${PROGRESS_PIPE}"; } 2>/dev/null; then
         finish_signal_registration
         show_error 'Unable to open the track analysis progress channel.'
         exit 1
     fi
     (
-        exec 2>/dev/null || exit 70
-        exec <"${PROGRESS_PIPE}" {PROGRESS_CHANNEL_FD}>&- 2>"${PROGRESS_DIALOG_ERROR_FILE}" || exit 70
+        command exec 2>/dev/null || exit 70
+        command exec <"${PROGRESS_PIPE}" {PROGRESS_CHANNEL_FD}>&- 2>"${PROGRESS_DIALOG_ERROR_FILE}" || exit 70
         exec_zenity --progress --pulsate --auto-close \
             --title="${APP_DIALOG_TITLE}" \
             --text='Analyzing the available audio and subtitle tracks...' \
@@ -3645,7 +3644,7 @@ run_progress_dialog() {
     # even if its peer exits before opening the FIFO. Reopen the pinned
     # object and drop the guard before running either consumer.
     if [[ ! -p ${PROGRESS_PIPE} || -L ${PROGRESS_PIPE} ]] \
-        || ! { exec {PROGRESS_CHANNEL_FD}<>"${PROGRESS_PIPE}"; } 2>/dev/null; then
+        || ! { command exec {PROGRESS_CHANNEL_FD}<>"${PROGRESS_PIPE}"; } 2>/dev/null; then
         finish_signal_registration
         # Do not let the worker continue while an error dialog is open.
         # shellcheck disable=SC2310 # EXIT retries an unconfirmed shutdown.
@@ -3657,8 +3656,8 @@ run_progress_dialog() {
         exit 1
     fi
     (
-        exec 2>/dev/null || exit 70
-        exec <"/proc/self/fd/${PROGRESS_CHANNEL_FD}" {PROGRESS_CHANNEL_FD}>&- \
+        command exec 2>/dev/null || exit 70
+        command exec <"/proc/self/fd/${PROGRESS_CHANNEL_FD}" {PROGRESS_CHANNEL_FD}>&- \
             2>"${PROGRESS_DIALOG_ERROR_FILE}" || exit 70
         exec_zenity --progress \
             --title="${APP_DIALOG_TITLE}" \
@@ -3734,30 +3733,8 @@ run_progress_dialog() {
             shutdown_confirmed=false
             gui_cleanup_warning 'worker shutdown could not be confirmed after the progress dialog closed.'
         fi
-        if [[ ${shutdown_confirmed} != true ]]; then
-            cancellation_text='Cancellation was requested, but process shutdown could not be confirmed. Active private temporary files will be preserved until shutdown is confirmed.'
-        fi
 
-        # A late Cancel may race with TERM after publication. Only a collected
-        # status 143 can be reconciled with a confirmed path. A readable
-        # record cannot override a worker error or stand in for a missing wait.
-        # shellcheck disable=SC2310 # Result validation intentionally selects the cancel-race outcome.
-        if ((zenity_status == 1)) && [[ ${shutdown_confirmed} == true && -n ${worker_status} ]] \
-            && { ((worker_status == 0)) || resolve_confirmed_final_path confirmed_result; }; then
-            if ((worker_status == 143)); then
-                worker_status=0
-            fi
-            zenity_status=0
-        elif ((zenity_status == 1)); then
-            run_zenity_capture ignored_output --info \
-                --title="${APP_DIALOG_TITLE}" \
-                --text="${cancellation_text}" \
-                --no-markup \
-                --ok-label='Close' \
-                --width=420
-            : "${ignored_output}"
-            exit 130
-        else
+        if ((zenity_status != 1)); then
             # A dialog failure can race with a successful publication.
             if ((zenity_status != 5)); then
                 dialog_failure="The progress dialog exited with status ${zenity_status}."
@@ -3771,6 +3748,30 @@ run_progress_dialog() {
                 'Progress dialog diagnostic:'
             show_error_with_log 'Download failed' "${dialog_failure} ${DESTINATION_RETRY_ADVICE}"
             exit 1
+        fi
+
+        if [[ ${shutdown_confirmed} != true ]]; then
+            cancellation_text='Cancellation was requested, but process shutdown could not be confirmed. Active private temporary files will be preserved until shutdown is confirmed.'
+        fi
+
+        # A late Cancel may race with TERM after publication. Only a collected
+        # status 143 can be reconciled with a confirmed path. A readable
+        # record cannot override a worker error or stand in for a missing wait.
+        # shellcheck disable=SC2310 # Result validation intentionally selects the cancel-race outcome.
+        if [[ ${shutdown_confirmed} == true && -n ${worker_status} ]] \
+            && { ((worker_status == 0)) || resolve_confirmed_final_path confirmed_result; }; then
+            if ((worker_status == 143)); then
+                worker_status=0
+            fi
+        else
+            run_zenity_capture ignored_output --info \
+                --title="${APP_DIALOG_TITLE}" \
+                --text="${cancellation_text}" \
+                --no-markup \
+                --ok-label='Close' \
+                --width=420
+            : "${ignored_output}"
+            exit 130
         fi
     fi
 

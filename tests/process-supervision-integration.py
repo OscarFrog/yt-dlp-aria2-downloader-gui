@@ -11125,20 +11125,28 @@ is_supported_gui_platform() { exit "$requested"; }
 ''')
 
     def test_gui_nested_signals_preserve_first_status(self):
-        """A TERM inside the HUP handler must not replace the first request."""
+        """Keep HUP through a nested TERM or a TERM just before replay."""
         source = self.root / 'gui-functions.sh'
         body = self.source_without_main('download-video-gui.sh')
         header = '\nhandle_gui_signal() {\n'
+        handoff = '\nfinish_signal_registration() {\n    SIGNAL_REGISTRATION_ACTIVE=false\n'
         self.assertEqual(body.count(header), 1)
+        self.assertEqual(body.count(handoff), 1)
         inject = r'''    printf '%s %s\n' "${FUNCNAME[1]-}" "$1" >>received
-    if [[ $1 == 129 ]]; then builtin kill -TERM "$BASHPID"; fi
+    if [[ $1 == 129 && $phase != replay ]]; then builtin kill -TERM "$BASHPID"; fi
 '''
-        source.write_text(body.replace(header, header + inject), encoding='utf-8')
+        late = r'''    if [[ $phase == replay ]]; then
+        builtin kill -TERM "$BASHPID"
+        printf 'resumed %s %s\n' "$SIGNAL_REGISTRATION_ACTIVE" "$DEFERRED_SIGNAL_STATUS" >>received
+    fi
+'''
+        body = body.replace(header, header + inject).replace(handoff, handoff + late)
+        source.write_text(body, encoding='utf-8')
         script = r'''
 source "$1"
 phase=$2
 is_supported_gui_platform() {
-    if [[ $phase == deferred ]]; then begin_signal_registration; fi
+    if [[ $phase != immediate ]]; then begin_signal_registration; fi
     builtin kill -HUP "$BASHPID"
     printf '%s\n' "$DEFERRED_SIGNAL_STATUS" >pending
     finish_signal_registration
@@ -11146,7 +11154,7 @@ is_supported_gui_platform() {
 }
 main
 '''
-        for phase in ('immediate', 'deferred'):
+        for phase in ('immediate', 'deferred', 'replay'):
             with self.subTest(phase=phase):
                 work = self.root / phase
                 work.mkdir()
@@ -11154,10 +11162,11 @@ main
                     ['env', '--default-signal=HUP', '--default-signal=TERM',
                      'bash', '-c', script, 'bash', str(source), phase],
                     cwd=work, start_new_session=True, capture_output=True, timeout=15)
-                self.assertEqual((work / 'received').read_bytes(),
-                                 b'is_supported_gui_platform 129\nhandle_gui_signal 143\n')
+                second = (b'finish_signal_registration 143\nresumed false 129\n'
+                          if phase == 'replay' else b'handle_gui_signal 143\n')
+                self.assertEqual((work / 'received').read_bytes(), b'is_supported_gui_platform 129\n' + second)
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (129, b'', b''))
-                if phase == 'deferred':
+                if phase != 'immediate':
                     self.assertEqual((work / 'pending').read_bytes(), b'129\n')
                 else:
                     self.assertFalse((work / 'pending').exists())
