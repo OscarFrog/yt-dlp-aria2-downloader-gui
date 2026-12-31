@@ -3878,7 +3878,6 @@ discard_success_log() {
         return 0
     fi
 
-    retain_sanitized_log
     return 1
 }
 
@@ -3910,7 +3909,7 @@ show_success_dialog() {
     success_status=${ZENITY_STATUS}
     # A failed dialog can leave a button label on stdout.
     if ((success_status == 0 || success_status == 1)); then
-        # shellcheck disable=SC2310 # Failure retains a safe diagnostic for the warning dialog.
+        # shellcheck disable=SC2310 # On failure, let the warning dialog retain the log.
         if ! discard_success_log; then
             show_error_with_log \
                 'Cleanup warning' \
