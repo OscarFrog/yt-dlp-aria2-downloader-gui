@@ -1080,11 +1080,11 @@ signal_gui_children() {
     local -a starts=("${ZENITY_START_TIME}" "${PROGRESS_MONITOR_START_TIME}")
 
     for slot in 0 1; do
-        [[ -n ${pids[slot]} && -n ${starts[slot]} ]] || continue
         # The pidfd helper rechecks start and session after opening the PID.
         # A refusal leaves the shutdown veto intact without a numeric retry.
         # shellcheck disable=SC2310 # Identity predicates may revoke delivery.
-        if gui_child_is_confirmed_running "${pids[slot]}" current_start session_id \
+        if [[ -n ${pids[slot]} && -n ${starts[slot]} ]] \
+            && gui_child_is_confirmed_running "${pids[slot]}" current_start session_id \
             && [[ ${current_start} == "${starts[slot]}" ]]; then
             signal_owned_process "${pids[slot]}" "${current_start}" "${session_id}" "${signal_name}" || true
         fi
@@ -1099,22 +1099,23 @@ gui_children_are_running() {
     # A blocking wait needs proof that every thread has stopped. A refused
     # signal probe or the state of the main thread alone cannot supply it.
     for child_pid in "${ZENITY_PID}" "${PROGRESS_MONITOR_PID}"; do
-        [[ -n ${child_pid} ]] || continue
-        [[ ${child_pid} =~ ^[1-9][0-9]*$ ]] || return 0
-        if ! kill -0 -- "${child_pid}" 2>/dev/null; then
-            # shellcheck disable=SC2310 # Only confirmed absence permits collection.
-            process_directory_is_absent "/proc/${child_pid}" || return 0
-            continue
+        if [[ -n ${child_pid} ]]; then
+            [[ ${child_pid} =~ ^[1-9][0-9]*$ ]] || return 0
+            if ! kill -0 -- "${child_pid}" 2>/dev/null; then
+                # shellcheck disable=SC2310 # Only confirmed absence permits collection.
+                process_directory_is_absent "/proc/${child_pid}" || return 0
+            else
+                if ! { mapfile -d '' -n 1 stat_record <"/proc/${child_pid}/stat"; } 2>/dev/null \
+                    || [[ ${stat_record[0]-} != "${child_pid} ("*") "*$'\n' ]]; then
+                    return 0
+                fi
+                IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
+                [[ ${fields[0]-} == Z || ${fields[0]-} == X ]] || return 0
+                [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 0
+                # shellcheck disable=SC2310 # Live siblings and uncertain inventories veto wait.
+                process_threads_are_quiescent "${child_pid}" "${fields[19]}" || return 0
+            fi
         fi
-        if ! { mapfile -d '' -n 1 stat_record <"/proc/${child_pid}/stat"; } 2>/dev/null \
-            || [[ ${stat_record[0]-} != "${child_pid} ("*") "*$'\n' ]]; then
-            return 0
-        fi
-        IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
-        [[ ${fields[0]-} == Z || ${fields[0]-} == X ]] || return 0
-        [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 0
-        # shellcheck disable=SC2310 # Live siblings and uncertain inventories veto wait.
-        process_threads_are_quiescent "${child_pid}" "${fields[19]}" || return 0
     done
     return 1
 }
@@ -1123,9 +1124,10 @@ reap_gui_children() {
     local child_pid=''
 
     for child_pid in "${ZENITY_PID}" "${PROGRESS_MONITOR_PID}"; do
-        [[ -n ${child_pid} ]] || continue
         # Shutdown only needs to reap both children, regardless of exit status.
-        wait "${child_pid}" 2>/dev/null || :
+        if [[ -n ${child_pid} ]]; then
+            wait "${child_pid}" 2>/dev/null || :
+        fi
     done
     ZENITY_PID=''
     ZENITY_START_TIME=''
