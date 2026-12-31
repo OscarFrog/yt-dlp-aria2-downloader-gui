@@ -434,7 +434,7 @@ mktemp() {
 }
 
 chmod() {
-    local candidate=${!#}
+    local candidate=${*: -1}
     if [[ ${REGISTRATION_CHECKPOINT} == chmod-failure &&
         -f ${REGISTRATION_CASE_ROOT}/created-path &&
         ${candidate} == "$(<"${REGISTRATION_CASE_ROOT}/created-path")" ]]; then
@@ -445,7 +445,7 @@ chmod() {
 }
 
 stat() {
-    local candidate=${!#}
+    local candidate=${*: -1}
     if [[ ${REGISTRATION_CHECKPOINT} == fd-failure && $1 == -Lc &&
         ((${REGISTRATION_RESOURCE} == staging &&
             -n ${PRIVATE_ARIA2_STAGING_FD} &&
@@ -489,7 +489,7 @@ inject_media_checkpoint() {
         fi
         case ${REGISTRATION_CHECKPOINT} in
             chmod)
-                [[ ${command_under_test} == 'exec {PRIVATE_ARIA2_STAGING_FD}'* ]] \
+                [[ ${command_under_test} == 'command exec {PRIVATE_ARIA2_STAGING_FD}'* ]] \
                     && matched=true
                 ;;
             fd | replacement-before-identity)
@@ -677,6 +677,9 @@ inject_signal() {
             [[ ${BASH_COMMAND} == 'open_private_path_record "${PATH_RECORD_TMP}"' ]] \
                 && matched=true
             ;;
+        open-failure)
+            [[ -n ${PATH_RECORD_IDENTITY} && -z ${PATH_RECORD_FD} ]] && matched=true
+            ;;
         descriptor)
             [[ ${BASH_COMMAND} == PATH_RECORD_FD_PATH=* ]] && matched=true
             ;;
@@ -689,7 +692,10 @@ inject_signal() {
     esac
     [[ ${matched} == true ]] || return 0
     trap - DEBUG
-    if [[ ${checkpoint} == replacement ]]; then
+    if [[ ${checkpoint} == open-failure ]]; then
+        mv -- "${PATH_RECORD_TMP}" "${RESULT_FILE}.saved"
+        mkdir -- "${PATH_RECORD_TMP}"
+    elif [[ ${checkpoint} == replacement ]]; then
         replacement=$(mktemp --tmpdir="${PATH_RECORD_TMP%/*}" \
             '.foreign-record.XXXXXXXX')
         printf 'foreign replacement must survive\n' >"${replacement}"
@@ -699,6 +705,10 @@ inject_signal() {
         kill -HUP -- "${REGISTRATION_OWNER_BASHPID}"
     fi
     kill -TERM -- "${REGISTRATION_OWNER_BASHPID}"
+    if [[ ${checkpoint} == open-failure ]]; then
+        [[ -o posix && ${DEFERRED_SIGNAL_STATUS} == 143 ]] || exit 91
+        printf '%s\n' "${PATH_RECORD_TMP}" >"${RESULT_FILE}.blocked"
+    fi
 }
 
 trap inject_signal DEBUG
@@ -761,6 +771,19 @@ EOF_RECORD_REGISTRATION_HARNESS
             fi
         done
     done
+
+    # A directory forces the open itself to fail after TERM was deferred.
+    case_root="${TEST_ROOT}/record-registration-external-open-failure"
+    mkdir -m 0700 -- "${case_root}"
+    assert_status 143 'POSIX result open failure preserves TERM' \
+        bash -o posix "${harness_path}" "${source_copy}" "${case_root}" \
+        external open-failure "${PROJECT_DIR}/src/private-aria2-plan.py"
+    IFS= read -r record_path <"${case_root}/result/result.txt.blocked"
+    assert_text_contains "${ASSERT_OUTPUT}" "${record_path}:" 'opening the result record failed'
+    assert_directory_empty "${record_path}" 'the result replacement survives'
+    [[ -f ${case_root}/result/result.txt.saved && ! -e ${case_root}/result/result.txt ]] \
+        || fail 'The refused result open must keep the original and publish nothing.'
+    assert_directory_empty "${case_root}/lock" 'result open failure releases private metadata'
 }
 
 test_mock_signal_cli_lost_group_leader() {

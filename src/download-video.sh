@@ -1359,7 +1359,7 @@ open_private_path_record() {
     # shellcheck disable=SC2310 # Failure rejects an unauthenticated record.
     get_path_identity PATH_RECORD_IDENTITY "${record_path}" regular-file \
         || return 1
-    exec {PATH_RECORD_FD}<>"${record_path}" || return 1
+    command exec {PATH_RECORD_FD}<>"${record_path}" || return 1
     PATH_RECORD_FD_PATH="/proc/${BASHPID}/fd/${PATH_RECORD_FD}"
     opened_identity=$(LC_ALL=C stat -Lc '%d:%i' -- "${PATH_RECORD_FD_PATH}" 2>/dev/null) \
         || return 1
@@ -3586,7 +3586,7 @@ prepare_output_directory() {
     fi
     # Record the chosen media directory before selecting any local workspace.
     # shellcheck disable=SC2310 # A changed directory cannot receive a result.
-    if ! exec {FINAL_OUTPUT_FD}<"${OUTPUT_DIR}" \
+    if ! command exec {FINAL_OUTPUT_FD}<"${OUTPUT_DIR}" \
         || ! get_path_identity FINAL_OUTPUT_IDENTITY "${OUTPUT_DIR}" directory \
         || ! opened_identity=$(LC_ALL=C stat -Lc '%d:%i' -- "/proc/${BASHPID}/fd/${FINAL_OUTPUT_FD}") \
         || [[ ${opened_identity} != "${FINAL_OUTPUT_IDENTITY}" ]]; then
@@ -3620,7 +3620,7 @@ prepare_output_directory() {
             exit 73
         fi
         # shellcheck disable=SC2310 # Register the new exclusive directory before replaying signals.
-        if ! exec {MEDIA_WORKSPACE_FD}<"${MEDIA_WORKSPACE}" \
+        if ! command exec {MEDIA_WORKSPACE_FD}<"${MEDIA_WORKSPACE}" \
             || ! get_path_identity MEDIA_WORKSPACE_IDENTITY "${MEDIA_WORKSPACE}" directory \
             || ! opened_identity=$(LC_ALL=C stat -Lc '%d:%i' -- "/proc/${BASHPID}/fd/${MEDIA_WORKSPACE_FD}") \
             || [[ ${opened_identity} != "${MEDIA_WORKSPACE_IDENTITY}" ]]; then
@@ -3666,7 +3666,7 @@ prepare_private_work_files() {
         exit 73
     fi
     # shellcheck disable=SC2310 # Identity is registered before signal delivery.
-    if ! exec {PRIVATE_ARIA2_METADATA_FD}<"${PRIVATE_ARIA2_METADATA}" \
+    if ! command exec {PRIVATE_ARIA2_METADATA_FD}<"${PRIVATE_ARIA2_METADATA}" \
         || ! get_path_identity PRIVATE_ARIA2_METADATA_IDENTITY \
             "${PRIVATE_ARIA2_METADATA}" directory \
         || ! opened_identity=$(LC_ALL=C stat -Lc '%d:%i' -- "/proc/${BASHPID}/fd/${PRIVATE_ARIA2_METADATA_FD}") \
@@ -3812,7 +3812,7 @@ prepare_private_work_files() {
         exit 13
     fi
     # shellcheck disable=SC2310 # Failure rejects the newly created directory.
-    if ! exec {PRIVATE_ARIA2_STAGING_FD}<"${PRIVATE_ARIA2_STAGING}" \
+    if ! command exec {PRIVATE_ARIA2_STAGING_FD}<"${PRIVATE_ARIA2_STAGING}" \
         || ! get_path_identity \
             PRIVATE_ARIA2_STAGING_IDENTITY \
             "${PRIVATE_ARIA2_STAGING}" directory \
@@ -3840,7 +3840,7 @@ prepare_private_work_files() {
     PRIVATE_ARIA2_MANIFEST="${PRIVATE_ARIA2_METADATA}/manifest.json"
 
     # shellcheck disable=SC2310 # Failure rejects partially initialized state.
-    if ! : >"${PRIVATE_ARIA2_PLAN}" \
+    if ! command : >"${PRIVATE_ARIA2_PLAN}" \
         || ! chmod -- 600 "${PRIVATE_ARIA2_PLAN}" \
         || ! get_path_identity \
             PRIVATE_ARIA2_PLAN_IDENTITY \
