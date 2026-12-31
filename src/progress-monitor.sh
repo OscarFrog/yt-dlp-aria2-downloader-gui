@@ -995,42 +995,35 @@ consume_log_data() {
     # oversized logical record and then applying Bash glob substitutions to the
     # complete >1 MiB string is unnecessarily expensive. pending_data therefore
     # contains only a bounded unterminated prefix.
-    while [[ -n ${chunk} ]]; do
-        if [[ ${chunk} == *$'\n'* ]]; then
-            prefix=${chunk%%$'\n'*}
-            chunk=${chunk:${#prefix}+1}
-            if [[ ${discarding_record} == true ]]; then
-                discarding_record=false
-                continue
-            fi
-
-            if ((${#pending_data} + ${#prefix} > MAX_PENDING_CHARS)); then
-                pending_data=''
-                message_before_warning=${message_before_warning:-${message}}
-                message='Progress information contained an oversized record; the download continues...'
-                continue
-            fi
-
+    while [[ ${chunk} == *$'\n'* ]]; do
+        prefix=${chunk%%$'\n'*}
+        chunk=${chunk:${#prefix}+1}
+        if [[ ${discarding_record} == true ]]; then
+            discarding_record=false
+        elif ((${#pending_data} + ${#prefix} > MAX_PENDING_CHARS)); then
+            pending_data=''
+            message_before_warning=${message_before_warning:-${message}}
+            message='Progress information contained an oversized record; the download continues...'
+        else
             line=${pending_data}${prefix}
             pending_data=''
             process_line "${line}"
-            continue
         fi
-
-        if [[ ${discarding_record} == true ]]; then
-            return 0
-        fi
-        if ((${#pending_data} + ${#chunk} > MAX_PENDING_CHARS)); then
-            pending_data=''
-            discarding_record=true
-            message_before_warning=${message_before_warning:-${message}}
-            message='Progress information contained an oversized record; the download continues...'
-            return 0
-        fi
-
-        pending_data+=${chunk}
-        return 0
     done
+
+    if [[ -z ${chunk} || ${discarding_record} == true ]]; then
+        return 0
+    fi
+    if ((${#pending_data} + ${#chunk} > MAX_PENDING_CHARS)); then
+        pending_data=''
+        discarding_record=true
+        message_before_warning=${message_before_warning:-${message}}
+        message='Progress information contained an oversized record; the download continues...'
+        return 0
+    fi
+
+    pending_data+=${chunk}
+    return 0
 }
 
 initialize_progress_inputs() {

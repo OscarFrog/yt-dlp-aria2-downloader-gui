@@ -1020,6 +1020,15 @@ else
     printf '%s' "${prefix}" >"$2/drain-log"
 fi
 main "$2/drain-log" 1 "$2/no-result" video "$2" >"$2/drain-capture"
+if [[ ${scenario} == complete ]]; then
+    # The last byte and its delimiter can arrive in separate reads at exactly 1 MiB.
+    saved_message=${message}
+    printf -v pending_data '%1048575s' ''
+    consume_log_data X
+    ((${#pending_data} == 1048576)) || exit 86
+    consume_log_data $'\n'
+    [[ -z ${pending_data} && ${message} == "${saved_message}" ]] || exit 87
+fi
 EOF_FINAL_DRAIN
     for scenario in complete drain active recover recover-full; do
         assert_status_split 0 "progress fragment ${scenario}" \
