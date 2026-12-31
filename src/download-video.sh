@@ -1240,8 +1240,7 @@ process_is_running() {
         [[ ${expected_start} =~ ^[1-9][0-9]*$ ]] || return 0
         return 2
     fi
-    [[ ${fields[0]} != Z && ${fields[0]} != X ]] || return 1
-    return 0
+    [[ ${fields[0]} != Z && ${fields[0]} != X ]]
 }
 
 process_is_session_group_leader() {

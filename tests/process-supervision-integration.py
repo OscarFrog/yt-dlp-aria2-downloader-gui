@@ -5579,6 +5579,7 @@ read() {
 '''
         monitor = r'''
 process_is_running 900001
+process_is_running 900002 12345
 for terminal in Z X; do
     {
         printf '900003 (ui) S\nchild) %s %s 900003 900003' "$terminal" "$BASHPID"
@@ -5586,6 +5587,9 @@ for terminal in Z X; do
         printf ' 12345\n'
     } >900003/stat
     process_is_running 900003 && exit 84
+    [[ $? == 1 ]] || exit 84
+    process_is_running 900003 12345 && exit 84
+    [[ $? == 1 ]] || exit 84
     # Neither a foreign PID nor a bare terminal suffix confirms this worker's exit.
     valid=$(<900003/stat)
     for record in "${valid/#900003/900005}" "${valid##*) }"; do

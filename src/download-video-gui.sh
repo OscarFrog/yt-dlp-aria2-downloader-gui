@@ -1055,8 +1055,7 @@ process_is_running() {
             ${fields[1]} =~ ^(0|[1-9][0-9]*)$ && ${fields[1]} != "${BASHPID}" ]] || return 0
         return 2
     fi
-    [[ ${fields[0]} != Z && ${fields[0]} != X ]] || return 1
-    return 0
+    [[ ${fields[0]} != Z && ${fields[0]} != X ]]
 }
 
 # Success confirms a live main thread of this direct child. Failure also

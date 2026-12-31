@@ -64,8 +64,7 @@ PY_MONITOR_ABSENCE
     # The expected start was validated at entry. A different generation
     # permits the final drain, never a successful worker verdict.
     [[ -z ${expected_start} || ${fields[19]} == "${expected_start}" ]] || return 1
-    [[ ${fields[0]} != Z && ${fields[0]} != X ]] || return 1
-    return 0
+    [[ ${fields[0]} != Z && ${fields[0]} != X ]]
 }
 
 # Assign a bounded counter to the caller's named variable without a subshell.
