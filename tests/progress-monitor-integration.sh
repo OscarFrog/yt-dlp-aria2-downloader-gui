@@ -1597,7 +1597,7 @@ test_monitor_composite_and_postprocess_progress() {
 # record before its last render. Compare whole lines, including padding.
 test_monitor_byte_estimates() {
     local dir="${TEST_ROOT}/byte-estimates" worker downloaded total estimate expected expected_bar topology key
-    local variant caption actual weighted_cases=0
+    local variant caption actual aria_record weighted_cases=0
     local -a mismatches=()
     mkdir -- "${dir}"
     true &
@@ -1631,6 +1631,18 @@ test_monitor_byte_estimates() {
 4500000000000000 9000000000000000 9000000000000000.1 50
 4500000000000000 0 9000000000000001 20
 ESTIMATES
+    # Check byte aggregation independently of the percentage reported by aria2.
+    # A fractional excess saturates, an oversized whole part is rejected.
+    while read -r expected aria_record; do
+        printf '%s\n' "${aria_record}" >"${dir}/log"
+        timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/absent" audio "${dir}" >"${dir}/out"
+        expected_bar=$(map_download_to_zenity "${expected}")
+        assert_file_has_line "${dir}/out" "${expected_bar}" "aria2 bytes: ${aria_record}"
+    done <<'ARIA_SIZES'
+50 [#a 4500000000000000B/8185.453TiB(49%)]
+0 [#a 16777217TiB/1TiB(0%)]
+50 [#a 1.5MiB/3MiB(50%)]
+ARIA_SIZES
     for topology in planned discovered; do
         {
             if [[ ${topology} == planned ]]; then

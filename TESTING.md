@@ -2781,7 +2781,9 @@ The automated suite checks, among other things:
   gauge independently. No excess can count toward the other component.
   Without an aria2 video plan, check the first component at 99% and 100%,
   a late two-item plan and two unequal sizes without a plan. Exact byte
-  weighting needs a known total for each expected item.
+  weighting needs a known total for each expected item. Check fractional
+  aria2 sizes, saturation at the byte limit and rejection of an oversized
+  whole part before conversion.
 - late native, exact Unicode and count-only plans bind prior observations to
   component positions. Replay a completion across an invalid aria2 count and
   a V2 count mismatch. Neither may advance another slot.

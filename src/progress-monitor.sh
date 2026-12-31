@@ -83,9 +83,8 @@ parse_aria_size() {
     local whole
     local fraction
     local unit
-    local multiplier=1
+    local multiplier
     local bytes
-    local fractional_bytes
 
     # Both callers supply local variable names, never values from the log.
     printf -v "${size_output}" '%d' 0
@@ -108,15 +107,12 @@ parse_aria_size() {
     if ((whole > MAX_SAFE_COUNTER / multiplier)); then
         return 0
     fi
-    bytes=$((whole * multiplier))
 
     fraction="${fraction}000"
     fraction=${fraction:0:3}
-    fractional_bytes=$((10#${fraction} * multiplier / 1000))
-    if ((fractional_bytes > MAX_SAFE_COUNTER - bytes)); then
+    bytes=$((whole * multiplier + 10#${fraction} * multiplier / 1000))
+    if ((bytes > MAX_SAFE_COUNTER)); then
         bytes=${MAX_SAFE_COUNTER}
-    else
-        bytes=$((bytes + fractional_bytes))
     fi
     printf -v "${size_output}" '%d' "${bytes}"
 }
