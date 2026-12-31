@@ -193,7 +193,7 @@ cleanup_media_workspace() {
 }
 
 cleanup() {
-    local status=$?
+    local status=${1:-$?}
 
     # Keep the original result and the worker registration protected
     # while disarming EXIT. Never restore default termination in between.
@@ -368,7 +368,8 @@ request_shutdown() {
         return 0
     fi
 
-    exit "${exit_status}"
+    # EXIT cannot restart if a signal arrives just before its cleanup call.
+    cleanup "${exit_status}"
 }
 
 begin_signal_registration() {
