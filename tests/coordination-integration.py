@@ -2387,6 +2387,7 @@ reap_gui_children
         actor = source.removesuffix('main "$@"\n') + r'''
 source "$1"
 outcome=$2
+dialog_pauses=0
 WORKER_PID=900001 WORKER_PID_START_TIME=12345
 PROGRESS_PIPE=$PWD/progress PROGRESS_MONITOR=$PWD/monitor PROGRESS_PROFILE=video
 PROGRESS_DIALOG_ERROR_FILE=$PWD/dialog.err PROGRESS_MONITOR_ERROR_FILE=$PWD/monitor.err
@@ -2400,7 +2401,14 @@ exec_zenity() {
 sleep() {
     # Release healthy producers only after the dialog has been collected
     # and the first post-dialog probe has observed the live monitor.
-    if [[ $outcome != stalled && ! -e released ]]; then
+    if [[ ${outcome} == pause-failed ]]; then
+        # Count only the dialog's retries. Keep both shutdown timers intact.
+        if [[ ${FUNCNAME[1]-} == run_progress_dialog ]]; then
+            printf 'pause\n'
+            ((dialog_pauses += 1))
+            if ((dialog_pauses == 1)); then return 37; fi
+        fi
+    elif [[ ${outcome} != stalled && ! -e released ]]; then
         [[ -z $ZENITY_PID && -n $PROGRESS_MONITOR_PID && -f dialog ]] || exit 84
         printf '%s\n' "$outcome" 1<>gate || exit 88
         printf 'released\n' >released || exit 89
@@ -2436,12 +2444,14 @@ if [[ $code == missing || $code == late ]]; then exit 0; fi
 exit "$code"
 '''
         advice = 'Check the destination folder before retrying. The file may already be there.\n'
+        unconfirmed = 'stop\nCould not confirm progress monitor exit after the dialog closed. ' + advice
         for outcome, receipt, status, stdout in (
             ('0', '0', 0, 'result 0\n'),
             ('missing', 'missing', 1, 'The download worker exit status is unavailable. ' + advice),
             ('late', 'late', 1, 'timeout\nstop\nWorker shutdown could not be confirmed within the time limit. ' + advice),
             ('42', '42', 1, 'stop\nThe progress monitor failed with status 42. ' + advice),
-            ('stalled', 'term', 1, 'stop\nCould not confirm progress monitor exit after the dialog closed. ' + advice),
+            ('stalled', 'term', 1, unconfirmed),
+            ('pause-failed', 'term', 1, 'pause\n' + unconfirmed),
         ):
             with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as work:
                 root = Path(work).resolve()
@@ -2460,7 +2470,7 @@ exit "$code"
                 )
                 self.assertEqual((root / 'dialog').read_bytes(), b'dialog\n')
                 self.assertEqual((root / 'receipt').read_bytes(), (receipt + '\n').encode())
-                self.assertEqual((root / 'released').exists(), outcome != 'stalled')
+                self.assertEqual((root / 'released').exists(), outcome not in ('stalled', 'pause-failed'))
                 if published:
                     self.assertEqual(media.read_bytes(), b'complete')
                     self.assertEqual(record.read_bytes(), os.fsencode(media) + b'\n')
