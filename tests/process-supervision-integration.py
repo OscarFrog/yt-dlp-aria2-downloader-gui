@@ -9453,7 +9453,8 @@ start_download_worker
 exit 93
 ''', encoding='utf-8')
         collected = 'The download process exited during startup with status 73.\n'
-        unknown = 'The download process group could not be confirmed during startup.\n'
+        unknown = ('The download process group could not be confirmed during startup. '
+                   'Download process shutdown could not be confirmed. A download may still be active.\n')
         for case, status, expected in (
                 ('clear', 73, 'collect 1\n' + collected),
                 ('noclobber', 73, 'collect 1\n' + collected),

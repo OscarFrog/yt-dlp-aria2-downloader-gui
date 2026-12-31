@@ -2482,6 +2482,12 @@ For status 42, supply a saved file and a result record. Leave both absent
 for the stalled monitor. In each failure case, require status 1 and advice
 to check the destination before retrying. Verify the saved bytes survive.
 The fixture's fallback exit must never stand in for observed shutdown.
+After a stalled monitor, refuse worker shutdown. After a failed pause,
+confirm it. Require the same monitor diagnostic in both cases and warn
+of a possibly active download only in the first, before destination advice.
+For progress dialog status 42, vary monitor and worker shutdown separately.
+Only a worker shutdown refusal adds this notice. Keep the existing Cancel
+and timeout messages when worker shutdown is unconfirmed.
 
 In the runtime dependency scenarios, use a private destination and verify
 each refusal diagnostic. For unavailable and unsupported Deno cases,
@@ -5775,6 +5781,8 @@ cleanup. For an inactive registered worker, veto the first
 group check after the tree probe. Collect status 65 on a clear second
 check. Two vetoes must retain both IDs and start ticks without waiting.
 None of these inactive-tree cases may send a signal.
+When startup cannot confirm the group and the worker stop fails, require
+the warning that a download may still be active in the group diagnostic.
 For both the engine and GUI, distinguish an interrupted wait from an
 attributed child status 143. Within one polling loop, interrupt the first
 wait without a PID, then collect the registered child at status 0 after one

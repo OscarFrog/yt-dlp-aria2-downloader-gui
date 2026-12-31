@@ -255,7 +255,8 @@ From a ZIP or Git directory instead:
    completion. In that case, any reported publication error takes precedence.
    If progress tracking fails or the app cannot confirm the download
    result, check the destination folder before retrying. The file may
-   already be there.
+   already be there. If the app warns that a download may still be active,
+   wait for it to stop before starting another copy.
    After success, use **Open folder**, **New download** or **Close**.
    Opening the folder requires `xdg-open` from `xdg-utils` and a configured
    file manager. If the folder does not open, cleanup fails or the app is

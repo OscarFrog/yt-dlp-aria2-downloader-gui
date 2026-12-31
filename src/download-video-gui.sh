@@ -25,6 +25,7 @@ readonly PROFILE_LABEL_YOUTUBE_HLS='YouTube video - Firefox cookies (HLS/MKV)'
 readonly PROFILE_LABEL_AUDIO='Audio track (native format)'
 readonly PROGRESS_DIALOG_WIDTH=700
 readonly DESTINATION_RETRY_ADVICE='Check the destination folder before retrying. The file may already be there.'
+readonly WORKER_SHUTDOWN_NOTICE='Download process shutdown could not be confirmed. A download may still be active.'
 readonly LOG_RETENTION_DAYS=15
 readonly LOG_MAX_BYTES=8388608
 # Both redactors need a fixed pattern even when output fails during EXIT.
@@ -3564,6 +3565,7 @@ start_download_worker() {
     local pgid_status=0
     local worker_start_time=''
     local worker_exit_status=''
+    local worker_shutdown_notice=''
     local launched_pid='' published_pid='' record_size=''
 
     WORKER_ENGINE_SUPERVISION=true
@@ -3596,6 +3598,7 @@ start_download_worker() {
         launched_pid=${WORKER_PID}
         # shellcheck disable=SC2310
         if ! stop_worker "${pgid_status}"; then
+            worker_shutdown_notice=" ${WORKER_SHUTDOWN_NOTICE}"
             gui_cleanup_warning 'worker shutdown could not be confirmed after startup failed.'
         elif ((pgid_status == 1)) && [[ ${WAITED_WORKER_STATUS} == 0 && ${ARTE_VIDEO} == false &&
             -f ${PGID_FILE} && ! -L ${PGID_FILE} ]] \
@@ -3622,7 +3625,7 @@ start_download_worker() {
         fi
         show_error_with_log \
             'Download failed' \
-            'The download process group could not be confirmed during startup.'
+            "The download process group could not be confirmed during startup.${worker_shutdown_notice}"
         exit 1
     fi
 }
@@ -3637,6 +3640,8 @@ run_progress_dialog() {
     local zenity_status=0
     local worker_status=''
     local shutdown_confirmed=true
+    # A monitor failure alone does not mean the download may still be running.
+    local worker_shutdown_notice=''
     local cancellation_text='The download was canceled.'
     local dialog_failure=''
 
@@ -3732,13 +3737,14 @@ run_progress_dialog() {
             worker_status=${WAITED_WORKER_STATUS}
         else
             shutdown_confirmed=false
+            worker_shutdown_notice=" ${WORKER_SHUTDOWN_NOTICE}"
             gui_cleanup_warning 'worker shutdown could not be confirmed after the progress dialog closed.'
         fi
 
         if ((zenity_status != 1)); then
             # A dialog failure can race with a successful publication.
             if ((zenity_status != 5)); then
-                dialog_failure="The progress dialog exited with status ${zenity_status}."
+                dialog_failure="The progress dialog exited with status ${zenity_status}.${worker_shutdown_notice}"
             elif [[ ${shutdown_confirmed} == true ]]; then
                 dialog_failure='The progress dialog timed out.'
             else
@@ -3779,12 +3785,13 @@ run_progress_dialog() {
     if [[ -n ${monitor_failure} ]]; then
         # shellcheck disable=SC2310
         if ! stop_worker; then
+            worker_shutdown_notice=" ${WORKER_SHUTDOWN_NOTICE}"
             gui_cleanup_warning 'worker shutdown could not be confirmed after a monitor failure.'
         fi
         append_session_diagnostic \
             "${PROGRESS_MONITOR_ERROR_FILE}" \
             'Progress monitor diagnostic:'
-        show_error_with_log 'Download failed' "${monitor_failure} ${DESTINATION_RETRY_ADVICE}"
+        show_error_with_log 'Download failed' "${monitor_failure}${worker_shutdown_notice} ${DESTINATION_RETRY_ADVICE}"
         exit 1
     fi
 
