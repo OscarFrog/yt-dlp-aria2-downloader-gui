@@ -6734,6 +6734,15 @@ rm() {
     command rm "$@"
 }
 stat() {
+    # Exercise the actual trim pipeline without copying two 8 MiB snapshots.
+    if [[ $fault == interrupt-trim && ${!#} == "$TEMP_DIR"/log-snapshot.* ]]; then
+        [[ $# == 4 && $1 == -c && $2 == %s && $3 == -- ]] || exit 91
+        local -a snapshots=("$TEMP_DIR"/log-snapshot.??????)
+        [[ ${#snapshots[@]} == 1 && $4 == "${snapshots[0]}" && -f $4 && ! -L $4 ]] || exit 91
+        printf 'measure\n' >&3
+        printf '%s\n' "$((LOG_MAX_BYTES + 1))"
+        return
+    fi
     if [[ ${!#} == "$TEMP_DIR"/session-diagnostic.* ]]; then
         case $fault in
             measure) printf 'measure\n' >&3; return 74 ;;
@@ -6760,6 +6769,16 @@ sed() {
 }
 tail() {
     local path=$4
+    if [[ $fault == interrupt-trim && $path == "$TEMP_DIR"/log-snapshot.* ]]; then
+        [[ $# == 4 && $1 == -c && $2 == "$LOG_MAX_BYTES" && $3 == -- ]] || exit 91
+        [[ $gui_shell == "$$" && $gui_shell != "$BASHPID" ]] || exit 91
+        printf 'trim\n' >&3
+        if [[ $CLEANUP_DONE == false ]]; then
+            printf 'cut\ndiagnostic https://example.invalid/private\n'
+            kill -TERM -- "$gui_shell"
+            return 74
+        fi
+    fi
     if [[ $fault == interrupt-copy && $path == "$LOG_FILE" ]]; then
         printf 'copy\n' >&3
         if [[ $CLEANUP_DONE == false ]]; then
@@ -6839,6 +6858,8 @@ case $fault in
         printf '\170\150\141\155\163\164\145\162' || rc=$?
         [[ $rc == 23 ]] || exit 92 ;;
     interrupt-*)
+        # The first command of a pipeline gets its own BASHPID.
+        readonly gui_shell=$BASHPID
         trap 'handle_gui_signal 143' TERM
         retain_sanitized_log
         exit 96 ;;
@@ -6866,7 +6887,12 @@ exit 7
         }
         sizes = {'prefix': 'open', 'extra': 'assembled', 'nul': 'assembled', 'grown': 'final'}
         bounds = ('measure', 'malformed', 'oversize', 'trim')
-        interrupted = ('interrupt-copy', 'interrupt-filter', 'interrupt-filter-twice')
+        interrupted = {
+            'interrupt-copy': (b'copy\n', b'unable to snapshot the diagnostic log.'),
+            'interrupt-trim': (b'measure\ntrim\n', b'unable to bound the diagnostic snapshot.'),
+            'interrupt-filter': (b'filter\n', b'unable to sanitize the diagnostic log.'),
+            'interrupt-filter-twice': (b'filter\n', b'unable to sanitize the diagnostic log.'),
+        }
         for fault in ('normal', 'pattern', 'create', 'append', 'append-lf', 'copy', 'bound', 'late', 'exact',
                       *bounds, *sizes, *warnings, *interrupted):
             with self.subTest(fault=fault):
@@ -6876,7 +6902,10 @@ exit 7
                 session.mkdir(mode=0o700)
                 (session / 'live.log').write_bytes(b'diagnostic\n')
                 if fault in interrupted:
-                    (session / 'live.log').write_bytes(b'diagnostic https://example.invalid/private\n')
+                    payload = b'diagnostic https://example.invalid/private\n'
+                    if fault == 'interrupt-trim':
+                        payload = b'cut\n' + payload + b'complete\n'
+                    (session / 'live.log').write_bytes(payload)
                 if fault == 'pattern':
                     (session / 'url.txt').write_bytes(b'private fixture\n')
                     (session / 'live.log').write_bytes(b'diagnostic \170\150\141\155\163\164\145\162\n')
@@ -6891,12 +6920,11 @@ exit 7
                     capture_output=True, timeout=10, check=False,
                 )
                 if fault in interrupted:
-                    copy = fault == 'interrupt-copy'
+                    event, message = interrupted[fault]
                     twice = fault == 'interrupt-filter-twice'
                     self.assertEqual(result.returncode, 143, result.stderr)
-                    self.assertEqual(result.stdout, (b'copy\n' if copy else b'filter\n') * 2)
-                    stage = b'snapshot' if copy else b'sanitize'
-                    warning = b'Warning: unable to ' + stage + b' the diagnostic log.\n'
+                    self.assertEqual(result.stdout, event * 2)
+                    warning = b'Warning: ' + message + b'\n'
                     self.assertEqual(result.stderr, warning * (2 if twice else 1))
                     self.assertNotIn(session, state.iterdir())
                     self.assertFalse(list(state.glob('.download-*.log.part')))
@@ -6904,7 +6932,16 @@ exit 7
                     self.assertEqual(len(logs), 0 if twice else 1)
                     if logs:
                         data = logs[0].read_bytes()
-                        self.assertTrue(data.startswith(b'diagnostic [REDACTED_URL]\n'))
+                        if fault == 'interrupt-trim':
+                            rule = b'=' * 60
+                            self.assertEqual(data, b'\n'.join((
+                                b'diagnostic [REDACTED_URL]', b'complete', b'', rule,
+                                b'Diagnostic log information', rule,
+                                b'Log file name: ' + os.fsencode(logs[0].name),
+                                b'Log full path: ' + os.fsencode(logs[0]), rule, b'',
+                            )))
+                        else:
+                            self.assertTrue(data.startswith(b'diagnostic [REDACTED_URL]\n'))
                         self.assertNotIn(b'example.invalid', data)
                     continue
                 if fault in ('normal', 'pattern'):
