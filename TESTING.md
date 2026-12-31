@@ -5757,6 +5757,13 @@ and no listed child, a direct session leader alone must leave registration
 unconfirmed and both group fields unchanged. Check GUI marker
 and recovery paths for direct and supervised workers. A stale direct worker
 must publish neither field.
+After successful registration, refuse marker removal and replay a deferred
+INT. Make the first group identity check inconclusive. Require two checks,
+one group request, child status 23 and cancellation status 130. The engine
+must retain the marker path after a second cleanup refusal. Before registration, the
+same inconclusive check must not trigger a second observation.
+In a reused GUI session, an interrupted wait must retain registration
+until the engine collects the child and releases the session.
 Exercise the GUI worker wait before PGID publication with missing ticks
 and an unreadable identity. Refuse the signal-zero probe with a live worker,
 a non-directory entry and an absent PID. Only the last permits collection

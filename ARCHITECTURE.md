@@ -1188,7 +1188,11 @@ until every live same-session descendant has exited. If that leader disappears
 unexpectedly, its numeric PGID remains a cleanup veto, never renewed signaling
 authority. The engine can repeat a refused identity observation once for
 the registered no-fork sentinel before attempting a graceful group signal.
-This check never retries a delivery attempt.
+Registration takes effect before a deferred signal is replayed. A failed
+attempt to remove the marker leaves cleanup pending while the worker
+remains registered. An interrupted wait preserves that state until the
+engine releases the tracked identifiers. The second observation never
+retries a delivery attempt.
 
 Observed live PGID/SID members prevent quiescence. After a negative inventory,
 the GUI treats a newly confirmed token holder as evidence of a live consumer.

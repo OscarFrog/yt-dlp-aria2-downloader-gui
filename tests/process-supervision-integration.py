@@ -6363,12 +6363,15 @@ wait_for_download_exit 2
 # Retain the GUI-owned session across an interrupted wait.
 REUSE_CURRENT_SESSION=true DOWNLOAD_SESSION_ID=700000
 DOWNLOAD_WORKER_PID=900004 DOWNLOAD_WORKER_START_TIME=12344 DOWNLOAD_WAITED_STATUS=''
+DOWNLOAD_REGISTRATION_READY=true
 outcome=interrupted result=0
 wait_for_download_exit 1 || result=$?
-[[ $result == 1 && $DOWNLOAD_SESSION_ID == 700000 && $DOWNLOAD_WORKER_PID == 900004 ]] || exit 102
+[[ $result == 1 && $DOWNLOAD_SESSION_ID == 700000 && $DOWNLOAD_WORKER_PID == 900004 &&
+    $DOWNLOAD_REGISTRATION_READY == true ]] || exit 102
 outcome=23
 wait_for_download_exit 1
-[[ -z $DOWNLOAD_SESSION_ID && -z $DOWNLOAD_WORKER_PID && $DOWNLOAD_WAITED_STATUS == 23 ]] || exit 103
+[[ -z $DOWNLOAD_SESSION_ID && -z $DOWNLOAD_WORKER_PID && $DOWNLOAD_WAITED_STATUS == 23 &&
+    $DOWNLOAD_REGISTRATION_READY == false ]] || exit 103
 # Neither a reused PID nor an absent PID supplies a child result.
 REUSE_CURRENT_SESSION=false
 outcome=unavailable
@@ -11445,16 +11448,19 @@ DOWNLOAD_WORKER_PGID=31
 DOWNLOAD_WORKER_START_TIME=14
 DOWNLOAD_WORKER_PGID_START_TIME=14
 DOWNLOAD_PGID_FILE=''
-attempts=0
+DOWNLOAD_REGISTRATION_READY=true
+collecting=false
+leader_checks=0
 download_group_is_current() {
-    (( ++attempts ))
+    [[ $collecting == false ]] || return 0
+    (( ++leader_checks ))
     if [[ $scenario == current || $scenario == empty ]]; then
-        (( attempts == 1 ))
+        (( leader_checks == 1 ))
     else
-        (( attempts > 1 )) && [[ $scenario != lost ]]
+        (( leader_checks > 1 )) && [[ $scenario != lost ]]
     fi
 }
-download_group_has_live_member() { [[ $scenario != empty ]]; }
+download_group_has_live_member() { [[ $scenario != empty && $collecting == false ]]; }
 download_worker_is_current() { printf 'direct\n'; return 1; }
 signal_owned_process() {
     printf 'send %s\n' "$*"
@@ -11462,15 +11468,42 @@ signal_owned_process() {
 }
 signal_download_session_members() { printf 'members %s\n' "$*"; }
 scenario=$2
-if [[ $scenario == starting ]]; then DOWNLOAD_PGID_FILE=pending; fi
+if [[ $scenario == starting ]]; then DOWNLOAD_PGID_FILE=pending DOWNLOAD_REGISTRATION_READY=false; fi
 if [[ $scenario == wrapper ]]; then DOWNLOAD_WORKER_PID=30; fi
 if [[ $scenario == generation ]]; then DOWNLOAD_WORKER_START_TIME=15; fi
-if [[ $scenario == force ]]; then
+if [[ $scenario == retained ]]; then
+    # A refused cleanup must not undo registration before the deferred INT.
+    DOWNLOAD_WORKER_PID='' DOWNLOAD_WORKER_PGID='' OUTPUT_LOCK_ROOT=$PWD
+    env() { return 23; }
+    mktemp() { printf 'record\n'; }
+    rm() {
+        [[ $* == '-f -- record record.tmp' ]] || exit 91
+        printf 'refused %s %s\n' "$DOWNLOAD_REGISTRATION_READY" "${DEFERRED_SIGNAL_STATUS:--}"
+        return 73
+    }
+    process_is_direct_child_of() { printf -v "$3" '%s' 14; }
+    wait_for_download_registration() {
+        [[ $1 == pgid && $DOWNLOAD_REGISTRATION_READY == false ]] || exit 92
+        DOWNLOAD_WORKER_PGID=$DOWNLOAD_WORKER_PID DOWNLOAD_WORKER_PGID_START_TIME=14
+        request_shutdown INT 130
+    }
+    signal_owned_process() {
+        [[ $* == "$DOWNLOAD_WORKER_PID 14 $DOWNLOAD_WORKER_PID INT group" && $DOWNLOAD_PGID_FILE == record ]] || exit 93
+        printf 'send group %s\n' "$DOWNLOAD_REGISTRATION_READY"
+    }
+    signal_download_session_members() { [[ $* == "INT $DOWNLOAD_WORKER_PID 0" ]] || exit 94; printf 'members\n'; }
+    kill() { exit 95; }
+    escalate_owned_process() { exit 96; }
+    # Reap only the inert env double. Do not count the collection probe as a send probe.
+    process_is_running() { collecting=true; return 1; }
+    run_supervised_command true
+    [[ $DOWNLOAD_STATUS == 130 && $DOWNLOAD_WAITED_STATUS == 23 && $DOWNLOAD_PGID_FILE == record ]] || exit 97
+elif [[ $scenario == force ]]; then
     signal_download_worker KILL
 else
     signal_download_worker INT
 fi
-printf 'checks %s\n' "$attempts"
+printf 'checks %s\n' "$leader_checks"
 '''
         for case, expected in (
                 ('current', 'send 31 14 31 INT group\nmembers INT 31 0\nchecks 1\n'),
@@ -11479,6 +11512,7 @@ printf 'checks %s\n' "$attempts"
                 ('ambiguous', 'send 31 14 31 INT group\nmembers INT 31 1\nchecks 2\n'),
                 ('lost', 'direct\nchecks 2\n'),
                 ('starting', 'direct\nchecks 1\n'),
+                ('retained', 'refused true 130\nsend group true\nmembers\nrefused false -\nchecks 2\n'),
                 ('force', 'direct\nchecks 1\n'),
                 ('generation', 'direct\nchecks 1\n'),
                 ('wrapper', 'direct\nchecks 1\n')):
