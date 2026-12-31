@@ -273,17 +273,23 @@ resolve_runtime_tmpdir() {
 }
 
 handle_gui_signal() {
-    local status=$1
+    # EXIT owns the result during cleanup. If another signal interrupts
+    # this handler, let the first invocation finish choosing the status.
+    case ${FUNCNAME[1]-} in
+        cleanup | handle_gui_signal) return 0 ;;
+        *) ;;
+    esac
 
     if [[ ${SIGNAL_REGISTRATION_ACTIVE} == true ||
         -n ${DEFERRED_SIGNAL_STATUS} ]]; then
         if [[ -z ${DEFERRED_SIGNAL_STATUS} ]]; then
-            DEFERRED_SIGNAL_STATUS=${status}
+            DEFERRED_SIGNAL_STATUS=$1
         fi
         return 0
     fi
 
-    exit "${status}"
+    # EXIT cannot restart if a signal arrives just before its cleanup call.
+    cleanup "$1"
 }
 
 begin_signal_registration() {
@@ -971,26 +977,25 @@ worker_group_has_live_member() {
         for process_dir in /proc/[0-9]*; do
             if [[ ${process_dir} == /proc/"${BASHPID}" ]]; then
                 inventory_self_seen=true
-                continue
-            fi
-            if ! { mapfile -d '' -n 1 process_stat <"${process_dir}/stat"; } 2>/dev/null \
+            elif ! { mapfile -d '' -n 1 process_stat <"${process_dir}/stat"; } 2>/dev/null \
                 || [[ ${process_stat[0]-} != *$'\n' ]]; then
                 [[ ! -d ${process_dir} ]] || return 0
                 # shellcheck disable=SC2310 # An uncertain lookup vetoes cleanup.
                 process_directory_is_absent "${process_dir}" || return 0
-                continue
+            else
+                IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || return 0
+                ((${#process_fields[@]} > 19)) || return 0
+                # The pattern matches invalid SIDs (empty, padded or containing non-digits).
+                [[ ${process_fields[3]} != @(""|0?*|*[!0123456789]*) ]] || return 0
+                [[ ${process_stat[0]} == "${process_dir##*/} ("*") "* ]] || return 0
+                if [[ ${process_fields[3]} == "${WORKER_PGID}" ]]; then
+                    [[ ${process_fields[19]} =~ ^[0123456789]+$ ]] || return 0
+                    [[ ${process_fields[0]} == Z || ${process_fields[0]} == X ]] || return 0
+                    # shellcheck disable=SC2310 # A zombie main thread can have living siblings.
+                    process_threads_are_quiescent "${process_dir##*/}" "${process_fields[19]}" || return 0
+                    members+="${process_dir}:${process_fields[19]} "
+                fi
             fi
-            IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || return 0
-            ((${#process_fields[@]} > 19)) || return 0
-            # The pattern matches invalid SIDs (empty, padded or containing non-digits).
-            [[ ${process_fields[3]} != @(""|0?*|*[!0123456789]*) ]] || return 0
-            [[ ${process_stat[0]} == "${process_dir##*/} ("*") "* ]] || return 0
-            [[ ${process_fields[3]} == "${WORKER_PGID}" ]] || continue
-            [[ ${process_fields[19]} =~ ^[0123456789]+$ ]] || return 0
-            [[ ${process_fields[0]} == Z || ${process_fields[0]} == X ]] || return 0
-            # shellcheck disable=SC2310 # A zombie main thread can have living siblings.
-            process_threads_are_quiescent "${process_dir##*/}" "${process_fields[19]}" || return 0
-            members+="${process_dir}:${process_fields[19]} "
         done
         [[ ${inventory_self_seen} == true ]] || return 0
         if [[ ${observation} == 2 && ${members} != "${previous_members}" ]]; then
@@ -2203,7 +2208,7 @@ remove_temporary_zenity_diagnostic() {
 }
 
 cleanup() {
-    local status=$?
+    local status=${1:-$?}
 
     # Ignore termination before disarming EXIT, while we still own children.
     trap '' HUP INT TERM

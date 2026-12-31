@@ -2825,6 +2825,17 @@ The automated suite checks, among other things:
 - atomic process-group publication, bounded cancellation tests, explicit
   progress-pipe closure, termination, and verification that no worker process
   remains after GUI scenarios;
+- HUP, INT and TERM at entry to the engine and GUI EXIT handlers, before
+  and after saving the incoming status. Check delivery through the traps
+  installed by each entry point. Preserve statuses 0 and 42 and remove the
+  engine record or GUI session directory. The GUI must call the worker
+  shutdown helper while the private file still exists.
+- TERM during the GUI HUP handler, with and without registration active.
+  Check both handler entries, the deferred status when applicable, and
+  exit status 129 with empty output.
+- TERM once EXIT is running, before it calls the GUI cleanup function.
+  Expect status 143 and one worker stop attempt. Preserve the session file
+  and warnings on unconfirmed shutdown, otherwise remove the session.
 - direct HUP, INT, and TERM delivery to the sole GUI PID while either the URL
   entry or progress dialog is blocked, with exact 129/130/143 statuses, bounded
   Zenity/monitor/worker reaping, and no private temporary path left behind;
@@ -5519,8 +5530,9 @@ Inject a fresh TERM or HUP during the direct send and check both the
 leader and the descendant, the signal delivered and status 143 or 129.
 A failed descriptor close must not change which targets receive a signal.
 
-After one accepted send, change the next member's session ID and the
-following member's start time between observation and revalidation.
+After one accepted send, deny the next pidfd open. Do not reread that
+member or close the previous descriptor again. Change the next member's
+session ID and the following member's start time during revalidation.
 Keep both values decimal. A change of process state alone must still
 allow the first send. Check each path again after opening its pidfd,
 skip both changed identities and attempt TERM for a later member in a

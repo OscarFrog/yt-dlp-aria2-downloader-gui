@@ -721,11 +721,11 @@ class ObservationFailureTests(unittest.TestCase):
 
     def test_session_signal_rechecks_each_member_after_pidfd_open(self):
         module = ProcessTests.supervisor_module()
-        pids = (102, 103, 104, 105)
+        pids = (102, 106, 103, 104, 105)
         paths = [Path(f'/fixture/{pid}/stat') for pid in pids]
-        handles = (912, 913, 914, 915)
+        handles = (912, PermissionError(), 913, 914, 915)
         member = ['S', '101', '101', '101', *(['0'] * 15), '15']
-        # After the first accepted send, one member leaves the session and
+        # After one success, an open fails. Then one member leaves the session and
         # another PID is reused. Both changes leave valid decimal fields.
         moved = [*member[:2], '103', '103', *member[4:]]
         reused = [*member[:19], '16']
@@ -733,9 +733,9 @@ class ObservationFailureTests(unittest.TestCase):
         calls = mock.Mock()
         calls.pidfd_open.side_effect = handles
         # A state change preserves identity. The last send fails, so the
-        # first success must survive both skipped members and the failure.
+        # first success must survive the skipped members and the failure.
         running = ['R', *member[1:]]
-        calls.identity.side_effect = [member, running, member, moved, member, reused, subgroup, subgroup]
+        calls.identity.side_effect = [member, running, member, member, moved, member, reused, subgroup, subgroup]
         calls.pidfd_send_signal.side_effect = [None, ProcessLookupError()]
         with (mock.patch.object(module, 'process_paths', return_value=paths),
               mock.patch.object(module, 'process_stat', calls.identity),
@@ -744,7 +744,10 @@ class ObservationFailureTests(unittest.TestCase):
 
         expected = []
         for pid, path, fd in zip(pids, paths, handles, strict=True):
-            expected.extend((mock.call.identity(path), mock.call.pidfd_open(pid), mock.call.identity(path)))
+            expected.extend((mock.call.identity(path), mock.call.pidfd_open(pid)))
+            if pid == 106:
+                continue
+            expected.append(mock.call.identity(path))
             if pid in (102, 105):
                 expected.append(mock.call.pidfd_send_signal(fd, signal.SIGTERM))
             expected.append(mock.call.close(fd))
@@ -6394,7 +6397,8 @@ wait_for_download_exit 1
                             'read data\nrender\ndrained\nrender\nread data\nrender\n'),
             ('tests/progress-monitor-integration.sh', ('process_is_running', 'process_directory_is_absent'),
              refused_monitor, 'alive\n'),
-            ('src/download-video.sh', ('process_threads_are_quiescent', 'signal_download_session_members'),
+            ('src/download-video.sh', ('process_threads_are_quiescent', 'signal_download_session_candidate',
+                                       'signal_download_session_members'),
              terminal_member + r'''
 REUSE_CURRENT_SESSION=true
 signal_owned_process() { printf 'send %s %s %s %s\n' "$@"; }
@@ -6421,12 +6425,13 @@ for state in terminal unknown; do
     )
 done
 ''', 'terminal 1\nleader\nunknown 0\n'),
-            ('src/download-video.sh', direct + ('signal_download_session_members', 'signal_download_worker'), common + r'''
+            ('src/download-video.sh', direct + ('signal_download_session_candidate', 'signal_download_session_members',
+                                                'signal_download_worker'), common + r'''
 process_is_session_group_leader 900001 '' alone false
 [[ $alone == 12345 ]]
 REUSE_CURRENT_SESSION=false
 DOWNLOAD_WORKER_PGID=900010 DOWNLOAD_WORKER_PGID_START_TIME=12345
-download_group_is_current() { [[ ${anchor:-current} == current ]]; }
+download_group_is_current() { return 0; }
 signal_owned_process() { local IFS=' '; printf 'send %s\n' "$*"; }
 escalate_owned_process() { local IFS=' '; printf 'force %s\n' "$*"; }
 process_threads_are_quiescent() { exit 95; }
@@ -6494,13 +6499,20 @@ signal_owned_process() {
     fi
     [[ $# == 4 && ($1 == 900004 || $1 == 900005) ]] || exit 110
     printf 'member %s\n' "$1"
+    # Refusing one member must not suppress the next eligible delivery.
+    [[ $1 != 900004 ]]
 }
 for outcome in 0 75 1; do
     signal_download_worker TERM
 done
-anchor=retired
-signal_download_session_members TERM 900010
-signal_download_session_members KILL 900010
+# Losing the session anchor must stop the scan even if a later check
+# would pass. Both members would otherwise be eligible.
+download_group_is_current() { (( ++checks > 1 )); }
+for request in TERM KILL; do
+    checks=0
+    signal_download_session_members "$request" 900010
+    [[ $checks == 1 ]] || exit 111
+done
 ''', 'alive\ndirect\nfault\nfault\nsend 900004 12345 900010 TERM\nforce 900004 12345 900010\n'
                  'send 900004 12345 900010 TERM\nsend 900004 12345 900010 TERM\n'
                  'invalid ticks TERM\ninvalid ticks KILL\nchanged\n'
@@ -11092,35 +11104,146 @@ exit "$?"
         return pid
 
     def test_engine_signal_on_cleanup_entry(self):
-        """The EXIT handler owns the original result even before masking signals."""
-        source = self.root / 'engine-functions.sh'
-        source.write_text(self.source_without_main('download-video.sh'), encoding='utf-8')
+        self.check_cleanup_entry('download-video.sh', 'request_shutdown', r'''
+DOWNLOAD_PGID_FILE=record
+: >record
+parse_arguments() { exit "$requested"; }
+''')
+
+    def test_gui_signal_on_cleanup_entry(self):
+        self.check_cleanup_entry('download-video-gui.sh', 'handle_gui_signal', r'''
+TEMP_DIR=$PWD/record
+mkdir -- "$TEMP_DIR"
+: >"$TEMP_DIR/private"
+WORKER_PID=fixture
+stop_worker() { [[ -f $TEMP_DIR/private ]] && : >stopped; }
+is_supported_gui_platform() { exit "$requested"; }
+''')
+
+    def test_gui_nested_signals_preserve_first_status(self):
+        """A TERM inside the HUP handler must not replace the first request."""
+        source = self.root / 'gui-functions.sh'
+        body = self.source_without_main('download-video-gui.sh')
+        header = '\nhandle_gui_signal() {\n'
+        self.assertEqual(body.count(header), 1)
+        inject = r'''    printf '%s %s\n' "${FUNCNAME[1]-}" "$1" >>received
+    if [[ $1 == 129 ]]; then builtin kill -TERM "$BASHPID"; fi
+'''
+        source.write_text(body.replace(header, header + inject), encoding='utf-8')
         script = r'''
 source "$1"
-DOWNLOAD_PGID_FILE=record
-trap cleanup EXIT
-trap 'request_shutdown TERM 143' TERM
-# Interrupt cleanup just after it saves the result in its local status.
+phase=$2
+is_supported_gui_platform() {
+    if [[ $phase == deferred ]]; then begin_signal_registration; fi
+    builtin kill -HUP "$BASHPID"
+    printf '%s\n' "$DEFERRED_SIGNAL_STATUS" >pending
+    finish_signal_registration
+    exit 99
+}
+main
+'''
+        for phase in ('immediate', 'deferred'):
+            with self.subTest(phase=phase):
+                work = self.root / phase
+                work.mkdir()
+                result = subprocess.run(
+                    ['env', '--default-signal=HUP', '--default-signal=TERM',
+                     'bash', '-c', script, 'bash', str(source), phase],
+                    cwd=work, start_new_session=True, capture_output=True, timeout=15)
+                self.assertEqual((work / 'received').read_bytes(),
+                                 b'is_supported_gui_platform 129\nhandle_gui_signal 143\n')
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (129, b'', b''))
+                if phase == 'deferred':
+                    self.assertEqual((work / 'pending').read_bytes(), b'129\n')
+                else:
+                    self.assertFalse((work / 'pending').exists())
+
+    def test_gui_signal_before_cleanup_call(self):
+        """EXIT cannot start again if TERM interrupts it before the cleanup call."""
+        source = self.root / 'gui-functions.sh'
+        body = self.source_without_main('download-video-gui.sh')
+        entry = '    trap cleanup EXIT\n'
+        self.assertEqual(body.count(entry), 1)
+        inject = '    trap \'builtin kill -TERM "$BASHPID"; cleanup\' EXIT\n'
+        source.write_text(body.replace(entry, inject), encoding='utf-8')
+        script = r'''
+source "$1"
+outcome=$2
+is_supported_gui_platform() {
+    TEMP_DIR=$PWD/session
+    mkdir -- "$TEMP_DIR"
+    printf 'private\n' >"$TEMP_DIR/record"
+    WORKER_PID=fixture
+    exit 42
+}
+stop_worker() {
+    [[ -f $TEMP_DIR/record ]] || exit 98
+    printf 'stop\n' >>attempts
+    return "$outcome"
+}
+main
+'''
+        warnings = (b'Warning: worker shutdown could not be confirmed.\n'
+                    b'Warning: preserving active private GUI temporary files because shutdown remains unconfirmed.\n')
+        for outcome in (0, 1):
+            with self.subTest(outcome=outcome):
+                work = self.root / f'worker-{outcome}'
+                work.mkdir()
+                result = subprocess.run(
+                    ['env', '--default-signal=TERM', 'bash', '-c', script,
+                     'bash', str(source), str(outcome)],
+                    cwd=work, start_new_session=True, capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, 143)
+                self.assertEqual(result.stdout, b'')
+                self.assertTrue((work / 'attempts').is_file(), 'worker shutdown was skipped')
+                self.assertEqual((work / 'attempts').read_bytes(), b'stop\n')
+                self.assertEqual(result.stderr, warnings if outcome else b'')
+                if outcome:
+                    self.assertEqual((work / 'session/record').read_bytes(), b'private\n')
+                else:
+                    self.assertFalse(os.path.lexists(work / 'session'))
+
+    def check_cleanup_entry(self, program, handler, setup):
+        """Use both entry points and distinguish delivery from a mere attempt."""
+        source = self.root / 'functions.sh'
+        # A trap invoked inside DEBUG does not run DEBUG recursively. Record
+        # receipt inside the handler, preserving its immediate caller.
+        body = self.source_without_main(program)
+        header = f'\n{handler}() {{\n'
+        self.assertEqual(body.count(header), 1)
+        receipt = '    printf "%s\\n" "${FUNCNAME[1]-}" "$@" >received\n'
+        source.write_text(body.replace(header, header + receipt), encoding='utf-8')
+        script = 'source "$1"\n' + setup + r'''
+requested=$2 phase=$3 sig=$4
 unset -v status
 set -T
-trap 'if [[ ${FUNCNAME[0]-} == cleanup && -v status && ! -e fired ]]; then
+trap 'if [[ ${FUNCNAME[0]-} == cleanup && -e record && ! -e fired &&
+            ($phase == before && ! -v status || $phase == after && -v status) ]]; then
     : >fired
-    builtin kill -s TERM "$BASHPID"
+    builtin kill -s "$sig" "$BASHPID"
 fi' DEBUG
-exit "$2"
+main
 '''
-        for status in (0, 42):
-            with self.subTest(status=status):
-                work = self.root / f'cleanup-{status}'
+        for sig, code, phase, status in (
+                ('TERM', 143, 'before', 0), ('TERM', 143, 'after', 42),
+                ('TERM', 143, 'before', 42), ('TERM', 143, 'after', 0),
+                ('INT', 130, 'before', 42), ('INT', 130, 'after', 0),
+                ('HUP', 129, 'before', 0), ('HUP', 129, 'after', 42)):
+            with self.subTest(signal=sig, phase=phase, status=status):
+                work = self.root / f'cleanup-{sig}-{phase}-{status}'
                 work.mkdir()
-                record = work / 'record'
-                record.touch()
                 result = subprocess.run(
-                    ['bash', '-c', script, 'bash', str(source), str(status)],
+                    ['env', '--default-signal=' + sig, 'bash', '-c', script, 'bash',
+                     str(source), str(status), phase, sig],
                     cwd=work, start_new_session=True, capture_output=True, timeout=15)
-                self.assertTrue((work / 'fired').is_file(), 'signal did not reach cleanup')
-                self.assertEqual(result.returncode, status, result.stderr)
-                self.assertFalse(record.exists(), 'signal interrupted cleanup')
+                self.assertTrue((work / 'fired').is_file(), 'signal was not sent')
+                gui = handler == 'handle_gui_signal'
+                expected = f'{code}\n' if gui else f'{sig}\n{code}\n'
+                self.assertEqual((work / 'received').read_text(encoding='ascii'), 'cleanup\n' + expected)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (status, b'', b''))
+                if gui:
+                    self.assertTrue((work / 'stopped').is_file(), 'worker shutdown was skipped')
+                self.assertFalse(os.path.lexists(work / 'record'), 'signal interrupted cleanup')
 
     def test_engine_registration_record_ownership(self):
         """Only successful allocations confer cleanup responsibility in either launch mode."""
