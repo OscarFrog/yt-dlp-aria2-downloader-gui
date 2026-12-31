@@ -5530,8 +5530,9 @@ Inject a fresh TERM or HUP during the direct send and check both the
 leader and the descendant, the signal delivered and status 143 or 129.
 A failed descriptor close must not change which targets receive a signal.
 
-After one accepted send, change the next member's session ID and the
-following member's start time between observation and revalidation.
+After one accepted send, deny the next pidfd open. Do not reread that
+member or close the previous descriptor again. Change the next member's
+session ID and the following member's start time during revalidation.
 Keep both values decimal. A change of process state alone must still
 allow the first send. Check each path again after opening its pidfd,
 skip both changed identities and attempt TERM for a later member in a

@@ -721,11 +721,11 @@ class ObservationFailureTests(unittest.TestCase):
 
     def test_session_signal_rechecks_each_member_after_pidfd_open(self):
         module = ProcessTests.supervisor_module()
-        pids = (102, 103, 104, 105)
+        pids = (102, 106, 103, 104, 105)
         paths = [Path(f'/fixture/{pid}/stat') for pid in pids]
-        handles = (912, 913, 914, 915)
+        handles = (912, PermissionError(), 913, 914, 915)
         member = ['S', '101', '101', '101', *(['0'] * 15), '15']
-        # After the first accepted send, one member leaves the session and
+        # After one success, an open fails. Then one member leaves the session and
         # another PID is reused. Both changes leave valid decimal fields.
         moved = [*member[:2], '103', '103', *member[4:]]
         reused = [*member[:19], '16']
@@ -733,9 +733,9 @@ class ObservationFailureTests(unittest.TestCase):
         calls = mock.Mock()
         calls.pidfd_open.side_effect = handles
         # A state change preserves identity. The last send fails, so the
-        # first success must survive both skipped members and the failure.
+        # first success must survive the skipped members and the failure.
         running = ['R', *member[1:]]
-        calls.identity.side_effect = [member, running, member, moved, member, reused, subgroup, subgroup]
+        calls.identity.side_effect = [member, running, member, member, moved, member, reused, subgroup, subgroup]
         calls.pidfd_send_signal.side_effect = [None, ProcessLookupError()]
         with (mock.patch.object(module, 'process_paths', return_value=paths),
               mock.patch.object(module, 'process_stat', calls.identity),
@@ -744,7 +744,10 @@ class ObservationFailureTests(unittest.TestCase):
 
         expected = []
         for pid, path, fd in zip(pids, paths, handles, strict=True):
-            expected.extend((mock.call.identity(path), mock.call.pidfd_open(pid), mock.call.identity(path)))
+            expected.extend((mock.call.identity(path), mock.call.pidfd_open(pid)))
+            if pid == 106:
+                continue
+            expected.append(mock.call.identity(path))
             if pid in (102, 105):
                 expected.append(mock.call.pidfd_send_signal(fd, signal.SIGTERM))
             expected.append(mock.call.close(fd))
