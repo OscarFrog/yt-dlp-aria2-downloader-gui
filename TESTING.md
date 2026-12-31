@@ -2708,13 +2708,19 @@ The automated suite checks, among other things:
 - rejection of raw URL control bytes while preserving Unicode and percent
   escapes; byte-oriented redaction of malformed UTF-8 diagnostic URL tokens;
 - graceful-signal deferral during private result-record creation, including
-  repeated signals and preservation of a replaced record inode;
+  repeated signals and preservation of a replaced record inode. In POSIX
+  mode, replace the external result record with a directory after identifying
+  the file and before opening it. Check deferred TERM, the open error,
+  status 143, intact replacement, no publication and metadata cleanup;
 - HUP/INT/TERM during staging/remux allocation, permissions, identity, descriptor
   and marker registration, with authenticated cleanup before transport starts
   and conservative preservation after acquisition failures or replacement.
   Reject failed or malformed remux allocations and unsafe neighboring files before
   chmod or FFmpeg. Preserve their bytes, identities and the workspace on
   refusal, including a deferred TERM during allocation.
+  In POSIX mode, move the identified remux file and replace it with a directory
+  before opening it. Check deferred HUP, the open error, status 129, the
+  original inode, the replacement directory and the repaired source.
   Directory replacement between descriptor open and path-identity capture must
   not grant deletion authority for metadata, media workspaces or aria2 staging.
   Require the specific identity error and status, a non-symlink directory

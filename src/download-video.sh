@@ -5091,7 +5091,7 @@ remux_hls_result() {
         error 'unable to secure the temporary MKV file.'
         exit 13
     fi
-    if ! exec {HLS_REMUX_FD}<>"${HLS_REMUX_TMP}"; then
+    if ! command exec {HLS_REMUX_FD}<>"${HLS_REMUX_TMP}"; then
         finish_signal_registration
         emit_machine_postprocess error FFmpegVideoRemuxer
         error 'unable to open the temporary MKV file for authenticated remuxing.'
