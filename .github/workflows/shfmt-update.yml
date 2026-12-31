@@ -1158,11 +1158,12 @@ jobs:
           [[ ${SHFMT_VERSION} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           branch="automation/shfmt-v${SHFMT_VERSION}"
 
-          mapfile -t changed_paths < <(git diff --name-only --no-renames)
-          if ((${#changed_paths[@]} == 0)); then
+          diff_names=$(git diff --name-only --no-renames)
+          if [[ -z ${diff_names} ]]; then
             printf 'Error: no validated formatter changes remain for publication.\n' >&2
             exit 65
           fi
+          mapfile -t changed_paths <<<"${diff_names}"
 
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
@@ -1172,6 +1173,11 @@ jobs:
           if git diff --cached --quiet; then
             printf 'Error: validated shfmt changes were not staged.\n' >&2
             exit 65
+          else
+            diff_status=$?
+            if ((diff_status != 1)); then
+              exit "${diff_status}"
+            fi
           fi
 
           git -c core.hooksPath=/dev/null commit \
