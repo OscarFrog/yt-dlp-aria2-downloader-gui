@@ -9505,6 +9505,17 @@ setsid() {
     [[ $case_name != failed ]] || exit 7
     exit 0
 }
+stat() {
+    if [[ $case_name == stat-failed && ${!#} == "$PGID_FILE" ]]; then
+        # A correct byte count cannot override a failed measurement.
+        local size
+        size=$(command stat "$@") || return 1
+        printf '%s\n' "$size" || return 1
+        printf '%s\n' "$size" >>"$OUTPUT_DIR/stat-size"
+        return 1
+    fi
+    command stat "$@"
+}
 wait_for_worker_pgid() { return "$verdict"; }
 stop_worker() {
     local child='' result=0
@@ -9526,6 +9537,7 @@ exit 93
         unconfirmed = (b'error The downloader completed, but the final media file could not be '
                        b'confirmed inside the selected destination folder. '
                        b'Check the destination folder before retrying. The file may already be there.\n')
+        measured = self.root / 'stat-size'
         for case, pgid, status, message in (
             ('valid', 1, 0, f'ok {self.root}/media\n'.encode()),
             ('no-receipt', 1, 1, unconfirmed), ('absent-both', 1, 1, startup),
@@ -9533,9 +9545,11 @@ exit 93
             ('failed', 1, 7, b'error The download process exited during startup with status 7.\n'),
             ('missing', 1, 1, unknown), ('uncertain', 1, 1, startup), ('arte', 1, 1, startup),
             ('absent', 1, 1, startup), ('other', 1, 1, startup), ('extra', 1, 1, startup),
+            ('stat-failed', 1, 1, startup),
             ('timeout', 2, 1, unknown), ('identity', 3, 1, unknown), ('delay', 4, 1, unknown),
         ):
             with self.subTest(case=case):
+                measured.unlink(missing_ok=True)
                 (self.root / 'pgid').unlink(missing_ok=True)
                 (self.root / 'result').unlink(missing_ok=True)
                 process = self.launch(['bash', str(wrapper), str(self.root), case, str(pgid)])
@@ -9544,6 +9558,9 @@ exit 93
                 self.assertEqual((self.root / 'result').exists(), case not in ('no-receipt', 'absent-both'))
                 self.assertEqual((self.root / 'pgid').exists(), case not in ('absent', 'absent-both'))
                 self.assertEqual((self.root / 'media').read_bytes(), b'media')
+                if case == 'stat-failed':
+                    size = (self.root / 'pgid').stat().st_size
+                    self.assertEqual(measured.read_bytes(), f'{size}\n'.encode())
 
     def test_gui_cancellation_follows_the_worker_into_its_session(self):
         # The first shutdown request can arrive while the launch child still

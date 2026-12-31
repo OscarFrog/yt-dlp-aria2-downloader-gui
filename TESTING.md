@@ -5762,6 +5762,8 @@ NUL-bearing record after collecting status zero. With no result record,
 require the final file diagnostic and destination advice for an exact PID
 marker and the startup diagnostic alone if the marker is also missing.
 Check the media bytes in both cases.
+When stat prints the exact marker size but fails, require the startup
+diagnostic and status 1. Check the emitted size against the marker on disk.
 Refuse missing, mismatched or extended PGID records, an unconfirmed stop,
 an absent status, an engine error, a technical startup failure or a pending
 track selection.
