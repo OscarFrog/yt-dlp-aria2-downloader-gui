@@ -5579,6 +5579,7 @@ read() {
 '''
         monitor = r'''
 process_is_running 900001
+process_is_running 900002 12345
 for terminal in Z X; do
     {
         printf '900003 (ui) S\nchild) %s %s 900003 900003' "$terminal" "$BASHPID"
@@ -5586,6 +5587,9 @@ for terminal in Z X; do
         printf ' 12345\n'
     } >900003/stat
     process_is_running 900003 && exit 84
+    [[ $? == 1 ]] || exit 84
+    process_is_running 900003 12345 && exit 84
+    [[ $? == 1 ]] || exit 84
     # Neither a foreign PID nor a bare terminal suffix confirms this worker's exit.
     valid=$(<900003/stat)
     for record in "${valid/#900003/900005}" "${valid##*) }"; do
@@ -6337,6 +6341,18 @@ outcome=retry
 wait_for_download_exit 2
 [[ -z $DOWNLOAD_WORKER_PID && -z $DOWNLOAD_WORKER_START_TIME && -z $DOWNLOAD_WORKER_PGID &&
     $DOWNLOAD_WAITED_STATUS == 0 && $completed_pid == outer ]] || exit 118
+# A live member delays the first wait until a fresh inventory in the same call.
+(
+    DOWNLOAD_WORKER_PID=900004 DOWNLOAD_WORKER_START_TIME=12344 DOWNLOAD_WAITED_STATUS=''
+    outcome=0 inventories=0
+    download_group_has_live_member() {
+        printf 'inventory %s %s\n' "$DOWNLOAD_WORKER_PID" "$DOWNLOAD_WORKER_PGID"
+        (( ++inventories == 1 ))
+    }
+    wait_for_download_exit 2
+    [[ -z $DOWNLOAD_WORKER_PID && -z $DOWNLOAD_WORKER_START_TIME && -z $DOWNLOAD_WORKER_PGID &&
+        $DOWNLOAD_WAITED_STATUS == 0 ]] || exit 119
+)
 # Retain the GUI-owned session across an interrupted wait.
 REUSE_CURRENT_SESSION=true DOWNLOAD_SESSION_ID=700000
 DOWNLOAD_WORKER_PID=900004 DOWNLOAD_WORKER_START_TIME=12344 DOWNLOAD_WAITED_STATUS=''
@@ -6391,8 +6407,16 @@ mv -- 900004 gone
 mv -- 900004 unsearchable
 wait_for_download_exit 1
 [[ -z $DOWNLOAD_WORKER_PID && -z $DOWNLOAD_WORKER_PGID && -z $DOWNLOAD_WAITED_STATUS ]] || exit 101
+# Correct text from a failed lookup must not prove absence.
+python3() { printf 'absent\n'; return "$probe_status"; }
+probe_status=2 result=0
+private_paths_are_absent ./900004 || result=$?
+[[ $result == 1 ]] || exit 120
+probe_status=0
+private_paths_are_absent ./900004
 ''', 'held\nwait interrupted\nheld\nwait foreign\nheld\n'
                  'wait 23\nwait 143\nwait 127\nwait 0\nwait retry\nheld\nwait 0\n'
+                 'inventory 900004 900004\nheld\ninventory 900004 900004\nwait 0\n'
                  'wait interrupted\nheld\nwait 23\n'
                  'wait unavailable\nheld\nwait unavailable\nwait unavailable\nheld\n'
                  'held\nwait unavailable\n'),

@@ -1240,8 +1240,7 @@ process_is_running() {
         [[ ${expected_start} =~ ^[1-9][0-9]*$ ]] || return 0
         return 2
     fi
-    [[ ${fields[0]} != Z && ${fields[0]} != X ]] || return 1
-    return 0
+    [[ ${fields[0]} != Z && ${fields[0]} != X ]]
 }
 
 process_is_session_group_leader() {
@@ -1647,7 +1646,7 @@ cleanup_download_registration_files() {
 wait_for_download_exit() {
     local attempts=$1
     local attempt
-    local worker_alive worker_replaced group_alive
+    local keep_tracking worker_replaced
     local completed_pid wait_status
 
     for ((attempt = 0; attempt < attempts; attempt++)); do
@@ -1656,9 +1655,8 @@ wait_for_download_exit() {
             # Keep escalation active without resetting its original deadline.
             signal_download_worker KILL
         fi
-        worker_alive=false
+        keep_tracking=false
         worker_replaced=false
-        group_alive=false
 
         if [[ -n ${DOWNLOAD_WORKER_PID} ]]; then
             # Never explicitly reap an observable leader while its authenticated
@@ -1668,13 +1666,13 @@ wait_for_download_exit() {
             # wait safe while the child is alive and has not called setsid.
             # shellcheck disable=SC2310 # A live worker vetoes collection independently.
             if process_is_running "${DOWNLOAD_WORKER_PID}" "${DOWNLOAD_WORKER_START_TIME}"; then
-                worker_alive=true
+                keep_tracking=true
             elif (($? == 2)); then
                 worker_replaced=true
             fi
         fi
 
-        if [[ ${worker_alive} != true && -z ${DOWNLOAD_WORKER_PGID} &&
+        if [[ ${keep_tracking} != true && -z ${DOWNLOAD_WORKER_PGID} &&
             -n ${DOWNLOAD_WORKER_PID} && ${REUSE_CURRENT_SESSION} != true ]]; then
             # In standalone no-fork topology, $! is the future session leader.
             # It may die after forking but before readiness adoption. Keep its
@@ -1683,20 +1681,19 @@ wait_for_download_exit() {
             DOWNLOAD_WORKER_PGID_START_TIME=''
         fi
 
-        if [[ ${worker_alive} != true && (-n ${DOWNLOAD_SESSION_ID} || -n ${DOWNLOAD_WORKER_PGID}) ]]; then
+        if [[ ${keep_tracking} != true && (-n ${DOWNLOAD_SESSION_ID} || -n ${DOWNLOAD_WORKER_PGID}) ]]; then
             # A live member vetoes cleanup in either mode. Only a separate
             # worker group also needs a current leader or confirmed absence.
             # shellcheck disable=SC2310 # Presence does not authorize signaling.
             if download_group_has_live_member; then
-                group_alive=true
+                keep_tracking=true
             elif [[ -n ${DOWNLOAD_WORKER_PGID} ]] \
                 && ! download_group_is_current && ! download_group_is_absent; then
-                group_alive=true
+                keep_tracking=true
             fi
         fi
 
-        if [[ ${worker_alive} != true && ${group_alive} != true &&
-            -n ${DOWNLOAD_WORKER_PID} ]]; then
+        if [[ ${keep_tracking} != true && -n ${DOWNLOAD_WORKER_PID} ]]; then
             # A trapped signal can interrupt wait with the same status as a
             # terminated child. Keep the session for the next inventory too.
             wait_status=0
@@ -1706,16 +1703,16 @@ wait_for_download_exit() {
                     DOWNLOAD_WAITED_STATUS=${wait_status}
                 fi
             elif [[ -v completed_pid ]] || ((wait_status != 127)); then
-                worker_alive=true
+                keep_tracking=true
             elif [[ ${worker_replaced} != true ]]; then
                 # Without a result or a proven replacement, confirm absence and
                 # leave the caller's internal failure or cancellation intact.
                 # shellcheck disable=SC2310 # Uncertain absence retains tracking.
-                private_paths_are_absent "/proc/${DOWNLOAD_WORKER_PID}" || worker_alive=true
+                private_paths_are_absent "/proc/${DOWNLOAD_WORKER_PID}" || keep_tracking=true
             fi
         fi
 
-        if [[ ${worker_alive} == false && ${group_alive} == false ]]; then
+        if [[ ${keep_tracking} == false ]]; then
             DOWNLOAD_SESSION_ID=''
             DOWNLOAD_WORKER_PGID=''
             DOWNLOAD_WORKER_PGID_START_TIME=''
@@ -2182,7 +2179,7 @@ PY_YTDLP_DIAGNOSTICS
 private_paths_are_absent() {
     (($# > 0)) || return 2
     local result=''
-    if ! result=$(
+    result=$(
         python3 -I -S -B - "$@" <<'PY_PRIVATE_ABSENCE'
 import os
 import sys
@@ -2197,9 +2194,7 @@ for path in sys.argv[1:]:
     raise SystemExit(1)
 print("absent")
 PY_PRIVATE_ABSENCE
-    ); then
-        return 1
-    fi
+    ) || return 1
     [[ ${result} == absent ]]
 }
 

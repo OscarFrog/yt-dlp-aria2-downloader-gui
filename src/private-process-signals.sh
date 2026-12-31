@@ -11,7 +11,7 @@
 process_directory_is_absent() {
     (($# == 1)) || return 1
     local absent=''
-    if ! absent=$(
+    absent=$(
         python3 -I -S -B - "$1" 2>/dev/null <<'PY_PROCESS_ABSENCE'
 import os
 import sys
@@ -23,9 +23,7 @@ except FileNotFoundError:
 except OSError:
     raise SystemExit(1) from None
 PY_PROCESS_ABSENCE
-    ); then
-        return 1
-    fi
+    ) || return 1
     [[ ${absent} == 1 ]]
 }
 
