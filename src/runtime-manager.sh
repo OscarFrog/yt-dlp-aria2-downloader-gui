@@ -57,10 +57,10 @@ declare -A RUNTIME_TEMP_FDS=()
 declare -A RUNTIME_TEMP_KINDS=()
 
 request_runtime_shutdown() {
-    local requested_status=$1
-
+    # A nested trap must let the first handler record its status and finish.
+    [[ ${FUNCNAME[1]-} != "${FUNCNAME[0]}" ]] || return 0
     if [[ -z ${RUNTIME_REQUESTED_EXIT_STATUS} ]]; then
-        RUNTIME_REQUESTED_EXIT_STATUS=${requested_status}
+        RUNTIME_REQUESTED_EXIT_STATUS=$1
     fi
     [[ ${RUNTIME_TEMP_REGISTRATION_ACTIVE} == true ]] && return 0
     # A second signal inside EXIT must not skip the three slots and unlock.

@@ -213,20 +213,17 @@ cancel_registered_installer_helper() {
 }
 
 request_installer_shutdown() {
-    local signal_name=$1
-    local exit_status=$2
-
-    # The first request owns the conventional status. Repeated catchable
-    # signals remain ignored while the Python helper completes its rollback.
-    if [[ -n ${INSTALLER_REQUESTED_EXIT_STATUS} ]]; then
+    # A nested trap must let the first handler record its status and
+    # request cancellation exactly once.
+    if [[ ${FUNCNAME[1]-} == "${FUNCNAME[0]}" || -n ${INSTALLER_REQUESTED_EXIT_STATUS} ]]; then
         return 0
     fi
-    INSTALLER_REQUESTED_EXIT_STATUS=${exit_status}
+    INSTALLER_REQUESTED_EXIT_STATUS=$2
 
     case ${INSTALLER_HELPER_PHASE} in
-        starting) INSTALLER_DEFERRED_SIGNAL=${signal_name} ;;
+        starting) INSTALLER_DEFERRED_SIGNAL=$1 ;;
         waiting) cancel_registered_installer_helper ;;
-        *) exit "${exit_status}" ;;
+        *) exit "${INSTALLER_REQUESTED_EXIT_STATUS}" ;;
     esac
 }
 

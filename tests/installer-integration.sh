@@ -2982,6 +2982,20 @@ with tempfile.TemporaryDirectory(dir=sys.argv[2]) as work:
         request_installer_shutdown HUP 129
         ((stops == 1)) || exit 84
     fi
+    if [[ $scenario == nested-* ]]; then
+        # A trap can interrupt the first handler on either side of its guard.
+        local nested=false
+        declare -ft request_installer_shutdown
+        trap 'if [[ ${FUNCNAME[0]-} == request_installer_shutdown && $nested == false &&
+                    ($scenario == nested-entry || $BASH_COMMAND == INSTALLER_REQUESTED_EXIT_STATUS=*) ]]; then
+            nested=true
+            request_installer_shutdown TERM 143
+            [[ -z $INSTALLER_REQUESTED_EXIT_STATUS && $stops == 0 ]] || exit 89
+        fi' DEBUG
+        request_installer_shutdown HUP 129
+        trap - DEBUG
+        [[ $nested == true ]] || exit 87
+    fi
     if [[ $scenario == starting || $scenario == waiting ]]; then request_installer_shutdown TERM 143; fi
 ''' + waiting + r'''
 terminate_installer_helper_if_child() {
@@ -2996,12 +3010,14 @@ wait() {
         collected:1) printf -v "$2" '%s' "$3"; return 127 ;;
         missing:1) return 127 ;;
         interrupted:1) INSTALLER_REQUESTED_EXIT_STATUS=143; return 143 ;;
-        starting:1 | waiting:1) ((stops == 1)) || exit 86; printf -v "$2" '%s' "$3"; return 143 ;;
+        starting:1 | waiting:1 | nested-*:1) ((stops == 1)) || exit 86; printf -v "$2" '%s' "$3"; return 143 ;;
         interrupted:2) printf -v "$2" '%s' "$3"; return 137 ;;
         *) exit 82 ;;
     esac
 }
-for scenario in collected missing interrupted starting waiting; do
+# Check the initial state before resetting it for each simulated launch.
+[[ -v INSTALLER_REQUESTED_EXIT_STATUS && -z $INSTALLER_REQUESTED_EXIT_STATUS ]] || exit 88
+for scenario in collected missing interrupted starting waiting nested-entry nested-write; do
     calls=0 stops=0 status=0 INSTALLER_REQUESTED_EXIT_STATUS='' INSTALLER_DEFERRED_SIGNAL=''
     run_private_launcher_helper uninstall || status=$?
     [[ -z $INSTALLER_HELPER_PID && $INSTALLER_HELPER_PHASE == idle ]] || exit 83
@@ -3010,7 +3026,8 @@ done
 '''
     result = subprocess.run(["bash", "-s"], cwd=work, input=actor.encode("utf-8"), capture_output=True, timeout=5)
     if (result.returncode, result.stdout, result.stderr) != (
-            0, b"collected 1 1 0\nmissing 1 1 0\ninterrupted 2 143 0\nstarting 1 129 1\nwaiting 1 129 1\n",
+            0, b"collected 1 1 0\nmissing 1 1 0\ninterrupted 2 143 0\nstarting 1 129 1\nwaiting 1 129 1\n"
+            b"nested-entry 1 129 1\nnested-write 1 129 1\n",
             b"missing Error: unable to collect the launcher helper status.\n"):
         raise RuntimeError(("helper collection", result))
 

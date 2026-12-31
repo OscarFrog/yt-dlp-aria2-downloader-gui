@@ -169,6 +169,9 @@ Once the helper has started and cancellation is pending, the wrapper
 ignores further HUP, INT and TERM while checking identity and starting
 the sender. The sender inherits this protection from creation. The wrapper
 restores its handlers even when the identity check refuses delivery.
+A signal that interrupts the first handler before it records the status
+leaves that handler in control. Later requests cannot change the status
+or start a second cancellation.
 During registration the first signal is deferred. The wrapper disables
 inherited job control locally before starting the helper. Otherwise Bash
 can report a stop status even with `wait -f` when the helper resumes and
@@ -835,15 +838,15 @@ writers.
 Standalone engine commands use a dedicated session and authenticated sentinel;
 GUI-owned engine wrappers reuse the GUI worker session. Timed commands have the
 separately supervised private sessions described below. Child registration is
-signal-atomic. In
-autonomous mode, job control remains disabled and an outer `env` ignores HUP,
-INT, and TERM until the no-fork `setsid --wait` process has become the new
-session leader; an inner `env` then restores default dispositions before the
-worker command is exposed as ready. In GUI-owned-session mode, readiness is
-likewise published only after default dispositions are restored. The critical
-section remains active until that readiness marker or PGID is published, so the
-first signal cannot disappear in the fork/exec window; a repeated outer shutdown
-request selects escalation while retaining the first requested status.
+signal-atomic. In autonomous mode, job control remains disabled and an outer
+`env` ignores HUP, INT, and TERM until the no-fork `setsid --wait` process
+becomes the new session leader. An inner `env` then restores default signal
+dispositions before the worker command is exposed as ready. In GUI-owned-session
+mode, readiness is likewise published only after default dispositions are
+restored. The critical section ends when the engine confirms the readiness
+marker or PGID, or when registration fails. This protects the first shutdown
+request during fork and exec. A repeated request triggers escalation and
+ends the registration wait while preserving the first requested status.
 This status also survives a later registration section. A second signal
 during URL batch removal after the worker has been reaped cannot replace
 the transfer's cancellation status, even when removal fails.
