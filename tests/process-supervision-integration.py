@@ -8592,6 +8592,11 @@ mapfile() {
                 task_stat[0]=${task_stat[0]/#900000001/900000002}
                 printf '%s' "$scenario" >injected || exit 107
                 ;;
+            leader-ticks:2)
+                [[ ${task_stat[0]} == '900000001 '*$' 12345\n' ]] || exit 124
+                task_stat[0]=${task_stat[0]/%$' 12345\n'/$' 12346\n'}
+                printf '%s' "$scenario" >injected || exit 125
+                ;;
             task-read:0|leader-read:2|leader-short:2)
                 [[ ${task_stat[0]} == *$' 12345\n' ]] || exit 100
                 printf '%s' "$scenario" >injected || exit 101
@@ -8625,6 +8630,25 @@ read() {
     if [[ ${*: -1} == fields ]]; then
         # A single zombie task is read twice, then the leader is revalidated.
         ((task_reads += 1))
+        # Change only the start ticks or only the PID between complete inventories.
+        case "$scenario:$task_reads" in
+            reused-member:3|other-member:3)
+                [[ $pid == 900000001 && $observation == 1 && ${fields[19]} == 12345 ]] || exit 115
+                if [[ $scenario == reused-member ]]; then
+                    write_state 900000001 Z fixture "$fixture_session" 12346 12346 || exit 116
+                else
+                    mv -T -- 900000001 departed || exit 117
+                    write_state 900000002 Z || exit 118
+                fi
+                ;;
+            reused-member:6|other-member:6)
+                # A failed read could otherwise retain the group before the comparison.
+                [[ $observation == 2 ]] || exit 119
+                [[ $scenario:$pid:${fields[19]} == reused-member:900000001:12346 ||
+                    $scenario:$pid:${fields[19]} == other-member:900000002:12345 ]] || exit 120
+                printf '%s' "$scenario" >injected || exit 121
+                ;;
+        esac
         if [[ $scenario == lost-tasks && $task_reads == 1 ]]; then
             shopt -s failglob
             mv 900000001/task departed-tasks || exit 95
@@ -8700,7 +8724,7 @@ printf '%s\n' "$status"
             self.assertEqual(probe.count('for observation in 1 2; do'), 1)
             faults = ('split', 'task-split', 'leader-split', 'short', 'short-task', 'live-task',
                       'task-read', 'leader-read', 'leader-short', 'member-pid', 'misplaced-row', 'task-pid', 'leader-pid',
-                      'member-ticks', 'task-ticks', 'changed-ticks',
+                      'member-ticks', 'task-ticks', 'changed-ticks', 'leader-ticks', 'reused-member', 'other-member',
                       'bad-sid', 'negative-sid', 'padded-sid', 'double-zero-sid', 'missing-tasks', 'lost-tasks')
             foreign = ('foreign', 'foreign-zero', 'foreign-ticks', 'foreign-zero-ticks')
             lookups = ('open-loop', 'open-gone', 'read-loop', 'read-gone')

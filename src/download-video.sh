@@ -1315,16 +1315,16 @@ download_group_has_live_member() {
             fi
         done
         [[ ${inventory_self_seen} == true ]] || return 0
-        if [[ ${observation} == 2 && ${members} != "${previous_members}" ]]; then
+        if [[ ${observation} == 1 ]]; then
+            previous_members=${members}
+        elif [[ ${members} != "${previous_members}" ]]; then
             return 0
         fi
-        previous_members=${members}
     done
     return 1
 }
 
 download_group_is_absent() {
-    [[ ${DOWNLOAD_WORKER_PGID} =~ ^[1-9][0-9]*$ ]] || return 1
     process_group_is_absent "${DOWNLOAD_WORKER_PGID}"
 }
 
@@ -1406,7 +1406,6 @@ recover_download_pgid() {
             else
                 expected_parent=${DOWNLOAD_WORKER_PID}
             fi
-            candidate_start_time=''
             # shellcheck disable=SC2310 # Failure rejects an unauthenticated PGID.
             if process_is_session_group_leader \
                 "${candidate}" "${expected_parent}" \
@@ -1528,7 +1527,6 @@ signal_download_worker() {
         # leader before marker publication. Use that identity only for urgent
         # signaling: readiness must still wait until the inner env has restored
         # default dispositions and the worker has published its marker.
-        candidate_start_time=''
         # shellcheck disable=SC2310 # Failure leaves discovery to the PGID record.
         if [[ -n ${DOWNLOAD_WORKER_PID} ]] \
             && process_is_session_group_leader \
@@ -1965,11 +1963,11 @@ except OSError:
                     done
                     [[ ${inventory_self_seen} == true ]] || group_member_alive=true
                     [[ ${group_member_alive} == false ]] || break
-                    if [[ ${observation} == 2 && ${members} != "${previous_members}" ]]; then
+                    if [[ ${observation} == 1 ]]; then
+                        previous_members=${members}
+                    elif [[ ${members} != "${previous_members}" ]]; then
                         group_member_alive=true
-                        break
                     fi
-                    previous_members=${members}
                 done
                 [[ ${group_member_alive} == true ]] || break
                 # This separate shell uses errexit. A timer fault must not
