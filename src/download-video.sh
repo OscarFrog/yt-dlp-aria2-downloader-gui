@@ -1405,7 +1405,6 @@ recover_download_pgid() {
             else
                 expected_parent=${DOWNLOAD_WORKER_PID}
             fi
-            candidate_start_time=''
             # shellcheck disable=SC2310 # Failure rejects an unauthenticated PGID.
             if process_is_session_group_leader \
                 "${candidate}" "${expected_parent}" \
@@ -1527,7 +1526,6 @@ signal_download_worker() {
         # leader before marker publication. Use that identity only for urgent
         # signaling: readiness must still wait until the inner env has restored
         # default dispositions and the worker has published its marker.
-        candidate_start_time=''
         # shellcheck disable=SC2310 # Failure leaves discovery to the PGID record.
         if [[ -n ${DOWNLOAD_WORKER_PID} ]] \
             && process_is_session_group_leader \
