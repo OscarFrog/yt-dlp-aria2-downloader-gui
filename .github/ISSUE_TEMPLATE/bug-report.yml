@@ -16,8 +16,13 @@ body:
     id: version
     attributes:
       label: Application version
-      description: Include the version and, for a Git checkout, the commit if known.
-      placeholder: Output of yt-dlp-aria2-downloader --version or ./src/download-video.sh --version
+      description: |
+        Include the Git commit if known. Choose the command for your installation.
+
+        - For an RPM installation, run `yt-dlp-aria2-downloader --version`.
+        - From an extracted ZIP with the script at the top level, run `./download-video.sh --version`.
+        - From the root of a Git checkout or ZIP with a `src/` directory, run `./src/download-video.sh --version`.
+      placeholder: Version and optional Git commit
     validations:
       required: true
 
@@ -38,7 +43,7 @@ body:
     attributes:
       label: Environment
       description: Fedora 45 edition and kernel, desktop if relevant, GUI or terminal, and relevant tool versions if known. Omit usernames and hostnames.
-      placeholder: Distribution; desktop; GUI or terminal; relevant dependency versions.
+      placeholder: Fedora edition and kernel version, desktop, GUI or terminal, relevant tool versions.
     validations:
       required: true
 
@@ -75,6 +80,7 @@ body:
     attributes:
       label: Reviewed diagnostic excerpt (optional)
       description: Paste only the relevant excerpt after removing secrets, private URLs, personal paths, titles and other personal data. Do not paste an unredacted log.
+      placeholder: Could not open [file name removed] in [local path removed].
       render: text
 
   - type: checkboxes
