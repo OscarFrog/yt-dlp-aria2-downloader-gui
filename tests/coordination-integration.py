@@ -2628,19 +2628,28 @@ reply=$1
 code=$2
 fault=$3
 if [[ -n $fault ]]; then
+    TEMP_DIR=$PWD/session STATE_DIR=$PWD/state LOG_TIMESTAMP=20260920-120000
+    LOG_FILE=$TEMP_DIR/live
     rm() {
-        if [[ $# == 3 && $1 == -f && $2 == -- && $3 == "$PWD/live" ]]; then
+        if [[ $# == 3 && $1 == -f && $2 == -- && $3 == "$PWD/session/live" ]]; then
             printf 'refuse\n'
             return 1
         fi
         command rm "$@"
     }
-    retain_sanitized_log() { :; }
+else
+    validated_retained_log_path() { printf -v "$1" '%s' retained; }
+    show_error_with_log() {
+        [[ $1 == 'Interface error' && $2 == 'The file was saved, but the completion dialog timed out.' ]] || exit 82
+        printf 'timeout\n'
+    }
 fi
 exec_zenity() {
     [[ $1 == --question ]] || return 81
     if [[ -e answered ]]; then
-        printf 'close\n' >&3
+        [[ $2 == '--title=Cleanup warning' && $5 == '--ok-label=View log' &&
+            $3 == '--text=The download completed, but its private live diagnostic log could not be deleted.'$'\n\n'* ]] || exit 85
+        printf 'warning\n' >&3
         return 1
     fi
     for argument in "$@"; do
@@ -2656,23 +2665,13 @@ exec_zenity() {
     fi
     return "$code"
 }
-validated_retained_log_path() { printf -v "$1" '%s' retained; }
-show_error_with_log() {
-    if [[ $1 == 'Cleanup warning' ]]; then
-        [[ $2 == 'The download completed, but its private live diagnostic log could not be deleted.' ]] || exit 85
-        ZENITY_STATUS=1
-        printf 'warning\n'
-        return
-    fi
-    [[ $1 == 'Interface error' && $2 == 'The file was saved, but the completion dialog timed out.' ]] || exit 82
-    printf 'timeout\n'
-}
 show_zenity_error() {
     [[ $ZENITY_STATUS == 70 && $1 == 'The file was saved, but Zenity could not display the completion dialog.' ]] || exit 83
     [[ $ZENITY_ERROR == 'synthetic diagnostic' ]] || exit 84
     printf 'error\n'
 }
-show_success_dialog /synthetic/completed
+export DIALOG_PID=$BASHPID
+show_success_dialog "$PWD/saved/media"
 wait
 '''
         cases = [(0, '', 'open\n'), (1, '', ''), (0, 'Unknown', ''), (1, 'Unknown', '')]
@@ -2680,24 +2679,58 @@ wait
             cases.extend(((0, reply, accepted), (1, reply, accepted), (5, reply, 'timeout\n'), (42, reply, 'error\n'),
                           (0, reply.lower(), ''), (1, reply.lower(), '')))
         scenarios = [(*case, '') for case in cases]
-        scenarios.append((0, '', 'refuse\nwarning\nopen\n', 'cleanup'))
+        scenarios.extend((
+            (0, '', 'refuse\nwarning\nopen\n', 'cleanup'),
+            (1, '', 'refuse\nwarning\n', 'cleanup'),
+            (1, 'New download', 'refuse\nwarning\nrestart\n', 'cleanup'),
+        ))
         buttons = b'--extra-button=New download\n--ok-label=Open folder\n--cancel-label=Close\n'
         for code, reply, expected, fault in scenarios:
             with self.subTest(reply=reply, code=code, fault=fault), tempfile.TemporaryDirectory() as work:
-                root = Path(work)
-                (root / 'live').write_bytes(b'synthetic log')
-                (root / 'restart').write_text("printf 'restart\\n'\n", encoding='ascii')
+                root = Path(work).resolve()
+                session = root
+                state = root / 'state'
+                if fault:
+                    session = root / 'session'
+                    session.mkdir(mode=0o700)
+                    state.mkdir(mode=0o700)
+                    media = root / 'saved' / 'media'
+                    media.parent.mkdir()
+                    media.write_bytes(b'complete')
+                data = b'synthetic log https://example.invalid/video\n'
+                (session / 'live').write_bytes(data)
+                (root / 'restart').write_text(
+                    '[[ $BASHPID == "$DIALOG_PID" && ! -e session && ! -L session ]] || exit 86\n'
+                    "printf 'restart\\n'\n", encoding='ascii')
                 options = ['-O', 'nocasematch'] if reply in ('view log', 'new download') else []
                 result = subprocess.run(['bash', *options, '-s', '--', reply, str(code), fault], cwd=root,
                                         input=actor.encode('utf-8'),
                                         capture_output=True, timeout=10, check=False)
                 self.assertEqual((result.returncode, result.stderr), (0, b''))
-                keep_log = bool(fault) or code in (5, 42)
-                self.assertEqual((result.stdout, sorted(item.name for item in root.iterdir())),
-                                 (buttons + f'reply {code} {reply}\n{expected}'.encode('ascii'),
-                                  ['answered', 'live', 'restart'] if keep_log else ['answered', 'restart']))
-                if keep_log:
-                    self.assertEqual((root / 'live').read_bytes(), b'synthetic log')
+                self.assertEqual(result.stdout, buttons + f'reply {code} {reply}\n{expected}'.encode('ascii'))
+                entries = {'answered', 'restart'}
+                if fault:
+                    self.assertEqual(list(media.parent.iterdir()), [media])
+                    self.assertEqual(media.read_bytes(), b'complete')
+                    entries.update(('saved', 'state'))
+                    log, = state.iterdir()
+                    self.assertRegex(log.name, r'^download-20260920-120000-[a-zA-Z0-9]{8}\.log\Z')
+                    info = log.lstat()
+                    self.assertTrue(stat.S_ISREG(info.st_mode))
+                    self.assertEqual((stat.S_IMODE(info.st_mode), info.st_uid), (0o600, os.geteuid()))
+                    rule = b'=' * 60
+                    self.assertEqual(log.read_bytes(), b'\n'.join((
+                        b'synthetic log [REDACTED_URL]', b'', rule, b'Diagnostic log information', rule,
+                        b'Log file name: ' + os.fsencode(log.name), b'Log full path: ' + os.fsencode(log), rule, b'',
+                    )))
+                    if reply != 'New download':
+                        entries.add('session')
+                        self.assertEqual(list(session.iterdir()), [session / 'live'])
+                        self.assertEqual((session / 'live').read_bytes(), data)
+                elif code in (5, 42):
+                    entries.add('live')
+                    self.assertEqual((root / 'live').read_bytes(), data)
+                self.assertEqual(set(os.listdir(root)), entries)
 
     def test_refused_restart_keeps_saved_media_and_cleanup_status(self):
         actor = gui_dialog_functions() + r'''
