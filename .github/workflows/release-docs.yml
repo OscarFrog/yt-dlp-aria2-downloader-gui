@@ -157,7 +157,8 @@ jobs:
           python3 -B scripts/release/update-published-version.py "${version}"
           printf 'version=%s\n' "${version}" >>"${GITHUB_OUTPUT}"
           # An idempotent update produces no source commit.
-          if [[ -z $(git diff --name-only --no-renames) ]]; then
+          changed=$(git diff --name-only --no-renames)
+          if [[ -z ${changed} ]]; then
             python3 -B scripts/release/update-published-version.py --check "${version}"
             printf '%s\n' 'update=false' >>"${GITHUB_OUTPUT}"
             printf '%s\n' 'Published release documentation already matches the release.'

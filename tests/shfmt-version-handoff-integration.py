@@ -256,6 +256,45 @@ class ShfmtVersionHandoffTests(unittest.TestCase):
         self.assertEqual(self.git(self.seed, "ls-remote", "--heads", "origin", "refs/heads/main").stdout.split()[0],
                          self.base_sha)
 
+    def assert_diff_failures_stop_publication(self, publisher):
+        self.env.update(TEST_REAL_GIT=shutil.which("git"), TEST_PIN_PATH=PIN_PATH)
+        wrapper = self.bin / "git"
+        wrapper.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [[ $* == "$TEST_DIFF" ]]; then\n'
+            '    [[ $2 != --name-only ]] || echo "$TEST_PIN_PATH"\n'
+            '    echo "controlled diff failure" >&2\n'
+            '    exit 128\n'
+            'fi\n'
+            'case " $* " in *" commit "*|*" push "*) exit 99;; esac\n'
+            'exec "$TEST_REAL_GIT" "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o755)
+        for name, command in (("partial", "diff --name-only --no-renames"), ("index", "diff --cached --quiet")):
+            with self.subTest(command=command):
+                checkout = self.base_dir / name
+                shutil.copytree(publisher, checkout)
+                self.env["TEST_DIFF"] = command
+                result = self.run_step("Create or update reviewed shfmt branch", checkout, success=False)
+                self.assertEqual(result.returncode, 128, result.stderr)
+                self.assertIn("controlled diff failure", result.stderr.splitlines())
+                self.assertEqual(self.git(checkout, "rev-parse", "HEAD").stdout.strip(), self.base_sha)
+        wrapper.unlink()
+
+    def test_publication_commits_every_validated_path(self):
+        self.prepare()
+        reformatted = next(path for path in SHELL_PATHS if path.endswith("install-fedora.sh"))
+        source = self.seed / reformatted
+        text = source.read_text(encoding="utf-8")
+        self.assertEqual(text.count("\numask 022\n"), 1)
+        source.write_text(text.replace("\numask 022\n", "\numask  022\n"), encoding="utf-8")
+        self.verify()
+        publisher = self.publish_checkout()
+        self.assert_diff_failures_stop_publication(publisher)
+        self.run_step("Create or update reviewed shfmt branch", publisher)
+        committed = self.git(publisher, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").stdout
+        self.assertEqual(committed.splitlines(), sorted((PIN_PATH, reformatted)))
+        self.assertEqual(self.git(publisher, "status", "--short").stdout, "")
+
     def test_candidate_runtime_change_is_rejected_before_mock_docker(self):
         self.prepare()
         with (self.seed / "src/download-video.sh").open("a") as output:

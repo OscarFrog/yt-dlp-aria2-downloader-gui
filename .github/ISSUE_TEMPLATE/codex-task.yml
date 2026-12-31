@@ -8,7 +8,8 @@ body:
     attributes:
       value: |
         Provide the contract Codex should satisfy. Do not include secrets,
-        credentials, private media URLs, cookies, or headers.
+        cookies, tokens, credentials, authentication headers, private media URLs,
+        personal data or unredacted logs.
         Permanent conventions and validation live in AGENTS.md and TESTING.md;
         only describe task-specific requirements here.
 
@@ -25,8 +26,10 @@ body:
     id: observed_behavior
     attributes:
       label: Observed behavior and evidence
-      description: Include reproducible symptoms, logs with secrets removed, or relevant context.
-      placeholder: What happens now, and how can it be reproduced?
+      description: Include reproducible symptoms, relevant context or a short log excerpt with secrets and personal data removed.
+      placeholder: |
+        What happened and how can it be reproduced?
+        A redacted log line might say "Download failed for [URL removed]."
 
   - type: textarea
     id: acceptance_criteria
@@ -66,8 +69,8 @@ body:
       label: Expected validation
       description: Optional task-specific validation beyond the permanent TESTING.md contract.
       placeholder: |
-        ./tests/run-all.sh --fast --jobs 4
-        ./tests/run-all.sh --full --jobs 4
+        For an engine change, check the affected behavior with
+        ./tests/mock-integration.sh --group engine
     validations:
       required: false
 

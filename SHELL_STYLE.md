@@ -276,11 +276,11 @@ The repository's `.editorconfig` mirrors these settings for editors, but the
 validation scripts pass the canonical flags explicitly so CI does not depend on
 editor behavior.
 
-The canonical flags currently appear in both
-`scripts/check-shell-format.sh` and `scripts/format-shell.sh`. They must remain
-identical. Any formatting-policy change must update those scripts,
-`.editorconfig`, this policy, and the corresponding static validation in the
-same change.
+The canonical flags appear in `scripts/check-shell-format.sh`,
+`scripts/format-shell.sh` and two steps of
+`.github/workflows/shfmt-update.yml`. They must remain identical. Any
+formatting-policy change must update those files, `.editorconfig`, this
+policy and the corresponding static validation in the same change.
 
 Check formatting without changing files:
 
@@ -399,7 +399,7 @@ When modifying shell code:
 2. apply canonical formatting;
 3. inspect the diff so formatting does not hide unintended behavior changes;
 4. run the non-mutating formatting check;
-5. run the repository validation suite;
+5. follow [Validation discipline](AGENTS.md#validation-discipline) for the required checks.
 6. review failures instead of weakening the checks merely to obtain green CI.
 
 Avoid unrelated whole-file or repository-wide formatting churn unless the task

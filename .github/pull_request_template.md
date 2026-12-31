@@ -21,7 +21,7 @@ Commands and qualifications actually executed:
 
 Checks not run, with the reason:
 
-- None.
+- List each applicable check you skipped and explain why. If you ran them all, say so.
 
 ## External mutation authority
 
@@ -32,11 +32,11 @@ Authority granted by the task:
 External mutations actually performed (pushes, merges, tags, releases,
 publications, workflow dispatches, repository settings, or secrets):
 
-- None.
+- List each external action you took, including any branch push. If you took none, say so.
 
 ## Repository coherence
 
-- [ ] Source versions are coherent; ordinary pushes need no bump, and published-asset references remain accurate (or explicitly prepared for a future release).
+- [ ] Source versions are coherent. Ordinary pushes need no bump. Published-asset references still point to the latest verified immutable release.
 - [ ] The diff contains no unrelated changes.
 - [ ] Focused regression coverage matches the changed contract.
 - [ ] `./tests/run-all.sh --full --jobs 4` passed, or the limitation is stated above.
