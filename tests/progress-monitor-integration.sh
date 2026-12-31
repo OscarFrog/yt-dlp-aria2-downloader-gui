@@ -2070,7 +2070,10 @@ test_monitor_multistream_unicode_plan() {
     assert_file_has_no_line "${CAPTURE_FILE}" '100' \
         'a completed four-stream transfer is not publication'
     assert_percentages_never_decrease "${CAPTURE_FILE}" 'four-stream Unicode plan'
+    printf '%s\n' '[#a 1B/1B(100%)]' >>"${LOG_FILE}"
     finish_success '/tmp/arte-four-streams-unicode.mkv'
+    assert_file_has_line "${CAPTURE_FILE}" '# Downloading item 1/4 - 100% (aria2c)' \
+        'a new GID falls back to the first free completed item'
 
     start_scenario arte-invalid-multistream-plan video
     printf '%s\n' \

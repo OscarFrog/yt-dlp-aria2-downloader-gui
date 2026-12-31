@@ -117,7 +117,7 @@ private_directory_chain_is_safe() {
             return 1
         fi
 
-        [[ -n ${remainder} ]] || break
+        [[ -n ${remainder} ]] || return 0
         if [[ ${remainder} == */* ]]; then
             component=${remainder%%/*}
             remainder=${remainder#*/}
@@ -128,8 +128,6 @@ private_directory_chain_is_safe() {
         [[ -n ${component} ]] || return 1
         current_path="${current_path%/}/${component}"
     done
-
-    return 0
 }
 
 # Match ASCII controls and the UTF-8 encoding of C1 controls independently

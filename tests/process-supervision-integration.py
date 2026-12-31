@@ -11158,14 +11158,39 @@ main
                 else:
                     self.assertFalse((work / 'pending').exists())
 
-    def test_gui_signal_before_cleanup_call(self):
+    def signal_before_cleanup_source(self, program):
         """EXIT cannot start again if TERM interrupts it before the cleanup call."""
-        source = self.root / 'gui-functions.sh'
-        body = self.source_without_main('download-video-gui.sh')
+        source = self.root / 'functions.sh'
+        body = self.source_without_main(program)
         entry = '    trap cleanup EXIT\n'
         self.assertEqual(body.count(entry), 1)
         inject = '    trap \'builtin kill -TERM "$BASHPID"; cleanup\' EXIT\n'
         source.write_text(body.replace(entry, inject), encoding='utf-8')
+        return source
+
+    def test_engine_signal_before_cleanup_call(self):
+        source = self.signal_before_cleanup_source('download-video.sh')
+        record = self.root / 'record'
+        pending = self.root / 'record.tmp'
+        record.touch(exist_ok=False)
+        pending.touch(exist_ok=False)
+        script = r'''
+source "$1"
+parse_arguments() {
+    DOWNLOAD_PGID_FILE=record
+    exit 42
+}
+main
+'''
+        result = subprocess.run(
+            ['env', '--default-signal=TERM', 'bash', '-c', script, 'bash', str(source)],
+            cwd=self.root, start_new_session=True, capture_output=True, timeout=15)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (143, b'', b''))
+        self.assertFalse(os.path.lexists(record))
+        self.assertFalse(os.path.lexists(pending))
+
+    def test_gui_signal_before_cleanup_call(self):
+        source = self.signal_before_cleanup_source('download-video-gui.sh')
         script = r'''
 source "$1"
 outcome=$2

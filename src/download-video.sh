@@ -193,7 +193,7 @@ cleanup_media_workspace() {
 }
 
 cleanup() {
-    local status=$?
+    local status=${1:-$?}
 
     # Keep the original result and the worker registration protected
     # while disarming EXIT. Never restore default termination in between.
@@ -316,14 +316,20 @@ request_shutdown() {
     local signal_name=$1
     local exit_status=$2
 
-    # EXIT already owns the result while cleanup is entering its signal mask.
-    if [[ ${FUNCNAME[1]-} == cleanup ]]; then
-        return 0
-    fi
+    # A nested trap can run before the first handler records its request.
+    # EXIT owns the result even if several traps interrupt cleanup in turn.
+    local frame nested=false
+    for frame in "${FUNCNAME[@]:1}"; do
+        case ${frame} in
+            cleanup) return 0 ;;
+            request_shutdown) nested=true ;;
+            *) ;;
+        esac
+    done
 
     if [[ ${SIGNAL_REGISTRATION_ACTIVE} == true ]]; then
         # A previous shutdown can outlive its worker into URL batch removal.
-        if [[ -z ${DEFERRED_SIGNAL_STATUS} && ${SHUTDOWN_REQUESTED} != true ]]; then
+        if [[ ${nested} == false && -z ${DEFERRED_SIGNAL_STATUS} && ${SHUTDOWN_REQUESTED} != true ]]; then
             DEFERRED_SIGNAL_STATUS=${exit_status}
             DEFERRED_SIGNAL_NAME=${signal_name}
         else
@@ -335,19 +341,20 @@ request_shutdown() {
         return 0
     fi
 
-    if [[ -n ${DEFERRED_SIGNAL_STATUS} ]]; then
+    if [[ ${nested} == false && -n ${DEFERRED_SIGNAL_STATUS} ]]; then
         REQUESTED_EXIT_STATUS=${DEFERRED_SIGNAL_STATUS}
         SHUTDOWN_REQUESTED=true
-        DEFERRED_SIGNAL_NAME=''
-        DEFERRED_SIGNAL_STATUS=''
         if [[ -n ${DOWNLOAD_WORKER_PID} || -n ${DOWNLOAD_WORKER_PGID} ]]; then
+            # Registration still owns the first signal and will forward it.
             signal_download_worker KILL
             return 0
         fi
+        DEFERRED_SIGNAL_NAME=''
+        DEFERRED_SIGNAL_STATUS=''
         exit "${REQUESTED_EXIT_STATUS}"
     fi
 
-    if [[ ${SHUTDOWN_REQUESTED} == true ]]; then
+    if [[ ${nested} == true || ${SHUTDOWN_REQUESTED} == true ]]; then
         if [[ -n ${DOWNLOAD_WORKER_PID} || -n ${DOWNLOAD_WORKER_PGID} ]]; then
             signal_download_worker KILL
         fi
@@ -361,7 +368,8 @@ request_shutdown() {
         return 0
     fi
 
-    exit "${exit_status}"
+    # EXIT cannot restart if a signal arrives just before its cleanup call.
+    cleanup "${exit_status}"
 }
 
 begin_signal_registration() {
@@ -628,11 +636,10 @@ check_ytdlp_capabilities() {
     fi
     # Only the leftmost option column declares switches. Wrapped examples
     # can begin with an exact option name much farther to the right.
-    while :; do
-        IFS= read -r line || {
-            help_status=$?
-            break
-        }
+    while
+        IFS= read -r line || help_status=$?
+        ((help_status == 0))
+    do
         help_bytes=$((help_bytes + ${#line} + 1))
         if [[ ${line} == *--* && ${line} =~ ^([[:blank:]]*)(-[^,[:space:]]+,[[:blank:]]+)?(--[a-z0-9-]+)([=[:space:]]|$) ]]; then
             if ((column < 0 || ${#BASH_REMATCH[1]} < column)); then
@@ -834,11 +841,10 @@ parse_managed_runtime_attestation() {
             # Measure the same open capture that supplies the records.
             if size=$(stat -Lc '%s' -- /proc/self/fd/0) \
                 && [[ ${size} =~ ^[0-9]{1,5}$ ]] && ((size < 65536)); then
-                while :; do
-                    IFS= read -r line || {
-                        read_status=$?
-                        break
-                    }
+                while
+                    IFS= read -r line || read_status=$?
+                    ((read_status == 0))
+                do
                     fields+=("${line}")
                     bytes=$((bytes + ${#line} + 1))
                     if ((${#fields[@]} > 5)); then
@@ -2497,8 +2503,9 @@ report_abandoned_private_aria2_staging() {
         restore_failglob=true
     fi
     for candidate in "${OUTPUT_DIR}"/.yt-dlp-aria2.????????; do
-        [[ -e ${candidate} || -L ${candidate} ]] || continue
-        engine_stderr "Warning: preserving legacy staging for manual inspection: ${candidate##*/}"
+        if [[ -e ${candidate} || -L ${candidate} ]]; then
+            engine_stderr "Warning: preserving legacy staging for manual inspection: ${candidate##*/}"
+        fi
     done
     if [[ ${restore_failglob} == true ]]; then
         shopt -s failglob
@@ -2976,23 +2983,23 @@ normalize_path_record() {
     local candidate=''
     local final_path=''
     local record_size=''
-    local bytes=0
+    local bytes=0 read_status=0
 
     # Bash read discards NUL. Count the bytes and actual LF delimiters so
     # a shortened record cannot silently name a different existing file.
     [[ -f ${record_file} && -s ${record_file} ]] || return 1
     record_size=$(LC_ALL=C stat -Lc '%s' -- "${record_file}" 2>/dev/null) || return 1
     # A loop's status loses the final read error, even with errexit.
-    while :; do
-        IFS= read -r candidate || {
-            (($? == 1)) || return 1
-            break
-        }
+    while
+        IFS= read -r candidate || read_status=$?
+        ((read_status == 0))
+    do
         bytes=$((bytes + ${#candidate} + 1))
         if [[ -n ${candidate} ]]; then
             final_path=${candidate}
         fi
     done <"${record_file}" || return 1
+    ((read_status == 1)) || return 1
     if [[ -n ${candidate} ]]; then
         bytes=$((bytes + ${#candidate}))
         final_path=${candidate}
@@ -3117,7 +3124,7 @@ parse_arguments() {
             --)
                 shift
                 POSITIONAL_ARGUMENTS+=("$@")
-                break
+                return 0
                 ;;
             -*)
                 # An unsupported spelling may contain a request URL or
@@ -3544,7 +3551,7 @@ private_directory_chain_is_safe() {
             return 1
         fi
 
-        [[ -n ${remainder} ]] || break
+        [[ -n ${remainder} ]] || return 0
         if [[ ${remainder} == */* ]]; then
             component=${remainder%%/*}
             remainder=${remainder#*/}
@@ -3555,8 +3562,6 @@ private_directory_chain_is_safe() {
         [[ -n ${component} ]] || return 1
         current_path="${current_path%/}/${component}"
     done
-
-    return 0
 }
 
 # Canonicalize and lock the destination before creating any transfer state.
@@ -4044,11 +4049,10 @@ prepare_arte_selection() {
     python3 -I -B "${ARTE_TRACKS_HELPER}" verified-summary --plan "${selected_plan}" \
         --expectation "${ARTE_EXPECTATION}" --options "${options}" >"${arguments}"
     # mapfile also accepts a final field missing its NUL terminator.
-    while :; do
-        IFS= LC_ALL=C read -r -d '' argument || {
-            read_status=$?
-            break
-        }
+    while
+        IFS= LC_ALL=C read -r -d '' argument || read_status=$?
+        ((read_status == 0))
+    do
         if [[ -z ${argument} ]] || ((${#arte_options[@]} >= 6)); then
             arte_options=()
             break
@@ -4199,11 +4203,10 @@ read_transport_classification() {
     PRIVATE_TRANSFER_COUNT=''
     # Read the complete reply before freezing either decision. A later
     # record can contradict a valid-looking pair of fields.
-    while :; do
-        IFS= read -r classification_line || {
-            read_status=$?
-            break
-        }
+    while
+        IFS= read -r classification_line || read_status=$?
+        ((read_status == 0))
+    do
         consumed=$((consumed + ${#classification_line} + 1))
         case ${classification_line} in
             transport=*)

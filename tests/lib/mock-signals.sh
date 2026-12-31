@@ -4212,52 +4212,75 @@ test_mock_signal_registration_handoff() {
                 ${REGISTRATION_ESCALATION_REQUESTED} == true ]]
         ' bash "${source_copy}"
 
-    # After the last readiness poll, only the handler can escalate before
-    # registration finishes. The first status alone cannot prove delivery.
+    # Whether TERM arrives at the last poll or during the handoff, the
+    # worker still needs HUP if the attempt to force a stop fails.
     # shellcheck disable=SC2016 # Variables belong to the intentionally nested shell.
     assert_status 0 'a repeated request sees the newly registered worker' \
         bash -c '
             set -euo pipefail
+            set -T
             source "$1"
-            sent=()
             signal_download_worker() { sent+=("$1"); }
-            begin_signal_registration
-            request_shutdown HUP 129
-            DOWNLOAD_WORKER_PID=$BASHPID
-            request_shutdown TERM 143
-            [[ ${sent[*]} == KILL ]]
-            finish_signal_registration
-            [[ ${sent[*]} == "KILL HUP" && ${REQUESTED_EXIT_STATUS} == 129 ]]
-        ' bash "${source_copy}"
+            for boundary in poll handoff; do
+                sent=()
+                begin_signal_registration
+                request_shutdown HUP 129
+                DOWNLOAD_WORKER_PID=$BASHPID
+                if [[ $boundary == poll ]]; then
+                    request_shutdown TERM 143
+                    [[ ${sent[*]} == KILL ]] || exit 1
+                else
+                    trap "$2" DEBUG
+                fi
+                finish_signal_registration
+                trap - DEBUG
+                [[ ${sent[*]} == "KILL HUP" && $REQUESTED_EXIT_STATUS == 129 &&
+                    -z $DEFERRED_SIGNAL_STATUS && -z $DEFERRED_SIGNAL_NAME ]] || exit 1
+                DOWNLOAD_WORKER_PID=""
+                SHUTDOWN_REQUESTED=false
+                REQUESTED_EXIT_STATUS=""
+            done
+        ' bash "${source_copy}" '
+            if [[ ${BASH_COMMAND} == deferred_status=* ]]; then
+                trap - DEBUG
+                request_shutdown TERM 143
+            fi
+        '
 
-    # A second trap may run between the two assignments that publish the first
-    # deferred signal. The status is the ownership sentinel and must become
-    # visible before the descriptive signal name.
+    # Inject in the handler's own frame. A DEBUG helper function would add
+    # a caller between the first request and the simulated second trap.
     # shellcheck disable=SC2016 # Variables belong to the intentionally nested shell.
-    assert_status 0 'deferred signal publication is reentrant-safe' \
+    assert_status 0 'a nested signal escalates without replacing the first request' \
         bash -c '
             set -euo pipefail
             set -T
             source "$1"
-            begin_signal_registration
-            injected=false
-
-            inject_reentrant_signal() {
-                if [[ ${injected} == false &&
-                    ${BASH_COMMAND} == "DEFERRED_SIGNAL_NAME=\${signal_name}" ]]; then
-                    injected=true
-                    trap - DEBUG
-                    request_shutdown TERM 143
+            signal_download_worker() { sent+=("$1"); }
+            DOWNLOAD_WORKER_PID=$BASHPID
+            for field in DEFERRED_SIGNAL_STATUS DEFERRED_SIGNAL_NAME SHUTDOWN_REQUESTED; do
+                sent=()
+                begin_signal_registration
+                if [[ $field == SHUTDOWN_REQUESTED ]]; then
+                    finish_signal_registration
                 fi
-            }
-
-            trap inject_reentrant_signal DEBUG
-            request_shutdown HUP 129
-            trap - DEBUG
-            [[ ${DEFERRED_SIGNAL_NAME} == HUP &&
-                ${DEFERRED_SIGNAL_STATUS} == 129 &&
-                ${REGISTRATION_ESCALATION_REQUESTED} == true ]]
-        ' bash "${source_copy}"
+                trap "$2" DEBUG
+                request_shutdown HUP 129
+                trap - DEBUG
+                if [[ $field != SHUTDOWN_REQUESTED ]]; then
+                    [[ $REGISTRATION_ESCALATION_REQUESTED == true ]] || exit 1
+                    finish_signal_registration
+                fi
+                [[ $REQUESTED_EXIT_STATUS == 129 && ${sent[*]} == "KILL HUP" ]] || exit 1
+                SHUTDOWN_REQUESTED=false
+                REQUESTED_EXIT_STATUS=""
+            done
+        ' bash "${source_copy}" '
+            if [[ ${BASH_COMMAND} == "${field}="* ]]; then
+                trap - DEBUG
+                [[ $field != DEFERRED_SIGNAL_NAME || $DEFERRED_SIGNAL_STATUS == 129 ]] || exit 1
+                request_shutdown TERM 143
+            fi
+        '
 }
 
 test_mock_signal_cli_foreground_group_registration() {
