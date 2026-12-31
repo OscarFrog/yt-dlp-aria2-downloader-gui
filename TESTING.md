@@ -4015,6 +4015,9 @@ The automated suite checks, among other things:
   diagnostic in each case. Distinguish an unsafe registry parent from an
   invalid data root and an unreadable identity from a changed one. Exercise
   a rejected staging link and a failed removal without a retry.
+  Simulate HUP reentering the TERM handler before its status write.
+  Require no transient HUP status and final status 143 both during and
+  outside registration.
   Inject HUP at entry to EXIT after both immediate and deferred TERM.
   Require the original status, the three retirement calls in order and
   the final unlock.

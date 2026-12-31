@@ -642,6 +642,29 @@ exit "$status"
         if code and not os.path.samestat(original, (case / 'saved' / 'work').lstat()):
             raise AssertionError('temporary lookup error changed the registered directory')
 
+    # Reenter just before the status write. The inner handler must not exit
+    # or store a transient second status during registration.
+    nested_shutdown = r'''source "$1" || exit 78
+RUNTIME_TEMP_REGISTRATION_ACTIVE=$2
+declare -ft request_runtime_shutdown
+trap 'if [[ ${FUNCNAME[0]-} == request_runtime_shutdown &&
+            $BASH_COMMAND == RUNTIME_REQUESTED_EXIT_STATUS=* ]]; then
+    trap - DEBUG
+    request_runtime_shutdown 129
+    printf "nested <%s>\n" "$RUNTIME_REQUESTED_EXIT_STATUS"
+fi' DEBUG
+request_runtime_shutdown 143
+printf "deferred\n"
+finish_runtime_temp_registration
+exit 82
+'''
+    for deferred in ('true', 'false'):
+        result = subprocess.run(['bash', '-c', nested_shutdown, 'bash', str(source), deferred],
+                                cwd=partial_case, capture_output=True, timeout=5)
+        expected = b'nested <>\n' + (b'deferred\n' if deferred == 'true' else b'')
+        if (result.returncode, result.stdout, result.stderr) != (143, expected, b''):
+            raise AssertionError(('nested shutdown', deferred, result.returncode, result.stdout, result.stderr))
+
     shutdown_handoff = r'''source "$1" || exit 78
 record_status() { return "$1"; }
 on_exit() {
