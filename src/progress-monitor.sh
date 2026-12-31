@@ -846,8 +846,7 @@ process_line() {
         YTDLP_PLAN\|*)
             IFS='|' read -r -a fields <<<"${line}"
             ((${#fields[@]} <= 5)) || return 0
-            while ((${#fields[@]} < 5)); do fields+=(''); done
-            set_plan "${fields[@]:2:3}"
+            set_plan "${fields[2]-}" "${fields[3]-}" "${fields[4]-}"
             ;;
         YTDLP_PLAN_V2\|*)
             IFS='|' read -r -a fields <<<"${line}"
@@ -864,15 +863,13 @@ process_line() {
         YTDLP_PROGRESS\|*)
             IFS='|' read -r -a fields <<<"${line}"
             ((${#fields[@]} <= 5)) || return 0
-            while ((${#fields[@]} < 5)); do fields+=(''); done
             # Legacy records have no format ID or counters. Ignore their status, even finished.
-            handle_v2_progress '' '' 0 0 0 0 0 "${fields[@]:2:3}"
+            handle_v2_progress '' '' 0 0 0 0 0 "${fields[2]-}" "${fields[3]-}" "${fields[4]-}"
             ;;
         YTDLP_POSTPROCESS\|*)
             IFS='|' read -r -a fields <<<"${line}"
             ((${#fields[@]} <= 3)) || return 0
-            while ((${#fields[@]} < 3)); do fields+=(''); done
-            handle_postprocess "${fields[2]}"
+            handle_postprocess "${fields[2]-}"
             ;;
         FFMPEG_PROGRESS_DURATION\|*)
             IFS='|' read -r -a fields <<<"${line}"
