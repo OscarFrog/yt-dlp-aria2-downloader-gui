@@ -1867,6 +1867,7 @@ test_monitor_late_plans() {
         'YTDLP_PROGRESS_V2|m|unrelated|downloading|0|0|0|0|0|2%||' \
         'YTDLP_PROGRESS_V2|m|a|downloading|10|20|0|0|0|50%||' \
         'YTDLP_PLAN|m|v+a|v|a' \
+        'YTDLP_PROGRESS_V2|m|unrelated|finished|1000|1000|0|0|0|100%||' \
         'YTDLP_PROGRESS_V2|m|v|downloading|75|80|0|0|0|93%||' >>"${LOG_FILE}"
     wait_for_text "${CAPTURE_FILE}" 'Downloading item 1/2 - 93%' 'late V1 video position'
     expected=$(map_download_to_zenity 85)

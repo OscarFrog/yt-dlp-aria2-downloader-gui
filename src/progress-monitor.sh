@@ -380,11 +380,11 @@ resolve_native_key() {
         done
         [[ -z ${RESOLVED_KEY} ]] || return 0
         for index in "${!NATIVE_FORMAT_IDS[@]}"; do
-            if [[ ${NATIVE_FORMAT_IDS[index]} == "${format_id}" ]]; then
-                ((${ITEM_INDEX[${NATIVE_FORMAT_KEYS[index]}]:-0} > 0)) || return 0
-                RESOLVED_KEY=${NATIVE_FORMAT_KEYS[index]}
-                return 0
-            fi
+            [[ ${NATIVE_FORMAT_IDS[index]} == "${format_id}" ]] || continue
+            # A stream dropped by a late plan must not claim another slot.
+            ((${ITEM_INDEX[${NATIVE_FORMAT_KEYS[index]}]:-0} > 0)) || return 0
+            RESOLVED_KEY=${NATIVE_FORMAT_KEYS[index]}
+            return 0
         done
     fi
 

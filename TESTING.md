@@ -2785,7 +2785,8 @@ The automated suite checks, among other things:
 - late native, exact Unicode and count-only plans bind prior observations to
   component positions. Replay a completion across an invalid aria2 count and
   a V2 count mismatch. Neither may advance another slot.
-  Mixed GIDs, byte totals, repeated and conflicting plans
+  A previously observed ID dropped by a late native plan must not claim a
+  new slot when it finishes. Mixed GIDs, byte totals, repeated and conflicting plans
   exercise stable numbering and weighting. With Bash `nocasematch` both on
   and off, compare the complete output for an unselected case variant,
   distinct IDs differing only in case, and an incorrectly cased speed unit;
