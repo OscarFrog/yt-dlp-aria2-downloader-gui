@@ -1247,19 +1247,18 @@ signal_worker_gracefully() {
     if [[ -n ${WORKER_PGID} ]]; then
         for process_dir in /proc/[0-9]*; do
             process_pid=${process_dir##*/}
-            # shellcheck disable=SC2310 # Token plus revalidated session identity grants authority.
-            process_has_worker_group_identity "${process_pid}" '' member_start || continue
-            if ! { mapfile -d '' -n 1 process_stat <"${process_dir}/stat"; } 2>/dev/null \
-                || [[ ${process_stat[0]-} != *$'\n' ]]; then
-                continue
-            fi
-            IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || continue
-            # A second stat may be short or describe a replacement without the token.
-            [[ ${process_fields[19]:-} == "${member_start}" ]] || continue
-            [[ ${group_status} == 75 || ${process_fields[2]} != "${WORKER_PGID}" ]] || continue
-            [[ -z ${prior["${process_pid}:${member_start}"]-} ]] || continue
-            # shellcheck disable=SC2310 # Recheck immediately before individual delivery.
-            if process_has_worker_group_identity "${process_pid}" "${member_start}"; then
+            # Compare the new stat with the first verified identity. A group
+            # refusal permits individual delivery. Recheck each target just
+            # before sending and skip any prior attempt with uncertain delivery.
+            # shellcheck disable=SC2310 # Each failed check skips only this candidate.
+            if process_has_worker_group_identity "${process_pid}" '' member_start \
+                && { mapfile -d '' -n 1 process_stat <"${process_dir}/stat"; } 2>/dev/null \
+                && [[ ${process_stat[0]-} == *$'\n' ]] \
+                && IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" \
+                && [[ ${process_fields[19]:-} == "${member_start}" ]] \
+                && [[ ${group_status} == 75 || ${process_fields[2]} != "${WORKER_PGID}" ]] \
+                && [[ -z ${prior["${process_pid}:${member_start}"]-} ]] \
+                && process_has_worker_group_identity "${process_pid}" "${member_start}"; then
                 attempted[${process_pid}]=${member_start}
                 signal_owned_process "${process_pid}" "${member_start}" "${WORKER_PGID}" "${signal_name}" || true
             fi
