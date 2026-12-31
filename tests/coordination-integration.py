@@ -2516,61 +2516,68 @@ show_error_with_log() {
 }
 run_zenity_capture() { [[ $2 == --info ]] || exit 85; printf '%s\n' "$4"; }
 run_progress_dialog
+# The file may move after a late Cancel was reconciled with a published path.
+if [[ ${4} == moved ]]; then mv -T -- video.mkv moved.mkv || exit 88; fi
 handle_worker_result
 '''
-        with tempfile.TemporaryDirectory() as work:
-            root = Path(work).resolve()
-            os.mkfifo(root / 'channel', 0o600)
-            media = root / 'video.mkv'
-            media.write_bytes(b'media')
-            record = root / 'result'
-            cancel = '--text=The download was canceled.'
-            uncertain = (
-                '--text=Cancellation was requested, but process shutdown could not be confirmed.'
-                ' Active private temporary files will be preserved until shutdown is confirmed.'
-            )
-            advice = ' Check the destination folder before retrying. The file may already be there.'
-            timeout = 'The progress dialog timed out.' + advice
-            failed = 'The progress dialog exited with status 42.' + advice
-            uncertain_timeout = (
-                'The progress dialog timed out and process shutdown could not be confirmed.'
-                ' Active private temporary files will be preserved until shutdown is confirmed.' + advice
-            )
-            for dialog, status, published, monitor_state, expected, message in (
-                (1, '0', True, 'stopped', 0, 'success'),
-                (1, '143', True, 'stopped', 0, 'success'),
-                (1, '13', True, 'stopped', 13, 'error 13'),
-                (1, '73', True, 'stopped', 73, 'error 73'),
-                (1, 'missing', True, 'stopped', 130, cancel),
-                (1, '143', False, 'stopped', 130, cancel),
-                (1, '73', False, 'stopped', 130, cancel),
-                (1, '0', False, 'stopped', 1, 'unconfirmed'),
-                (1, '0', True, 'unconfirmed', 130, uncertain),
-                (1, '143', True, 'unconfirmed', 130, uncertain),
-                (5, '0', True, 'stopped', 1, timeout),
-                (5, '143', True, 'stopped', 1, timeout),
-                (42, '0', True, 'stopped', 1, failed),
-                (42, '143', True, 'stopped', 1, failed),
-                (5, '0', True, 'unconfirmed', 1, uncertain_timeout),
-                (42, '0', True, 'unconfirmed', 1, failed),
-            ):
-                with self.subTest(dialog=dialog, status=status, published=published, monitor=monitor_state):
-                    if published:
-                        record.write_bytes(os.fsencode(media) + b'\n')
-                    else:
-                        record.unlink(missing_ok=True)
-                    result = subprocess.run(
-                        ['bash', '-s', '--', status, monitor_state, str(dialog)], input=actor.encode('utf-8'),
-                        cwd=root, capture_output=True, timeout=10, check=False,
-                    )
-                    events = f'monitor\ncollected {status}\n{message}\n'.encode('ascii')
-                    warning = b'Warning: progress monitor shutdown could not be confirmed.\n'
-                    stderr = warning if monitor_state == 'unconfirmed' else b''
-                    self.assertEqual((result.returncode, result.stdout, result.stderr), (expected, events, stderr))
-                    self.assertEqual(media.read_bytes(), b'media')
-                    self.assertEqual(record.exists(), published)
-                    if published:
-                        self.assertEqual(record.read_bytes(), os.fsencode(media) + b'\n')
+        cancel = '--text=The download was canceled.'
+        uncertain = (
+            '--text=Cancellation was requested, but process shutdown could not be confirmed.'
+            ' Active private temporary files will be preserved until shutdown is confirmed.'
+        )
+        advice = ' Check the destination folder before retrying. The file may already be there.'
+        timeout = 'The progress dialog timed out.' + advice
+        failed = 'The progress dialog exited with status 42.' + advice
+        uncertain_timeout = (
+            'The progress dialog timed out and process shutdown could not be confirmed.'
+            ' Active private temporary files will be preserved until shutdown is confirmed.' + advice
+        )
+        for dialog, status, publication, monitor_state, expected, message in (
+            (1, '0', 'saved', 'stopped', 0, 'success'),
+            (1, '143', 'saved', 'stopped', 0, 'success'),
+            (1, '0', 'moved', 'stopped', 1, 'unconfirmed'),
+            (1, '143', 'moved', 'stopped', 1, 'unconfirmed'),
+            (1, '13', 'saved', 'stopped', 13, 'error 13'),
+            (1, '73', 'saved', 'stopped', 73, 'error 73'),
+            (1, 'missing', 'saved', 'stopped', 130, cancel),
+            (1, '143', 'no-receipt', 'stopped', 130, cancel),
+            (1, '73', 'no-receipt', 'stopped', 130, cancel),
+            (1, '0', 'no-receipt', 'stopped', 1, 'unconfirmed'),
+            (1, '0', 'saved', 'unconfirmed', 130, uncertain),
+            (1, '143', 'saved', 'unconfirmed', 130, uncertain),
+            (5, '0', 'saved', 'stopped', 1, timeout),
+            (5, '143', 'saved', 'stopped', 1, timeout),
+            (5, '143', 'no-receipt', 'stopped', 1, timeout),
+            (42, '0', 'saved', 'stopped', 1, failed),
+            (42, '143', 'saved', 'stopped', 1, failed),
+            (5, '0', 'saved', 'unconfirmed', 1, uncertain_timeout),
+            (42, '0', 'saved', 'unconfirmed', 1, failed),
+        ):
+            with (self.subTest(dialog=dialog, status=status, publication=publication, monitor=monitor_state),
+                  tempfile.TemporaryDirectory() as work):
+                root = Path(work).resolve()
+                os.mkfifo(root / 'channel', 0o600)
+                media = root / 'video.mkv'
+                media.write_bytes(b'media')
+                record = root / 'result'
+                published = publication != 'no-receipt'
+                if published:
+                    record.write_bytes(os.fsencode(media) + b'\n')
+                result = subprocess.run(
+                    ['bash', '-s', '--', status, monitor_state, str(dialog), publication],
+                    input=actor.encode('utf-8'), cwd=root, capture_output=True, timeout=10, check=False,
+                )
+                events = f'monitor\ncollected {status}\n{message}\n'.encode('ascii')
+                warning = b'Warning: progress monitor shutdown could not be confirmed.\n'
+                stderr = warning if monitor_state == 'unconfirmed' else b''
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (expected, events, stderr))
+                moved = root / 'moved.mkv'
+                kept, absent = (moved, media) if publication == 'moved' else (media, moved)
+                self.assertEqual(kept.read_bytes(), b'media')
+                self.assertFalse(os.path.lexists(absent))
+                self.assertEqual(os.path.lexists(record), published)
+                if published:
+                    self.assertEqual(record.read_bytes(), os.fsencode(media) + b'\n')
 
     def test_completion_actions_require_a_valid_dialog_status(self):
         actor = gui_dialog_functions() + r'''

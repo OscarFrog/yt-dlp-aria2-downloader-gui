@@ -3732,30 +3732,8 @@ run_progress_dialog() {
             shutdown_confirmed=false
             gui_cleanup_warning 'worker shutdown could not be confirmed after the progress dialog closed.'
         fi
-        if [[ ${shutdown_confirmed} != true ]]; then
-            cancellation_text='Cancellation was requested, but process shutdown could not be confirmed. Active private temporary files will be preserved until shutdown is confirmed.'
-        fi
 
-        # A late Cancel may race with TERM after publication. Only a collected
-        # status 143 can be reconciled with a confirmed path. A readable
-        # record cannot override a worker error or stand in for a missing wait.
-        # shellcheck disable=SC2310 # Result validation intentionally selects the cancel-race outcome.
-        if ((zenity_status == 1)) && [[ ${shutdown_confirmed} == true && -n ${worker_status} ]] \
-            && { ((worker_status == 0)) || resolve_confirmed_final_path confirmed_result; }; then
-            if ((worker_status == 143)); then
-                worker_status=0
-            fi
-            zenity_status=0
-        elif ((zenity_status == 1)); then
-            run_zenity_capture ignored_output --info \
-                --title="${APP_DIALOG_TITLE}" \
-                --text="${cancellation_text}" \
-                --no-markup \
-                --ok-label='Close' \
-                --width=420
-            : "${ignored_output}"
-            exit 130
-        else
+        if ((zenity_status != 1)); then
             # A dialog failure can race with a successful publication.
             if ((zenity_status != 5)); then
                 dialog_failure="The progress dialog exited with status ${zenity_status}."
@@ -3769,6 +3747,30 @@ run_progress_dialog() {
                 'Progress dialog diagnostic:'
             show_error_with_log 'Download failed' "${dialog_failure} ${DESTINATION_RETRY_ADVICE}"
             exit 1
+        fi
+
+        if [[ ${shutdown_confirmed} != true ]]; then
+            cancellation_text='Cancellation was requested, but process shutdown could not be confirmed. Active private temporary files will be preserved until shutdown is confirmed.'
+        fi
+
+        # A late Cancel may race with TERM after publication. Only a collected
+        # status 143 can be reconciled with a confirmed path. A readable
+        # record cannot override a worker error or stand in for a missing wait.
+        # shellcheck disable=SC2310 # Result validation intentionally selects the cancel-race outcome.
+        if [[ ${shutdown_confirmed} == true && -n ${worker_status} ]] \
+            && { ((worker_status == 0)) || resolve_confirmed_final_path confirmed_result; }; then
+            if ((worker_status == 143)); then
+                worker_status=0
+            fi
+        else
+            run_zenity_capture ignored_output --info \
+                --title="${APP_DIALOG_TITLE}" \
+                --text="${cancellation_text}" \
+                --no-markup \
+                --ok-label='Close' \
+                --width=420
+            : "${ignored_output}"
+            exit 130
         fi
     fi
 

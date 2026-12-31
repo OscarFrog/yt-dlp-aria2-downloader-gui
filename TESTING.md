@@ -5106,6 +5106,10 @@ with a collected worker status and an independently readable result. Verify
 that errors 13 and 73 survive, a missing status cannot prove success, and 143
 requires a confirmed result. Without a result, a canceled nonzero exit
 remains a cancellation and an unconfirmed zero exit must fail.
+Move the media between the progress and completion checks for worker status
+0 and for a late Cancel with status 143. Require a confirmation error, an
+unchanged receipt and intact media at the new location. If the dialog times
+out and the worker returns 143, require exit 1 with or without a receipt.
 In the mock Cancel race after publication, wait for the real result link
 before closing the dialog. Only this marker spans download and validation
 and gets up to 200 polls at 100 ms. Keep 100 polls for startup, the
