@@ -2427,6 +2427,7 @@ stop_worker() {
     printf 'stop\n'
     # A successful fallback collection cannot erase a failed initial wait.
     if [[ $outcome == late ]]; then WAITED_WORKER_STATUS=0; fi
+    [[ $outcome != stalled ]]
 }
 wait_for_worker_exit() {
     [[ $1 == 100 ]] || exit 85
@@ -2452,14 +2453,15 @@ if [[ $code == missing || $code == late ]]; then exit 0; fi
 exit "$code"
 '''
         advice = 'Check the destination folder before retrying. The file may already be there.\n'
-        unconfirmed = 'stop\nCould not confirm progress monitor exit after the dialog closed. ' + advice
+        unconfirmed = 'stop\nCould not confirm progress monitor exit after the dialog closed. '
+        notice = 'Download process shutdown could not be confirmed. A download may still be active. '
         for outcome, receipt, status, stdout in (
             ('0', '0', 0, 'result 0\n'),
             ('missing', 'missing', 1, 'The download worker exit status is unavailable. ' + advice),
             ('late', 'late', 1, 'timeout\nstop\nWorker shutdown could not be confirmed within the time limit. ' + advice),
             ('42', '42', 1, 'stop\nThe progress monitor failed with status 42. ' + advice),
-            ('stalled', 'term', 1, unconfirmed),
-            ('pause-failed', 'term', 1, 'pause\n' + unconfirmed),
+            ('stalled', 'term', 1, unconfirmed + notice + advice),
+            ('pause-failed', 'term', 1, 'pause\n' + unconfirmed + advice),
         ):
             with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as work:
                 root = Path(work).resolve()
@@ -2485,7 +2487,9 @@ exit "$code"
                 else:
                     self.assertFalse(media.exists())
                     self.assertFalse(record.exists())
-                self.assertEqual((completed.returncode, completed.stdout, completed.stderr), (status, stdout.encode(), b''))
+                warning = b'Warning: worker shutdown could not be confirmed after a monitor failure.\n'
+                stderr = warning if outcome == 'stalled' else b''
+                self.assertEqual((completed.returncode, completed.stdout, completed.stderr), (status, stdout.encode(), stderr))
                 self.assertEqual((root / 'monitor.err').read_bytes(), b'')
                 diagnostic = b'dialog diagnostic\n' if outcome == '0' else b''
                 self.assertEqual((root / 'dialog.err').read_bytes(), diagnostic)
@@ -2499,7 +2503,7 @@ ZENITY_COMMAND=(bash -c 'exit "$1"' dialog "$dialog_status")
 PROGRESS_PIPE=$PWD/channel PROGRESS_MONITOR=/dev/null PROGRESS_PROFILE=video
 PROGRESS_DIALOG_ERROR_FILE=/dev/null PROGRESS_MONITOR_ERROR_FILE=/dev/null
 requested=$1 monitor_state=$2
-if [[ $requested != missing ]]; then
+if [[ $requested != missing && $requested != refused ]]; then
     (exit "$requested") &
     WORKER_PID=$!
 fi
@@ -2512,6 +2516,10 @@ stop_gui_children() {
 }
 wait_for_worker_exit() { [[ $1 == 2 ]] || exit 82; return 1; }
 stop_worker() {
+    if [[ $requested == refused ]]; then
+        printf 'refused\n'
+        return 1
+    fi
     if [[ -n $WORKER_PID ]]; then
         local code=0
         wait "$WORKER_PID" || code=$?
@@ -2547,6 +2555,8 @@ handle_worker_result
         advice = ' Check the destination folder before retrying. The file may already be there.'
         timeout = 'The progress dialog timed out.' + advice
         failed = 'The progress dialog exited with status 42.' + advice
+        active = ('The progress dialog exited with status 42. '
+                  'Download process shutdown could not be confirmed. A download may still be active.' + advice)
         uncertain_timeout = (
             'The progress dialog timed out and process shutdown could not be confirmed.'
             ' Active private temporary files will be preserved until shutdown is confirmed.' + advice
@@ -2571,6 +2581,11 @@ handle_worker_result
             (42, '143', 'saved', 'stopped', 1, failed),
             (5, '0', 'saved', 'unconfirmed', 1, uncertain_timeout),
             (42, '0', 'saved', 'unconfirmed', 1, failed),
+            (42, 'missing', 'saved', 'stopped', 1, failed),
+            (42, 'refused', 'saved', 'stopped', 1, active),
+            (42, 'refused', 'saved', 'unconfirmed', 1, active),
+            (1, 'refused', 'saved', 'stopped', 130, uncertain),
+            (5, 'refused', 'saved', 'stopped', 1, uncertain_timeout),
         ):
             with (self.subTest(dialog=dialog, status=status, publication=publication, monitor=monitor_state),
                   tempfile.TemporaryDirectory() as work):
@@ -2586,9 +2601,12 @@ handle_worker_result
                     ['bash', '-s', '--', status, monitor_state, str(dialog), publication],
                     input=actor.encode('utf-8'), cwd=root, capture_output=True, timeout=10, check=False,
                 )
-                events = f'monitor\ncollected {status}\n{message}\n'.encode('ascii')
+                collection = 'refused' if status == 'refused' else f'collected {status}'
+                events = f'monitor\n{collection}\n{message}\n'.encode('ascii')
                 warning = b'Warning: progress monitor shutdown could not be confirmed.\n'
                 stderr = warning if monitor_state == 'unconfirmed' else b''
+                if status == 'refused':
+                    stderr += b'Warning: worker shutdown could not be confirmed after the progress dialog closed.\n'
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (expected, events, stderr))
                 moved = root / 'moved.mkv'
                 kept, absent = (moved, media) if publication == 'moved' else (media, moved)

@@ -400,6 +400,9 @@ claiming post-return immutability.
    the worker wait expires or its exit status is unavailable. A later
    successful stop cannot erase the timeout. Only Cancel can be reconciled
    with a completed download.
+   When a startup group error, monitor failure or technical dialog error
+   coincides with an unconfirmed worker stop, the GUI warns that a download
+   may still be active. A monitor failure alone cannot trigger that warning.
    This ordering covers signals Bash can catch, excluding forced KILL and
    dispositions already ignored on entry.
    Graceful delivery targets the authenticated session leader's group
@@ -1185,7 +1188,11 @@ until every live same-session descendant has exited. If that leader disappears
 unexpectedly, its numeric PGID remains a cleanup veto, never renewed signaling
 authority. The engine can repeat a refused identity observation once for
 the registered no-fork sentinel before attempting a graceful group signal.
-This check never retries a delivery attempt.
+Registration takes effect before a deferred signal is replayed. A failed
+attempt to remove the marker leaves cleanup pending while the worker
+remains registered. An interrupted wait preserves that state until the
+engine releases the tracked identifiers. The second observation never
+retries a delivery attempt.
 
 Observed live PGID/SID members prevent quiescence. After a negative inventory,
 the GUI treats a newly confirmed token holder as evidence of a live consumer.

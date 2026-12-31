@@ -125,6 +125,7 @@ DOWNLOAD_WORKER_PGID_START_TIME=''
 DOWNLOAD_SESSION_ID=''
 DOWNLOAD_PGID_FILE=''
 DOWNLOAD_READY_FILE=''
+DOWNLOAD_REGISTRATION_READY=false
 DOWNLOAD_STATUS=125
 DOWNLOAD_WAITED_STATUS=''
 DOWNLOAD_FORCE_STOP=false
@@ -1547,11 +1548,12 @@ signal_download_worker() {
         # again at delivery and never signal a remembered PGID by number.
         # The no-fork sentinel ignores direct graceful requests. Recheck
         # its identity once after registration, before a first send.
+        # A marker still awaiting removal does not undo registration.
         # Startup failure has its own stop request below.
         # shellcheck disable=SC2310 # Either predicate may safely revoke authority.
         if {
             download_group_is_current || {
-                [[ ${signal_name} != KILL && -z ${DOWNLOAD_PGID_FILE:-} &&
+                [[ ${signal_name} != KILL && ${DOWNLOAD_REGISTRATION_READY:-false} == true &&
                     ${DOWNLOAD_WORKER_PID} == "${DOWNLOAD_WORKER_PGID}" &&
                     ${DOWNLOAD_WORKER_START_TIME} == "${DOWNLOAD_WORKER_PGID_START_TIME}" ]] \
                     && download_group_is_current
@@ -1712,6 +1714,7 @@ wait_for_download_exit() {
 
         if [[ ${keep_tracking} == false ]]; then
             DOWNLOAD_SESSION_ID=''
+            DOWNLOAD_REGISTRATION_READY=false
             DOWNLOAD_WORKER_PGID=''
             DOWNLOAD_WORKER_PGID_START_TIME=''
             DOWNLOAD_WORKER_PID=''
@@ -1750,7 +1753,6 @@ stop_download_worker() {
 }
 
 run_supervised_command() {
-    local registration_ready=false
     local pending_record=''
     local -a worker_command=("$@")
 
@@ -1770,6 +1772,7 @@ run_supervised_command() {
     fi
     DOWNLOAD_WAITED_STATUS=''
     DOWNLOAD_FORCE_STOP=false
+    DOWNLOAD_REGISTRATION_READY=false
 
     if [[ ${REUSE_CURRENT_SESSION} == true ]]; then
         local engine_start_time=''
@@ -1988,14 +1991,14 @@ except OSError:
     # shellcheck disable=SC2310
     if [[ ${REUSE_CURRENT_SESSION} == true ]]; then
         if wait_for_download_registration ready; then
-            registration_ready=true
+            DOWNLOAD_REGISTRATION_READY=true
         fi
     else
         if wait_for_download_registration pgid; then
-            registration_ready=true
+            DOWNLOAD_REGISTRATION_READY=true
         fi
     fi
-    if [[ ${registration_ready} == true ]]; then
+    if [[ ${DOWNLOAD_REGISTRATION_READY} == true ]]; then
         cleanup_download_registration_files
     fi
     finish_signal_registration
@@ -2003,7 +2006,7 @@ except OSError:
     # Poll in batches so a shutdown request can interrupt a long job.
     # Keep the leader identity while descendants can still use the session.
     # shellcheck disable=SC2310 # Bounded predicates keep long jobs responsive.
-    if [[ ${registration_ready} == true ]]; then
+    if [[ ${DOWNLOAD_REGISTRATION_READY} == true ]]; then
         while [[ ${SHUTDOWN_REQUESTED} != true ]] && ! wait_for_download_exit 10; do :; done
         if [[ ${SHUTDOWN_REQUESTED} == true ]]; then
             # A request before or during polling gets the same grace period.

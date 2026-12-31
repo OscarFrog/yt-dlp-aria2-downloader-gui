@@ -2482,6 +2482,12 @@ For status 42, supply a saved file and a result record. Leave both absent
 for the stalled monitor. In each failure case, require status 1 and advice
 to check the destination before retrying. Verify the saved bytes survive.
 The fixture's fallback exit must never stand in for observed shutdown.
+After a stalled monitor, refuse worker shutdown. After a failed pause,
+confirm it. Require the same monitor diagnostic in both cases and warn
+of a possibly active download only in the first, before destination advice.
+For progress dialog status 42, vary monitor and worker shutdown separately.
+Only a worker shutdown refusal adds this notice. Keep the existing Cancel
+and timeout messages when worker shutdown is unconfirmed.
 
 In the runtime dependency scenarios, use a private destination and verify
 each refusal diagnostic. For unavailable and unsupported Deno cases,
@@ -5746,9 +5752,18 @@ without entering wait. Confirm collection after all tasks terminate or
 the process directory disappears.
 At the first observable Bash command boundary, require the worker PGID
 and start time together in both launchers. Exercise the engine's marker,
-child list and urgent discovery paths before delivery. Check GUI marker
+child list and urgent discovery paths before delivery. With an empty marker
+and no listed child, a direct session leader alone must leave registration
+unconfirmed and both group fields unchanged. Check GUI marker
 and recovery paths for direct and supervised workers. A stale direct worker
 must publish neither field.
+After successful registration, refuse marker removal and replay a deferred
+INT. Make the first group identity check inconclusive. Require two checks,
+one group request, child status 23 and cancellation status 130. The engine
+must retain the marker path after a second cleanup refusal. Before registration, the
+same inconclusive check must not trigger a second observation.
+In a reused GUI session, an interrupted wait must retain registration
+until the engine collects the child and releases the session.
 Exercise the GUI worker wait before PGID publication with missing ticks
 and an unreadable identity. Refuse the signal-zero probe with a live worker,
 a non-directory entry and an absent PID. Only the last permits collection
@@ -5760,6 +5775,8 @@ NUL-bearing record after collecting status zero. With no result record,
 require the final file diagnostic and destination advice for an exact PID
 marker and the startup diagnostic alone if the marker is also missing.
 Check the media bytes in both cases.
+When stat prints the exact marker size but fails, require the startup
+diagnostic and status 1. Check the emitted size against the marker on disk.
 Refuse missing, mismatched or extended PGID records, an unconfirmed stop,
 an absent status, an engine error, a technical startup failure or a pending
 track selection.
@@ -5771,6 +5788,8 @@ cleanup. For an inactive registered worker, veto the first
 group check after the tree probe. Collect status 65 on a clear second
 check. Two vetoes must retain both IDs and start ticks without waiting.
 None of these inactive-tree cases may send a signal.
+When startup cannot confirm the group and the worker stop fails, require
+the warning that a download may still be active in the group diagnostic.
 For both the engine and GUI, distinguish an interrupted wait from an
 attributed child status 143. Within one polling loop, interrupt the first
 wait without a PID, then collect the registered child at status 0 after one

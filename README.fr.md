@@ -268,7 +268,9 @@ Depuis un dossier ZIP ou Git, utilisez plutôt :
    publication signalée reste prioritaire. Si le suivi de la progression
    échoue ou si l’application ne peut pas confirmer le résultat du
    téléchargement, vérifiez le dossier de destination avant de réessayer.
-   Le fichier peut déjà s’y trouver.
+   Le fichier peut déjà s’y trouver. Si l’application vous avertit que le
+   téléchargement est peut-être encore actif, attendez son arrêt avant
+   de le relancer.
    Après un succès, utilisez
    **Open folder** (ouvrir le dossier), **New download** (nouveau téléchargement) ou **Close** (fermer).
    L’ouverture du dossier nécessite `xdg-open` du paquet `xdg-utils` et un
