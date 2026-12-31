@@ -2467,7 +2467,8 @@ cancel. The simulated monitor status does not establish signal delivery.
 
 In the coordination suite, refuse an unavailable progress channel before
 launching either child. Also deny the write end of a readable FIFO under
-an unprivileged account. Reject missing paths, regular files and links.
+an unprivileged account in both normal and POSIX modes. Reject missing
+paths, regular files and links.
 Require shutdown before the channel diagnostic and no pending registration.
 An uncertain stop must retain the worker for EXIT instead of opening a
 dialog. For an admitted FIFO, close it after 100 and make the
@@ -2475,7 +2476,8 @@ dialog acknowledge EOF. Release the producer for natural statuses 0 and 42,
 then withhold release and require observed TERM and a technical failure.
 Repeat with the first post-dialog pause rejected. Require exactly one
 attempted pause before shutdown and the same failure. Leave the shutdown
-timers and the monitor's own delays untouched.
+timers and the monitor's own delays untouched. In the successful case,
+verify that the dialog diagnostic reaches only its own file.
 For status 42, supply a saved file and a result record. Leave both absent
 for the stalled monitor. In each failure case, require status 1 and advice
 to check the destination before retrying. Verify the saved bytes survive.
@@ -3641,8 +3643,11 @@ The automated suite checks, among other things:
   Zenity pipe;
 - For captured dialogs, track analysis and download progress, compare a
   child that actually starts and cancels with a failed diagnostic open.
+  Exercise both cases with and without POSIXLY_CORRECT in the environment.
   Bind the launched dialog to the registered PID. A setup failure must
-  produce a technical error without a dialog launch or a cancellation.
+  return 70 from the child without a dialog launch or a cancellation.
+  Also require the analysis error message when the parent cannot open
+  the channel in either mode, with no child left to collect.
 - `DiagnosticStatusTests.test_exit_ignores_late_signal_before_retirement`
   injects HUP, INT and TERM separately into each test shell immediately
   after it disarms EXIT. Require both sides of the injection, the original

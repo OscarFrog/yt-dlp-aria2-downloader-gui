@@ -2267,14 +2267,20 @@ esac
             ('progress', b'info\n', b'failure The progress dialog exited with status 70. '
                                     b'Check the destination folder before retrying. The file may already be there.\n'),
         ):
-            for mode in ('cancel', 'refused'):
-                with self.subTest(stage=stage, mode=mode), tempfile.TemporaryDirectory() as work:
+            for mode, posix in (('cancel', False), ('refused', False), ('cancel', True), ('refused', True)):
+                with (self.subTest(stage=stage, mode=mode, posix=posix),
+                      tempfile.TemporaryDirectory() as work):
                     root = Path(work)
                     (root / 'catalogue').touch()
                     (root / 'monitor').write_bytes(b'exit 0\n')
                     os.mkfifo(root / 'channel', 0o600)
+                    env = os.environ.copy()
+                    if posix:
+                        env['POSIXLY_CORRECT'] = '1'
+                    else:
+                        env.pop('POSIXLY_CORRECT', None)
                     result = subprocess.run(['bash', '-s', '--', stage, mode], input=actor.encode(),
-                                            cwd=work, capture_output=True, timeout=10)
+                                            cwd=work, env=env, capture_output=True, timeout=10)
                     pid, code = (root / 'collected').read_bytes().split()
                     self.assertRegex(pid, rb'^[1-9][0-9]*$')
                     opened = root / 'opened'
@@ -2329,7 +2335,7 @@ exit 85
 '''
         channels = ['absent/channel', 'absent', 'regular', 'link']
         if os.geteuid() != 0:
-            channels.append('readonly')
+            channels.extend(('readonly', 'readonly-posix'))
         for channel in channels:
             with self.subTest(channel=channel), tempfile.TemporaryDirectory() as work:
                 path = Path(work) / channel
@@ -2338,13 +2344,14 @@ exit 85
                 if channel == 'link':
                     os.mkfifo(path.with_name('fifo'), 0o600)
                     path.symlink_to('fifo')
-                if channel == 'readonly':
+                if channel in ('readonly', 'readonly-posix'):
                     os.mkfifo(path, 0o400)
                     os.close(os.open(path, os.O_RDONLY | os.O_NONBLOCK))
                     with self.assertRaises(PermissionError):
                         os.close(os.open(path, os.O_RDWR | os.O_NONBLOCK))
+                env = dict(os.environ, POSIXLY_CORRECT='1') if channel == 'readonly-posix' else None
                 result = subprocess.run(['bash', '-s', '--', channel], cwd=work, input=actor.encode(),
-                                        capture_output=True, timeout=10, check=False)
+                                        env=env, capture_output=True, timeout=10, check=False)
                 if channel == 'regular':
                     self.assertEqual(path.read_bytes(), b'preserve')
                     self.assertEqual((result.returncode, result.stdout, result.stderr),
@@ -2397,6 +2404,7 @@ exec_zenity() {
     IFS= read -r line && [[ $line == 100 ]] || exit 81
     if IFS= read -r line || [[ -n $line ]]; then exit 82; fi
     printf 'dialog\n' >dialog || exit 83
+    if [[ ${outcome} == 0 ]]; then printf 'dialog diagnostic\n' >&2 || exit 90; fi
 }
 sleep() {
     # Release healthy producers only after the dialog has been collected
@@ -2479,7 +2487,8 @@ exit "$code"
                     self.assertFalse(record.exists())
                 self.assertEqual((completed.returncode, completed.stdout, completed.stderr), (status, stdout.encode(), b''))
                 self.assertEqual((root / 'monitor.err').read_bytes(), b'')
-                self.assertEqual((root / 'dialog.err').read_bytes(), b'')
+                diagnostic = b'dialog diagnostic\n' if outcome == '0' else b''
+                self.assertEqual((root / 'dialog.err').read_bytes(), diagnostic)
 
     def test_late_cancel_preserves_collected_worker_errors(self):
         """Only Cancel can reconcile a saved file, and it cannot override a worker error."""

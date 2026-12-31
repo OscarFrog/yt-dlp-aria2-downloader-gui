@@ -666,10 +666,11 @@ run_zenity_capture() {
 
     begin_signal_registration
     # Bash can return 1 for a redirection failure before Zenity runs.
-    # Reserve 1 for the dialog and keep private open diagnostics local.
+    # Use command exec so a failed redirect reaches exit 70 even in POSIX
+    # mode. Reserve 1 for the dialog and keep private open diagnostics local.
     (
-        exec 2>/dev/null || exit 70
-        exec >"${output_file}" 2>"${error_file}" || exit 70
+        command exec 2>/dev/null || exit 70
+        command exec >"${output_file}" 2>"${error_file}" || exit 70
         exec_zenity "$@"
     ) &
     ZENITY_PID=$!
@@ -3148,14 +3149,14 @@ wait_for_arte_catalogue() {
     # Keep both ends open across fork. Even a ready catalogue can finish
     # before the child opens stdin. Close its inherited writer only after
     # that redirection, so the reader retains the records and can see EOF.
-    if ! { exec {PROGRESS_CHANNEL_FD}<>"${PROGRESS_PIPE}"; } 2>/dev/null; then
+    if ! { command exec {PROGRESS_CHANNEL_FD}<>"${PROGRESS_PIPE}"; } 2>/dev/null; then
         finish_signal_registration
         show_error 'Unable to open the track analysis progress channel.'
         exit 1
     fi
     (
-        exec 2>/dev/null || exit 70
-        exec <"${PROGRESS_PIPE}" {PROGRESS_CHANNEL_FD}>&- 2>"${PROGRESS_DIALOG_ERROR_FILE}" || exit 70
+        command exec 2>/dev/null || exit 70
+        command exec <"${PROGRESS_PIPE}" {PROGRESS_CHANNEL_FD}>&- 2>"${PROGRESS_DIALOG_ERROR_FILE}" || exit 70
         exec_zenity --progress --pulsate --auto-close \
             --title="${APP_DIALOG_TITLE}" \
             --text='Analyzing the available audio and subtitle tracks...' \
@@ -3643,7 +3644,7 @@ run_progress_dialog() {
     # even if its peer exits before opening the FIFO. Reopen the pinned
     # object and drop the guard before running either consumer.
     if [[ ! -p ${PROGRESS_PIPE} || -L ${PROGRESS_PIPE} ]] \
-        || ! { exec {PROGRESS_CHANNEL_FD}<>"${PROGRESS_PIPE}"; } 2>/dev/null; then
+        || ! { command exec {PROGRESS_CHANNEL_FD}<>"${PROGRESS_PIPE}"; } 2>/dev/null; then
         finish_signal_registration
         # Do not let the worker continue while an error dialog is open.
         # shellcheck disable=SC2310 # EXIT retries an unconfirmed shutdown.
@@ -3655,8 +3656,8 @@ run_progress_dialog() {
         exit 1
     fi
     (
-        exec 2>/dev/null || exit 70
-        exec <"/proc/self/fd/${PROGRESS_CHANNEL_FD}" {PROGRESS_CHANNEL_FD}>&- \
+        command exec 2>/dev/null || exit 70
+        command exec <"/proc/self/fd/${PROGRESS_CHANNEL_FD}" {PROGRESS_CHANNEL_FD}>&- \
             2>"${PROGRESS_DIALOG_ERROR_FILE}" || exit 70
         exec_zenity --progress \
             --title="${APP_DIALOG_TITLE}" \
