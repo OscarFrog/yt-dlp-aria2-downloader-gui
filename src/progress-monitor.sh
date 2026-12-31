@@ -757,11 +757,7 @@ handle_ffmpeg_duration() {
 
     sanitize_integer ffmpeg_duration_us "${duration_text}"
     ffmpeg_out_time_us=0
-    phase='postprocessing'
-    if ((stable_percent < POSTPROCESS_START)); then
-        stable_percent=${POSTPROCESS_START}
-    fi
-    message='Remuxing the media into an MKV container...'
+    handle_postprocess FFmpegVideoRemuxer
 }
 
 handle_ffmpeg_progress() {
@@ -967,9 +963,7 @@ render_tick() {
             fi
             ;;
         postprocessing)
-            if ((ffmpeg_duration_us > 0)); then
-                rendered=${stable_percent}
-            else
+            if ((ffmpeg_duration_us <= 0)); then
                 bounded_advance rendered \
                     "${POSTPROCESS_START}" "${POSTPROCESS_END}" "${display_percent}"
             fi

@@ -1658,7 +1658,9 @@ ARIA_SIZES
         assert_file_has_line "${dir}/out" '68' "75 percent across large ${topology} streams"
         assert_file_has_no_line "${dir}/out" '90' 'partial inputs cannot complete the download phase'
     done
-    printf '%s\n' 'FFMPEG_PROGRESS_DURATION|9000000000000000' 'out_time_us=4500000000000000' >"${dir}/log"
+    # A time with no usable duration must not advance the next remux.
+    printf '%s\n' 'FFMPEG_PROGRESS_DURATION|0' 'out_time_us=500' \
+        'FFMPEG_PROGRESS_DURATION|9000000000000000' 'out_time_us=4500000000000000' >"${dir}/log"
     timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/absent" video "${dir}" >"${dir}/out"
     assert_file_has_line "${dir}/out" '95' 'exact midpoint of the remux phase'
 
