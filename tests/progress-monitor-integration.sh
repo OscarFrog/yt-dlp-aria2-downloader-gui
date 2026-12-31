@@ -895,13 +895,16 @@ EOF_OVERSIZED
     # ID. Restoring a repeated message must not finish the second slot.
     event='YTDLP_PROGRESS_V2|m|x|finished|0|0|0|0|0|100%||'
     expected=$(map_download_to_zenity "${VIDEO_FALLBACK_WEIGHT_VALUE}")
-    for scenario in oversized diagnostic; do
+    for scenario in oversized diagnostic 'ARIA2_PLAN|0' 'YTDLP_PLAN_V2|2|a'; do
         {
             printf '%s\n' 'YTDLP_PLAN|m|v+a|v|a' "${event}"
             if [[ ${scenario} == oversized ]]; then
                 head -c 1048577 /dev/zero | tr '\0' 'X'
+                printf 'diagnostic\n'
+            else
+                printf '%s\n' "${scenario}"
             fi
-            printf 'diagnostic\n%s\n' "${event}"
+            printf '%s\n' "${event}"
         } >"${oversized_log}"
         assert_status_split 0 "repeated completion ${scenario}" \
             timeout 5s bash "${probe}" "${oversized_log}" 1 "${TEST_ROOT}/absent" video "${TEST_ROOT}"
@@ -1594,7 +1597,7 @@ test_monitor_composite_and_postprocess_progress() {
 # record before its last render. Compare whole lines, including padding.
 test_monitor_byte_estimates() {
     local dir="${TEST_ROOT}/byte-estimates" worker downloaded total estimate expected expected_bar topology key
-    local variant caption actual weighted_cases=0
+    local variant caption actual aria_record weighted_cases=0
     local -a mismatches=()
     mkdir -- "${dir}"
     true &
@@ -1625,8 +1628,21 @@ test_monitor_byte_estimates() {
 50000000000000 100000000000000 0 50
 4500000000000000 0 9000000000000000.0 50
 4500000000000000 0 9000000000000000.1 20
+4500000000000000 9000000000000000 9000000000000000.1 50
 4500000000000000 0 9000000000000001 20
 ESTIMATES
+    # Check byte aggregation independently of the percentage reported by aria2.
+    # A fractional excess saturates, an oversized whole part is rejected.
+    while read -r expected aria_record; do
+        printf '%s\n' "${aria_record}" >"${dir}/log"
+        timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/absent" audio "${dir}" >"${dir}/out"
+        expected_bar=$(map_download_to_zenity "${expected}")
+        assert_file_has_line "${dir}/out" "${expected_bar}" "aria2 bytes: ${aria_record}"
+    done <<'ARIA_SIZES'
+50 [#a 4500000000000000B/8185.453TiB(49%)]
+0 [#a 16777217TiB/1TiB(0%)]
+50 [#a 1.5MiB/3MiB(50%)]
+ARIA_SIZES
     for topology in planned discovered; do
         {
             if [[ ${topology} == planned ]]; then
@@ -1864,6 +1880,7 @@ test_monitor_late_plans() {
         'YTDLP_PROGRESS_V2|m|unrelated|downloading|0|0|0|0|0|2%||' \
         'YTDLP_PROGRESS_V2|m|a|downloading|10|20|0|0|0|50%||' \
         'YTDLP_PLAN|m|v+a|v|a' \
+        'YTDLP_PROGRESS_V2|m|unrelated|finished|1000|1000|0|0|0|100%||' \
         'YTDLP_PROGRESS_V2|m|v|downloading|75|80|0|0|0|93%||' >>"${LOG_FILE}"
     wait_for_text "${CAPTURE_FILE}" 'Downloading item 1/2 - 93%' 'late V1 video position'
     expected=$(map_download_to_zenity 85)
