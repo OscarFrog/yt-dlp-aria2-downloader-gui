@@ -1287,28 +1287,27 @@ download_group_has_live_member() {
         for process_path in /proc/[1-9]*/stat; do
             if [[ ${process_path} == /proc/"${BASHPID}"/stat ]]; then
                 inventory_self_seen=true
-                continue
-            fi
-            if ! { mapfile -d '' -n 1 process_stat <"${process_path}"; } 2>/dev/null \
+            elif ! { mapfile -d '' -n 1 process_stat <"${process_path}"; } 2>/dev/null \
                 || [[ ${process_stat[0]-} != *$'\n' ]]; then
                 [[ ! -d ${process_path%/stat} ]] || return 0
                 # shellcheck disable=SC2310 # An uncertain lookup vetoes cleanup.
                 process_directory_is_absent "${process_path%/stat}" || return 0
-                continue
+            else
+                IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || return 0
+                ((${#process_fields[@]} > 19)) || return 0
+                # The pattern matches invalid SIDs (empty, padded or containing non-digits).
+                [[ ${process_fields[3]} != @(""|0?*|*[!0123456789]*) ]] || return 0
+                process_pid=${process_path%/stat}
+                process_pid=${process_pid##*/}
+                [[ ${process_stat[0]} == "${process_pid} ("*") "* ]] || return 0
+                if [[ ${process_fields[3]} == "${session_id}" ]]; then
+                    [[ ${process_fields[19]} =~ ^[0123456789]+$ ]] || return 0
+                    [[ ${process_fields[0]} == Z || ${process_fields[0]} == X ]] || return 0
+                    # shellcheck disable=SC2310 # Any live task or uncertain read vetoes cleanup.
+                    process_threads_are_quiescent "${process_pid}" "${process_fields[19]}" || return 0
+                    members+="${process_path}:${process_fields[19]} "
+                fi
             fi
-            IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || return 0
-            ((${#process_fields[@]} > 19)) || return 0
-            # The pattern matches invalid SIDs (empty, padded or containing non-digits).
-            [[ ${process_fields[3]} != @(""|0?*|*[!0123456789]*) ]] || return 0
-            process_pid=${process_path%/stat}
-            process_pid=${process_pid##*/}
-            [[ ${process_stat[0]} == "${process_pid} ("*") "* ]] || return 0
-            [[ ${process_fields[3]} == "${session_id}" ]] || continue
-            [[ ${process_fields[19]} =~ ^[0123456789]+$ ]] || return 0
-            [[ ${process_fields[0]} == Z || ${process_fields[0]} == X ]] || return 0
-            # shellcheck disable=SC2310 # Any live task or uncertain read vetoes cleanup.
-            process_threads_are_quiescent "${process_pid}" "${process_fields[19]}" || return 0
-            members+="${process_path}:${process_fields[19]} "
         done
         [[ ${inventory_self_seen} == true ]] || return 0
         if [[ ${observation} == 2 && ${members} != "${previous_members}" ]]; then
