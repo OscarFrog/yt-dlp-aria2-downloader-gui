@@ -1440,58 +1440,69 @@ recover_download_pgid() {
     return 1
 }
 
+# A lost session anchor ends the scan. A skipped member or a failed
+# delivery leaves the next candidate eligible for its own identity checks.
+signal_download_session_candidate() {
+    local signal_name=$1 session_id=$2 group_status=$3 process_path=$4
+    local process_pid start_time
+    local -a stat_record=("$5") fields=() current=()
+
+    IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
+    ((${#fields[@]} > 19)) || return 0
+    [[ ${fields[3]} == "${session_id}" ]] || return 0
+    [[ ${fields[19]} =~ ^[0123456789]+$ ]] || return 0
+    process_pid=${process_path%/stat}
+    process_pid=${process_pid##*/}
+    # shellcheck disable=SC2310 # A zombie main thread can still own running tasks.
+    if [[ ${fields[0]} == Z || ${fields[0]} == X ]] \
+        && process_threads_are_quiescent "${process_pid}" "${fields[19]}"; then
+        return 0
+    fi
+    # A refused group send permits an individual pass over the whole
+    # session. Otherwise skip the primary group, even after a close fault.
+    [[ ${group_status} == 75 || ${fields[2]} != "${session_id}" ]] || return 0
+    start_time=${fields[19]}
+    if ! { mapfile -d '' -n 1 stat_record <"${process_path}"; } 2>/dev/null \
+        || [[ ${stat_record[0]-} != *$'\n' ]]; then
+        return 0
+    fi
+    IFS=' ' read -r -a current <<<"${stat_record[0]##*) }" || return 0
+    [[ ${current[19]:-} == "${start_time}" && ${current[3]:-} == "${session_id}" ]] || return 0
+    [[ ${group_status} == 75 || ${current[2]} != "${session_id}" ]] || return 0
+    # Check the session anchor after observing each candidate, so a
+    # later inventory cannot take authority from an obsolete SID.
+    if [[ ${REUSE_CURRENT_SESSION} != true ]]; then
+        [[ ${session_id} == "${DOWNLOAD_WORKER_PGID}" ]] || return 1
+        # shellcheck disable=SC2310 # Loss of authority stops the scan.
+        download_group_is_current || return 1
+    fi
+    if [[ ${signal_name} == KILL ]]; then
+        # shellcheck disable=SC2310 # Failed force delivery retains the quiescence veto.
+        escalate_owned_process "${process_pid}" "${start_time}" "${session_id}" || true
+    else
+        # shellcheck disable=SC2310 # Failed delivery retains the independent presence veto.
+        signal_owned_process "${process_pid}" "${start_time}" "${session_id}" "${signal_name}" || true
+    fi
+    return 0
+}
+
 signal_download_session_members() {
     local signal_name=$1 session_id=$2 group_status=${3:-75}
-    local process_path process_pid start_time
-    local -a stat_record=() fields=() current=()
+    local process_path
+    local -a stat_record=()
 
     for process_path in /proc/[1-9]*/stat; do
-        [[ ${process_path} != /proc/"${BASHPID}"/stat ]] || continue
-        if ! { mapfile -d '' -n 1 stat_record <"${process_path}"; } 2>/dev/null \
-            || [[ ${stat_record[0]-} != *$'\n' ]]; then
-            continue
-        fi
-        # A matching fourth field in a full record has a space on each side.
-        # This only skips unrelated records. A hit still requires both reads
-        # and all identity checks before delivery.
-        [[ ${stat_record[0]} == *" ${session_id} "* ]] || continue
-        IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || continue
-        ((${#fields[@]} > 19)) || continue
-        [[ ${fields[3]} == "${session_id}" ]] || continue
-        [[ ${fields[19]} =~ ^[0123456789]+$ ]] || continue
-        process_pid=${process_path%/stat}
-        process_pid=${process_pid##*/}
-        # shellcheck disable=SC2310 # A zombie main thread can still own running tasks.
-        if [[ ${fields[0]} == Z || ${fields[0]} == X ]] \
-            && process_threads_are_quiescent "${process_pid}" "${fields[19]}"; then
-            continue
-        fi
-        # A refused group send permits an individual pass over the whole
-        # session. Otherwise skip the primary group, even after a close fault.
-        [[ ${group_status} == 75 || ${fields[2]} != "${session_id}" ]] || continue
-        start_time=${fields[19]}
-        if ! { mapfile -d '' -n 1 stat_record <"${process_path}"; } 2>/dev/null \
-            || [[ ${stat_record[0]-} != *$'\n' ]]; then
-            continue
-        fi
-        IFS=' ' read -r -a current <<<"${stat_record[0]##*) }" || continue
-        [[ ${current[19]:-} == "${start_time}" && ${current[3]:-} == "${session_id}" ]] || continue
-        [[ ${group_status} == 75 || ${current[2]} != "${session_id}" ]] || continue
-        # Check the session anchor after observing each candidate, so a
-        # later inventory cannot take authority from an obsolete SID.
-        if [[ ${REUSE_CURRENT_SESSION} != true ]]; then
-            [[ ${session_id} == "${DOWNLOAD_WORKER_PGID}" ]] || return 0
+        # A matching fourth field has a space on each side. A hit still
+        # requires both reads and all identity checks before delivery.
+        if [[ ${process_path} != /proc/"${BASHPID}"/stat ]] \
+            && { mapfile -d '' -n 1 stat_record <"${process_path}"; } 2>/dev/null \
+            && [[ ${stat_record[0]-} == *" ${session_id} "*$'\n' ]]; then
             # shellcheck disable=SC2310 # Loss of authority stops the scan.
-            download_group_is_current || return 0
-        fi
-        if [[ ${signal_name} == KILL ]]; then
-            # shellcheck disable=SC2310 # Failed force delivery retains the quiescence veto.
-            escalate_owned_process "${process_pid}" "${start_time}" "${session_id}" || true
-        else
-            # shellcheck disable=SC2310 # Failed delivery retains the independent presence veto.
-            signal_owned_process "${process_pid}" "${start_time}" "${session_id}" "${signal_name}" || true
+            signal_download_session_candidate "${signal_name}" "${session_id}" \
+                "${group_status}" "${process_path}" "${stat_record[0]}" || return 0
         fi
     done
+    return 0
 }
 
 signal_download_worker() {

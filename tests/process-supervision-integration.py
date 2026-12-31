@@ -6394,7 +6394,8 @@ wait_for_download_exit 1
                             'read data\nrender\ndrained\nrender\nread data\nrender\n'),
             ('tests/progress-monitor-integration.sh', ('process_is_running', 'process_directory_is_absent'),
              refused_monitor, 'alive\n'),
-            ('src/download-video.sh', ('process_threads_are_quiescent', 'signal_download_session_members'),
+            ('src/download-video.sh', ('process_threads_are_quiescent', 'signal_download_session_candidate',
+                                       'signal_download_session_members'),
              terminal_member + r'''
 REUSE_CURRENT_SESSION=true
 signal_owned_process() { printf 'send %s %s %s %s\n' "$@"; }
@@ -6421,12 +6422,13 @@ for state in terminal unknown; do
     )
 done
 ''', 'terminal 1\nleader\nunknown 0\n'),
-            ('src/download-video.sh', direct + ('signal_download_session_members', 'signal_download_worker'), common + r'''
+            ('src/download-video.sh', direct + ('signal_download_session_candidate', 'signal_download_session_members',
+                                                'signal_download_worker'), common + r'''
 process_is_session_group_leader 900001 '' alone false
 [[ $alone == 12345 ]]
 REUSE_CURRENT_SESSION=false
 DOWNLOAD_WORKER_PGID=900010 DOWNLOAD_WORKER_PGID_START_TIME=12345
-download_group_is_current() { [[ ${anchor:-current} == current ]]; }
+download_group_is_current() { return 0; }
 signal_owned_process() { local IFS=' '; printf 'send %s\n' "$*"; }
 escalate_owned_process() { local IFS=' '; printf 'force %s\n' "$*"; }
 process_threads_are_quiescent() { exit 95; }
@@ -6494,13 +6496,20 @@ signal_owned_process() {
     fi
     [[ $# == 4 && ($1 == 900004 || $1 == 900005) ]] || exit 110
     printf 'member %s\n' "$1"
+    # Refusing one member must not suppress the next eligible delivery.
+    [[ $1 != 900004 ]]
 }
 for outcome in 0 75 1; do
     signal_download_worker TERM
 done
-anchor=retired
-signal_download_session_members TERM 900010
-signal_download_session_members KILL 900010
+# Losing the session anchor must stop the scan even if a later check
+# would pass. Both members would otherwise be eligible.
+download_group_is_current() { (( ++checks > 1 )); }
+for request in TERM KILL; do
+    checks=0
+    signal_download_session_members "$request" 900010
+    [[ $checks == 1 ]] || exit 111
+done
 ''', 'alive\ndirect\nfault\nfault\nsend 900004 12345 900010 TERM\nforce 900004 12345 900010\n'
                  'send 900004 12345 900010 TERM\nsend 900004 12345 900010 TERM\n'
                  'invalid ticks TERM\ninvalid ticks KILL\nchanged\n'
