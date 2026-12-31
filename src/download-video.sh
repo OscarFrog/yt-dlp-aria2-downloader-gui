@@ -986,7 +986,7 @@ acquire_output_lock() {
             return 73
         fi
         begin_signal_registration
-        if ! exec {lock_fd}>>"${lock_file}"; then
+        if ! command exec {lock_fd}>>"${lock_file}"; then
             finish_signal_registration
             error 'unable to open the destination lock.'
             return 73
@@ -1162,7 +1162,7 @@ acquire_resource_reservations() {
                 return 73
             fi
             begin_signal_registration
-            if ! exec {resource_fd}>>"${lock_path}"; then
+            if ! command exec {resource_fd}>>"${lock_path}"; then
                 finish_signal_registration
                 error "${reservation_error}"
                 return 73
@@ -1359,7 +1359,7 @@ open_private_path_record() {
     # shellcheck disable=SC2310 # Failure rejects an unauthenticated record.
     get_path_identity PATH_RECORD_IDENTITY "${record_path}" regular-file \
         || return 1
-    exec {PATH_RECORD_FD}<>"${record_path}" || return 1
+    command exec {PATH_RECORD_FD}<>"${record_path}" || return 1
     PATH_RECORD_FD_PATH="/proc/${BASHPID}/fd/${PATH_RECORD_FD}"
     opened_identity=$(LC_ALL=C stat -Lc '%d:%i' -- "${PATH_RECORD_FD_PATH}" 2>/dev/null) \
         || return 1
@@ -2052,10 +2052,12 @@ except OSError:
 # Each supervised capture opens its target before admission. Redirecting
 # the call in a conditional would disable errexit throughout supervision.
 # Bash restores the extra FD after the call, so the parent still owns it.
+# Use command exec so a failed redirection cannot bypass status handling
+# when the caller exports POSIXLY_CORRECT.
 close_supervised_capture() {
     local capture_fd=$1
 
-    if ! { exec {capture_fd}>&-; } 2>/dev/null; then
+    if ! { command exec {capture_fd}>&-; } 2>/dev/null; then
         engine_stderr 'Warning: unable to close the private command output.'
         if ((DOWNLOAD_STATUS == 0)); then
             DOWNLOAD_STATUS=74
@@ -3455,7 +3457,7 @@ initialize_runtime_dependencies() {
         RUNTIME_ATTESTATION_IDENTITY=${BASH_REMATCH[1]}
         RUNTIME_ATTESTATION_TMP=${pending_attestation}
         finish_signal_registration
-        if ! { exec {attestation_fd}>"${RUNTIME_ATTESTATION_TMP}"; } 2>/dev/null; then
+        if ! { command exec {attestation_fd}>"${RUNTIME_ATTESTATION_TMP}"; } 2>/dev/null; then
             error 'unable to open the private runtime attestation file.'
             exit 70
         fi
@@ -3586,7 +3588,7 @@ prepare_output_directory() {
     fi
     # Record the chosen media directory before selecting any local workspace.
     # shellcheck disable=SC2310 # A changed directory cannot receive a result.
-    if ! exec {FINAL_OUTPUT_FD}<"${OUTPUT_DIR}" \
+    if ! command exec {FINAL_OUTPUT_FD}<"${OUTPUT_DIR}" \
         || ! get_path_identity FINAL_OUTPUT_IDENTITY "${OUTPUT_DIR}" directory \
         || ! opened_identity=$(LC_ALL=C stat -Lc '%d:%i' -- "/proc/${BASHPID}/fd/${FINAL_OUTPUT_FD}") \
         || [[ ${opened_identity} != "${FINAL_OUTPUT_IDENTITY}" ]]; then
@@ -3620,7 +3622,7 @@ prepare_output_directory() {
             exit 73
         fi
         # shellcheck disable=SC2310 # Register the new exclusive directory before replaying signals.
-        if ! exec {MEDIA_WORKSPACE_FD}<"${MEDIA_WORKSPACE}" \
+        if ! command exec {MEDIA_WORKSPACE_FD}<"${MEDIA_WORKSPACE}" \
             || ! get_path_identity MEDIA_WORKSPACE_IDENTITY "${MEDIA_WORKSPACE}" directory \
             || ! opened_identity=$(LC_ALL=C stat -Lc '%d:%i' -- "/proc/${BASHPID}/fd/${MEDIA_WORKSPACE_FD}") \
             || [[ ${opened_identity} != "${MEDIA_WORKSPACE_IDENTITY}" ]]; then
@@ -3666,7 +3668,7 @@ prepare_private_work_files() {
         exit 73
     fi
     # shellcheck disable=SC2310 # Identity is registered before signal delivery.
-    if ! exec {PRIVATE_ARIA2_METADATA_FD}<"${PRIVATE_ARIA2_METADATA}" \
+    if ! command exec {PRIVATE_ARIA2_METADATA_FD}<"${PRIVATE_ARIA2_METADATA}" \
         || ! get_path_identity PRIVATE_ARIA2_METADATA_IDENTITY \
             "${PRIVATE_ARIA2_METADATA}" directory \
         || ! opened_identity=$(LC_ALL=C stat -Lc '%d:%i' -- "/proc/${BASHPID}/fd/${PRIVATE_ARIA2_METADATA_FD}") \
@@ -3812,7 +3814,7 @@ prepare_private_work_files() {
         exit 13
     fi
     # shellcheck disable=SC2310 # Failure rejects the newly created directory.
-    if ! exec {PRIVATE_ARIA2_STAGING_FD}<"${PRIVATE_ARIA2_STAGING}" \
+    if ! command exec {PRIVATE_ARIA2_STAGING_FD}<"${PRIVATE_ARIA2_STAGING}" \
         || ! get_path_identity \
             PRIVATE_ARIA2_STAGING_IDENTITY \
             "${PRIVATE_ARIA2_STAGING}" directory \
@@ -3840,7 +3842,7 @@ prepare_private_work_files() {
     PRIVATE_ARIA2_MANIFEST="${PRIVATE_ARIA2_METADATA}/manifest.json"
 
     # shellcheck disable=SC2310 # Failure rejects partially initialized state.
-    if ! : >"${PRIVATE_ARIA2_PLAN}" \
+    if ! command : >"${PRIVATE_ARIA2_PLAN}" \
         || ! chmod -- 600 "${PRIVATE_ARIA2_PLAN}" \
         || ! get_path_identity \
             PRIVATE_ARIA2_PLAN_IDENTITY \
@@ -4255,7 +4257,7 @@ plan_selected_transport() {
         --ffmpeg-location "${PRIVATE_ARIA2_METADATA}"
     )
 
-    if ! { exec {plan_fd}>"${PRIVATE_ARIA2_PLAN}"; } 2>/dev/null; then
+    if ! { command exec {plan_fd}>"${PRIVATE_ARIA2_PLAN}"; } 2>/dev/null; then
         error 'unable to open the private transfer plan.'
         exit 13
     fi
@@ -5091,7 +5093,7 @@ remux_hls_result() {
         error 'unable to secure the temporary MKV file.'
         exit 13
     fi
-    if ! exec {HLS_REMUX_FD}<>"${HLS_REMUX_TMP}"; then
+    if ! command exec {HLS_REMUX_FD}<>"${HLS_REMUX_TMP}"; then
         finish_signal_registration
         emit_machine_postprocess error FFmpegVideoRemuxer
         error 'unable to open the temporary MKV file for authenticated remuxing.'
@@ -5186,11 +5188,11 @@ open_publication_record() {
     set -C
     # Silence the open failure, leaving EXIT diagnostics visible during
     # the subsequent identity checks.
-    { exec {publication_fd}>"${record}"; } 2>/dev/null || return 1
+    { command exec {publication_fd}>"${record}"; } 2>/dev/null || return 1
     # shellcheck disable=SC2310 # Only the file just created may be retired by EXIT.
     if ! get_path_identity created_identity "${record}" regular-file \
         || [[ ! ${record} -ef /proc/${BASHPID}/fd/${publication_fd} ]]; then
-        exec {publication_fd}>&- || :
+        command exec {publication_fd}>&- || :
         return 1
     fi
     PUBLICATION_RECORD_IDENTITY=${created_identity}

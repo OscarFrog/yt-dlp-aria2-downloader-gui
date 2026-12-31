@@ -95,7 +95,7 @@ register_runtime_temporary() {
         warning 'preserving an unauthenticated runtime temporary path.'
         return 73
     }
-    exec {temporary_fd}<"${path}" || {
+    command exec {temporary_fd}<"${path}" || {
         warning 'unable to open a runtime temporary path for registration.'
         return 73
     }
@@ -553,7 +553,7 @@ acquire_runtime_lock() {
     fi
     # Keep open diagnostics off the caller's possibly broken stderr. Only
     # the lock descriptor, not the diagnostic redirection, must persist.
-    if ! { exec {LOCK_FD}>>"${LOCK_FILE}"; } 2>/dev/null; then
+    if ! { command exec {LOCK_FD}>>"${LOCK_FILE}"; } 2>/dev/null; then
         error 'unable to open the runtime update lock.'
         LOCK_FD=''
         return 73

@@ -377,6 +377,7 @@ test_mock_signal_private_media_registration() {
     local source_copy="${TEST_ROOT}/download-video-media-registration-source.sh"
     local harness_path="${TEST_ROOT}/download-video-media-registration-harness.sh"
     local resource checkpoint signal_name case_root created_path expected_status
+    local original_identity=''
     local -a checkpoints=()
 
     write_mock_signal_functions download-video.sh >"${source_copy}"
@@ -434,7 +435,7 @@ mktemp() {
 }
 
 chmod() {
-    local candidate=${!#}
+    local candidate=${*: -1}
     if [[ ${REGISTRATION_CHECKPOINT} == chmod-failure &&
         -f ${REGISTRATION_CASE_ROOT}/created-path &&
         ${candidate} == "$(<"${REGISTRATION_CASE_ROOT}/created-path")" ]]; then
@@ -445,7 +446,7 @@ chmod() {
 }
 
 stat() {
-    local candidate=${!#}
+    local candidate=${*: -1}
     if [[ ${REGISTRATION_CHECKPOINT} == fd-failure && $1 == -Lc &&
         ((${REGISTRATION_RESOURCE} == staging &&
             -n ${PRIVATE_ARIA2_STAGING_FD} &&
@@ -489,7 +490,7 @@ inject_media_checkpoint() {
         fi
         case ${REGISTRATION_CHECKPOINT} in
             chmod)
-                [[ ${command_under_test} == 'exec {PRIVATE_ARIA2_STAGING_FD}'* ]] \
+                [[ ${command_under_test} == 'command exec {PRIVATE_ARIA2_STAGING_FD}'* ]] \
                     && matched=true
                 ;;
             fd | replacement-before-identity)
@@ -518,14 +519,14 @@ inject_media_checkpoint() {
                 [[ ${command_under_test} == 'get_path_identity HLS_REMUX_TMP_IDENTITY '* ]] \
                     && matched=true
                 ;;
-            identity)
+            identity | open-failure)
                 [[ -n ${HLS_REMUX_TMP_IDENTITY} && -z ${HLS_REMUX_FD} ]] && matched=true
                 ;;
             fd)
                 [[ -n ${HLS_REMUX_FD} && -z ${HLS_REMUX_FD_PATH} ]] && matched=true
                 ;;
             replacement-before-fd)
-                [[ ${command_under_test} == 'exec {HLS_REMUX_FD}'* ]] && matched=true
+                [[ ${command_under_test} == 'command exec {HLS_REMUX_FD}'* ]] && matched=true
                 ;;
             finish | replacement)
                 [[ ${complete} == true &&
@@ -536,10 +537,17 @@ inject_media_checkpoint() {
     fi
     [[ ${matched} == true ]] || return 0
     trap - DEBUG
-    if [[ ${REGISTRATION_CHECKPOINT} == replacement* ]]; then
+    if [[ ${REGISTRATION_CHECKPOINT} == open-failure ]]; then
+        mv -- "${HLS_REMUX_TMP}" "${REGISTRATION_CASE_ROOT}/original-remux"
+        mkdir -- "${HLS_REMUX_TMP}"
+    elif [[ ${REGISTRATION_CHECKPOINT} == replacement* ]]; then
         replace_media_path
     fi
     inject_media_signal
+    if [[ ${REGISTRATION_CHECKPOINT} == open-failure ]]; then
+        [[ -o posix && ${DEFERRED_SIGNAL_STATUS} == 129 ]] || exit 91
+        printf '%s\n' "${HLS_REMUX_TMP_IDENTITY}" >"${REGISTRATION_CASE_ROOT}/deferred"
+    fi
 }
 
 # Only the duration probe is a stand-in. Acquisition, authentication, signal
@@ -621,6 +629,22 @@ EOF_MEDIA_REGISTRATION_HARNESS
             done
         done
     done
+
+    # A regular replacement reaches the identity check. A directory rejects the open.
+    case_root="${TEST_ROOT}/media-registration-remux-open-failure-HUP"
+    mkdir -m 0700 -- "${case_root}"
+    assert_status 129 'POSIX remux open failure preserves HUP' \
+        timeout 10 bash -o posix "${harness_path}" "${source_copy}" "${case_root}" \
+        remux open-failure HUP "${PROJECT_DIR}/src/private-aria2-plan.py"
+    IFS= read -r created_path <"${case_root}/created-path"
+    assert_text_contains "${ASSERT_OUTPUT}" "${created_path}:" 'opening the remux file failed'
+    assert_directory_empty "${created_path}" 'the remux replacement survives'
+    original_identity=$(stat -c '%d:%i' -- "${case_root}/original-remux") \
+        || fail 'Unable to inspect the displaced remux file.'
+    assert_file_has_line "${case_root}/deferred" "${original_identity}" \
+        'HUP was deferred on the original remux inode'
+    assert_file_has_line "${case_root}/output/source.ts" 'repaired source must survive' \
+        'remux open failure preserves the repaired source'
 }
 
 test_mock_signal_private_record_registration() {
@@ -677,6 +701,9 @@ inject_signal() {
             [[ ${BASH_COMMAND} == 'open_private_path_record "${PATH_RECORD_TMP}"' ]] \
                 && matched=true
             ;;
+        open-failure)
+            [[ -n ${PATH_RECORD_IDENTITY} && -z ${PATH_RECORD_FD} ]] && matched=true
+            ;;
         descriptor)
             [[ ${BASH_COMMAND} == PATH_RECORD_FD_PATH=* ]] && matched=true
             ;;
@@ -689,7 +716,10 @@ inject_signal() {
     esac
     [[ ${matched} == true ]] || return 0
     trap - DEBUG
-    if [[ ${checkpoint} == replacement ]]; then
+    if [[ ${checkpoint} == open-failure ]]; then
+        mv -- "${PATH_RECORD_TMP}" "${RESULT_FILE}.saved"
+        mkdir -- "${PATH_RECORD_TMP}"
+    elif [[ ${checkpoint} == replacement ]]; then
         replacement=$(mktemp --tmpdir="${PATH_RECORD_TMP%/*}" \
             '.foreign-record.XXXXXXXX')
         printf 'foreign replacement must survive\n' >"${replacement}"
@@ -699,6 +729,10 @@ inject_signal() {
         kill -HUP -- "${REGISTRATION_OWNER_BASHPID}"
     fi
     kill -TERM -- "${REGISTRATION_OWNER_BASHPID}"
+    if [[ ${checkpoint} == open-failure ]]; then
+        [[ -o posix && ${DEFERRED_SIGNAL_STATUS} == 143 ]] || exit 91
+        printf '%s\n' "${PATH_RECORD_TMP}" >"${RESULT_FILE}.blocked"
+    fi
 }
 
 trap inject_signal DEBUG
@@ -761,6 +795,19 @@ EOF_RECORD_REGISTRATION_HARNESS
             fi
         done
     done
+
+    # A directory forces the open itself to fail after TERM was deferred.
+    case_root="${TEST_ROOT}/record-registration-external-open-failure"
+    mkdir -m 0700 -- "${case_root}"
+    assert_status 143 'POSIX result open failure preserves TERM' \
+        bash -o posix "${harness_path}" "${source_copy}" "${case_root}" \
+        external open-failure "${PROJECT_DIR}/src/private-aria2-plan.py"
+    IFS= read -r record_path <"${case_root}/result/result.txt.blocked"
+    assert_text_contains "${ASSERT_OUTPUT}" "${record_path}:" 'opening the result record failed'
+    assert_directory_empty "${record_path}" 'the result replacement survives'
+    [[ -f ${case_root}/result/result.txt.saved && ! -e ${case_root}/result/result.txt ]] \
+        || fail 'The refused result open must keep the original and publish nothing.'
+    assert_directory_empty "${case_root}/lock" 'result open failure releases private metadata'
 }
 
 test_mock_signal_cli_lost_group_leader() {
