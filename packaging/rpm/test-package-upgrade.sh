@@ -118,11 +118,8 @@ initialize_rpm_upgrade_paths() {
 }
 
 validate_rpm_upgrade_initial_state() {
-    if rpm -q "${PACKAGE_NAME}" >/dev/null 2>&1; then
-        printf 'Error: %s must not be installed before the upgrade test.\n' \
-            "${PACKAGE_NAME}" >&2
-        exit 65
-    fi
+    assert_test_rpm_absent "${PACKAGE_NAME}" \
+        "${PACKAGE_NAME} must not be installed before the upgrade test."
 }
 
 initialize_rpm_upgrade_cleanup() {
@@ -151,7 +148,7 @@ assert_installed_rpm_version() {
 }
 
 install_previous_rpm() {
-    package_test_install_rpm "${OLD_PACKAGE}" false
+    package_test_install_rpm "${OLD_PACKAGE}" false "${PACKAGE_NAME}"
     package_installed=true
     assert_installed_rpm_version \
         "${OLD_VERSION}" 'previous package installation'
@@ -174,10 +171,8 @@ remove_upgraded_rpm() {
     dnf remove --assumeyes "${PACKAGE_NAME}"
     package_installed=false
     assert_runtime_removed 'final package removal'
-    if rpm -q "${PACKAGE_NAME}" >/dev/null 2>&1; then
-        printf 'Error: RPM remains installed after upgrade/removal.\n' >&2
-        exit 65
-    fi
+    assert_test_rpm_absent "${PACKAGE_NAME}" \
+        "RPM remains installed after upgrade/removal."
     assert_package_paths_absent RPM 'upgrade removal' \
         '/usr/libexec/yt-dlp-aria2-downloader' \
         "/usr/share/doc/${PACKAGE_NAME}" \

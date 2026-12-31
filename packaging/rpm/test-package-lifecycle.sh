@@ -123,10 +123,8 @@ validate_rpm_dependencies() {
 }
 
 validate_rpm_initial_state() {
-    if rpm -q "${PACKAGE_NAME}" >/dev/null 2>&1; then
-        printf 'Error: %s is already installed.\n' "${PACKAGE_NAME}" >&2
-        exit 65
-    fi
+    assert_test_rpm_absent "${PACKAGE_NAME}" \
+        "${PACKAGE_NAME} is already installed."
 }
 
 initialize_rpm_lifecycle_workspace() {
@@ -190,7 +188,7 @@ assert_rpm_payload_absent() {
 }
 
 install_initial_rpm() {
-    package_test_install_rpm "${PACKAGE_PATH}" "${ALLOW_UNSIGNED_DEV}"
+    package_test_install_rpm "${PACKAGE_PATH}" "${ALLOW_UNSIGNED_DEV}" "${PACKAGE_NAME}"
     package_installed=true
     assert_installed_rpm 'initial installation'
     assert_rpm_private_payload
@@ -201,15 +199,13 @@ remove_rpm() {
 
     dnf remove --assumeyes "${PACKAGE_NAME}"
     package_installed=false
-    if rpm -q "${PACKAGE_NAME}" >/dev/null 2>&1; then
-        printf 'Error: RPM remains installed after %s.\n' "${stage}" >&2
-        exit 65
-    fi
+    assert_test_rpm_absent "${PACKAGE_NAME}" \
+        "RPM remains installed after ${stage}."
     assert_rpm_payload_absent "${stage}"
 }
 
 reinstall_and_remove_rpm() {
-    package_test_install_rpm "${PACKAGE_PATH}" "${ALLOW_UNSIGNED_DEV}"
+    package_test_install_rpm "${PACKAGE_PATH}" "${ALLOW_UNSIGNED_DEV}" "${PACKAGE_NAME}"
     package_installed=true
     assert_installed_rpm 'reinstallation'
     remove_rpm 'reinstall/removal'

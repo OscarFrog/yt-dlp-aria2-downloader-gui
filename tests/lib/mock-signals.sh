@@ -798,14 +798,19 @@ entrypoint = 'main "$@"\n'
 assert source.endswith(entrypoint)
 library = (project / "private-process-signals.sh").read_text(encoding="utf-8")
 absence_probe = library.split("<<'PY_GROUP_ABSENT'\n", 1)[1].split("\nPY_GROUP_ABSENT", 1)[0]
-for outcome, expected_status in (
-    (None, 1),
-    (ProcessLookupError(errno.ESRCH, "fixture missing group"), 0),
-    (PermissionError(errno.EPERM, "fixture permission denied"), 1),
-    (OSError(errno.EIO, "fixture unexpected probe failure"), 1),
+# Simulate a complete inventory with one observer outside the target group.
+row = "102 (observer) R 1 102 102" + " 0" * 15 + " 14\n"
+for outcome, expected_status, expected_scans in (
+    (None, 1, 1),
+    (ProcessLookupError(errno.ESRCH, "fixture missing group"), 0, 2),
+    (PermissionError(errno.EPERM, "fixture permission denied"), 1, 0),
+    (OSError(errno.EIO, "fixture unexpected probe failure"), 1, 0),
 ):
-    with mock.patch.object(sys, "argv", ["group-absence-fixture", "424242"]), \
-         mock.patch("os.kill", side_effect=outcome) as probe:
+    with (mock.patch.object(sys, "argv", ["group-absence-fixture", "424242"]),
+          mock.patch.object(os, "kill", side_effect=outcome) as probe,
+          mock.patch.object(os, "getpid", return_value=102),
+          mock.patch.object(Path, "iterdir", return_value=[Path("/proc/102")]) as inventory,
+          mock.patch.object(Path, "read_text", return_value=row)):
         try:
             exec(compile(absence_probe, "group-absence-fixture", "exec"), {})
         except SystemExit as result:
@@ -813,6 +818,7 @@ for outcome, expected_status in (
         else:
             raise AssertionError("group absence probe did not return its status")
         probe.assert_called_once_with(-424242, 0)
+        assert inventory.call_count == expected_scans, (outcome, inventory.call_count)
 source_copy = root / "lost-leader-engine-functions.sh"
 source_copy.write_text(source[:-len(entrypoint)] + library, encoding="utf-8")
 source_copy.chmod(0o600)
@@ -3535,7 +3541,7 @@ os._exit(7)
                 code = 0
             except SystemExit as error:
                 code = error.code
-        return code, out.getvalue().strip(), err.getvalue()
+        return code, out.getvalue(), err.getvalue()
 
     before = set(os.listdir('/proc/self/fd'))
     with contextlib.ExitStack() as stack:
@@ -3559,8 +3565,9 @@ os._exit(7)
             stack.callback(os.close, fd)
             return fd
         anchor, outsider = anchor_for(child), anchor_for(other)
-        code, ticket, _ = invoke('capture', anchor, '', 0)
-        assert code == 0
+        code, record, _ = invoke('capture', anchor, '', 0)
+        ticket, separator, extra = record.partition('\n')
+        assert (code, separator, extra) == (0, '\n', ''), (case, 'invalid-capture-record')
         ticks = int(ticket.split(':', 1)[0])
         name = case.removeprefix('delivery-')
         number = getattr(errno, name, None)
@@ -3587,7 +3594,8 @@ os._exit(7)
             ticks += 1
         with patch.object(signal, 'pidfd_send_signal', dispatch), patch.object(os, 'kill', numeric_signal):
             code, output, log = invoke('signal-' + sig.name[3:], handle, ticket, ticks)
-        assert not numeric and not output, (case, 'numeric-signal-fallback', numeric)
+        assert not numeric, (case, 'numeric-signal-fallback', numeric)
+        assert not output, (case, 'unexpected-signal-output', len(output))
         if name in ('HUP', 'INT', 'TERM'):
             assert code == 0 and attempted == [(anchor, sig)] and child.wait(timeout=2) == 128 + sig, (case, code)
         else:
@@ -3931,7 +3939,7 @@ test_mock_signal_cli_pre_env_registration() {
     local +x pre_env_ticket
     local cli_engine_pid cli_engine_start_time cli_engine_status continue_marker delay_marker
     local elapsed_milliseconds first_handler_returned_marker mode runtime_signal_log signal_finished_at
-    local observed_ms observer_status _ signal_started_at kernel_version
+    local observed_ms observer_status _ signal_started_at kernel_version signal_send_returned_at
     local parent_pid=${BASHPID}
     local registration_path
     local -a registration_leftovers=()
@@ -4055,7 +4063,7 @@ test_mock_signal_cli_pre_env_registration() {
         printf 'Pre-env mode=%s phase=escalation-delay-observed monotonic=%s pid=%s start=%s\n' \
             "${mode}" "${signal_finished_at}" "${cli_engine_pid}" "${cli_engine_start_time}"
         send_mock_pre_env_signal INT "${cli_engine_pid}" "${cli_engine_start_time}" \
-            "${signal_finished_at}" 10 "pre-env-${mode}" "${runtime_signal_log}"
+            "${signal_finished_at}" 10 "pre-env-escalate-${mode}" "${runtime_signal_log}"
         # Standard signals can coalesce while pending. Confirm return from the
         # first handler before sending the second INT that requests escalation.
         wait_for_mock_pre_env_marker "${cli_engine_pid}" "${cli_engine_start_time}" \
@@ -4067,7 +4075,9 @@ test_mock_signal_cli_pre_env_registration() {
         # Measure escalation from its trigger, after the first-handler barrier.
         read -r signal_started_at signal_finished_at </proc/uptime
         send_mock_pre_env_signal INT "${cli_engine_pid}" "${cli_engine_start_time}" \
-            "${signal_started_at}" 2 "pre-env-${mode}" "${runtime_signal_log}"
+            "${signal_started_at}" 2 "pre-env-escalate-${mode}" "${runtime_signal_log}"
+        # Sample the clock after the sender returns. Only the trap can confirm delivery.
+        read -r signal_send_returned_at _ </proc/uptime || signal_send_returned_at=unavailable
         observed_ms=''
         observer_status=0
         # shellcheck disable=SC2310 # Failure is explicitly preserved by this predicate.
@@ -4081,9 +4091,9 @@ test_mock_signal_cli_pre_env_registration() {
         reap_mock_pre_env_child "${cli_engine_pid}" "${cli_engine_start_time}" \
             cli_engine_status "pre-env-escalate-${mode}" observer_status "${signal_started_at}" 2 elapsed_milliseconds
         # Report only after the final timing check, without affecting its verdict.
-        (printf 'Pre-env escalation %s start_s=%s observed_ms=%s total_ms=%s\n' \
+        (printf 'Pre-env escalation %s start_s=%s observed_ms=%s total_ms=%s sender_return_s=%s\n' \
             "${mode}" "${signal_started_at}" "${observed_ms:-unavailable}" \
-            "${elapsed_milliseconds:-unavailable}") 2>/dev/null || :
+            "${elapsed_milliseconds:-unavailable}" "${signal_send_returned_at}") 2>/dev/null || :
         if ((observer_status != 0)); then
             fail "pre-env-escalate ${mode} observation failed with status ${observer_status}; child=${cli_engine_status}."
         fi
@@ -4091,6 +4101,9 @@ test_mock_signal_cli_pre_env_registration() {
             "pre-env escalation ${mode} preserves first SIGINT status"
         ((pre_env_elapsed_ns < 2000000000)) \
             || fail "Pre-env escalation ${mode} took ${elapsed_milliseconds}ms."
+        assert_file_contains "${runtime_signal_log%.log}.trace" \
+            "phase=escalated-INT parent=${cli_engine_pid} active=true deferred=INT deferred_status=130 escalation=true " \
+            "pre-env escalation ${mode} handled the repeated INT"
         shopt -s nullglob
         registration_leftovers=(
             "${RUNTIME_DIR}/yt-dlp-aria2-downloader-${EUID}"/.worker-pgid.*
