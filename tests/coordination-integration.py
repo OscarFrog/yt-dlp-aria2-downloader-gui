@@ -2821,6 +2821,7 @@ mktemp() {
     path="$parent/${template%XXXXXXXX}abcdefgh"
     case $fault in
         failure) printf '%s\n' "$target" || return 88; status=73 ;;
+        signal-failure) status=73 ;;
         failed-valid) command mktemp "$@" || return 88; status=73 ;;
         empty) : ;;
         outside) printf '%s\n' "$target" ;;
@@ -2844,7 +2845,7 @@ mktemp() {
         *) return 87 ;;
     esac || return 88
     printf 'inject %s %s\n' "$kind" "$fault" >&3 || return 85
-    if [[ $fault == signal ]]; then kill -TERM "$$" || return 90; fi
+    if [[ ${fault} == signal || ${fault} == signal-failure ]]; then kill -TERM "$$" || return 90; fi
     return "$status"
 }
 prepare_gui_session
@@ -2853,7 +2854,8 @@ printf 'prepared\n'
 '''
         for stage, message in (('directory', b'Unable to create the temporary working directory.\n'),
                                ('log', b'Unable to create the private live diagnostic log.\n')):
-            faults = ('failure', 'failed-valid', 'empty', 'outside', 'link', 'extra-lf', 'mode', 'signal', 'valid')
+            faults = ('failure', 'failed-valid', 'empty', 'outside', 'link', 'extra-lf', 'mode', 'signal',
+                      'signal-failure', 'valid')
             if stage == 'log':
                 faults += ('hard-link', 'nonempty')
             for fault in faults:
@@ -2878,6 +2880,10 @@ printf 'prepared\n'
                     if fault == 'valid':
                         status = 0
                         events += b'prepared\ndirectory\nlog\n'
+                    elif fault == 'signal-failure':
+                        # Replay TERM before showing an error or registering any further path.
+                        status = 143
+                        events += b'deferred 143\n' + (b'directory\n' if stage == 'log' else b'')
                     elif fault == 'signal':
                         status = 143
                         events += b'deferred 143\ndirectory\n' + (b'log\n' if stage == 'log' else b'')

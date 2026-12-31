@@ -3623,8 +3623,10 @@ The automated suite checks, among other things:
 - `DiagnosticStatusTests.test_gui_session_registers_only_owned_paths`
   checks both session and live-log allocation. Inject failed commands with
   output, empty and extra records, foreign paths, symlinks, group-readable
-  modes and TERM. Reject a nonempty or multiply linked new log. Record the
-  injection only after creating the intended state. Require the exact
+  modes and TERM. If allocation fails without a path while TERM is pending,
+  require exit 143 before any error dialog. Only a previously registered
+  directory may reach cleanup. Reject a nonempty or multiply linked new log.
+  Record the injection only after creating the intended state. Require the exact
   cleanup events, status, intact foreign inode and contents, and successful
   preparation of the FIFO and private files in the positive controls;
 - `DiagnosticStatusTests.test_primary_status_survives_diagnostic_write_failure`
