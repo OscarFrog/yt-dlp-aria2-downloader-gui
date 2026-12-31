@@ -316,14 +316,20 @@ request_shutdown() {
     local signal_name=$1
     local exit_status=$2
 
-    # EXIT already owns the result while cleanup is entering its signal mask.
-    if [[ ${FUNCNAME[1]-} == cleanup ]]; then
-        return 0
-    fi
+    # A nested trap can run before the first handler records its request.
+    # EXIT owns the result even if several traps interrupt cleanup in turn.
+    local frame nested=false
+    for frame in "${FUNCNAME[@]:1}"; do
+        case ${frame} in
+            cleanup) return 0 ;;
+            request_shutdown) nested=true ;;
+            *) ;;
+        esac
+    done
 
     if [[ ${SIGNAL_REGISTRATION_ACTIVE} == true ]]; then
         # A previous shutdown can outlive its worker into URL batch removal.
-        if [[ -z ${DEFERRED_SIGNAL_STATUS} && ${SHUTDOWN_REQUESTED} != true ]]; then
+        if [[ ${nested} == false && -z ${DEFERRED_SIGNAL_STATUS} && ${SHUTDOWN_REQUESTED} != true ]]; then
             DEFERRED_SIGNAL_STATUS=${exit_status}
             DEFERRED_SIGNAL_NAME=${signal_name}
         else
@@ -335,19 +341,20 @@ request_shutdown() {
         return 0
     fi
 
-    if [[ -n ${DEFERRED_SIGNAL_STATUS} ]]; then
+    if [[ ${nested} == false && -n ${DEFERRED_SIGNAL_STATUS} ]]; then
         REQUESTED_EXIT_STATUS=${DEFERRED_SIGNAL_STATUS}
         SHUTDOWN_REQUESTED=true
-        DEFERRED_SIGNAL_NAME=''
-        DEFERRED_SIGNAL_STATUS=''
         if [[ -n ${DOWNLOAD_WORKER_PID} || -n ${DOWNLOAD_WORKER_PGID} ]]; then
+            # Registration still owns the first signal and will forward it.
             signal_download_worker KILL
             return 0
         fi
+        DEFERRED_SIGNAL_NAME=''
+        DEFERRED_SIGNAL_STATUS=''
         exit "${REQUESTED_EXIT_STATUS}"
     fi
 
-    if [[ ${SHUTDOWN_REQUESTED} == true ]]; then
+    if [[ ${nested} == true || ${SHUTDOWN_REQUESTED} == true ]]; then
         if [[ -n ${DOWNLOAD_WORKER_PID} || -n ${DOWNLOAD_WORKER_PGID} ]]; then
             signal_download_worker KILL
         fi
