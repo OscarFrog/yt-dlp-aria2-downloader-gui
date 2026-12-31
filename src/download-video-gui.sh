@@ -1080,11 +1080,11 @@ signal_gui_children() {
     local -a starts=("${ZENITY_START_TIME}" "${PROGRESS_MONITOR_START_TIME}")
 
     for slot in 0 1; do
-        [[ -n ${pids[slot]} && -n ${starts[slot]} ]] || continue
         # The pidfd helper rechecks start and session after opening the PID.
         # A refusal leaves the shutdown veto intact without a numeric retry.
         # shellcheck disable=SC2310 # Identity predicates may revoke delivery.
-        if gui_child_is_confirmed_running "${pids[slot]}" current_start session_id \
+        if [[ -n ${pids[slot]} && -n ${starts[slot]} ]] \
+            && gui_child_is_confirmed_running "${pids[slot]}" current_start session_id \
             && [[ ${current_start} == "${starts[slot]}" ]]; then
             signal_owned_process "${pids[slot]}" "${current_start}" "${session_id}" "${signal_name}" || true
         fi
@@ -1099,22 +1099,23 @@ gui_children_are_running() {
     # A blocking wait needs proof that every thread has stopped. A refused
     # signal probe or the state of the main thread alone cannot supply it.
     for child_pid in "${ZENITY_PID}" "${PROGRESS_MONITOR_PID}"; do
-        [[ -n ${child_pid} ]] || continue
-        [[ ${child_pid} =~ ^[1-9][0-9]*$ ]] || return 0
-        if ! kill -0 -- "${child_pid}" 2>/dev/null; then
-            # shellcheck disable=SC2310 # Only confirmed absence permits collection.
-            process_directory_is_absent "/proc/${child_pid}" || return 0
-            continue
+        if [[ -n ${child_pid} ]]; then
+            [[ ${child_pid} =~ ^[1-9][0-9]*$ ]] || return 0
+            if ! kill -0 -- "${child_pid}" 2>/dev/null; then
+                # shellcheck disable=SC2310 # Only confirmed absence permits collection.
+                process_directory_is_absent "/proc/${child_pid}" || return 0
+            else
+                if ! { mapfile -d '' -n 1 stat_record <"/proc/${child_pid}/stat"; } 2>/dev/null \
+                    || [[ ${stat_record[0]-} != "${child_pid} ("*") "*$'\n' ]]; then
+                    return 0
+                fi
+                IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
+                [[ ${fields[0]-} == Z || ${fields[0]-} == X ]] || return 0
+                [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 0
+                # shellcheck disable=SC2310 # Live siblings and uncertain inventories veto wait.
+                process_threads_are_quiescent "${child_pid}" "${fields[19]}" || return 0
+            fi
         fi
-        if ! { mapfile -d '' -n 1 stat_record <"/proc/${child_pid}/stat"; } 2>/dev/null \
-            || [[ ${stat_record[0]-} != "${child_pid} ("*") "*$'\n' ]]; then
-            return 0
-        fi
-        IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
-        [[ ${fields[0]-} == Z || ${fields[0]-} == X ]] || return 0
-        [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 0
-        # shellcheck disable=SC2310 # Live siblings and uncertain inventories veto wait.
-        process_threads_are_quiescent "${child_pid}" "${fields[19]}" || return 0
     done
     return 1
 }
@@ -1123,9 +1124,10 @@ reap_gui_children() {
     local child_pid=''
 
     for child_pid in "${ZENITY_PID}" "${PROGRESS_MONITOR_PID}"; do
-        [[ -n ${child_pid} ]] || continue
         # Shutdown only needs to reap both children, regardless of exit status.
-        wait "${child_pid}" 2>/dev/null || :
+        if [[ -n ${child_pid} ]]; then
+            wait "${child_pid}" 2>/dev/null || :
+        fi
     done
     ZENITY_PID=''
     ZENITY_START_TIME=''
@@ -1245,19 +1247,18 @@ signal_worker_gracefully() {
     if [[ -n ${WORKER_PGID} ]]; then
         for process_dir in /proc/[0-9]*; do
             process_pid=${process_dir##*/}
-            # shellcheck disable=SC2310 # Token plus revalidated session identity grants authority.
-            process_has_worker_group_identity "${process_pid}" '' member_start || continue
-            if ! { mapfile -d '' -n 1 process_stat <"${process_dir}/stat"; } 2>/dev/null \
-                || [[ ${process_stat[0]-} != *$'\n' ]]; then
-                continue
-            fi
-            IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || continue
-            # A second stat may be short or describe a replacement without the token.
-            [[ ${process_fields[19]:-} == "${member_start}" ]] || continue
-            [[ ${group_status} == 75 || ${process_fields[2]} != "${WORKER_PGID}" ]] || continue
-            [[ -z ${prior["${process_pid}:${member_start}"]-} ]] || continue
-            # shellcheck disable=SC2310 # Recheck immediately before individual delivery.
-            if process_has_worker_group_identity "${process_pid}" "${member_start}"; then
+            # Compare the new stat with the first verified identity. A group
+            # refusal permits individual delivery. Recheck each target just
+            # before sending and skip any prior attempt with uncertain delivery.
+            # shellcheck disable=SC2310 # Each failed check skips only this candidate.
+            if process_has_worker_group_identity "${process_pid}" '' member_start \
+                && { mapfile -d '' -n 1 process_stat <"${process_dir}/stat"; } 2>/dev/null \
+                && [[ ${process_stat[0]-} == *$'\n' ]] \
+                && IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" \
+                && [[ ${process_fields[19]:-} == "${member_start}" ]] \
+                && [[ ${group_status} == 75 || ${process_fields[2]} != "${WORKER_PGID}" ]] \
+                && [[ -z ${prior["${process_pid}:${member_start}"]-} ]] \
+                && process_has_worker_group_identity "${process_pid}" "${member_start}"; then
                 attempted[${process_pid}]=${member_start}
                 signal_owned_process "${process_pid}" "${member_start}" "${WORKER_PGID}" "${signal_name}" || true
             fi
@@ -2435,55 +2436,56 @@ prune_old_logs_impl() {
     for log_file in \
         "${resolved_state}"/download-*.log \
         "${resolved_state}"/.download-*.log.part; do
-        [[ -f ${log_file} && ! -L ${log_file} ]] || continue
-        file_name=${log_file##*/}
-        case ${file_name} in
-            download-*.log)
-                # Compatibility: releases before atomic publication used a
-                # broader final basename. Ownership and identity checks below
-                # retain the previous 15-day cleanup without trusting links.
-                ;;
-            .download-*.log.part)
-                [[ ${file_name} =~ ^\.download-[0-9]{8}-[0-9]{6}-[[:alnum:]]{8}\.log\.part$ ]] \
-                    || continue
-                ;;
-            *) continue ;;
-        esac
+        if [[ -f ${log_file} && ! -L ${log_file} ]]; then
+            file_name=${log_file##*/}
+            case ${file_name} in
+                download-*.log)
+                    # Compatibility: releases before atomic publication used a
+                    # broader final basename. Ownership and identity checks below
+                    # retain the previous 15-day cleanup without trusting links.
+                    ;;
+                .download-*.log.part)
+                    [[ ${file_name} =~ ^\.download-[0-9]{8}-[0-9]{6}-[[:alnum:]]{8}\.log\.part$ ]] \
+                        || continue
+                    ;;
+                *) continue ;;
+            esac
 
-        file_metadata=$(stat -c '%d:%i:%u:%a:%Y' -- "${log_file}" 2>/dev/null) \
-            || file_metadata=''
-        if ! IFS=: read -r file_device file_inode file_owner file_mode modified_time <<<"${file_metadata}" \
-            || [[ ${file_metadata} != "${file_device}:${file_inode}:${file_owner}:${file_mode}:${modified_time}" ||
-                ! ${file_device} =~ ^[0-9]+$ || ! ${file_inode} =~ ^[0-9]+$ ||
-                ${file_owner} != "${EUID}" || ${file_mode} != 600 ]]; then
-            # Legacy basenames can contain private text and line breaks.
-            gui_cleanup_warning 'preserving an ambiguous retained log.'
-            continue
-        fi
-        if [[ ! ${modified_time} =~ ^[0-9]{1,16}$ ]]; then
-            gui_cleanup_warning 'invalid timestamp for retained log.'
-            continue
-        fi
-
-        if ((10#${modified_time} <= cutoff)); then
-            # Revalidate both the containing directory and target inode after
-            # the observation window. Preserve anything replaced or ambiguous.
-            # shellcheck disable=SC2310 # Failure preserves external state.
-            if ! validate_private_state_directory resolved_state \
-                || ! state_identity_after=$(stat -c '%d:%i' \
-                    -- "${resolved_state}" 2>/dev/null) \
-                || [[ ${state_identity_after} != "${state_identity}" ]]; then
-                gui_cleanup_warning 'state changed during log cleanup; stopping.'
-                return 0
-            fi
-            file_metadata_after=$(stat -c '%d:%i:%u:%a:%Y' \
-                -- "${log_file}" 2>/dev/null) || file_metadata_after=''
-            if [[ ${file_metadata_after} != "${file_metadata}" ]]; then
-                gui_cleanup_warning 'preserving a replaced retained log.'
+            file_metadata=$(stat -c '%d:%i:%u:%a:%Y' -- "${log_file}" 2>/dev/null) \
+                || file_metadata=''
+            if ! IFS=: read -r file_device file_inode file_owner file_mode modified_time <<<"${file_metadata}" \
+                || [[ ${file_metadata} != "${file_device}:${file_inode}:${file_owner}:${file_mode}:${modified_time}" ||
+                    ! ${file_device} =~ ^[0-9]+$ || ! ${file_inode} =~ ^[0-9]+$ ||
+                    ${file_owner} != "${EUID}" || ${file_mode} != 600 ]]; then
+                # Legacy basenames can contain private text and line breaks.
+                gui_cleanup_warning 'preserving an ambiguous retained log.'
                 continue
             fi
-            if ! rm -f -- "${log_file}" 2>/dev/null; then
-                gui_cleanup_warning 'unable to remove expired log.'
+            if [[ ! ${modified_time} =~ ^[0-9]{1,16}$ ]]; then
+                gui_cleanup_warning 'invalid timestamp for retained log.'
+                continue
+            fi
+
+            if ((10#${modified_time} <= cutoff)); then
+                # Revalidate both the containing directory and target inode after
+                # the observation window. Preserve anything replaced or ambiguous.
+                # shellcheck disable=SC2310 # Failure preserves external state.
+                if ! validate_private_state_directory resolved_state \
+                    || ! state_identity_after=$(stat -c '%d:%i' \
+                        -- "${resolved_state}" 2>/dev/null) \
+                    || [[ ${state_identity_after} != "${state_identity}" ]]; then
+                    gui_cleanup_warning 'state changed during log cleanup; stopping.'
+                    return 0
+                fi
+                file_metadata_after=$(stat -c '%d:%i:%u:%a:%Y' \
+                    -- "${log_file}" 2>/dev/null) || file_metadata_after=''
+                if [[ ${file_metadata_after} != "${file_metadata}" ]]; then
+                    gui_cleanup_warning 'preserving a replaced retained log.'
+                    continue
+                fi
+                if ! rm -f -- "${log_file}" 2>/dev/null; then
+                    gui_cleanup_warning 'unable to remove expired log.'
+                fi
             fi
         fi
     done
@@ -3512,7 +3514,9 @@ select_arte_tracks() {
     if [[ -n ${subtitle_notice} ]]; then
         information+=$'\n\n'"${subtitle_notice}"
     fi
-    while :; do
+    # Discard the audio reply. Only a conflicting subtitle choice needs a retry.
+    choice=()
+    while ((${#choice[@]} == 0)) || [[ ${subtitle_mode} == conflict ]]; do
         subtitle_rows=()
         checked=FALSE
         if [[ "|${selected_subtitles}|" == *"|${none_id}|"* ]]; then
@@ -3540,14 +3544,13 @@ select_arte_tracks() {
             "${rows_file}" choice "${state}" subtitles "${choice_file}"
         subtitle_mode=${choice[0]}
         selected_subtitles=${choice[1]}
-        if [[ ${subtitle_mode} != conflict ]]; then
-            break
+        if [[ ${subtitle_mode} == conflict ]]; then
+            # Preserve all checked rows on conflict, including No subtitles. A
+            # highlighted row is never a choice; only Zenity's checkbox IDs count.
+            # Hide the default label during the retry. Keep the recommendation
+            # for update_arte_choice, which checks that the track is still selected.
+            information='Subtitles: choose No subtitles OR subtitle tracks, not both. Uncheck one of these choices, then Continue.'
         fi
-        # Preserve all checked rows on conflict, including No subtitles. A
-        # highlighted row is never a choice; only Zenity's checkbox IDs count.
-        # Hide the default label during the retry. Keep the recommendation
-        # for update_arte_choice, which checks that the track is still selected.
-        information='Subtitles: choose No subtitles OR subtitle tracks, not both. Uncheck one of these choices, then Continue.'
     done
     update_arte_choice "${state}" "${draft}" custom "${subtitle_mode}" \
         "${selected_audio}" "${selected_subtitles}" "${default_audio}" "${default_subtitle}"
