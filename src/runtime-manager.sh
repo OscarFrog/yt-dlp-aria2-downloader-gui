@@ -58,7 +58,7 @@ declare -A RUNTIME_TEMP_KINDS=()
 
 request_runtime_shutdown() {
     # A nested trap must let the first handler record its status and finish.
-    [[ ${FUNCNAME[1]-} != request_runtime_shutdown ]] || return 0
+    [[ ${FUNCNAME[1]-} != "${FUNCNAME[0]}" ]] || return 0
     if [[ -z ${RUNTIME_REQUESTED_EXIT_STATUS} ]]; then
         RUNTIME_REQUESTED_EXIT_STATUS=$1
     fi

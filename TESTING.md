@@ -3035,6 +3035,10 @@ The automated suite checks, among other things:
   Simulate HUP during registration and again in a separate run just after
   entering the waiting phase. Follow each with TERM. Require one cancellation
   attempt on the registered helper, one wait and the first status, 129.
+  Check the initial empty status before resetting it for each scenario.
+  In the waiting phase, simulate TERM interrupting the HUP handler at
+  entry and just before its status write. Each nested handler must
+  return without claiming a status or attempting cancellation.
 - Start the wrapper with inherited Bash job control in a new session.
   Confirm its disposable launcher helper stays in the wrapper's process
   group and job control is disabled during the wait. Require `wait -p`

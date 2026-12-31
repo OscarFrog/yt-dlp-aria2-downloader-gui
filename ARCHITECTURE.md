@@ -169,6 +169,9 @@ Once the helper has started and cancellation is pending, the wrapper
 ignores further HUP, INT and TERM while checking identity and starting
 the sender. The sender inherits this protection from creation. The wrapper
 restores its handlers even when the identity check refuses delivery.
+A signal that interrupts the first handler before it records the status
+leaves that handler in control. Later requests cannot change the status
+or start a second cancellation.
 During registration the first signal is deferred. The wrapper disables
 inherited job control locally before starting the helper. Otherwise Bash
 can report a stop status even with `wait -f` when the helper resumes and
