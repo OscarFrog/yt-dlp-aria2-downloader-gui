@@ -2216,22 +2216,23 @@ load_settings() {
     ((${#lines[@]} <= CONFIG_MAX_LINES)) || return 0
 
     for line in "${lines[@]}"; do
-        [[ ${line} == *=* ]] || continue
-        line=${line%$'\r'}
-        key=${line%%=*}
-        value=${line#*=}
-        # Literal test comparisons are independent of inherited nocasematch.
-        if test "${key}" = output_dir; then
-            LAST_OUTPUT_DIR=${value}
-        elif test "${key}" = profile; then
-            if test "${value}" = audio || test "${value}" = audio-mp3 \
-                || test "${value}" = audio-m4a || test "${value}" = audio-opus; then
-                # Migrate the audio profiles written by versions 2.0.x.
-                LAST_PROFILE='audio'
-            elif test "${value}" = youtube-hls; then
-                LAST_PROFILE='youtube-hls'
-            else
-                LAST_PROFILE='video'
+        if [[ ${line} == *=* ]]; then
+            line=${line%$'\r'}
+            key=${line%%=*}
+            value=${line#*=}
+            # Literal test comparisons are independent of inherited nocasematch.
+            if test "${key}" = output_dir; then
+                LAST_OUTPUT_DIR=${value}
+            elif test "${key}" = profile; then
+                if test "${value}" = audio || test "${value}" = audio-mp3 \
+                    || test "${value}" = audio-m4a || test "${value}" = audio-opus; then
+                    # Migrate the audio profiles written by versions 2.0.x.
+                    LAST_PROFILE='audio'
+                elif test "${value}" = youtube-hls; then
+                    LAST_PROFILE='youtube-hls'
+                else
+                    LAST_PROFILE='video'
+                fi
             fi
         fi
     done
