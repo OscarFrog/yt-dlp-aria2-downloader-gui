@@ -706,7 +706,13 @@ main "$@"
         self.assertTrue(engine.endswith('main "$@"\n'))
         actor = engine.removesuffix('main "$@"\n') + r'''
 cleanup() { :; }
-run_supervised_ytdlp() { DOWNLOAD_STATUS=0; }
+run_supervised_ytdlp() {
+    if [[ $phase == check-native-final ]]; then
+        printf '%s\0' "$@"
+        exit 0
+    fi
+    DOWNLOAD_STATUS=0
+}
 python3() {
     test "$1 $2 $3 $4" = "-I -B helper $phase" || return 92
     printf 'injected %s\n' "$phase" >&2
@@ -805,6 +811,7 @@ main "$@"
             ('build', '<END-ERROR>', 65, 'unable to build'),
             ('build', '<COLLISION>', 1, 'destination already exists'),
             ('build', 'owned 1:2 3:4\n.\n', 65, 'invalid ownership receipt'),
+            ('build', 'owned 1:2 3:4\nextra\n.', 65, 'invalid ownership receipt'),
             ('classify', 'transport=DIRECT\ntransfer_count=1\n', 65, 'an invalid transport'),
             ('classify', 'transport=\ntransport=direct\ntransfer_count=1\n', 65, 'an invalid transport'),
             ('classify', 'transport=native\ntransfer_count=1\ntransport=direct\n', 65, 'duplicate transports'),
@@ -846,6 +853,30 @@ main "$@"
                     self.assertIn(diagnostic, result.stderr)
                 else:
                     self.assertEqual(result.stderr, marker)
+
+        # Collation ranges can include non-ASCII digits in a language locale.
+        locales = subprocess.check_output(['locale', '-a'], env=dict(os.environ, LC_ALL='C'), text=True).splitlines()
+        for language in ('C', 'fr_FR.utf8'):
+            if language not in locales:
+                with self.subTest(language=language):
+                    self.skipTest(f'{language} collation is unavailable')
+                continue
+            for command, payload, output, error in (
+                ('classify', 'transport=direct\ntransfer_count=12\n', 'direct 12\n', ''),
+                ('classify', 'transport=direct\ntransfer_count=1٢\n', '',
+                 'the private transfer classifier returned an invalid transfer count.'),
+                ('check-native-final', '/destination/audio.m4a\n',
+                 'unused\0--output\0/destination/audio.m4a\0--format\0(ba/b)[ext=m4a]\0'
+                 '--load-info-json\0/transfer-plan.json\0', ''),
+                ('check-native-final', '/destination/audio.m٤a\n', '', 'unable to validate the native audio extension.'),
+            ):
+                with self.subTest(language=language, command=command, payload=payload):
+                    result = subprocess.run(['bash', '-O', 'nocasematch', '-s', '--', command, payload],
+                                            input=actor.encode(), env=dict(os.environ, LC_ALL=language),
+                                            capture_output=True, timeout=5)
+                    diagnostic = f'injected {command}\n' + (f'Error: {error}\n' if error else '')
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (65 if error else 0, output.encode(), diagnostic.encode()))
 
     def test_url_whitespace_and_controls_are_locale_independent(self):
         """Keep the supplied URL private and verify what reaches the next step."""

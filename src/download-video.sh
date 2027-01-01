@@ -1027,10 +1027,10 @@ capture_aria2_reply() {
     (($# >= 2)) || return 2
     local reply_variable=$1
     shift
-    local reply_bytes='' line_terminated
+    local reply_bytes='' reply_suffix
     case $1 in
-        resource-plan | build) line_terminated=false ;;
-        private-root | coordination-roots | classify | check-native-final | media-local-safe) line_terminated=true ;;
+        resource-plan | build) reply_suffix=. ;;
+        private-root | coordination-roots | classify | check-native-final | media-local-safe) reply_suffix=$'\n.' ;;
         *) return 2 ;;
     esac
     local -a statuses=()
@@ -1057,14 +1057,10 @@ capture_aria2_reply() {
             exit 65
         }
     ) || return $?
-    # Keep the producer's own final dot for the receipt parser. For other
-    # actions remove exactly one LF, leaving any extra record visible.
-    [[ ${reply_bytes} == *. ]] || return 65
-    reply_bytes=${reply_bytes%.}
-    if [[ ${line_terminated} == true ]]; then
-        [[ ${reply_bytes} == *$'\n' ]] || return 65
-        reply_bytes=${reply_bytes%$'\n'}
-    fi
+    # Our capture appends a dot. Keep the producer's own dot in receipts
+    # and remove exactly one LF from line-based replies.
+    [[ ${reply_bytes} == *"${reply_suffix}" ]] || return 65
+    reply_bytes=${reply_bytes%"${reply_suffix}"}
     if [[ $1 == media-local-safe ]]; then
         [[ ${reply_bytes} == local || ${reply_bytes} == workspace ]] || return 65
     elif [[ $1 == private-root ]]; then
@@ -1176,18 +1172,15 @@ acquire_resource_reservations() {
                 error "${reservation_error}"
                 return 73
             fi
-            status=0
             flock "--${lock_mode}" --nonblock --conflict-exit-code 75 "${resource_fd}" || status=$?
-            if ((status != 0)); then
-                finish_signal_registration
-                if ((status == 75)); then
-                    error 'media resources are currently reserved by another download; retry after it finishes.'
-                    return 75
-                fi
+            finish_signal_registration
+            if ((status == 75)); then
+                error 'media resources are currently reserved by another download; retry after it finishes.'
+                return 75
+            elif ((status != 0)); then
                 error "${reservation_error}"
                 return 73
             fi
-            finish_signal_registration
         done
     done
     begin_signal_registration
@@ -4207,7 +4200,7 @@ read_transport_classification() {
                     break
                 fi
                 PRIVATE_TRANSFER_COUNT=${classification_line#transfer_count=}
-                if [[ ! ${PRIVATE_TRANSFER_COUNT} =~ ^([1-9]|1[0-6])$ ]]; then
+                if [[ ! ${PRIVATE_TRANSFER_COUNT} =~ ^([123456789]|1[0123456])$ ]]; then
                     classification_error='the private transfer classifier returned an invalid transfer count.'
                     break
                 fi
@@ -4536,21 +4529,22 @@ execute_selected_transport() {
         # from rewriting an existing MKV or native audio input. Bind every
         # native extraction/retry to the preflighted basename before transfer.
         # shellcheck disable=SC2310 # Preserve the helper status for the profile-specific refusal below.
-        read_native_output_template native_output_template || native_preflight_status=$?
-        if [[ ${YOUTUBE_HLS_FIREFOX} == true ]]; then
-            ((native_preflight_status == 0)) || exit "${native_preflight_status}"
-        elif ((native_preflight_status == 1)); then
-            error 'final media destination already exists; refusing to overwrite it.'
-            exit 1
-        elif ((native_preflight_status != 0)); then
+        read_native_output_template native_output_template || {
+            native_preflight_status=$?
+            if [[ ${YOUTUBE_HLS_FIREFOX} == true ]]; then
+                exit "${native_preflight_status}"
+            elif ((native_preflight_status == 1)); then
+                error 'final media destination already exists; refusing to overwrite it.'
+                exit 1
+            fi
             preserve_validation_interrupt "${native_preflight_status}"
             error 'unable to validate the native media destination.'
             exit 65
-        fi
+        }
         native_output_options=(--output "${native_output_template}")
         if [[ ${MODE} == audio ]]; then
             native_audio_extension=${native_output_template##*.}
-            if [[ ! ${native_audio_extension} =~ ^[A-Za-z0-9]+$ ]]; then
+            if [[ ! ${native_audio_extension} =~ ^[abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789]+$ ]]; then
                 error 'unable to validate the native audio extension.'
                 exit 65
             fi
