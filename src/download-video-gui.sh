@@ -1340,9 +1340,7 @@ wait_for_worker_exit() {
         # shellcheck disable=SC2310 # Observation is deliberately independent of authority.
         if [[ -n ${WORKER_PGID} ]] && worker_group_may_be_alive; then
             keep_tracking=true
-        fi
-
-        if [[ -n ${WORKER_PID} ]]; then
+        elif [[ -n ${WORKER_PID} ]]; then
             # A missing start time or unreadable stat revokes signal authority,
             # but a live child can still block wait. Only probe liveness here.
             # shellcheck disable=SC2310 # Lack of group presence alone is insufficient.
@@ -1351,8 +1349,6 @@ wait_for_worker_exit() {
             elif (($? == 2)); then
                 worker_replaced=true
             fi
-            # An earlier group veto implies a recorded PGID.
-            # This probe only covers an unpublished session.
             # shellcheck disable=SC2310 # Check the possible session even after PID reuse.
             if [[ ${keep_tracking} == false && -z ${WORKER_PGID} ]] \
                 && WORKER_PGID=${WORKER_PID} WORKER_PGID_START_TIME='' worker_group_may_be_alive; then

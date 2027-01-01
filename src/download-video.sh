@@ -2730,7 +2730,7 @@ validate_media_tail_consistency() {
                 fi
                 return 0
                 ;;
-            1) continue ;;
+            1) ;;
             *)
                 MEDIA_TAIL_VALIDATION_REASON='probe-tail-error'
                 return 1
@@ -2831,32 +2831,23 @@ validate_final_media_file() {
         return 1
     fi
 
-    case ${mode} in
-        video)
-            if [[ ${video_present} != true ]]; then
-                FINAL_MEDIA_VALIDATION_REASON='missing-content-video'
-                return 1
-            fi
-            if [[ ${audio_present} != true ]]; then
-                FINAL_MEDIA_VALIDATION_REASON='missing-audio'
-                return 1
-            fi
-            ;;
-        audio)
-            if [[ ${audio_present} != true ]]; then
-                FINAL_MEDIA_VALIDATION_REASON='missing-audio'
-                return 1
-            fi
-            if [[ ${video_present} != false ]]; then
-                FINAL_MEDIA_VALIDATION_REASON='unexpected-content-video'
-                return 1
-            fi
-            ;;
-        *)
-            FINAL_MEDIA_VALIDATION_REASON='invalid-mode'
-            return 2
-            ;;
-    esac
+    if [[ ${mode} == video ]]; then
+        if [[ ${video_present} != true ]]; then
+            FINAL_MEDIA_VALIDATION_REASON='missing-content-video'
+            return 1
+        fi
+    elif [[ ${mode} != audio ]]; then
+        FINAL_MEDIA_VALIDATION_REASON='invalid-mode'
+        return 2
+    fi
+    if [[ ${audio_present} != true ]]; then
+        FINAL_MEDIA_VALIDATION_REASON='missing-audio'
+        return 1
+    fi
+    if [[ ${mode} == audio && ${video_present} != false ]]; then
+        FINAL_MEDIA_VALIDATION_REASON='unexpected-content-video'
+        return 1
+    fi
 
     validate_media_tail_consistency \
         "${final_path}" "${mode}" \
@@ -4595,6 +4586,13 @@ close_hls_remux_fd() {
     return 0
 }
 
+# Keep the name, identity and descriptor together when EXIT must retry.
+forget_hls_remux_temp() {
+    HLS_REMUX_TMP=''
+    HLS_REMUX_TMP_IDENTITY=''
+    close_hls_remux_fd
+}
+
 remove_owned_hls_remux_temp() {
     [[ -n ${HLS_REMUX_TMP} ]] || return 0
     if [[ ! -e ${HLS_REMUX_TMP} && ! -L ${HLS_REMUX_TMP} ]]; then
@@ -4603,27 +4601,21 @@ remove_owned_hls_remux_temp() {
             MEDIA_WORKSPACE_CLEANUP_SAFE=false
             return 1
         fi
-        HLS_REMUX_TMP=''
-        HLS_REMUX_TMP_IDENTITY=''
-        close_hls_remux_fd
+        forget_hls_remux_temp
         return 0
     fi
     # shellcheck disable=SC2310 # Failure preserves an identity-changed path.
     if ! hls_remux_temp_identity_matches; then
         MEDIA_WORKSPACE_CLEANUP_SAFE=false
         engine_stderr "Warning: preserving a changed temporary MKV remux: ${HLS_REMUX_TMP}"
-        HLS_REMUX_TMP=''
-        HLS_REMUX_TMP_IDENTITY=''
-        close_hls_remux_fd
+        forget_hls_remux_temp
         return 1
     fi
     if ! rm -f -- "${HLS_REMUX_TMP}"; then
         MEDIA_WORKSPACE_CLEANUP_SAFE=false
         return 1
     fi
-    HLS_REMUX_TMP=''
-    HLS_REMUX_TMP_IDENTITY=''
-    close_hls_remux_fd
+    forget_hls_remux_temp
 }
 
 # Retain a verified remux for diagnosis when final publication cannot complete.
@@ -4682,11 +4674,17 @@ preserve_verified_hls_remux() {
             engine_stderr "The verified remuxed MKV was retained at: ${retained_remux_path}"
         fi
     fi
-    HLS_REMUX_TMP=''
-    HLS_REMUX_TMP_IDENTITY=''
-    close_hls_remux_fd
+    forget_hls_remux_temp
     finish_signal_registration
     return 0
+}
+
+# Only a verified remux awaiting publication may be retained here.
+fail_hls_remux_publication() {
+    emit_machine_postprocess error FFmpegVideoRemuxer
+    error "$1"
+    preserve_verified_hls_remux
+    exit 13
 }
 
 publish_hls_remux_result() {
@@ -4703,26 +4701,17 @@ publish_hls_remux_result() {
     if ! get_path_identity \
         current_source_identity "${source_path}" regular-file \
         || [[ ${current_source_identity} != "${source_identity}" ]]; then
-        emit_machine_postprocess error FFmpegVideoRemuxer
-        error 'the source changed during remuxing; refusing publication.'
-        preserve_verified_hls_remux
-        exit 13
+        fail_hls_remux_publication 'the source changed during remuxing; refusing publication.'
     fi
     # shellcheck disable=SC2310 # A changed temporary inode forbids publication.
     if ! hls_remux_temp_identity_matches; then
-        emit_machine_postprocess error FFmpegVideoRemuxer
-        error 'the temporary MKV remux changed before publication.'
-        preserve_verified_hls_remux
-        exit 13
+        fail_hls_remux_publication 'the temporary MKV remux changed before publication.'
     fi
     if [[ ! -f ${HLS_REMUX_FD_PATH} ]] \
         || ! opened_remux_identity=$(LC_ALL=C stat -Lc '%d:%i' -- "${HLS_REMUX_FD_PATH}" 2>/dev/null) \
         || [[ ! ${opened_remux_identity} =~ ^[0123456789]+:[0123456789]+$ ]] \
         || [[ ${opened_remux_identity} != "${HLS_REMUX_TMP_IDENTITY}" ]]; then
-        emit_machine_postprocess error FFmpegVideoRemuxer
-        error 'the temporary MKV remux changed while it was opened for publication.'
-        preserve_verified_hls_remux
-        exit 13
+        fail_hls_remux_publication 'the temporary MKV remux changed while it was opened for publication.'
     fi
     # Hard-link from the authenticated descriptor so a pathname replacement
     # after the last check cannot become the published media inode. Filesystems
@@ -4740,42 +4729,27 @@ publish_hls_remux_result() {
                 MEDIA_RETAINED_PATH=${final_path}
                 MEDIA_WORKSPACE_HANDOFF_PENDING=false
             fi
-            emit_machine_postprocess error FFmpegVideoRemuxer
-            error "the final MKV appeared during publication; refusing to overwrite it: ${final_path}"
-            preserve_verified_hls_remux
-            exit 13
+            fail_hls_remux_publication "the final MKV appeared during publication; refusing to overwrite it: ${final_path}"
         fi
         # A failed link can outlive the earlier directory admission.
         # shellcheck disable=SC2310 # An unconfirmed parent forbids the fallback move.
         if ! private_directory_chain_is_safe "${remux_parent:-/}"; then
-            emit_machine_postprocess error FFmpegVideoRemuxer
-            error 'the MKV remux directory changed before fallback publication.'
-            preserve_verified_hls_remux
-            exit 13
+            fail_hls_remux_publication 'the MKV remux directory changed before fallback publication.'
         fi
         # shellcheck disable=SC2310 # A changed pathname forbids the fallback move.
         if ! hls_remux_temp_identity_matches; then
-            emit_machine_postprocess error FFmpegVideoRemuxer
-            error 'the temporary MKV remux changed during publication.'
-            preserve_verified_hls_remux
-            exit 13
+            fail_hls_remux_publication 'the temporary MKV remux changed during publication.'
         fi
         if ! mv -nT -- "${HLS_REMUX_TMP}" "${final_path}" \
             || [[ -e ${HLS_REMUX_TMP} || -L ${HLS_REMUX_TMP} ]]; then
-            emit_machine_postprocess error FFmpegVideoRemuxer
-            error "unable to confirm publication of the final MKV. Check this path before use: ${final_path}"
-            preserve_verified_hls_remux
-            exit 13
+            fail_hls_remux_publication "unable to confirm publication of the final MKV. Check this path before use: ${final_path}"
         fi
     fi
     # shellcheck disable=SC2310 # Failure rejects the publication identity.
     if ! get_path_identity \
         current_remux_identity "${final_path}" regular-file \
         || [[ ${current_remux_identity} != "${opened_remux_identity}" ]]; then
-        emit_machine_postprocess error FFmpegVideoRemuxer
-        error "unable to confirm the final MKV identity during publication. Check this path before use: ${final_path}"
-        preserve_verified_hls_remux
-        exit 13
+        fail_hls_remux_publication "unable to confirm the final MKV identity during publication. Check this path before use: ${final_path}"
     fi
     if [[ -n ${MEDIA_WORKSPACE} ]]; then
         MEDIA_RETAINED_PATH=${final_path}
@@ -4865,6 +4839,15 @@ read_media_temp_name() {
     # Keep both the directory and fixed name byte-exact under nocasematch.
     test "${record}" = "${parent%/}/.yt-dlp-${kind}.${BASH_REMATCH[1]}${suffix}" || return 1
     printf '%s' "${record}"
+}
+
+# Set any cleanup veto first. Finish registration before reporting the failure
+# so a deferred shutdown without a worker keeps its exit status.
+fail_hls_remux_registration() {
+    finish_signal_registration
+    emit_machine_postprocess error FFmpegVideoRemuxer
+    error "$1"
+    exit 13
 }
 
 # Remux an authenticated intermediate. ARTE additionally validates every
@@ -4979,34 +4962,22 @@ remux_hls_result() {
         || ! remux_attributes=$(LC_ALL=C stat -c '%u:%a:%h:%s' -- "${pending_remux}" 2>/dev/null) \
         || [[ ! ${remux_attributes} =~ ^${EUID}:(0|[246]00):1:0$ ]]; then
         MEDIA_WORKSPACE_CLEANUP_SAFE=false
-        finish_signal_registration
-        emit_machine_postprocess error FFmpegVideoRemuxer
-        error 'unable to create the temporary MKV file.'
-        exit 13
+        fail_hls_remux_registration 'unable to create the temporary MKV file.'
     fi
     HLS_REMUX_TMP=${pending_remux}
     # shellcheck disable=SC2310 # Failure rejects an unbound temporary inode.
     if ! chmod -- 600 "${HLS_REMUX_TMP}" \
         || ! get_path_identity \
             HLS_REMUX_TMP_IDENTITY "${HLS_REMUX_TMP}" regular-file; then
-        finish_signal_registration
-        emit_machine_postprocess error FFmpegVideoRemuxer
-        error 'unable to secure the temporary MKV file.'
-        exit 13
+        fail_hls_remux_registration 'unable to secure the temporary MKV file.'
     fi
     if ! command exec {HLS_REMUX_FD}<>"${HLS_REMUX_TMP}"; then
-        finish_signal_registration
-        emit_machine_postprocess error FFmpegVideoRemuxer
-        error 'unable to open the temporary MKV file for authenticated remuxing.'
-        exit 13
+        fail_hls_remux_registration 'unable to open the temporary MKV file for authenticated remuxing.'
     fi
     HLS_REMUX_FD_PATH="/proc/${BASHPID}/fd/${HLS_REMUX_FD}"
     # shellcheck disable=SC2310 # Failure rejects an unauthenticated remux descriptor.
     if ! hls_remux_temp_identity_matches; then
-        finish_signal_registration
-        emit_machine_postprocess error FFmpegVideoRemuxer
-        error 'unable to authenticate the temporary MKV descriptor.'
-        exit 13
+        fail_hls_remux_registration 'unable to authenticate the temporary MKV descriptor.'
     fi
     finish_signal_registration
 
@@ -5040,13 +5011,8 @@ remux_hls_result() {
         # A later identity check cannot supply the missing duration and
         # track checks. Leave the uncertain name in place, outside cleanup.
         MEDIA_WORKSPACE_CLEANUP_SAFE=false
-        HLS_REMUX_TMP=''
-        HLS_REMUX_TMP_IDENTITY=''
-        close_hls_remux_fd
-        finish_signal_registration
-        emit_machine_postprocess error FFmpegVideoRemuxer
-        error 'the temporary MKV remux changed while FFmpeg was running.'
-        exit 13
+        forget_hls_remux_temp
+        fail_hls_remux_registration 'the temporary MKV remux changed while FFmpeg was running.'
     fi
     finish_signal_registration
 
