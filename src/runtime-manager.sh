@@ -980,14 +980,11 @@ write_activation_journal() {
     [[ ${old_target} != '-' ]] || old_key=old-literal
     [[ ${previous_target} != '-' ]] || previous_key=previous-literal
     if ! printf '%s=%s\n%s=%s\nnew=%s\n' \
-        "${old_key}" "${old_target:--}" "${previous_key}" "${previous_target:--}" "${new_target}" >"${temporary}"; then
+        "${old_key}" "${old_target:--}" "${previous_key}" "${previous_target:--}" "${new_target}" >"${temporary}" \
+        || ! chmod -- 600 "${temporary}"; then
         rm -f -- "${temporary}" || true
         return 1
     fi
-    chmod -- 600 "${temporary}" || {
-        rm -f -- "${temporary}" || true
-        return 1
-    }
     mv -Tf -- "${temporary}" "${journal}"
 }
 
