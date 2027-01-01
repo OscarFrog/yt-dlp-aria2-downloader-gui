@@ -898,8 +898,9 @@ own thread check. A Bash startup file can enable job control again in that
 shell. The sentinel disables it before launch so the command stays in its
 process group and a stop followed by a resume cannot replace the final
 exit status. The fresh shells that publish the CLI and GUI process group
-IDs or the engine readiness marker also disable job control. They wait
-for the final status of `mv` before replacing themselves with the worker.
+IDs or the engine readiness marker also disable job control. They start
+the worker only after `mv` succeeds. If the rename fails, they exit with
+status 125.
 The engine, GUI and owning runtime manager save the incoming exit status
 and ignore HUP, INT and TERM before disarming EXIT. A later request at
 that boundary cannot skip worker retirement or lock release. During
