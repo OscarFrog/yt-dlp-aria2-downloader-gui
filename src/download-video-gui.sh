@@ -3455,6 +3455,8 @@ start_download_worker() {
         YTDLP_ARIA2_GUI_TAIL_NOTICE=true \
         YTDLP_ARIA2_SUPERVISED_SESSION=true \
         LC_ALL=C setsid --wait bash -c '
+        # Wait for the final mv status even after a suspension.
+        set +m
         pgid_file=$1
         shift
         pgid_temporary="${pgid_file}.tmp"

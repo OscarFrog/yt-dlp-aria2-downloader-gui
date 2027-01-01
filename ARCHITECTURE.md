@@ -897,7 +897,9 @@ cleanup decisions. The CLI sentinel runs in a separate shell and keeps its
 own thread check. A Bash startup file can enable job control again in that
 shell. The sentinel disables it before launch so the command stays in its
 process group and a stop followed by a resume cannot replace the final
-exit status.
+exit status. The fresh shells that publish the CLI and GUI process group
+IDs or the engine readiness marker also disable job control. They wait
+for the final status of `mv` before replacing themselves with the worker.
 The engine, GUI and owning runtime manager save the incoming exit status
 and ignore HUP, INT and TERM before disarming EXIT. A later request at
 that boundary cannot skip worker retirement or lock release. During

@@ -1726,6 +1726,8 @@ run_supervised_command() {
             --default-signal=TERM \
             bash -c '
             set -euo pipefail
+            # Wait for the final mv status even after a suspension.
+            set +m
             ready_file=$1
             shift
             ready_temporary="${ready_file}.tmp"
@@ -1782,6 +1784,8 @@ run_supervised_command() {
                 --default-signal=TERM \
                 bash -c "
                     set -euo pipefail
+                    # Wait for the final mv status even after a suspension.
+                    set +m
                     pgid_file=\$1
                     shift
                     pgid_temporary=\"\${pgid_file}.tmp\"

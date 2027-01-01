@@ -1374,6 +1374,9 @@ Use `BASH_ENV` to enable job control in each new Bash. Count two startup
 markers for the standalone command and three for each diagnostic pipeline.
 Require the probe to share its immediate parent's process group and return
 23 through the supervisor. A missing startup marker must fail the test.
+Also check the group of `mv` before the worker takes over. Observe it in
+the standalone launches and in the extracted readiness and GUI launchers.
+The worker group alone cannot show where the marker was published.
 With inherited `noclobber`, verify the engine normalizes an existing result
 record and the GUI reopens its private log without losing the worker status.
 For each entry point, admit a synthetic request with an inherited exported
