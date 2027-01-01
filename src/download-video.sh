@@ -2831,32 +2831,23 @@ validate_final_media_file() {
         return 1
     fi
 
-    case ${mode} in
-        video)
-            if [[ ${video_present} != true ]]; then
-                FINAL_MEDIA_VALIDATION_REASON='missing-content-video'
-                return 1
-            fi
-            if [[ ${audio_present} != true ]]; then
-                FINAL_MEDIA_VALIDATION_REASON='missing-audio'
-                return 1
-            fi
-            ;;
-        audio)
-            if [[ ${audio_present} != true ]]; then
-                FINAL_MEDIA_VALIDATION_REASON='missing-audio'
-                return 1
-            fi
-            if [[ ${video_present} != false ]]; then
-                FINAL_MEDIA_VALIDATION_REASON='unexpected-content-video'
-                return 1
-            fi
-            ;;
-        *)
-            FINAL_MEDIA_VALIDATION_REASON='invalid-mode'
-            return 2
-            ;;
-    esac
+    if [[ ${mode} == video ]]; then
+        if [[ ${video_present} != true ]]; then
+            FINAL_MEDIA_VALIDATION_REASON='missing-content-video'
+            return 1
+        fi
+    elif [[ ${mode} != audio ]]; then
+        FINAL_MEDIA_VALIDATION_REASON='invalid-mode'
+        return 2
+    fi
+    if [[ ${audio_present} != true ]]; then
+        FINAL_MEDIA_VALIDATION_REASON='missing-audio'
+        return 1
+    fi
+    if [[ ${mode} == audio && ${video_present} != false ]]; then
+        FINAL_MEDIA_VALIDATION_REASON='unexpected-content-video'
+        return 1
+    fi
 
     validate_media_tail_consistency \
         "${final_path}" "${mode}" \
