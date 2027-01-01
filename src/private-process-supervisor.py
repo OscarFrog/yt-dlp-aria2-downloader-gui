@@ -475,9 +475,9 @@ def wait_until_collectible(pid: int, deadline: float, shutdown: _SessionShutdown
                     pause_before_poll(min(POLL_INTERVAL, remaining))
                     continue
         handoff = False
-        if starting:
-            starting = not exit_confirmed and child_still_starting(pid)
-            handoff = not starting and shutdown.escalation is not None
+        if starting and (exit_confirmed or not child_still_starting(pid)):
+            starting = False
+            handoff = shutdown.escalation is not None
         if not starting and session_can_be_collected(pid, exit_confirmed=exit_confirmed):
             return
         shutdown.deliver(pid, time.monotonic(), deadline, starting=starting, handoff=handoff)
