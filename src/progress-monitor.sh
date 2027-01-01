@@ -69,12 +69,10 @@ PY_MONITOR_ABSENCE
 sanitize_integer() {
     local integer_output=$1
     local integer_text=${2:-0}
-    if [[ ${integer_text} =~ ^[0-9]{1,16}$ ]] \
-        && ((10#${integer_text} <= MAX_SAFE_COUNTER)); then
-        printf -v "${integer_output}" '%d' "$((10#${integer_text}))"
-    else
-        printf -v "${integer_output}" '%d' 0
-    fi
+    [[ ${integer_text} =~ ^[0-9]{1,16}$ ]] || integer_text=0
+    integer_text=$((10#${integer_text}))
+    ((integer_text <= MAX_SAFE_COUNTER)) || integer_text=0
+    printf -v "${integer_output}" '%d' "${integer_text}"
 }
 
 parse_aria_size() {
@@ -119,13 +117,10 @@ parse_aria_size() {
 
 sanitize_percent() {
     local percent_output=$1
-    local value
-    local integer_part
+    local value=${2:-}
 
-    value=${2:-}
     if [[ ${value} =~ ^[[:space:]]*([0-9]{1,3})([.][0-9]{1,6})?[[:space:]]*(%[[:space:]]*)?$ ]]; then
-        integer_part=${BASH_REMATCH[1]}
-        value=$((10#${integer_part}))
+        value=$((10#${BASH_REMATCH[1]}))
         if ((value > 100)); then
             value=100
         fi
@@ -503,7 +498,8 @@ calculate_download_percent() {
         fi
     done
 
-    if [[ ${all_totals_known} == true ]] && ((total_blocks || sum_total)); then
+    if [[ ${all_totals_known} == true ]]; then
+        # At least one item is present and every total is positive.
         # Divide 100 * received by total. Only exceptionally large transfers
         # need two-word subtraction, bounded by the displayed 100 percent.
         value=0
@@ -544,7 +540,7 @@ update_stable_download_display() {
     local global_percent
     local candidate
 
-    if ((percent >= 0 && percent > ${ITEM_PERCENT[${key}]:-0})); then
+    if ((percent > ${ITEM_PERCENT[${key}]:-0})); then
         ITEM_PERCENT[${key}]=${percent}
     fi
     if ((downloaded > ${ITEM_DOWNLOADED[${key}]:-0})); then
@@ -556,9 +552,6 @@ update_stable_download_display() {
 
     calculate_download_percent global_percent
     candidate=$((DOWNLOAD_START + global_percent * (DOWNLOAD_END - DOWNLOAD_START) / 100))
-    if ((candidate > DOWNLOAD_END)); then
-        candidate=${DOWNLOAD_END}
-    fi
     if ((candidate > stable_percent)); then
         stable_percent=${candidate}
     fi
@@ -720,13 +713,9 @@ handle_aria_progress() {
     [[ -n ${key} ]] || return 0
     phase='downloading'
     if ((planned_items <= 0)); then
-        if [[ ${PROFILE} == video ]]; then
+        planned_items=${seen_items}
+        if [[ ${PROFILE} == video ]] && ((planned_items < 2)); then
             planned_items=2
-        else
-            planned_items=1
-        fi
-        if ((seen_items > planned_items)); then
-            planned_items=${seen_items}
         fi
     fi
 
@@ -768,11 +757,7 @@ handle_ffmpeg_duration() {
 
     sanitize_integer ffmpeg_duration_us "${duration_text}"
     ffmpeg_out_time_us=0
-    phase='postprocessing'
-    if ((stable_percent < POSTPROCESS_START)); then
-        stable_percent=${POSTPROCESS_START}
-    fi
-    message='Remuxing the media into an MKV container...'
+    handle_postprocess FFmpegVideoRemuxer
 }
 
 handle_ffmpeg_progress() {
@@ -857,8 +842,7 @@ process_line() {
         YTDLP_PLAN\|*)
             IFS='|' read -r -a fields <<<"${line}"
             ((${#fields[@]} <= 5)) || return 0
-            while ((${#fields[@]} < 5)); do fields+=(''); done
-            set_plan "${fields[@]:2:3}"
+            set_plan "${fields[2]-}" "${fields[3]-}" "${fields[4]-}"
             ;;
         YTDLP_PLAN_V2\|*)
             IFS='|' read -r -a fields <<<"${line}"
@@ -875,15 +859,13 @@ process_line() {
         YTDLP_PROGRESS\|*)
             IFS='|' read -r -a fields <<<"${line}"
             ((${#fields[@]} <= 5)) || return 0
-            while ((${#fields[@]} < 5)); do fields+=(''); done
             # Legacy records have no format ID or counters. Ignore their status, even finished.
-            handle_v2_progress '' '' 0 0 0 0 0 "${fields[@]:2:3}"
+            handle_v2_progress '' '' 0 0 0 0 0 "${fields[2]-}" "${fields[3]-}" "${fields[4]-}"
             ;;
         YTDLP_POSTPROCESS\|*)
             IFS='|' read -r -a fields <<<"${line}"
             ((${#fields[@]} <= 3)) || return 0
-            while ((${#fields[@]} < 3)); do fields+=(''); done
-            handle_postprocess "${fields[2]}"
+            handle_postprocess "${fields[2]-}"
             ;;
         FFMPEG_PROGRESS_DURATION\|*)
             IFS='|' read -r -a fields <<<"${line}"
@@ -981,9 +963,7 @@ render_tick() {
             fi
             ;;
         postprocessing)
-            if ((ffmpeg_duration_us > 0)); then
-                rendered=${stable_percent}
-            else
+            if ((ffmpeg_duration_us <= 0)); then
                 bounded_advance rendered \
                     "${POSTPROCESS_START}" "${POSTPROCESS_END}" "${display_percent}"
             fi
@@ -1015,42 +995,35 @@ consume_log_data() {
     # oversized logical record and then applying Bash glob substitutions to the
     # complete >1 MiB string is unnecessarily expensive. pending_data therefore
     # contains only a bounded unterminated prefix.
-    while [[ -n ${chunk} ]]; do
-        if [[ ${chunk} == *$'\n'* ]]; then
-            prefix=${chunk%%$'\n'*}
-            chunk=${chunk:${#prefix}+1}
-            if [[ ${discarding_record} == true ]]; then
-                discarding_record=false
-                continue
-            fi
-
-            if ((${#pending_data} + ${#prefix} > MAX_PENDING_CHARS)); then
-                pending_data=''
-                message_before_warning=${message_before_warning:-${message}}
-                message='Progress information contained an oversized record; the download continues...'
-                continue
-            fi
-
+    while [[ ${chunk} == *$'\n'* ]]; do
+        prefix=${chunk%%$'\n'*}
+        chunk=${chunk:${#prefix}+1}
+        if [[ ${discarding_record} == true ]]; then
+            discarding_record=false
+        elif ((${#pending_data} + ${#prefix} > MAX_PENDING_CHARS)); then
+            pending_data=''
+            message_before_warning=${message_before_warning:-${message}}
+            message='Progress information contained an oversized record; the download continues...'
+        else
             line=${pending_data}${prefix}
             pending_data=''
             process_line "${line}"
-            continue
         fi
-
-        if [[ ${discarding_record} == true ]]; then
-            return 0
-        fi
-        if ((${#pending_data} + ${#chunk} > MAX_PENDING_CHARS)); then
-            pending_data=''
-            discarding_record=true
-            message_before_warning=${message_before_warning:-${message}}
-            message='Progress information contained an oversized record; the download continues...'
-            return 0
-        fi
-
-        pending_data+=${chunk}
-        return 0
     done
+
+    if [[ -z ${chunk} || ${discarding_record} == true ]]; then
+        return 0
+    fi
+    if ((${#pending_data} + ${#chunk} > MAX_PENDING_CHARS)); then
+        pending_data=''
+        discarding_record=true
+        message_before_warning=${message_before_warning:-${message}}
+        message='Progress information contained an oversized record; the download continues...'
+        return 0
+    fi
+
+    pending_data+=${chunk}
+    return 0
 }
 
 initialize_progress_inputs() {
