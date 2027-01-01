@@ -8806,6 +8806,12 @@ printf '%s\n' "$status"
         source = (SOURCE_DIR / name).read_text(encoding='utf-8').removesuffix('main "$@"\n')
         return source + (SOURCE_DIR / 'private-process-signals.sh').read_text(encoding='utf-8')
 
+    SIGNAL_LIBRARY_FUNCTIONS = (
+        'process_directory_is_absent', 'process_group_is_absent', 'process_threads_are_quiescent',
+        'signal_owned_process', 'escalate_owned_process', 'worker_pid_is_running',
+        'read_session_leader_start', 'read_direct_child_start', 'collect_quiescent_child', 'session_is_quiescent',
+    )
+
     def loaded_signal_functions(self, filename, *, omit=False, missing=None, deny_probe=None):
         # Observe the shell definitions in the real entry point before it can
         # prepare runtimes, create a download, or interact with the desktop.
@@ -8815,10 +8821,7 @@ printf '%s\n' "$status"
             bundle.mkdir()
             entry = bundle / filename
             shutil.copy2(SOURCE_DIR / filename, entry)
-            functions = ('process_is_session_group_leader signal_owned_process escalate_owned_process '
-                         'process_group_is_absent process_threads_are_quiescent '
-                         'read_session_leader_start read_direct_child_start '
-                         'worker_pid_is_running collect_quiescent_child session_is_quiescent')
+            functions = ' '.join(('process_is_session_group_leader', *self.SIGNAL_LIBRARY_FUNCTIONS))
             probe = '' if missing or deny_probe else f'\n    declare -f {functions} || exit 43\n    exit 42'
             source, count = re.subn(r'^    source "[^"]+/private-process-signals[.]sh" [|][|] exit 66$',
                                     lambda match: ('' if omit else match[0]) + probe,
@@ -8886,9 +8889,7 @@ printf '%s\n' "$status"
             with self.subTest(target=filename):
                 self.loaded_signal_functions(filename)
                 self.loaded_signal_functions(filename, omit=True)
-                for name in ('process_group_is_absent', 'process_threads_are_quiescent',
-                             'read_session_leader_start', 'read_direct_child_start',
-                             'worker_pid_is_running', 'collect_quiescent_child', 'session_is_quiescent'):
+                for name in self.SIGNAL_LIBRARY_FUNCTIONS:
                     with self.subTest(missing=name):
                         self.loaded_signal_functions(filename, missing=name)
                 modes = ('managed', 'external') if filename == 'download-video.sh' else ('gui',)

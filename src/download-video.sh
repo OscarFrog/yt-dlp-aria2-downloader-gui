@@ -3281,8 +3281,10 @@ initialize_runtime_dependencies() {
     # shellcheck source=src/private-process-signals.sh
     source "${script_dir}/private-process-signals.sh" || exit 66
     # An older library can load successfully but lack the shutdown checks.
-    if ! declare -F process_group_is_absent process_threads_are_quiescent worker_pid_is_running \
-        read_session_leader_start read_direct_child_start collect_quiescent_child session_is_quiescent >/dev/null; then
+    if ! declare -F process_directory_is_absent process_group_is_absent process_threads_are_quiescent \
+        signal_owned_process escalate_owned_process worker_pid_is_running \
+        read_session_leader_start read_direct_child_start \
+        collect_quiescent_child session_is_quiescent >/dev/null; then
         error 'process signal library is incomplete.'
         exit 66
     fi
