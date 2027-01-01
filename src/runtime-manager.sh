@@ -117,27 +117,33 @@ register_runtime_temporary() {
     return 0
 }
 
-# Negative Bash file tests also cover failed lookups. Only ENOENT from
-# a successful probe permits treating a reserved name as absent.
-runtime_entry_is_absent() {
-    local path=$1
-    local inspection=''
-
-    inspection=$(
-        run_child python3 -I -S -B - "${path}" 2>/dev/null <<'PY_RUNTIME_ABSENCE'
+# Print one word for the entry itself, without opening it or following a
+# link. Callers must also require a successful child before using the word.
+print_runtime_entry_kind() {
+    run_child python3 -I -S -B - "$1" 2>/dev/null <<'PY_RUNTIME_ENTRY'
 import os
+import stat
 import sys
 
+kinds = {stat.S_IFREG: "file", stat.S_IFDIR: "directory",
+         stat.S_IFLNK: "link", stat.S_IFIFO: "fifo"}
 try:
-    os.lstat(sys.argv[1])
+    mode = os.lstat(sys.argv[1]).st_mode
 except FileNotFoundError:
     print("absent")
 except OSError:
     raise SystemExit(1) from None
 else:
-    raise SystemExit(1)
-PY_RUNTIME_ABSENCE
-    ) || return 1
+    print(kinds.get(stat.S_IFMT(mode), "other"))
+PY_RUNTIME_ENTRY
+}
+
+# Negative Bash file tests also cover failed lookups. Only ENOENT from
+# a successful probe permits treating a reserved name as absent.
+runtime_entry_is_absent() {
+    local inspection=''
+
+    inspection=$(print_runtime_entry_kind "$1") || return 1
     [[ ${inspection} == absent ]]
 }
 
@@ -938,28 +944,14 @@ publish_activation_previous() {
         fi
         # A failed directory test can also mean the path could not be
         # inspected. Keep the existing rollback link and journal on doubt.
-        inspection=$(
-            run_child python3 -I -S -B - "${root}/${target}" 2>/dev/null <<'PY_ROLLBACK_ENTRY'
-import os
-import stat
-import sys
-
-try:
-    mode = os.lstat(sys.argv[1]).st_mode
-except FileNotFoundError:
-    pass
-except OSError:
-    raise SystemExit(1) from None
-else:
-    if stat.S_ISDIR(mode):
-        raise SystemExit(1)
-print("skip")
-PY_ROLLBACK_ENTRY
-        ) || inspection=''
-        if [[ ${inspection} != skip ]]; then
-            error 'unable to confirm that the previous runtime target is unusable.'
-            return 1
-        fi
+        inspection=$(print_runtime_entry_kind "${root}/${target}") || inspection=''
+        case ${inspection} in
+            absent | file | link | fifo | other) ;;
+            *)
+                error 'unable to confirm that the previous runtime target is unusable.'
+                return 1
+                ;;
+        esac
     done
     # Recovery can run long after the previous link was inspected. Never
     # remove a regular file that now occupies the reserved link name.
@@ -988,14 +980,11 @@ write_activation_journal() {
     [[ ${old_target} != '-' ]] || old_key=old-literal
     [[ ${previous_target} != '-' ]] || previous_key=previous-literal
     if ! printf '%s=%s\n%s=%s\nnew=%s\n' \
-        "${old_key}" "${old_target:--}" "${previous_key}" "${previous_target:--}" "${new_target}" >"${temporary}"; then
+        "${old_key}" "${old_target:--}" "${previous_key}" "${previous_target:--}" "${new_target}" >"${temporary}" \
+        || ! chmod -- 600 "${temporary}"; then
         rm -f -- "${temporary}" || true
         return 1
     fi
-    chmod -- 600 "${temporary}" || {
-        rm -f -- "${temporary}" || true
-        return 1
-    }
     mv -Tf -- "${temporary}" "${journal}"
 }
 
@@ -1406,36 +1395,13 @@ validate_deno() {
 # Return 0 for an existing file to compare, 1 for a replaceable name,
 # and 2 for an unsupported or unobservable entry.
 inspect_installed_runtime_file() {
-    local installed=$1
     local inspection=''
 
-    # Inspect the final name without opening a FIFO or following a link.
-    # Require an explicit verdict and a successful child before proceeding.
-    inspection=$(
-        run_child python3 -I -S -B - "${installed}" 2>/dev/null <<'PY_RUNTIME_ENTRY'
-import os
-import stat
-import sys
-
-try:
-    mode = os.lstat(sys.argv[1]).st_mode
-except FileNotFoundError:
-    print("replace")
-except OSError:
-    raise SystemExit(1) from None
-else:
-    if stat.S_ISREG(mode):
-        print("compare")
-    elif stat.S_ISLNK(mode) or stat.S_ISFIFO(mode):
-        print("replace")
-    else:
-        print("unsupported")
-PY_RUNTIME_ENTRY
-    ) || inspection=''
+    inspection=$(print_runtime_entry_kind "$1") || inspection=''
     case ${inspection} in
-        compare) return 0 ;;
-        replace) return 1 ;;
-        unsupported)
+        file) return 0 ;;
+        absent | link | fifo) return 1 ;;
+        directory | other)
             error 'refusing to replace an unsupported installed runtime entry.'
             return 2
             ;;
@@ -1743,12 +1709,8 @@ bootstrap_ytdlp_version() {
         return 1
     fi
     finish_runtime_temp_registration
-    if ! chmod -- 700 "${gpg_home}"; then
-        cleanup_ytdlp_bootstrap_work
-        return 1
-    fi
-
-    if ! run_curl -o "${work}/${YTDLP_ASSET}" "${base_url}/${YTDLP_ASSET}" \
+    if ! chmod -- 700 "${gpg_home}" \
+        || ! run_curl -o "${work}/${YTDLP_ASSET}" "${base_url}/${YTDLP_ASSET}" \
         || ! run_curl -o "${work}/SHA2-256SUMS" "${base_url}/SHA2-256SUMS" \
         || ! run_curl -o "${work}/SHA2-256SUMS.sig" "${base_url}/SHA2-256SUMS.sig"; then
         cleanup_ytdlp_bootstrap_work
@@ -1765,42 +1727,31 @@ bootstrap_ytdlp_version() {
     fi
     # A rejected capture can leave its destination unchanged.
     gpg_output=''
+    # Stop at the first failure and share the cleanup below.
     if ! capture_bounded_timed_output gpg_output 'GnuPG signature verification' \
         "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" \
         gpg --batch --homedir "${gpg_home}" \
         --verify "${work}/SHA2-256SUMS.sig" "${work}/SHA2-256SUMS"; then
         error 'yt-dlp bootstrap failed: SHA-256 manifest signature verification failed.'
         print_probe_diagnostic "${gpg_output}"
-        cleanup_ytdlp_bootstrap_work
-        return 1
-    fi
-
-    if ! select_runtime_checksum "${work}/SHA2-256SUMS" "${YTDLP_ASSET}" sums_line yt-dlp \
+    elif ! select_runtime_checksum "${work}/SHA2-256SUMS" "${YTDLP_ASSET}" sums_line yt-dlp \
         || ! printf '%s\n' "${sums_line}" >"${work}/CHECKSUM"; then
-        cleanup_ytdlp_bootstrap_work
-        return 1
-    fi
-    if ! run_timed_in_dir "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" "${work}" \
+        : # Keep any diagnostic from the failed command.
+    elif ! run_timed_in_dir "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" "${work}" \
         sha256sum --check CHECKSUM >/dev/null; then
         error "yt-dlp bootstrap failed: SHA-256 verification failed for ${YTDLP_ASSET}."
-        cleanup_ytdlp_bootstrap_work
-        return 1
-    fi
-
-    if ! chmod -- 0755 "${work}/${YTDLP_ASSET}"; then
-        cleanup_ytdlp_bootstrap_work
-        return 1
-    fi
-    if ! install_ytdlp_candidate "${work}/${YTDLP_ASSET}" "${version}"; then
+    elif ! chmod -- 0755 "${work}/${YTDLP_ASSET}"; then
+        : # chmod reports its own error.
+    elif ! install_ytdlp_candidate "${work}/${YTDLP_ASSET}" "${version}"; then
         error 'yt-dlp bootstrap failed: downloaded runtime failed validation or activation.'
-        cleanup_ytdlp_bootstrap_work
-        return 1
-    fi
-    if ! cleanup_ytdlp_bootstrap_work; then
+    elif cleanup_ytdlp_bootstrap_work; then
+        return 0
+    else
         error 'yt-dlp installation completed but temporary cleanup failed.'
         return 1
     fi
-    return 0
+    cleanup_ytdlp_bootstrap_work
+    return 1
 }
 
 bootstrap_ytdlp() {
@@ -1835,43 +1786,31 @@ bootstrap_deno_version() {
     finish_runtime_temp_registration
     checksum_file="${DENO_ASSET}.sha256sum"
 
+    # Stop at the first failure and share the cleanup below.
     if ! run_curl -o "${work}/${DENO_ASSET}" "${base_url}/${DENO_ASSET}" \
-        || ! run_curl -o "${work}/${checksum_file}" "${base_url}/${checksum_file}"; then
-        remove_runtime_temporary work || true
-        return 1
-    fi
-    if ! select_runtime_checksum "${work}/${checksum_file}" "${DENO_ASSET}" checksum_line Deno \
+        || ! run_curl -o "${work}/${checksum_file}" "${base_url}/${checksum_file}" \
+        || ! select_runtime_checksum "${work}/${checksum_file}" "${DENO_ASSET}" checksum_line Deno \
         || ! printf '%s\n' "${checksum_line}" >"${work}/CHECKSUM"; then
-        remove_runtime_temporary work || true
-        return 1
-    fi
-    if ! run_timed_in_dir "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" "${work}" \
+        : # Keep any diagnostic from the failed command.
+    elif ! run_timed_in_dir "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" "${work}" \
         sha256sum --check CHECKSUM >/dev/null \
         || ! run_timed_in_dir "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" "${work}" \
             unzip -q -- "${DENO_ASSET}" deno </dev/null; then
         error 'Deno bootstrap failed: checksum verification or extraction failed.'
-        remove_runtime_temporary work || true
-        return 1
-    fi
-    if [[ ! -f ${work}/deno || -L ${work}/deno ]]; then
+    elif [[ ! -f ${work}/deno || -L ${work}/deno ]]; then
         error 'Deno bootstrap failed: the extracted deno member is not a regular file.'
-        remove_runtime_temporary work || true
-        return 1
-    fi
-    chmod -- 0755 "${work}/deno" || {
-        remove_runtime_temporary work || true
-        return 1
-    }
-    if ! install_deno_candidate "${work}/deno" "${version}"; then
+    elif ! chmod -- 0755 "${work}/deno"; then
+        : # chmod reports its own error.
+    elif ! install_deno_candidate "${work}/deno" "${version}"; then
         error 'Deno bootstrap failed: downloaded runtime failed validation or activation.'
-        remove_runtime_temporary work || true
-        return 1
-    fi
-    if ! remove_runtime_temporary work; then
+    elif remove_runtime_temporary work; then
+        return 0
+    else
         error 'Deno installation completed but temporary cleanup failed.'
         return 1
     fi
-    return 0
+    remove_runtime_temporary work || true
+    return 1
 }
 
 bootstrap_deno() {
@@ -2315,7 +2254,8 @@ def receipt(fd, component, name, evidence, current_hash=None):
         prior = os.getxattr(fd, ATTR)
     except OSError as error:
         if error.errno in (errno.ENOTSUP, errno.EPERM, errno.EACCES):
-            sys.exit(0)
+            # Stop quietly unless a removal has already been refused.
+            sys.exit(int(removal_refused))
         if error.errno != errno.ENODATA:
             raise
     old_boot = None
@@ -2352,6 +2292,7 @@ with ExitStack() as stack:
     roots = {key: directory(stack, key, root) for key in components}
     links = protected()
     epochs = set()
+    removal_refused = False
     for key, base in roots.items():
         active, asset, _ = components[key]
         active_fd = directory(stack, active, base)
@@ -2361,7 +2302,6 @@ with ExitStack() as stack:
     # not let another invocation repeat or widen this boot's deletion window.
     if action != "collect" or len(epochs) != 1 or None in epochs or boot in epochs:
         sys.exit(0)
-    removal_refused = False
     for key, base in roots.items():
         active, asset, syntax = components[key]
         with os.scandir(base) as versions:
