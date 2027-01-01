@@ -4665,11 +4665,11 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                         # A read refusal also returns zero. Limit the root inventory to this
                         # no-fork fixture and report the task that actually vetoed quiescence.
                         probe = (self.shell_function(library, 'process_threads_are_quiescent')
+                                 + self.shell_function(library, 'session_is_quiescent')
                                  + self.shell_function(source, name))
-                        glob, suffix = (('/proc/[1-9]*/stat', '/stat') if filename == 'download-video.sh'
-                                        else ('/proc/[0-9]*', ''))
+                        glob = '/proc/[0-9]*"${listed_suffix}"'
                         self.assertEqual(probe.count(glob), 1)
-                        probe = probe.replace(glob, f'/proc/"$BASHPID"{suffix} /proc/{consumer}{suffix}')
+                        probe = probe.replace(glob, f'/proc/"$BASHPID" /proc/{consumer}')
                         live_guard = '[[ ${fields[0]} == Z || ${fields[0]} == X ]] || return 1'
                         self.assertEqual(probe.count(live_guard), 1)
                         probe = probe.replace(live_guard, live_guard.replace(
@@ -5565,7 +5565,7 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
     def test_procfs_identity_ignores_arbitrary_thread_name_bytes(self):
         # A modeled leader can use a multiline name without changing the host's
         # process inventory. Never send a real signal to a synthetic PID.
-        direct = ('process_is_running', 'process_is_session_group_leader',
+        direct = ('process_is_running', 'worker_pid_is_running', 'process_is_session_group_leader',
                   'read_session_leader_start', 'read_direct_child_start', 'process_is_direct_child_of')
         # A failed split may still assign a plausible prefix of the ticks.
         failed_split = r'''
@@ -6300,6 +6300,7 @@ done
                  'replaced\n900006 12345 900006 group\n900005 12345 700000 direct\n'
                  '900006 12346 900006 group\nregistered 900006 12346\n'),
             ('src/download-video.sh', direct + ('download_worker_is_current', 'wait_for_download_exit',
+                                            'collect_quiescent_child',
                                             'private_paths_are_absent', 'process_directory_is_absent'), r'''
 DOWNLOAD_FORCE_STOP=false REUSE_CURRENT_SESSION=false DOWNLOAD_SESSION_ID=''
 mkdir 900004
@@ -6556,6 +6557,7 @@ done
                  'invalid ticks TERM\ninvalid ticks KILL\nchanged\n'
                  'group 0\nmember 900004\ngroup 75\nmember 900004\nmember 900005\ngroup 1\nmember 900004\n'),
             ('src/download-video-gui.sh', direct + ('worker_pid_is_current', 'wait_for_worker_exit',
+                                                'collect_quiescent_child',
                                                 'gui_child_is_confirmed_running', 'signal_gui_children',
                                                 'process_threads_are_quiescent', 'process_directory_is_absent',
                                                 'gui_children_are_running', 'reap_gui_children', 'stop_gui_children'),
@@ -7817,7 +7819,7 @@ oracle_participant() {
 }
 mapfile() {
     local oracle_path=${process_path:-}
-    [[ $ORACLE_MODE != gui ]] || oracle_path=${process_dir:-}/stat
+    [[ $ORACLE_MODE == sentinel ]] || oracle_path=${process_dir:-}/stat
     if [[ ${ORACLE_FIRED:-false} != true && $# == 5 && $1 == -d && -z $2 &&
         $3 == -n && $4 == 1 && $5 == process_stat &&
         ${oracle_path} == /proc/"$ORACLE_FIRST_PID"/stat ]]; then
@@ -8025,18 +8027,17 @@ esac
             if mode == 'sentinel':
                 start, end = 0, len(code)
             else:
-                name = 'download_group_has_live_member' if mode == 'engine' else 'worker_group_has_live_member'
-                start = code.index(name + '() {\n')
+                start = code.index('session_is_quiescent() {\n')
                 end = code.index('\n}\n', start) + 3
             predicate = code[start:end]
             # Keep the actual glob and all reads of the pinned participants.
             # An unrelated lookup refusal can otherwise mask the mutation.
-            if mode == 'gui':
-                loop = 'for process_dir in /proc/[0-9]*; do'
-                select_member = 'oracle_participant "$process_dir/stat" || continue'
-            else:
+            if mode == 'sentinel':
                 loop = 'for process_path in /proc/[1-9]*/stat; do'
                 select_member = 'oracle_participant "$process_path" || continue'
+            else:
+                loop = 'process_dir=${process_dir%/stat}'
+                select_member = 'oracle_participant "$process_dir/stat" || continue'
             self.assertEqual(predicate.count(loop), 1)
             predicate = predicate.replace(loop, loop + '\n' + select_member, 1)
             original = code[:start] + predicate + code[end:]
@@ -8490,11 +8491,12 @@ exit 143
         engine = (SOURCE_DIR / 'download-video.sh').read_text(encoding='utf-8')
         gui = (SOURCE_DIR / 'download-video-gui.sh').read_text(encoding='utf-8')
         library = (SOURCE_DIR / 'private-process-signals.sh').read_text(encoding='utf-8')
-        threads = self.shell_function(library, 'process_threads_are_quiescent')
-        engine_probe = threads + self.shell_function(engine, 'download_group_has_live_member')
+        session = (self.shell_function(library, 'process_threads_are_quiescent')
+                   + self.shell_function(library, 'session_is_quiescent'))
+        engine_probe = session + self.shell_function(engine, 'download_group_has_live_member')
         engine_wait = engine[engine.index('wait_for_download_exit() {'):
                              engine.index('stop_download_worker() {')]
-        gui_probe = threads + self.shell_function(gui, 'worker_group_has_live_member')
+        gui_probe = session + self.shell_function(gui, 'worker_group_has_live_member')
         gui_wait = gui[gui.index('worker_group_may_be_alive() {'):
                        gui.index('process_is_running() {', gui.index('worker_group_may_be_alive() {'))]
         sentinel_marker = engine.index('            # Stay alive as the authenticated session leader')
@@ -8557,7 +8559,7 @@ lookup_candidate() {
     [[ ${process_path:-${process_dir:-}/stat} == ./900000001/stat ]] || return 0
     mv -Tf -- "ready-$observation" view || exit 89
     [[ ./view/900000001/stat -ef ./900000001/stat ]] || exit 90
-    if [[ $lookup_role == gui-current-leader ]]; then
+    if [[ $lookup_role != sentinel ]]; then
         process_dir=./view/900000001
     else
         process_path=./view/900000001/stat
@@ -8768,8 +8770,8 @@ printf '%s\n' "$status"
                             setup += 'source "$4"\n'
                         # Keep the actual glob. Redirect its one selected name only
                         # after expansion, before either a directory check or open.
-                        loop = ('for process_dir in /proc/[0-9]*; do' if label == 'gui-current-leader'
-                                else 'for process_path in /proc/[1-9]*/stat; do')
+                        loop = ('for process_path in /proc/[1-9]*/stat; do' if label == 'sentinel'
+                                else 'process_dir=${process_dir%/stat}')
                         self.assertEqual(code.count(loop), 1)
                         code = code.replace(loop, loop + '\n    lookup_candidate')
                         for number in (1, 2):
@@ -8804,6 +8806,12 @@ printf '%s\n' "$status"
         source = (SOURCE_DIR / name).read_text(encoding='utf-8').removesuffix('main "$@"\n')
         return source + (SOURCE_DIR / 'private-process-signals.sh').read_text(encoding='utf-8')
 
+    SIGNAL_LIBRARY_FUNCTIONS = (
+        'process_directory_is_absent', 'process_group_is_absent', 'process_threads_are_quiescent',
+        'signal_owned_process', 'escalate_owned_process', 'worker_pid_is_running',
+        'read_session_leader_start', 'read_direct_child_start', 'collect_quiescent_child', 'session_is_quiescent',
+    )
+
     def loaded_signal_functions(self, filename, *, omit=False, missing=None, deny_probe=None):
         # Observe the shell definitions in the real entry point before it can
         # prepare runtimes, create a download, or interact with the desktop.
@@ -8813,9 +8821,7 @@ printf '%s\n' "$status"
             bundle.mkdir()
             entry = bundle / filename
             shutil.copy2(SOURCE_DIR / filename, entry)
-            functions = ('process_is_session_group_leader signal_owned_process escalate_owned_process '
-                         'process_group_is_absent process_threads_are_quiescent '
-                         'read_session_leader_start read_direct_child_start')
+            functions = ' '.join(('process_is_session_group_leader', *self.SIGNAL_LIBRARY_FUNCTIONS))
             probe = '' if missing or deny_probe else f'\n    declare -f {functions} || exit 43\n    exit 42'
             source, count = re.subn(r'^    source "[^"]+/private-process-signals[.]sh" [|][|] exit 66$',
                                     lambda match: ('' if omit else match[0]) + probe,
@@ -8883,8 +8889,7 @@ printf '%s\n' "$status"
             with self.subTest(target=filename):
                 self.loaded_signal_functions(filename)
                 self.loaded_signal_functions(filename, omit=True)
-                for name in ('process_group_is_absent', 'process_threads_are_quiescent',
-                             'read_session_leader_start', 'read_direct_child_start'):
+                for name in self.SIGNAL_LIBRARY_FUNCTIONS:
                     with self.subTest(missing=name):
                         self.loaded_signal_functions(filename, missing=name)
                 modes = ('managed', 'external') if filename == 'download-video.sh' else ('gui',)

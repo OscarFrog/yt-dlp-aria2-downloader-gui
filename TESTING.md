@@ -2977,9 +2977,9 @@ The automated suite checks, among other things:
   parent CONT. A foreign record missing the start field blocks the final
   KILL of the session leader. A complete foreign record need not supply
   numeric start ticks;
-- both entry points must load the adjacent signal library. Remove the group
-  and thread checks one at a time from a loadable copy. Require status 66 and
-  a diagnostic before Zenity or any media command runs;
+- both entry points must load the adjacent signal library. Remove each
+  required function in turn from a loadable copy. Require status 66 and the
+  incomplete-library diagnostic before Zenity or any media command runs;
 - the two shared signal helpers close a simulated pidfd once. Inject a close
   failure alone, after a denied delivery and during interruption. Check the
   original exception by identity, the secondary errno and the CONT attempt
@@ -4252,9 +4252,9 @@ After successful dialog completion without a catalogue, distinguish a
 confirmed engine failure (65) from a zero exit without output. Preserve GUI
 status 1 in both cases. Show the engine status only after collecting it.
 Veto the first group observation and require the second to recover status
-65. With both observations inconclusive, require the missing-catalogue
-diagnostic and leave collection to EXIT. Verify the final worker status,
-the progress events and the absence of a published catalogue in both cases.
+65. With both observations inconclusive, report that the catalogue could
+not be confirmed and leave collection to EXIT. Verify the final worker
+status, progress events and absence of a published catalogue in both cases.
 On a cleanup mismatch, show the expected and observed statuses and whether
 the engine recorded its refusal.
 For the delayed reader, require a wait for the registered Zenity PID after

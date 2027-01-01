@@ -2786,8 +2786,8 @@ wait_for_arte_catalogue
 '''
     exited = (b'with-log\0Track analysis failed\0The download process exited during track analysis '
               b'with status 65.\0')
-    missing = (b'with-log\0Track analysis failed\0No track catalogue was produced. '
-               b'The programme may be unavailable; inspect the diagnostic log and retry.\0')
+    unconfirmed = (b'with-log\0Track analysis failed\0The track catalogue could not be confirmed. '
+                   b'Check the diagnostic log and try again.\0')
     # Keep the real worker and dialog. Veto only the first one or two
     # group observations during analysis, leaving EXIT unmodified.
     group = 'worker_group_may_be_alive() {\n'
@@ -2828,10 +2828,10 @@ wait_for_arte_catalogue
         session = case / 'session'
         if vetoes and (session / 'analysis-probes').read_bytes() != b'probe\nprobe\n':
             raise AssertionError(f'analysis-{name}: expected two bounded observations')
-        diagnostic = {'missing': exited, 'missing-retry': exited, 'empty': missing,
-                      'missing-uncertain': missing}.get(name, b'')
+        diagnostic = {'missing': exited, 'missing-retry': exited, 'empty': unconfirmed,
+                      'missing-uncertain': unconfirmed}.get(name, b'')
         if result.stdout != diagnostic:
-            kind = 'missing catalogue' if result.stdout == missing else 'engine exit' if result.stdout == exited else 'other'
+            kind = 'unconfirmed catalogue' if result.stdout == unconfirmed else 'engine exit' if result.stdout == exited else 'other'
             raise AssertionError(f'analysis-{name}: unexpected diagnostic path ({kind})')
         if (case / 'analysis-progress').read_bytes() != progress:
             raise AssertionError(f'analysis-{name}: unexpected dialog events')

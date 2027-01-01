@@ -959,48 +959,9 @@ worker_group_has_identity_token() {
 }
 
 worker_group_has_live_member() {
-    local process_dir=''
-    local -a process_stat=()
-    local observation members='' previous_members='' inventory_self_seen=false
-    local -a process_fields=()
-
     [[ ${WORKER_PGID} =~ ^[1-9][0-9]*$ ]] || return 1
-    # The second complete inventory catches a child forked after the first
-    # glob expansion, even when its parent has already become a zombie.
-    for observation in 1 2; do
-        members=''
-        inventory_self_seen=false
-        for process_dir in /proc/[0-9]*; do
-            if [[ ${process_dir} == /proc/"${BASHPID}" ]]; then
-                inventory_self_seen=true
-            elif ! { mapfile -d '' -n 1 process_stat <"${process_dir}/stat"; } 2>/dev/null \
-                || [[ ${process_stat[0]-} != *$'\n' ]]; then
-                [[ ! -d ${process_dir} ]] || return 0
-                # shellcheck disable=SC2310 # An uncertain lookup vetoes cleanup.
-                process_directory_is_absent "${process_dir}" || return 0
-            else
-                IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || return 0
-                ((${#process_fields[@]} > 19)) || return 0
-                # The pattern matches invalid SIDs (empty, padded or containing non-digits).
-                [[ ${process_fields[3]} != @(""|0?*|*[!0123456789]*) ]] || return 0
-                [[ ${process_stat[0]} == "${process_dir##*/} ("*") "* ]] || return 0
-                if [[ ${process_fields[3]} == "${WORKER_PGID}" ]]; then
-                    [[ ${process_fields[19]} =~ ^[0123456789]+$ ]] || return 0
-                    [[ ${process_fields[0]} == Z || ${process_fields[0]} == X ]] || return 0
-                    # shellcheck disable=SC2310 # A zombie main thread can have living siblings.
-                    process_threads_are_quiescent "${process_dir##*/}" "${process_fields[19]}" || return 0
-                    members+="${process_dir}:${process_fields[19]} "
-                fi
-            fi
-        done
-        [[ ${inventory_self_seen} == true ]] || return 0
-        if [[ ${observation} == 1 ]]; then
-            previous_members=${members}
-        elif [[ ${members} != "${previous_members}" ]]; then
-            return 0
-        fi
-    done
-    return 1
+    # shellcheck disable=SC2310 # Any uncertainty keeps the session under supervision.
+    ! session_is_quiescent gui "${WORKER_PGID}"
 }
 
 worker_group_is_absent() {
@@ -1027,34 +988,7 @@ worker_group_may_be_alive() {
 }
 
 process_is_running() {
-    local pid=$1
-    local expected_start=${2-}
-    local -a stat_record=() fields=()
-
-    [[ ${pid} =~ ^[1-9][0-9]*$ ]] || return 1
-    if ! kill -0 -- "${pid}" 2>/dev/null && [[ ! -d /proc/${pid} ]]; then
-        # A refused probe can precede setsid while the child is still live.
-        # Only confirmed absence permits the caller to consider waiting.
-        # shellcheck disable=SC2310 # Uncertainty must retain the worker.
-        process_directory_is_absent "/proc/${pid}" || return 0
-        return 1
-    fi
-
-    # Do not let an unrelated replacement keep the GUI waiting. A different
-    # direct child could own this number in Bash too, so never wait for it.
-    [[ -r /proc/${pid}/stat ]] || return 0
-    if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
-        || [[ ${stat_record[0]-} != "${pid} ("*") "*$'\n' ]]; then
-        return 0
-    fi
-    IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
-    [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 0
-    if [[ -n ${expected_start} && ${fields[19]} != "${expected_start}" ]]; then
-        [[ ${expected_start} =~ ^[1-9][0-9]*$ &&
-            ${fields[1]} =~ ^(0|[1-9][0-9]*)$ && ${fields[1]} != "${BASHPID}" ]] || return 0
-        return 2
-    fi
-    [[ ${fields[0]} != Z && ${fields[0]} != X ]]
+    worker_pid_is_running gui "$@"
 }
 
 # Success confirms a live main thread of this direct child. Failure also
@@ -1394,7 +1328,6 @@ wait_for_worker_exit() {
     local attempts=$1
     local attempt
     local keep_tracking worker_replaced
-    local completed_pid wait_status
 
     for ((attempt = 0; attempt < attempts; attempt++)); do
         # Each probe may delay collection, never clear an earlier veto.
@@ -1427,20 +1360,9 @@ wait_for_worker_exit() {
                 # Its possible session vetoes cleanup only for this probe.
                 keep_tracking=true
             elif [[ ${keep_tracking} == false ]]; then
-                wait_status=0
-                wait -p completed_pid "${WORKER_PID}" 2>/dev/null || wait_status=$?
-                if [[ ${completed_pid:-} == "${WORKER_PID}" ]]; then
-                    if [[ -z ${WAITED_WORKER_STATUS} ]]; then
-                        WAITED_WORKER_STATUS=${wait_status}
-                    fi
-                elif [[ -v completed_pid ]] || ((wait_status != 127)); then
-                    keep_tracking=true
-                elif [[ ${worker_replaced} == false ]]; then
-                    # A missing result is not an exit code. Keep the PID
-                    # unless the original worker is independently gone.
-                    # shellcheck disable=SC2310 # An uncertain lookup vetoes cleanup.
-                    process_directory_is_absent "/proc/${WORKER_PID}" || keep_tracking=true
-                fi
+                # shellcheck disable=SC2310 # An unconfirmed child retains tracking.
+                collect_quiescent_child "${WORKER_PID}" "${worker_replaced}" \
+                    WAITED_WORKER_STATUS process_directory_is_absent || keep_tracking=true
             fi
         fi
 
@@ -2821,8 +2743,10 @@ initialize_gui_environment() {
     # shellcheck source=src/private-process-signals.sh
     source "${SCRIPT_DIR}/private-process-signals.sh" || exit 66
     # An older library can load successfully but lack the shutdown checks.
-    if ! declare -F process_group_is_absent process_threads_are_quiescent \
-        read_session_leader_start read_direct_child_start >/dev/null; then
+    if ! declare -F process_directory_is_absent process_group_is_absent process_threads_are_quiescent \
+        signal_owned_process escalate_owned_process worker_pid_is_running \
+        read_session_leader_start read_direct_child_start \
+        collect_quiescent_child session_is_quiescent >/dev/null; then
         gui_stderr 'Error: process signal library is incomplete.'
         exit 66
     fi
@@ -3214,7 +3138,7 @@ wait_for_arte_catalogue() {
     elif [[ ${catalogue_ready} != true ]]; then
         # A failed liveness probe alone cannot establish exit. Only collect
         # after confirming quiescence of the worker and its group. Recheck
-        # once after a transient veto before reporting a missing catalogue.
+        # once after a transient veto before reporting an unconfirmed catalogue.
         # shellcheck disable=SC2310 # The bounded check handles failures explicitly.
         if [[ -n ${WORKER_PID} && -n ${WORKER_PGID} ]] \
             && wait_for_worker_exit 2 \
@@ -3223,7 +3147,7 @@ wait_for_arte_catalogue() {
                 "The download process exited during track analysis with status ${WAITED_WORKER_STATUS}."
             exit 1
         fi
-        show_error_with_log 'Track analysis failed' 'No track catalogue was produced. The programme may be unavailable; inspect the diagnostic log and retry.'
+        show_error_with_log 'Track analysis failed' 'The track catalogue could not be confirmed. Check the diagnostic log and try again.'
         exit 1
     fi
 }

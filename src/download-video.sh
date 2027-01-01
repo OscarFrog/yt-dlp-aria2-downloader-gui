@@ -1207,34 +1207,8 @@ acquire_resource_reservations() {
     return "${status}"
 }
 
-# Status 2 distinguishes a verified change of generation. It can release
-# an old wait record but never gives authority to signal the new occupant.
 process_is_running() {
-    local pid=$1
-    local expected_start=${2-}
-    local -a stat_record=() fields=()
-
-    [[ ${pid} =~ ^[1-9][0-9]*$ ]] || return 1
-    # A refused probe can still leave a readable current or recycled PID.
-    if ! kill -0 -- "${pid}" 2>/dev/null && [[ ! -d /proc/${pid} ]]; then
-        # shellcheck disable=SC2310 # Uncertainty must retain the worker.
-        process_directory_is_absent "/proc/${pid}" || return 0
-        return 1
-    fi
-
-    [[ -r /proc/${pid}/stat ]] || return 0
-    # Linux comm may contain LF. Read the entire NUL-free stat record before splitting.
-    if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
-        || [[ ${stat_record[0]-} != "${pid} ("*") "*$'\n' ]]; then
-        return 0
-    fi
-    IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
-    [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 0
-    if [[ -n ${expected_start} && ${fields[19]} != "${expected_start}" ]]; then
-        [[ ${expected_start} =~ ^[1-9][0-9]*$ ]] || return 0
-        return 2
-    fi
-    [[ ${fields[0]} != Z && ${fields[0]} != X ]]
+    worker_pid_is_running engine "$@"
 }
 
 process_is_session_group_leader() {
@@ -1271,51 +1245,10 @@ download_group_is_current() {
 }
 
 download_group_has_live_member() {
-    local process_path='' process_pid=''
-    local -a process_stat=()
-    local observation members='' previous_members='' inventory_self_seen=false
-    local -a process_fields=()
-
-    local session_id=${DOWNLOAD_SESSION_ID:-${DOWNLOAD_WORKER_PGID}}
+    local session_id=${DOWNLOAD_SESSION_ID:-${DOWNLOAD_WORKER_PGID}} || return 0
     [[ -n ${session_id} ]] || return 1
-    # A member may fork after glob expansion and become a zombie before its
-    # stat is read. Only two unchanged, complete quiescent inventories suffice.
-    for observation in 1 2; do
-        members=''
-        inventory_self_seen=false
-        for process_path in /proc/[1-9]*/stat; do
-            if [[ ${process_path} == /proc/"${BASHPID}"/stat ]]; then
-                inventory_self_seen=true
-            elif ! { mapfile -d '' -n 1 process_stat <"${process_path}"; } 2>/dev/null \
-                || [[ ${process_stat[0]-} != *$'\n' ]]; then
-                [[ ! -d ${process_path%/stat} ]] || return 0
-                # shellcheck disable=SC2310 # An uncertain lookup vetoes cleanup.
-                process_directory_is_absent "${process_path%/stat}" || return 0
-            else
-                IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || return 0
-                ((${#process_fields[@]} > 19)) || return 0
-                # The pattern matches invalid SIDs (empty, padded or containing non-digits).
-                [[ ${process_fields[3]} != @(""|0?*|*[!0123456789]*) ]] || return 0
-                process_pid=${process_path%/stat}
-                process_pid=${process_pid##*/}
-                [[ ${process_stat[0]} == "${process_pid} ("*") "* ]] || return 0
-                if [[ ${process_fields[3]} == "${session_id}" ]]; then
-                    [[ ${process_fields[19]} =~ ^[0123456789]+$ ]] || return 0
-                    [[ ${process_fields[0]} == Z || ${process_fields[0]} == X ]] || return 0
-                    # shellcheck disable=SC2310 # Any live task or uncertain read vetoes cleanup.
-                    process_threads_are_quiescent "${process_pid}" "${process_fields[19]}" || return 0
-                    members+="${process_path}:${process_fields[19]} "
-                fi
-            fi
-        done
-        [[ ${inventory_self_seen} == true ]] || return 0
-        if [[ ${observation} == 1 ]]; then
-            previous_members=${members}
-        elif [[ ${members} != "${previous_members}" ]]; then
-            return 0
-        fi
-    done
-    return 1
+    # shellcheck disable=SC2310 # Any uncertainty keeps the session under supervision.
+    ! session_is_quiescent engine "${session_id}"
 }
 
 download_group_is_absent() {
@@ -1640,7 +1573,6 @@ wait_for_download_exit() {
     local attempts=$1
     local attempt
     local keep_tracking worker_replaced
-    local completed_pid wait_status
 
     for ((attempt = 0; attempt < attempts; attempt++)); do
         if [[ ${DOWNLOAD_FORCE_STOP} == true ]]; then
@@ -1687,22 +1619,9 @@ wait_for_download_exit() {
         fi
 
         if [[ ${keep_tracking} != true && -n ${DOWNLOAD_WORKER_PID} ]]; then
-            # A trapped signal can interrupt wait with the same status as a
-            # terminated child. Keep the session for the next inventory too.
-            wait_status=0
-            wait -p completed_pid "${DOWNLOAD_WORKER_PID}" 2>/dev/null || wait_status=$?
-            if [[ ${completed_pid:-} == "${DOWNLOAD_WORKER_PID}" ]]; then
-                if [[ -z ${DOWNLOAD_WAITED_STATUS} ]]; then
-                    DOWNLOAD_WAITED_STATUS=${wait_status}
-                fi
-            elif [[ -v completed_pid ]] || ((wait_status != 127)); then
-                keep_tracking=true
-            elif [[ ${worker_replaced} != true ]]; then
-                # Without a result or a proven replacement, confirm absence and
-                # leave the caller's internal failure or cancellation intact.
-                # shellcheck disable=SC2310 # Uncertain absence retains tracking.
-                private_paths_are_absent "/proc/${DOWNLOAD_WORKER_PID}" || keep_tracking=true
-            fi
+            # shellcheck disable=SC2310 # An unconfirmed child retains tracking.
+            collect_quiescent_child "${DOWNLOAD_WORKER_PID}" "${worker_replaced}" \
+                DOWNLOAD_WAITED_STATUS private_paths_are_absent || keep_tracking=true
         fi
 
         if [[ ${keep_tracking} == false ]]; then
@@ -3362,8 +3281,10 @@ initialize_runtime_dependencies() {
     # shellcheck source=src/private-process-signals.sh
     source "${script_dir}/private-process-signals.sh" || exit 66
     # An older library can load successfully but lack the shutdown checks.
-    if ! declare -F process_group_is_absent process_threads_are_quiescent \
-        read_session_leader_start read_direct_child_start >/dev/null; then
+    if ! declare -F process_directory_is_absent process_group_is_absent process_threads_are_quiescent \
+        signal_owned_process escalate_owned_process worker_pid_is_running \
+        read_session_leader_start read_direct_child_start \
+        collect_quiescent_child session_is_quiescent >/dev/null; then
         error 'process signal library is incomplete.'
         exit 66
     fi
@@ -5326,6 +5247,7 @@ validate_and_publish_result() {
             error 'the remuxed media changed before validation.'
             exit 73
         fi
+        # Keep the local source if validation or publication fails.
         MEDIA_RETAINED_PATH=${final_media_path}
         MEDIA_RETAINED_IDENTITY=${current_source_identity}
         MEDIA_WORKSPACE_HANDOFF_PENDING=false
@@ -5360,8 +5282,6 @@ validate_and_publish_result() {
         local publication_record="${PRIVATE_ARIA2_METADATA}/published-path"
         local publication_fd
         local receipt_failed=false
-        # Preserve the validated local source on failed/ambiguous network publication.
-        MEDIA_RETAINED_PATH=${final_media_path}
         # shellcheck disable=SC2310 # A swapped source cannot be published or deleted.
         if ! get_path_identity current_source_identity "${final_media_path}" regular-file \
             || [[ ${current_source_identity} != "${MEDIA_RETAINED_IDENTITY}" ]]; then
