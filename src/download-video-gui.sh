@@ -2436,41 +2436,34 @@ select_url() {
     return 0
 }
 
-url_is_youtube() {
-    (($# == 1)) || return 2
-    # Match the engine's ASCII host folding without changing the dialog locale.
+# Match the engine's ASCII host folding without changing the dialog locale.
+url_matches_site() {
+    (($# == 2)) || return 2
     local LC_ALL=C
-    local requested_url=$1
-    local url_authority=''
+    local url_authority=${2#*://}
     local url_host=''
 
-    url_authority=${requested_url#*://}
     url_authority=${url_authority%%[/?#]*}
     [[ ${url_authority} != *@* ]] || return 1
-
     url_host=${url_authority%%:*}
     url_host=${url_host,,}
     url_host=${url_host%.}
     case ${url_host} in
         youtube.com | *.youtube.com | youtu.be | *.youtu.be | \
             youtube-nocookie.com | *.youtube-nocookie.com)
-            return 0
+            [[ $1 == youtube ]]
             ;;
+        arte.tv | *.arte.tv) [[ $1 == arte ]] ;;
         *) return 1 ;;
     esac
 }
 
+url_is_youtube() {
+    url_matches_site youtube "$@"
+}
+
 url_is_arte() {
-    (($# == 1)) || return 2
-    local LC_ALL=C
-    local authority=${1#*://}
-    local host=''
-    authority=${authority%%[/?#]*}
-    [[ ${authority} != *@* ]] || return 1
-    host=${authority%%:*}
-    host=${host,,}
-    host=${host%.}
-    [[ ${host} == arte.tv || ${host} == *.arte.tv ]]
+    url_matches_site arte "$@"
 }
 
 select_profile() {
