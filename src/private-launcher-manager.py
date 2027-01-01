@@ -533,6 +533,7 @@ def validate_directory_branch_identity(
     components: tuple[str, ...],
     anchored_fd: int | None,
 ) -> None:
+    branch = "/".join(components)
     try:
         current_fd = open_directory_branch(
             data_fd,
@@ -541,7 +542,6 @@ def validate_directory_branch_identity(
             create=False,
         )
     except LauncherError as exc:
-        branch = "/".join(components)
         raise reinspection_error(
             exc, f"managed launcher directory {branch}",
             f"managed launcher directory changed during the transaction: {branch}",
@@ -550,25 +550,14 @@ def validate_directory_branch_identity(
     if current_fd is None:
         if anchored_fd is None:
             return
-        raise LauncherError(
-            "managed launcher directory disappeared during the transaction: "
-            + "/".join(components)
-        )
+        raise LauncherError(f"managed launcher directory disappeared during the transaction: {branch}")
 
     with owned_descriptor(current_fd):
         if anchored_fd is None:
-            raise LauncherError(
-                "managed launcher directory appeared during the transaction: "
-                + "/".join(components)
-            )
-        validate_user_directory(
-            current_fd, child_display_path(data_home, "/".join(components))
-        )
+            raise LauncherError(f"managed launcher directory appeared during the transaction: {branch}")
+        validate_user_directory(current_fd, child_display_path(data_home, branch))
         if not os.path.samestat(os.fstat(anchored_fd), os.fstat(current_fd)):
-            raise LauncherError(
-                "managed launcher directory changed during the transaction: "
-                + "/".join(components)
-            )
+            raise LauncherError(f"managed launcher directory changed during the transaction: {branch}")
 
 
 def validate_managed_path_identities(
@@ -617,10 +606,7 @@ def read_bounded_regular_file(path: str, label: str) -> bytes:
 
         chunks: list[bytes] = []
         total = 0
-        while True:
-            chunk = os.read(descriptor, min(65536, MAX_ASSET_BYTES + 1 - total))
-            if not chunk:
-                break
+        while chunk := os.read(descriptor, min(65536, MAX_ASSET_BYTES + 1 - total)):
             chunks.append(chunk)
             total += len(chunk)
             if total > MAX_ASSET_BYTES:
@@ -636,7 +622,7 @@ def read_icon_content(path: str) -> bytes:
     except OSError as exc:
         raise LauncherError(f"unable to inspect icon source {filesystem_error_code(exc)}") from exc
 
-    if stat.S_ISLNK(source_stat.st_mode) or not stat.S_ISREG(source_stat.st_mode):
+    if not stat.S_ISREG(source_stat.st_mode):
         return EMBEDDED_ICON
     return read_bounded_regular_file(path, "icon source")
 
