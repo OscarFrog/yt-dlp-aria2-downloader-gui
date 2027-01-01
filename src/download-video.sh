@@ -1027,7 +1027,6 @@ capture_aria2_reply() {
         private-root | coordination-roots | classify | check-native-final | media-local-safe) reply_suffix=$'\n.' ;;
         *) return 2 ;;
     esac
-    local -a statuses=()
     reply_bytes=$(
         set -o pipefail
         {
@@ -1042,11 +1041,12 @@ capture_aria2_reply() {
             fi
             printf '%s' "${reply_bytes}" || exit 65
         ) || {
-            statuses=("${PIPESTATUS[@]}")
+            # Read both in one command: the next command replaces PIPESTATUS.
+            local producer_status=${PIPESTATUS[0]:-65} reader_status=${PIPESTATUS[1]:-65}
             # A malformed response must not hide an explicit helper error.
             # A rejecting reader can itself break the producer's pipe.
-            if ((statuses[0] != 0 && (statuses[0] != 141 || statuses[1] == 0))); then
-                exit "${statuses[0]}"
+            if ((producer_status != 0 && (producer_status != 141 || reader_status == 0))); then
+                exit "${producer_status}"
             fi
             exit 65
         }
