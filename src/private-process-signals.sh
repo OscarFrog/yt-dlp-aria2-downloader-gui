@@ -279,11 +279,12 @@ def frozen_children(pid):
 
 
 def other_session_members_quiescent(pid, session):
+    target_name = str(pid)
     previous = None
     for observation in range(2):
         members = set()
         for path in process_paths():
-            if path.parent.name == str(pid):
+            if path.parent.name == target_name:
                 continue
             try:
                 fields = process_stat(path)
