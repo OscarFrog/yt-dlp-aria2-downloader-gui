@@ -302,6 +302,7 @@ def other_session_members_quiescent(pid, session):
 
 
 def retire(pid, expected_start, expected_session, parent=None):
+    """An accepted KILL does not prove exit. Callers must observe the process again."""
     descriptor = os.pidfd_open(pid)
     stopped = False
 
@@ -315,7 +316,7 @@ def retire(pid, expected_start, expected_session, parent=None):
 
     try:
         if identity() in ('Z', 'X') and process_quiescent(pid, expected_start):
-            return True
+            return
         signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
         stopped = True
         deadline = time.monotonic() + .05
@@ -331,7 +332,7 @@ def retire(pid, expected_start, expected_session, parent=None):
                     if time.monotonic() >= deadline:
                         raise
             if time.monotonic() >= deadline:
-                return False
+                return
             time.sleep(.005)
         for child in children:
             try:
@@ -343,7 +344,7 @@ def retire(pid, expected_start, expected_session, parent=None):
             if int(fields[3]) != expected_session:
                 # A timed helper pins a different SID even after its direct
                 # child becomes a zombie. Only that helper can finish its wait.
-                return False
+                return
             if not process_quiescent(child, fields[19]):
                 # Keep this parent frozen: otherwise a startup wrapper can
                 # recreate a sleep between two outer escalation attempts.
@@ -355,12 +356,11 @@ def retire(pid, expected_start, expected_session, parent=None):
                 except FileNotFoundError:
                     continue
                 if int(fields[1]) != pid or int(fields[3]) != expected_session or not process_quiescent(child, fields[19]):
-                    return False
+                    return
         if pid == expected_session and not other_session_members_quiescent(pid, expected_session):
-            return False
+            return
         signal.pidfd_send_signal(descriptor, signal.SIGKILL)
         stopped = False
-        return True
     finally:
         try:
             if stopped:
