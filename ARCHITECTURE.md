@@ -1475,10 +1475,19 @@ preserving JSON, results and progress. The pipeline captures `PIPESTATUS`
 immediately, prioritizes filter failure and otherwise preserves the producer's
 status. The unbuffered writer requires the full diagnostic byte count before
 flushing and accounting for a message. A short or missing count fails the
-filter even if the producer succeeded. Both diagnostic pipeline shells
-disable inherited `errexit` so they can
-inspect every status. The GUI and engine enable pathname expansion for procfs
-inventories, including the sentinel launched with exported `SHELLOPTS`.
+filter even if the producer succeeded.
+
+Both diagnostic pipeline shells disable job control and `errexit` so they
+can wait for every stage and inspect the final statuses. Each last filter
+runs in an explicit subshell so its `exec` cannot replace the shell that
+collects the statuses, even with `lastpipe` enabled.
+The aria2c shell captures the `pipefail` result and the number of
+entries in `PIPESTATUS` in one command. It exits with 125 unless all three
+statuses are present. Otherwise the rightmost failure wins, so a filter
+failure takes precedence over the aria2c result.
+
+The GUI and engine enable pathname expansion for procfs inventories, including
+the sentinel launched with exported `SHELLOPTS`.
 Local phase/status diagnostics and GUI log viewing remain available.
 This boundary covers stderr from supervised yt-dlp calls; it does not sanitize
 structured stdout, personal titles or local paths elsewhere in the application.

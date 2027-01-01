@@ -2081,11 +2081,10 @@ PY_YTDLP_DIAGNOSTICS
             # Ignore group cancellation until producer and descendants close
             # stderr, avoiding SIGPIPE in the producer cancellation handler.
             trap "" HUP INT TERM
-            exec python3 -I -S -u -c "$diagnostic_filter" 2>/dev/null
+            exec python3 -I -S -u -c "${diagnostic_filter}" 2>/dev/null
         ) >&2
-        pipeline_statuses=("${PIPESTATUS[@]}")
-        producer_status=${pipeline_statuses[0]:-125}
-        redactor_status=${pipeline_statuses[1]:-125}
+        # Read both statuses together before another command replaces PIPESTATUS.
+        producer_status=${PIPESTATUS[0]:-125} redactor_status=${PIPESTATUS[1]:-125}
         exec 3>&-
         if ((redactor_status != 0)); then
             (printf "%s\n" "[YTDLP_DIAGNOSTIC_FILTER_FAILED] Cannot safely process yt-dlp diagnostics." >&2) || :
@@ -4303,19 +4302,11 @@ execute_selected_transport() {
                     trap "" HUP INT TERM
                 LC_ALL=C exec sed -u -E "s#https?://[^[:space:]]+#[REDACTED_URL]#gI"
                 )
-            pipeline_statuses=("${PIPESTATUS[@]}")
-            producer_status=${pipeline_statuses[0]:-125}
-            normalizer_status=${pipeline_statuses[1]:-125}
-            redactor_status=${pipeline_statuses[2]:-125}
-            # Diagnostic normalization/redaction failures remain fatal;
-            # otherwise preserve the exact aria2c result.
-            if ((redactor_status != 0)); then
-                exit "${redactor_status}"
-            fi
-            if ((normalizer_status != 0)); then
-                exit "${normalizer_status}"
-            fi
-            exit "${producer_status}"
+            # pipefail prioritizes the last failing filter over the producer.
+            # Capture both values together before another command replaces them.
+            pipeline_status=$? status_count=${#PIPESTATUS[@]}
+            ((status_count == 3)) || exit 125
+            exit "${pipeline_status}"
         ' bash \
             aria2c \
             --input-file="${PRIVATE_ARIA2_INPUT}" \
