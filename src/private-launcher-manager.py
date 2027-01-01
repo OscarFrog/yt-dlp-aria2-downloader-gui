@@ -683,7 +683,7 @@ def quote_desktop_exec_path(value: str) -> str:
 
 
 def build_desktop_content(data_home: str) -> bytes:
-    launcher_path = child_display_path(child_display_path(data_home, APP_ID), "launch")
+    launcher_path = child_display_path(data_home, f"{APP_ID}/launch")
     if any(character in launcher_path for character in ("%", "=", "\n", "\r")):
         raise LauncherError(
             "the XDG data path cannot be represented safely in a desktop Exec key: "
@@ -1421,7 +1421,7 @@ def install_launcher(
         validate_managed_path_identities(
             data_home, data_fd, applications_fd, launcher_fd, icon_fd
         )
-        launch_path = child_display_path(child_display_path(data_home, APP_ID), "launch")
+        launch_path = child_display_path(data_home, f"{APP_ID}/launch")
         # Reject an existing conflict before changing permissions or clearing
         # stale files. Recheck the entry after the sweep as well.
         ensure_launcher_target_is_replaceable(launcher_fd, launch_path)
@@ -1471,7 +1471,7 @@ def install_launcher(
                 launcher_temporary_fd = open_child_directory(
                     launcher_fd,
                     launcher_temporary,
-                    child_display_path(child_display_path(data_home, APP_ID), launcher_temporary),
+                    child_display_path(data_home, f"{APP_ID}/{launcher_temporary}"),
                     create=False,
                 )
                 if launcher_temporary_fd is None:
@@ -1599,11 +1599,9 @@ def install_launcher(
                 )
 
     raise_pending_shutdown()
-    desktop_path = child_display_path(
-        child_display_path(data_home, "applications"), DESKTOP_NAME
-    )
+    desktop_path = child_display_path(data_home, f"applications/{DESKTOP_NAME}")
     icon_path = child_display_path(
-        child_display_path(data_home, "icons/hicolor/scalable/apps"), ICON_NAME
+        data_home, f"icons/hicolor/scalable/apps/{ICON_NAME}"
     )
     report_success(f"Launcher installed: {desktop_path}")
     report_success(f"Launcher target:    {launcher_target}")
@@ -1617,10 +1615,8 @@ def uninstall_launcher(
     *,
     after_anchor: AnchorHook | None = None,
 ) -> None:
-    desktop_path = child_display_path(
-        child_display_path(data_home, "applications"), DESKTOP_NAME
-    )
-    launch_path = child_display_path(child_display_path(data_home, APP_ID), "launch")
+    desktop_path = child_display_path(data_home, f"applications/{DESKTOP_NAME}")
+    launch_path = child_display_path(data_home, f"{APP_ID}/launch")
 
     with ExitStack() as stack:
         # Registered first so it runs after every descriptor callback, including
@@ -1699,11 +1695,7 @@ def uninstall_launcher(
                         icon_fd,
                         ICON_NAME,
                         child_display_path(
-                            child_display_path(
-                                data_home,
-                                "icons/hicolor/scalable/apps",
-                            ),
-                            ICON_NAME,
+                            data_home, f"icons/hicolor/scalable/apps/{ICON_NAME}"
                         ),
                     )
                     or launcher_removed
