@@ -4033,12 +4033,8 @@ prepare_arte_selection() {
     # mapfile also accepts a final field missing its NUL terminator.
     while
         IFS= LC_ALL=C read -r -d '' argument || read_status=$?
-        ((read_status == 0))
+        ((read_status == 0)) && [[ -n ${argument} ]] && ((${#arte_options[@]} < 6))
     do
-        if [[ -z ${argument} ]] || ((${#arte_options[@]} >= 6)); then
-            arte_options=()
-            break
-        fi
         arte_options+=("${argument}")
     done <"${arguments}" || read_status=0
     if ((read_status != 1 || ${#arte_options[@]} != 6)) || [[ -n ${argument} ]] || ! test "${arte_options[5]}" = --no-embed-subs; then

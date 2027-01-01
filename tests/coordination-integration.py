@@ -5355,6 +5355,9 @@ python3() {
                 if [[ $CASE == arte-truncated ]]; then
                     printf '%s' --no-embed-subs
                     printf 'missing-nul\n' >&3
+                elif [[ $CASE == arte-extra-empty ]]; then
+                    printf '%s\0' --no-embed-subs ''
+                    printf 'empty seventh field\n' >&3
                 else
                     printf '%s\0' --no-embed-subs
                 fi
@@ -5440,7 +5443,7 @@ if [[ $CASE == arte-* ]]; then
         }
     fi
     prepare_arte_selection >&2
-    [[ $CASE != arte-read ]] || exit 97
+    [[ $CASE != arte-read && $CASE != arte-extra-empty ]] || exit 97
     [[ $PRIVATE_ARIA2_PLAN == "$PRIVATE_ARIA2_METADATA/arte-plan.json" &&
         $(<"$PRIVATE_ARIA2_PLAN") == 'selected plan' ]] || exit 89
 fi
@@ -5499,13 +5502,18 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
             'arte-selected': ('arte-plan.json', b'selected plan\n'),
             'arte-refused': ('arte-plan.json', None),
         }
+        invalid_options = {
+            'arte-truncated': b'missing-nul',
+            'arte-read': b'options read 74',
+            'arte-extra-empty': b'empty seventh field',
+        }
         invalid_templates = {
             'first-relative': 65, 'first-truncated': 65, 'first-nul-interrupted': 143,
             'last-empty': 65, 'last-split': 65, 'last-nul': 65,
             'last-failure': 70, 'last-nul-failure': 70,
         }
         for case in ('failed', 'cleanup', 'normal', 'replaced', 'transfer', 'cancel', 'deferred', *replacements,
-                     'cancel-owned', 'cancel-replaced', 'arte-truncated', 'arte-read', *invalid_templates):
+                     'cancel-owned', 'cancel-replaced', *invalid_options, *invalid_templates):
             replace, payload = replacements.get(case, ('', b''))
             transfer = {'transfer': 23, 'cancel': 143}.get(case, 0)
             interrupted = case.startswith('cancel-')
@@ -5524,12 +5532,8 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
                                             capture_output=True, timeout=10)
                     lines = result.stdout.splitlines()
                     self.assertEqual(lines.count(b'options read 74'), int(case == 'arte-read'))
-                    if case == 'arte-truncated':
-                        self.assertEqual(lines, [b'missing-nul'])
-                        self.assertEqual(result.returncode, 65)
-                        self.assertIn(b'invalid transfer options.', result.stderr)
-                    elif case == 'arte-read':
-                        self.assertEqual((result.returncode, lines), (65, [b'options read 74']))
+                    if case in invalid_options:
+                        self.assertEqual((result.returncode, lines), (65, [invalid_options[case]]))
                         self.assertEqual(result.stderr.splitlines().count(b'Error: invalid transfer options.'), 1)
                     elif invalid:
                         self.assertEqual((root / 'template-receipt').read_bytes(), (case + '\n').encode())
@@ -5583,10 +5587,10 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
                             if name == replace:
                                 continue
                             self.assertFalse(os.path.lexists(neighbour.parent / name), name)
-                    before_reservation = case in ('failed', 'arte-refused', 'arte-truncated', 'arte-read')
+                    before_reservation = case in ('failed', 'arte-refused') or case in invalid_options
                     expected_locks = [] if before_reservation else ['resource-' + '0' * 64 + '.lock']
                     self.assertEqual([p.name for p in (root / 'registry').iterdir()], expected_locks)
-                    if case in ('failed', 'arte-truncated', 'arte-read') or owned or invalid:
+                    if case == 'failed' or case in invalid_options or owned or invalid:
                         self.assertEqual(list((root / 'runtime').iterdir()), [])
                     elif case == 'cleanup' or replace:
                         self.assertEqual(result.returncode, 65 if case == 'arte-refused' else 42)
