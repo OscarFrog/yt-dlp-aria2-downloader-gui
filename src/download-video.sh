@@ -4124,12 +4124,13 @@ prepare_arte_subtitles() {
     ARTE_SUBTITLE_REFERENCE="${subtitle_directory}/reference.json"
     # Metadata paths may contain literal template/environment metacharacters.
     subtitle_template=${subtitle_directory//%/%%}
-    subtitle_template=${subtitle_template//\$/\%\(id\&\$\|\$\)s}
+    subtitle_template=${subtitle_template//\$/'%(id&$|$)s'}
     subtitle_template+='/source.%(ext)s'
     print_human_line 'Downloading the selected subtitle sources...'
     # This pass precedes progress/result reporting and downloads no video or
     # audio. The same frozen, policy-checked plan and native HLS downloader
     # supply every original subtitle; conversion/embedding are disabled.
+    # Keep --output after the shared options so build finds source.<key>.vtt.
     run_supervised_ytdlp "${YTDLP_BIN}" "${YT_DLP_OPTIONS[@]}" \
         --ffmpeg-location "${PRIVATE_ARIA2_METADATA}" \
         --skip-download --write-subs --no-write-auto-subs --no-embed-subs \
