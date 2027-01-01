@@ -1245,51 +1245,10 @@ download_group_is_current() {
 }
 
 download_group_has_live_member() {
-    local process_path='' process_pid=''
-    local -a process_stat=()
-    local observation members='' previous_members='' inventory_self_seen=false
-    local -a process_fields=()
-
-    local session_id=${DOWNLOAD_SESSION_ID:-${DOWNLOAD_WORKER_PGID}}
+    local session_id=${DOWNLOAD_SESSION_ID:-${DOWNLOAD_WORKER_PGID}} || return 0
     [[ -n ${session_id} ]] || return 1
-    # A member may fork after glob expansion and become a zombie before its
-    # stat is read. Only two unchanged, complete quiescent inventories suffice.
-    for observation in 1 2; do
-        members=''
-        inventory_self_seen=false
-        for process_path in /proc/[1-9]*/stat; do
-            if [[ ${process_path} == /proc/"${BASHPID}"/stat ]]; then
-                inventory_self_seen=true
-            elif ! { mapfile -d '' -n 1 process_stat <"${process_path}"; } 2>/dev/null \
-                || [[ ${process_stat[0]-} != *$'\n' ]]; then
-                [[ ! -d ${process_path%/stat} ]] || return 0
-                # shellcheck disable=SC2310 # An uncertain lookup vetoes cleanup.
-                process_directory_is_absent "${process_path%/stat}" || return 0
-            else
-                IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || return 0
-                ((${#process_fields[@]} > 19)) || return 0
-                # The pattern matches invalid SIDs (empty, padded or containing non-digits).
-                [[ ${process_fields[3]} != @(""|0?*|*[!0123456789]*) ]] || return 0
-                process_pid=${process_path%/stat}
-                process_pid=${process_pid##*/}
-                [[ ${process_stat[0]} == "${process_pid} ("*") "* ]] || return 0
-                if [[ ${process_fields[3]} == "${session_id}" ]]; then
-                    [[ ${process_fields[19]} =~ ^[0123456789]+$ ]] || return 0
-                    [[ ${process_fields[0]} == Z || ${process_fields[0]} == X ]] || return 0
-                    # shellcheck disable=SC2310 # Any live task or uncertain read vetoes cleanup.
-                    process_threads_are_quiescent "${process_pid}" "${process_fields[19]}" || return 0
-                    members+="${process_path}:${process_fields[19]} "
-                fi
-            fi
-        done
-        [[ ${inventory_self_seen} == true ]] || return 0
-        if [[ ${observation} == 1 ]]; then
-            previous_members=${members}
-        elif [[ ${members} != "${previous_members}" ]]; then
-            return 0
-        fi
-    done
-    return 1
+    # shellcheck disable=SC2310 # Any uncertainty keeps the session under supervision.
+    ! session_is_quiescent engine "${session_id}"
 }
 
 download_group_is_absent() {
@@ -3323,7 +3282,7 @@ initialize_runtime_dependencies() {
     source "${script_dir}/private-process-signals.sh" || exit 66
     # An older library can load successfully but lack the shutdown checks.
     if ! declare -F process_group_is_absent process_threads_are_quiescent worker_pid_is_running \
-        read_session_leader_start read_direct_child_start collect_quiescent_child >/dev/null; then
+        read_session_leader_start read_direct_child_start collect_quiescent_child session_is_quiescent >/dev/null; then
         error 'process signal library is incomplete.'
         exit 66
     fi

@@ -525,3 +525,55 @@ process_threads_are_quiescent() {
     IFS=' ' read -r -a fields <<<"${task_stat[0]##*) }" || return 1
     [[ ${fields[19]:-} == "${expected_start}" ]]
 }
+
+# A member may fork after glob expansion and become a zombie before its
+# stat is read. Require two complete, equal and quiescent inventories.
+# The GUI treats a directory without a stat file as uncertain. The engine
+# lists only stat files. Callers validate the session ID.
+session_is_quiescent() {
+    (($# == 2)) || return 1
+    local role=$1 session_id=$2 listed_suffix='' || return 1
+    local observation process_dir members previous_members='' inventory_self_seen || return 1
+    local -a process_stat=() process_fields=() || return 1
+
+    case ${role} in
+        engine) listed_suffix=/stat ;;
+        gui) ;;
+        *) return 1 ;;
+    esac
+    for observation in 1 2; do
+        members=''
+        inventory_self_seen=false
+        for process_dir in /proc/[0-9]*"${listed_suffix}"; do
+            process_dir=${process_dir%/stat}
+            if [[ ${process_dir} == /proc/"${BASHPID}" ]]; then
+                inventory_self_seen=true
+            elif ! { mapfile -d '' -n 1 process_stat <"${process_dir}/stat"; } 2>/dev/null \
+                || [[ ${process_stat[0]-} != *$'\n' ]]; then
+                [[ ! -d ${process_dir} ]] || return 1
+                # shellcheck disable=SC2310 # An uncertain lookup vetoes cleanup.
+                process_directory_is_absent "${process_dir}" || return 1
+            else
+                IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || return 1
+                ((${#process_fields[@]} > 19)) || return 1
+                # The pattern matches invalid SIDs (empty, padded or containing non-digits).
+                [[ ${process_fields[3]} != @(""|0?*|*[!0123456789]*) ]] || return 1
+                [[ ${process_stat[0]} == "${process_dir##*/} ("*") "* ]] || return 1
+                if [[ ${process_fields[3]} == "${session_id}" ]]; then
+                    [[ ${process_fields[19]} =~ ^[0123456789]+$ ]] || return 1
+                    [[ ${process_fields[0]} == Z || ${process_fields[0]} == X ]] || return 1
+                    # shellcheck disable=SC2310 # A zombie main thread can have living siblings.
+                    process_threads_are_quiescent "${process_dir##*/}" "${process_fields[19]}" || return 1
+                    members+="${process_dir}:${process_fields[19]} "
+                fi
+            fi
+        done
+        [[ ${inventory_self_seen} == true ]] || return 1
+        if [[ ${observation} == 1 ]]; then
+            previous_members=${members}
+        elif [[ ${members} != "${previous_members}" ]]; then
+            return 1
+        fi
+    done
+    return 0
+}
