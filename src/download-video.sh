@@ -2730,7 +2730,7 @@ validate_media_tail_consistency() {
                 fi
                 return 0
                 ;;
-            1) continue ;;
+            1) ;;
             *)
                 MEDIA_TAIL_VALIDATION_REASON='probe-tail-error'
                 return 1
