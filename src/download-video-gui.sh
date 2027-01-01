@@ -175,15 +175,30 @@ resolve_private_directory_target() {
     return 0
 }
 
+# Set the caller's root or stop startup. Only the first choice may be a
+# non-directory so that saving settings or starting the session reports it.
+select_private_home() {
+    local output_variable=$1
+    local requested=$2
+    local fallback=$3
+    local message=$4
+    local status=0
+
+    # shellcheck disable=SC2310 # Status 2 preserves the existing non-directory.
+    resolve_private_directory_target "${output_variable}" "${requested:-${fallback}}" || status=$?
+    if ((status == 0 || status == 2)); then
+        return 0
+    fi
+    # shellcheck disable=SC2310 # The HOME fallback must independently validate.
+    resolve_private_directory_target "${output_variable}" "${fallback}" || {
+        show_error "${message}"
+        exit 1
+    }
+}
+
 initialize_gui_paths() {
     local config_home=''
-    local config_home_candidate=''
-    local config_home_status=0
-    local fallback_config_home=''
-    local fallback_state_home=''
     local state_home=''
-    local state_home_candidate=''
-    local state_home_status=0
 
     if [[ -z ${HOME:-} ]]; then
         show_error 'The HOME environment variable is not defined.'
@@ -194,33 +209,10 @@ initialize_gui_paths() {
         exit 1
     fi
 
-    fallback_config_home="${HOME}/.config"
-    fallback_state_home="${HOME}/.local/state"
-    config_home_candidate=${XDG_CONFIG_HOME:-${fallback_config_home}}
-    state_home_candidate=${XDG_STATE_HOME:-${fallback_state_home}}
-
-    # shellcheck disable=SC2310 # Status 2 preserves an existing non-directory so the established save path can reject it.
-    resolve_private_directory_target \
-        config_home "${config_home_candidate}" || config_home_status=$?
-    if ((config_home_status != 0 && config_home_status != 2)); then
-        # shellcheck disable=SC2310 # The HOME fallback must independently validate.
-        if ! resolve_private_directory_target \
-            config_home "${fallback_config_home}"; then
-            show_error 'No safe application configuration directory is available.'
-            exit 1
-        fi
-    fi
-    # shellcheck disable=SC2310 # Status 2 preserves an existing non-directory so session setup reports it.
-    resolve_private_directory_target \
-        state_home "${state_home_candidate}" || state_home_status=$?
-    if ((state_home_status != 0 && state_home_status != 2)); then
-        # shellcheck disable=SC2310 # The HOME fallback must independently validate.
-        if ! resolve_private_directory_target \
-            state_home "${fallback_state_home}"; then
-            show_error 'No safe application state directory is available.'
-            exit 1
-        fi
-    fi
+    select_private_home config_home "${XDG_CONFIG_HOME:-}" "${HOME}/.config" \
+        'No safe application configuration directory is available.'
+    select_private_home state_home "${XDG_STATE_HOME:-}" "${HOME}/.local/state" \
+        'No safe application state directory is available.'
 
     CONFIG_DIR="${config_home}/yt-dlp-aria2-downloader"
     STATE_DIR="${state_home}/yt-dlp-aria2-downloader"
@@ -1736,7 +1728,6 @@ retain_sanitized_log_impl() {
     local snapshot_size=''
     local state_identity=''
     local state_identity_after=''
-    local truncated_snapshot=''
     local resolved_state=''
     local -a retention_files=()
 
@@ -1758,12 +1749,6 @@ retain_sanitized_log_impl() {
         return 0
     }
     retention_files+=("${log_snapshot}")
-    truncated_snapshot=$(mktemp --tmpdir="${TEMP_DIR}" log-truncated.XXXXXX) || {
-        rm -f -- "${retention_files[@]}" || true
-        gui_cleanup_warning 'unable to create a private diagnostic snapshot.'
-        return 0
-    }
-    retention_files+=("${truncated_snapshot}")
     sanitized_snapshot=$(mktemp --tmpdir="${TEMP_DIR}" log-sanitized.XXXXXX) || {
         rm -f -- "${retention_files[@]}" || true
         gui_cleanup_warning 'unable to create a private sanitized snapshot.'
@@ -1789,18 +1774,25 @@ retain_sanitized_log_impl() {
         return 0
     fi
 
-    sanitization_input=${log_snapshot}
     if ((snapshot_size > LOG_MAX_BYTES)); then
+        # Register the unredacted input for cleanup before writing it.
+        sanitization_input=$(mktemp --tmpdir="${TEMP_DIR}" log-truncated.XXXXXX) || {
+            rm -f -- "${retention_files[@]}" || true
+            gui_cleanup_warning 'unable to create a private diagnostic snapshot.'
+            return 0
+        }
+        retention_files+=("${sanitization_input}")
         # The retained window may begin inside a secret-bearing URL. Discard
         # its first potentially partial line before redaction so no orphaned
         # URL suffix can evade a matcher that starts at the URL scheme.
         if ! tail -c "${LOG_MAX_BYTES}" -- "${log_snapshot}" \
-            | sed '1d' >"${truncated_snapshot}"; then
+            | sed '1d' >"${sanitization_input}"; then
             discard_failed_log_snapshot 'unable to bound the diagnostic snapshot.' \
                 "${retention_files[@]}"
             return 0
         fi
-        sanitization_input=${truncated_snapshot}
+    else
+        sanitization_input=${log_snapshot}
     fi
 
     if ! LC_ALL=C sed -E \

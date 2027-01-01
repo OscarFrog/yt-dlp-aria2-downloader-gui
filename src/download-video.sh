@@ -401,6 +401,14 @@ finish_signal_registration() {
     fi
 }
 
+# Clear untrusted identities and block unsafe cleanup before this call.
+# Without a registered worker, a deferred signal exits before the diagnostic.
+fail_signal_registration() {
+    finish_signal_registration
+    error "$2"
+    exit "$1"
+}
+
 usage() {
     cat <<EOF_USAGE
 Usage:
@@ -844,13 +852,10 @@ parse_managed_runtime_attestation() {
                 && [[ ${size} =~ ^[0-9]{1,5}$ ]] && ((size < 65536)); then
                 while
                     IFS= read -r line || read_status=$?
-                    ((read_status == 0))
+                    ((read_status == 0 && ${#fields[@]} < 5))
                 do
                     fields+=("${line}")
                     bytes=$((bytes + ${#line} + 1))
-                    if ((${#fields[@]} > 5)); then
-                        break
-                    fi
                 done
             fi
         } 2>/dev/null <"${capture}" || return 1
@@ -2168,50 +2173,30 @@ remove_active_private_aria2_sensitive_metadata() {
     # creation, or a name reused after its registered file was removed.
     [[ -n ${PRIVATE_ARIA2_INPUT_IDENTITY} ]] || unowned_paths+=("${PRIVATE_ARIA2_METADATA}/aria2.input")
     [[ -n ${PRIVATE_ARIA2_MANIFEST_IDENTITY} ]] || unowned_paths+=("${PRIVATE_ARIA2_METADATA}/manifest.json")
-
-    # shellcheck disable=SC2310 # Cleanup aggregates every removal failure.
-    remove_recorded_private_aria2_sensitive_file \
-        "${PRIVATE_ARIA2_METADATA}/plan.json" "${PRIVATE_ARIA2_PLAN_IDENTITY}" \
-        || removal_status=1
-    if [[ -n ${ARTE_PLAN_IDENTITY} ]]; then
-        # shellcheck disable=SC2310 # A replacement must veto the recursive sweep.
-        remove_recorded_private_aria2_sensitive_file \
-            "${PRIVATE_ARIA2_METADATA}/arte-plan.json" "${ARTE_PLAN_IDENTITY}" \
-            || removal_status=1
-    else
-        # Atomic creation can fail because this name already belongs to someone else.
-        unowned_paths+=("${PRIVATE_ARIA2_METADATA}/arte-plan.json")
-    fi
-    if [[ -n ${PRIVATE_ARIA2_REPLAY_IDENTITY} ]]; then
-        # shellcheck disable=SC2310 # Keep cleaning independent secrets after a mismatch.
-        remove_recorded_private_aria2_sensitive_file \
-            "${PRIVATE_ARIA2_METADATA}/transfer-plan.json" "${PRIVATE_ARIA2_REPLAY_IDENTITY}" \
-            || removal_status=1
-    else
-        unowned_paths+=("${PRIVATE_ARIA2_METADATA}/transfer-plan.json")
-    fi
-    # A failed exclusive create cannot grant ownership to the EXIT sweep.
-    if [[ -n ${PUBLICATION_RECORD_IDENTITY} ]]; then
-        # shellcheck disable=SC2310 # A replaced receipt vetoes the workspace sweep.
-        remove_recorded_private_aria2_sensitive_file \
-            "${PRIVATE_ARIA2_METADATA}/published-path" "${PUBLICATION_RECORD_IDENTITY}" \
-            || removal_status=1
-    else
-        unowned_paths+=("${PRIVATE_ARIA2_METADATA}/published-path")
-    fi
+    [[ -n ${ARTE_PLAN_IDENTITY} ]] || unowned_paths+=("${PRIVATE_ARIA2_METADATA}/arte-plan.json")
+    [[ -n ${PRIVATE_ARIA2_REPLAY_IDENTITY} ]] || unowned_paths+=("${PRIVATE_ARIA2_METADATA}/transfer-plan.json")
+    [[ -n ${PUBLICATION_RECORD_IDENTITY} ]] || unowned_paths+=("${PRIVATE_ARIA2_METADATA}/published-path")
     [[ -n ${RESOURCE_STATE_FILE} ]] || unowned_paths+=("${PRIVATE_ARIA2_METADATA}/resources.json")
-    # shellcheck disable=SC2310 # Cleanup aggregates every removal failure.
-    remove_recorded_private_aria2_sensitive_file \
-        "${PRIVATE_ARIA2_COOKIE_JAR}" "${PRIVATE_ARIA2_COOKIE_JAR_IDENTITY}" \
-        || removal_status=1
-    # shellcheck disable=SC2310 # Cleanup aggregates every removal failure.
-    remove_recorded_private_aria2_sensitive_file \
-        "${PRIVATE_ARIA2_INPUT}" "${PRIVATE_ARIA2_INPUT_IDENTITY}" \
-        || removal_status=1
-    # shellcheck disable=SC2310 # Cleanup aggregates every removal failure.
-    remove_recorded_private_aria2_sensitive_file \
-        "${PRIVATE_ARIA2_MANIFEST}" "${PRIVATE_ARIA2_MANIFEST_IDENTITY}" \
-        || removal_status=1
+
+    # Each path is followed by its recorded identity. An empty identity
+    # never authorizes removal, and a mismatch must not skip later files.
+    local -a recorded_files=(
+        "${PRIVATE_ARIA2_METADATA}/plan.json" "${PRIVATE_ARIA2_PLAN_IDENTITY}"
+        "${PRIVATE_ARIA2_METADATA}/arte-plan.json" "${ARTE_PLAN_IDENTITY}"
+        "${PRIVATE_ARIA2_METADATA}/transfer-plan.json" "${PRIVATE_ARIA2_REPLAY_IDENTITY}"
+        "${PRIVATE_ARIA2_METADATA}/published-path" "${PUBLICATION_RECORD_IDENTITY}"
+        "${PRIVATE_ARIA2_COOKIE_JAR}" "${PRIVATE_ARIA2_COOKIE_JAR_IDENTITY}"
+        "${PRIVATE_ARIA2_INPUT}" "${PRIVATE_ARIA2_INPUT_IDENTITY}"
+        "${PRIVATE_ARIA2_MANIFEST}" "${PRIVATE_ARIA2_MANIFEST_IDENTITY}"
+    ) || return 1
+    local record_index || return 1
+    for ((record_index = 0; record_index < ${#recorded_files[@]}; record_index += 2)); do
+        # shellcheck disable=SC2310 # Cleanup aggregates every removal failure.
+        remove_recorded_private_aria2_sensitive_file \
+            "${recorded_files[record_index]}" "${recorded_files[record_index + 1]}" \
+            || removal_status=1
+    done
+
     # Creation precedes identity recording by a few commands. Remove only the
     # unrecorded names through the ownership marker fallback; an identity-bound
     # file that changed must stay preserved as ambiguous external state.
@@ -3344,9 +3329,7 @@ initialize_runtime_dependencies() {
                 -L ${pending_attestation} || ! -f ${pending_attestation} ]] \
             || ! attestation_attributes=$(LC_ALL=C stat -c '%u:%a:%h:%s:%d:%i' -- "${pending_attestation}" 2>/dev/null) \
             || [[ ! ${attestation_attributes} =~ ^${EUID}:600:1:0:([0123456789]+:[0123456789]+)$ ]]; then
-            finish_signal_registration
-            error 'unable to create the private runtime attestation file.'
-            exit 70
+            fail_signal_registration 70 'unable to create the private runtime attestation file.'
         fi
         RUNTIME_ATTESTATION_IDENTITY=${BASH_REMATCH[1]}
         RUNTIME_ATTESTATION_TMP=${pending_attestation}
@@ -3511,9 +3494,7 @@ prepare_output_directory() {
         }
         begin_signal_registration
         if ! MEDIA_WORKSPACE=$(mktemp -d --tmpdir="${media_root}" '.media-work.XXXXXXXX'); then
-            finish_signal_registration
-            error 'unable to create a private local media workspace.'
-            exit 73
+            fail_signal_registration 73 'unable to create a private local media workspace.'
         fi
         # shellcheck disable=SC2310 # Register the new exclusive directory before replaying signals.
         if ! command exec {MEDIA_WORKSPACE_FD}<"${MEDIA_WORKSPACE}" \
@@ -3523,9 +3504,7 @@ prepare_output_directory() {
             # A pathname observed after open may identify a replacement, not
             # the allocated directory. It must not grant cleanup authority.
             MEDIA_WORKSPACE_IDENTITY=''
-            finish_signal_registration
-            error 'unable to authenticate the local media workspace.'
-            exit 73
+            fail_signal_registration 73 'unable to authenticate the local media workspace.'
         fi
         finish_signal_registration
         OUTPUT_DIR=${MEDIA_WORKSPACE}
@@ -3557,9 +3536,7 @@ prepare_private_work_files() {
     begin_signal_registration
     if ! PRIVATE_ARIA2_METADATA=$(mktemp -d \
         --tmpdir="${OUTPUT_LOCK_ROOT}" '.yt-dlp-aria2.XXXXXXXX'); then
-        finish_signal_registration
-        error 'unable to create the local private metadata directory.'
-        exit 73
+        fail_signal_registration 73 'unable to create the local private metadata directory.'
     fi
     # shellcheck disable=SC2310 # Identity is registered before signal delivery.
     if ! command exec {PRIVATE_ARIA2_METADATA_FD}<"${PRIVATE_ARIA2_METADATA}" \
@@ -3568,9 +3545,7 @@ prepare_private_work_files() {
         || ! opened_identity=$(LC_ALL=C stat -Lc '%d:%i' -- "/proc/${BASHPID}/fd/${PRIVATE_ARIA2_METADATA_FD}") \
         || [[ ${opened_identity} != "${PRIVATE_ARIA2_METADATA_IDENTITY}" ]]; then
         PRIVATE_ARIA2_METADATA_IDENTITY=''
-        finish_signal_registration
-        error 'unable to authenticate the local private metadata directory.'
-        exit 73
+        fail_signal_registration 73 'unable to authenticate the local private metadata directory.'
     fi
     finish_signal_registration
     staging_marker_path="${PRIVATE_ARIA2_METADATA}/${PRIVATE_ARIA2_STAGING_MARKER}"
@@ -3636,9 +3611,7 @@ prepare_private_work_files() {
         if ! RESULT_FILE_TMP=$(mktemp \
             --tmpdir="${result_parent}" \
             '.yt-dlp-result.XXXXXXXX' | read_media_temp_name "${result_parent}" result); then
-            finish_signal_registration
-            error 'unable to create the temporary result file.'
-            exit 13
+            fail_signal_registration 13 'unable to create the temporary result file.'
         fi
     else
         # Only a request without an external record uses the internal path.
@@ -3648,18 +3621,14 @@ prepare_private_work_files() {
             --tmpdir="${PRIVATE_ARIA2_METADATA}" \
             '.yt-dlp-path.XXXXXXXX' | read_media_temp_name "${PRIVATE_ARIA2_METADATA}" path); then
             PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
-            finish_signal_registration
-            error 'unable to create the internal result-path file.'
-            exit 13
+            fail_signal_registration 13 'unable to create the internal result-path file.'
         fi
     fi
 
     PATH_RECORD_TMP=${RESULT_FILE_TMP:-${INTERNAL_PATH_FILE_TMP}}
     # shellcheck disable=SC2310 # Failure is a fatal private-record trust check.
     if ! open_private_path_record "${PATH_RECORD_TMP}"; then
-        finish_signal_registration
-        error 'unable to authenticate the private result-path file.'
-        exit 13
+        fail_signal_registration 13 'unable to authenticate the private result-path file.'
     fi
     finish_signal_registration
 
@@ -3668,9 +3637,7 @@ prepare_private_work_files() {
     if ! batch_path=$(mktemp \
         --tmpdir="${PRIVATE_ARIA2_METADATA}" \
         '.url-batch.XXXXXXXX'); then
-        finish_signal_registration
-        error 'unable to create the private yt-dlp URL batch file.'
-        exit 13
+        fail_signal_registration 13 'unable to create the private yt-dlp URL batch file.'
     fi
     # shellcheck disable=SC2310 # Authenticate the allocated file before writing the URL.
     if [[ ${batch_path%/*} != "${PRIVATE_ARIA2_METADATA}" ]] \
@@ -3678,9 +3645,7 @@ prepare_private_work_files() {
         || [[ ${YTDLP_BATCH_PARENT_IDENTITY} != "${PRIVATE_ARIA2_METADATA_IDENTITY}" ]] \
         || ! get_path_identity YTDLP_BATCH_FILE_IDENTITY "${batch_path}" regular-file; then
         PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
-        finish_signal_registration
-        error 'unable to authenticate the private yt-dlp URL batch file.'
-        exit 13
+        fail_signal_registration 13 'unable to authenticate the private yt-dlp URL batch file.'
     fi
     YTDLP_BATCH_FILE_TMP=${batch_path}
     finish_signal_registration
@@ -3697,15 +3662,11 @@ prepare_private_work_files() {
     if ! PRIVATE_ARIA2_STAGING=$(mktemp -d \
         --tmpdir="${OUTPUT_DIR}" \
         '.yt-dlp-aria2.XXXXXXXX'); then
-        finish_signal_registration
-        error 'unable to create the private aria2 staging directory.'
-        exit 13
+        fail_signal_registration 13 'unable to create the private aria2 staging directory.'
     fi
     # Clear inherited setgid before the planner and cleanup require exactly 0700.
     if ! chmod -- 00700 "${PRIVATE_ARIA2_STAGING}"; then
-        finish_signal_registration
-        error 'unable to secure the private aria2 staging directory.'
-        exit 13
+        fail_signal_registration 13 'unable to secure the private aria2 staging directory.'
     fi
     # shellcheck disable=SC2310 # Failure rejects the newly created directory.
     if ! command exec {PRIVATE_ARIA2_STAGING_FD}<"${PRIVATE_ARIA2_STAGING}" \
@@ -3715,18 +3676,14 @@ prepare_private_work_files() {
         || ! opened_identity=$(LC_ALL=C stat -Lc '%d:%i' -- "/proc/${BASHPID}/fd/${PRIVATE_ARIA2_STAGING_FD}") \
         || [[ ${opened_identity} != "${PRIVATE_ARIA2_STAGING_IDENTITY}" ]]; then
         PRIVATE_ARIA2_STAGING_IDENTITY=''
-        finish_signal_registration
-        error 'unable to identify the private aria2 staging directory.'
-        exit 13
+        fail_signal_registration 13 'unable to identify the private aria2 staging directory.'
     fi
 
     staging_marker_path="${PRIVATE_ARIA2_STAGING}/${PRIVATE_ARIA2_STAGING_MARKER}"
     if ! printf '%s\n' "${PRIVATE_ARIA2_STAGING_MARKER_VALUE}" \
         >"${staging_marker_path}" \
         || ! chmod -- 600 "${staging_marker_path}"; then
-        finish_signal_registration
-        error 'unable to initialize private aria2 staging ownership metadata.'
-        exit 13
+        fail_signal_registration 13 'unable to initialize private aria2 staging ownership metadata.'
     fi
     finish_signal_registration
 
@@ -3956,9 +3913,7 @@ register_arte_plan() {
     # shellcheck disable=SC2310 # Bind the selected plan before any further consumer.
     if ! get_path_identity ARTE_PLAN_IDENTITY "${selected_plan}" regular-file; then
         PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
-        finish_signal_registration
-        error 'unable to authenticate the transfer plan.'
-        exit 65
+        fail_signal_registration 65 'unable to authenticate the transfer plan.'
     fi
     PRIVATE_ARIA2_PLAN=${selected_plan}
     finish_signal_registration
@@ -4326,9 +4281,7 @@ execute_selected_transport() {
             PRIVATE_ARIA2_INPUT_IDENTITY=${BASH_REMATCH[1]}
             PRIVATE_ARIA2_MANIFEST_IDENTITY=${BASH_REMATCH[2]}
         else
-            finish_signal_registration
-            error 'invalid ownership receipt for the private aria2 transfer files.'
-            exit 65
+            fail_signal_registration 65 'invalid ownership receipt for the private aria2 transfer files.'
         fi
         # Check both private modes and identities in one probe, without following links.
         if [[ -L ${PRIVATE_ARIA2_INPUT} || ! -f ${PRIVATE_ARIA2_INPUT} ||
@@ -4336,9 +4289,7 @@ execute_selected_transport() {
             || ! visible_files=$(LC_ALL=C stat -c '%d:%i:%u:%a' -- "${PRIVATE_ARIA2_INPUT}" "${PRIVATE_ARIA2_MANIFEST}") \
             || [[ ${visible_files} != "${PRIVATE_ARIA2_INPUT_IDENTITY}:${EUID}:600"$'\n'"${PRIVATE_ARIA2_MANIFEST_IDENTITY}:${EUID}:600" ]]; then
             PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
-            finish_signal_registration
-            error 'unable to authenticate the private aria2 transfer files.'
-            exit 13
+            fail_signal_registration 13 'unable to authenticate the private aria2 transfer files.'
         fi
         finish_signal_registration
 
