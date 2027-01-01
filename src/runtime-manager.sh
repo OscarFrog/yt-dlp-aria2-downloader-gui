@@ -117,27 +117,33 @@ register_runtime_temporary() {
     return 0
 }
 
-# Negative Bash file tests also cover failed lookups. Only ENOENT from
-# a successful probe permits treating a reserved name as absent.
-runtime_entry_is_absent() {
-    local path=$1
-    local inspection=''
-
-    inspection=$(
-        run_child python3 -I -S -B - "${path}" 2>/dev/null <<'PY_RUNTIME_ABSENCE'
+# Print one word for the entry itself, without opening it or following a
+# link. Callers must also require a successful child before using the word.
+print_runtime_entry_kind() {
+    run_child python3 -I -S -B - "$1" 2>/dev/null <<'PY_RUNTIME_ENTRY'
 import os
+import stat
 import sys
 
+kinds = {stat.S_IFREG: "file", stat.S_IFDIR: "directory",
+         stat.S_IFLNK: "link", stat.S_IFIFO: "fifo"}
 try:
-    os.lstat(sys.argv[1])
+    mode = os.lstat(sys.argv[1]).st_mode
 except FileNotFoundError:
     print("absent")
 except OSError:
     raise SystemExit(1) from None
 else:
-    raise SystemExit(1)
-PY_RUNTIME_ABSENCE
-    ) || return 1
+    print(kinds.get(stat.S_IFMT(mode), "other"))
+PY_RUNTIME_ENTRY
+}
+
+# Negative Bash file tests also cover failed lookups. Only ENOENT from
+# a successful probe permits treating a reserved name as absent.
+runtime_entry_is_absent() {
+    local inspection=''
+
+    inspection=$(print_runtime_entry_kind "$1") || return 1
     [[ ${inspection} == absent ]]
 }
 
@@ -938,28 +944,14 @@ publish_activation_previous() {
         fi
         # A failed directory test can also mean the path could not be
         # inspected. Keep the existing rollback link and journal on doubt.
-        inspection=$(
-            run_child python3 -I -S -B - "${root}/${target}" 2>/dev/null <<'PY_ROLLBACK_ENTRY'
-import os
-import stat
-import sys
-
-try:
-    mode = os.lstat(sys.argv[1]).st_mode
-except FileNotFoundError:
-    pass
-except OSError:
-    raise SystemExit(1) from None
-else:
-    if stat.S_ISDIR(mode):
-        raise SystemExit(1)
-print("skip")
-PY_ROLLBACK_ENTRY
-        ) || inspection=''
-        if [[ ${inspection} != skip ]]; then
-            error 'unable to confirm that the previous runtime target is unusable.'
-            return 1
-        fi
+        inspection=$(print_runtime_entry_kind "${root}/${target}") || inspection=''
+        case ${inspection} in
+            absent | file | link | fifo | other) ;;
+            *)
+                error 'unable to confirm that the previous runtime target is unusable.'
+                return 1
+                ;;
+        esac
     done
     # Recovery can run long after the previous link was inspected. Never
     # remove a regular file that now occupies the reserved link name.
@@ -1406,36 +1398,13 @@ validate_deno() {
 # Return 0 for an existing file to compare, 1 for a replaceable name,
 # and 2 for an unsupported or unobservable entry.
 inspect_installed_runtime_file() {
-    local installed=$1
     local inspection=''
 
-    # Inspect the final name without opening a FIFO or following a link.
-    # Require an explicit verdict and a successful child before proceeding.
-    inspection=$(
-        run_child python3 -I -S -B - "${installed}" 2>/dev/null <<'PY_RUNTIME_ENTRY'
-import os
-import stat
-import sys
-
-try:
-    mode = os.lstat(sys.argv[1]).st_mode
-except FileNotFoundError:
-    print("replace")
-except OSError:
-    raise SystemExit(1) from None
-else:
-    if stat.S_ISREG(mode):
-        print("compare")
-    elif stat.S_ISLNK(mode) or stat.S_ISFIFO(mode):
-        print("replace")
-    else:
-        print("unsupported")
-PY_RUNTIME_ENTRY
-    ) || inspection=''
+    inspection=$(print_runtime_entry_kind "$1") || inspection=''
     case ${inspection} in
-        compare) return 0 ;;
-        replace) return 1 ;;
-        unsupported)
+        file) return 0 ;;
+        absent | link | fifo) return 1 ;;
+        directory | other)
             error 'refusing to replace an unsupported installed runtime entry.'
             return 2
             ;;
