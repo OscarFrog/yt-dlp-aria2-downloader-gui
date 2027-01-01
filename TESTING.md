@@ -5912,11 +5912,12 @@ missing or unreadable thread, or changed task inventory, must also refuse KILL.
 Parents resume with CONT. Missing pidfd support or any failed observation must
 refuse unsafe force delivery and preserve
 unconfirmed resources; process names and UID matching are never substitutes.
-With `WORKER_ENGINE_SUPERVISION` on a real engine launch, GUI escalation sends
-CONT to the authenticated engine and its persistent force loop owns subsequent
-freezes. The GUI may freeze targets itself only on the orphan/generic-worker
-fallback, avoiding concurrent GUI/engine STOP/CONT decisions that reopen the
-fork race. These escalation deadlines do not bound closure of an
+With `WORKER_ENGINE_SUPERVISION`, a registered group and a confirmed
+engine identity, the GUI requests escalation with CONT. It leaves freezing
+to the engine for that attempt even if the send fails. If the GUI cannot
+confirm the engine's identity, it may use its own authenticated fallback
+even while the engine is escalating. Generic workers also use the fallback.
+These escalation deadlines do not bound closure of an
 uninterruptible consumer. A retained active checkpoint protects new-protocol
 admission after a crash, but an old executable cannot read it. The controlled
 legacy-lock fixture qualifies owner retention during uncertain shutdown, not

@@ -407,11 +407,12 @@ claiming post-return immutability.
    dispositions already ignored on entry.
    Graceful delivery targets the authenticated session leader's group
    through its pidfd, with independent checks for other members. KILL
-   escalation is delegated with CONT to the authenticated engine launched with
-   `WORKER_ENGINE_SUPERVISION`. The engine alone freezes targets and checks all
-   their threads twice before leaf KILL or parent CONT, never worker-group KILL.
-   GUI freeze/inspection is reserved for orphan recovery or generic fixture
-   workers without engine supervision. If bounded waits
+   escalation under `WORKER_ENGINE_SUPERVISION` starts with a CONT request
+   if the GUI can identify the engine. Otherwise the GUI can
+   act on targets it authenticates individually. Both paths require two
+   matching thread inventories before sending KILL. If retirement fails
+   after STOP, the helper tries to resume the process with CONT. Neither
+   path sends KILL to the whole worker group. If bounded waits
    cannot confirm shutdown, the GUI preserves its private session and reports
    the uncertainty; the admitted engine retains its reservation descriptors.
    A lost leader or unreadable descendant token revokes signaling authority,
@@ -1123,9 +1124,13 @@ A second consecutive failure ends monitoring with a technical error, without a f
 During engine startup, both PGID and readiness polling retry a failed
 10 ms pause with isolated Python. Failure of both timers refuses registration
 and enters supervised shutdown. Neither timer can establish readiness.
-Both polls bind the launched PID to its recorded start ticks. An early exit
-ends them immediately and keeps its collected status even if another process
-has already reused the PID.
+If registration is still pending, each poll checks for exit before
+sleeping and for PID reuse when launch ticks are available. Either
+observation ends registration polling without supplying an exit status.
+Only a wait result attributed to the launched child supplies its status.
+The engine keeps the first such result and defaults to 125 if none is
+available. A shutdown request already recorded when the engine chooses
+the final status takes precedence.
 During shutdown, the engine, GUI and standalone sentinel retry a failed
 polling pause with the required Python interpreter in isolated mode.
 This covers both GUI child slots and the worker tree. Neither timer can authorize
@@ -1156,11 +1161,16 @@ ticks for processes outside the target session.
 Admission refusals expose only an allowlisted builtin exception category and a
 bounded numeric errno, never the exception message, pathname or procfs content.
 
-The GUI delegates force escalation to its authenticated real engine using CONT;
-the engine's trap records a persistent force request only after shutdown was
-requested and its wait loop keeps escalating. GUI and engine therefore cannot
-race their own STOP/CONT decisions against the same consumer. Only the GUI's
-orphan/generic-worker fallback performs its own authenticated pidfd freeze.
+On each force attempt, the GUI needs a registered group and a confirmed
+engine identity to delegate. If it has both, the GUI requests escalation
+with CONT and leaves freezing to the engine for that attempt, even if the
+send fails. The engine's CONT trap can trigger repeated escalation only
+after the engine has recorded a shutdown request.
+If the GUI cannot identify the engine, it may instead escalate against
+targets it authenticates independently. Without a registered group, it can
+select only its direct child. This fallback also handles generic workers
+and surviving consumers after the engine exits. It can overlap with
+escalation by a running engine the GUI can no longer identify.
 Engine/sentinel retirement remains last, after other live members and remaining
 children are quiescent; no global worker-group KILL is used. A numeric SID alone
 grants no signal authority, but observed live members still veto cleanup.
@@ -3262,7 +3272,7 @@ The following repeated checks intentionally retain independent implementations:
 | --- | --- |
 | Engine / GUI YouTube classification | Remove the port, normalize host case and one terminal dot; recognize `youtube.com`, `youtu.be`, `youtube-nocookie.com` and their subdomains, not suffix lookalikes. GUI selects the experience; engine remains authoritative and revalidates profile eligibility |
 | Engine / GUI private directory chains | Require one complete owner and mode record per component. Root/current-user ownership; group/other writable ancestors require sticky protection; canonical physical paths. Shared policy does not require a sourced shell library |
-| Engine / GUI / runtime process handling | Numeric PID/PGID/SID, process name or UID alone is not signaling authority. GUI delegates force to its authenticated engine; pidfd STOP plus stable all-thread inventories keep parents frozen while their authenticated same-session children stop. Different-session pinned children veto parent retirement, and session leaders require complete quiescence before KILL; missing support or uncertain observations fail closed. GUI uses the same freeze only for orphan/generic-worker fallback. Timed helpers pin a private SID, repeat deadline KILL and require two unchanged complete quiescent inventories before reaping. Admission probes required APIs, pidfd operations, WNOWAIT and procfs on a private child and refuses with 69 before media work when unavailable. Zombie leaders with live threads remain consumers. The original runtime manager owns lock release and temporary cleanup |
+| Engine / GUI / runtime process handling | Numeric PID/PGID/SID, process name or UID alone is not signaling authority. GUI delegates force to its authenticated engine; pidfd STOP plus stable all-thread inventories keep parents frozen while their authenticated same-session children stop. Different-session pinned children veto parent retirement, and session leaders require complete quiescence before KILL; missing support or uncertain observations fail closed. The GUI can freeze authenticated targets if it cannot identify the engine or if it supervises a generic worker. Timed helpers pin a private SID, repeat deadline KILL and require two unchanged complete quiescent inventories before reaping. Admission probes required APIs, pidfd operations, WNOWAIT and procfs on a private child and refuses with 69 before media work when unavailable. Zombie leaders with live threads remain consumers. The original runtime manager owns lock release and temporary cleanup |
 | GUI / monitor result checks | Both require a contained canonical regular file from the last nonempty result line; monitor gates display, GUI gates the user-visible outcome/cancellation race, engine owns media validation |
 | yt-dlp / Deno installation | Shared staging/activation primitives already exist; keep component-specific authentication, version and capability policies independent |
 | Launcher install / uninstall | Publication order is link, icon, desktop; removal order is desktop, link, icon. Attempt flags precede mutations and reverse rollback preserves unrestored backups; a generic transaction loop must not hide these asymmetries |

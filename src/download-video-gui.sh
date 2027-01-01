@@ -1092,7 +1092,7 @@ signal_worker_tree() {
     fi
 
     if [[ ${signal_name} == KILL ]]; then
-        # A current engine exclusively owns escalation within its session.
+        # Delegate this attempt to the identified engine even if CONT fails.
         # Concurrent STOP/CONT decisions by two supervisors would reopen the
         # fork window that the engine's frozen-child inspection closes.
         # shellcheck disable=SC2310 # Only the authenticated engine receives control.
