@@ -1736,7 +1736,6 @@ retain_sanitized_log_impl() {
     local snapshot_size=''
     local state_identity=''
     local state_identity_after=''
-    local truncated_snapshot=''
     local resolved_state=''
     local -a retention_files=()
 
@@ -1758,12 +1757,6 @@ retain_sanitized_log_impl() {
         return 0
     }
     retention_files+=("${log_snapshot}")
-    truncated_snapshot=$(mktemp --tmpdir="${TEMP_DIR}" log-truncated.XXXXXX) || {
-        rm -f -- "${retention_files[@]}" || true
-        gui_cleanup_warning 'unable to create a private diagnostic snapshot.'
-        return 0
-    }
-    retention_files+=("${truncated_snapshot}")
     sanitized_snapshot=$(mktemp --tmpdir="${TEMP_DIR}" log-sanitized.XXXXXX) || {
         rm -f -- "${retention_files[@]}" || true
         gui_cleanup_warning 'unable to create a private sanitized snapshot.'
@@ -1789,18 +1782,25 @@ retain_sanitized_log_impl() {
         return 0
     fi
 
-    sanitization_input=${log_snapshot}
     if ((snapshot_size > LOG_MAX_BYTES)); then
+        # Register the unredacted input for cleanup before writing it.
+        sanitization_input=$(mktemp --tmpdir="${TEMP_DIR}" log-truncated.XXXXXX) || {
+            rm -f -- "${retention_files[@]}" || true
+            gui_cleanup_warning 'unable to create a private diagnostic snapshot.'
+            return 0
+        }
+        retention_files+=("${sanitization_input}")
         # The retained window may begin inside a secret-bearing URL. Discard
         # its first potentially partial line before redaction so no orphaned
         # URL suffix can evade a matcher that starts at the URL scheme.
         if ! tail -c "${LOG_MAX_BYTES}" -- "${log_snapshot}" \
-            | sed '1d' >"${truncated_snapshot}"; then
+            | sed '1d' >"${sanitization_input}"; then
             discard_failed_log_snapshot 'unable to bound the diagnostic snapshot.' \
                 "${retention_files[@]}"
             return 0
         fi
-        sanitization_input=${truncated_snapshot}
+    else
+        sanitization_input=${log_snapshot}
     fi
 
     if ! LC_ALL=C sed -E \
