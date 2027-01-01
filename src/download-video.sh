@@ -4850,6 +4850,15 @@ read_media_temp_name() {
     printf '%s' "${record}"
 }
 
+# Set any cleanup veto first. Finish registration before reporting the failure
+# so a deferred shutdown without a worker keeps its exit status.
+fail_hls_remux_registration() {
+    finish_signal_registration
+    emit_machine_postprocess error FFmpegVideoRemuxer
+    error "$1"
+    exit 13
+}
+
 # Remux an authenticated intermediate. ARTE additionally validates every
 # selected track before publishing the distinct multitrack result name.
 remux_hls_result() {
@@ -4962,34 +4971,22 @@ remux_hls_result() {
         || ! remux_attributes=$(LC_ALL=C stat -c '%u:%a:%h:%s' -- "${pending_remux}" 2>/dev/null) \
         || [[ ! ${remux_attributes} =~ ^${EUID}:(0|[246]00):1:0$ ]]; then
         MEDIA_WORKSPACE_CLEANUP_SAFE=false
-        finish_signal_registration
-        emit_machine_postprocess error FFmpegVideoRemuxer
-        error 'unable to create the temporary MKV file.'
-        exit 13
+        fail_hls_remux_registration 'unable to create the temporary MKV file.'
     fi
     HLS_REMUX_TMP=${pending_remux}
     # shellcheck disable=SC2310 # Failure rejects an unbound temporary inode.
     if ! chmod -- 600 "${HLS_REMUX_TMP}" \
         || ! get_path_identity \
             HLS_REMUX_TMP_IDENTITY "${HLS_REMUX_TMP}" regular-file; then
-        finish_signal_registration
-        emit_machine_postprocess error FFmpegVideoRemuxer
-        error 'unable to secure the temporary MKV file.'
-        exit 13
+        fail_hls_remux_registration 'unable to secure the temporary MKV file.'
     fi
     if ! command exec {HLS_REMUX_FD}<>"${HLS_REMUX_TMP}"; then
-        finish_signal_registration
-        emit_machine_postprocess error FFmpegVideoRemuxer
-        error 'unable to open the temporary MKV file for authenticated remuxing.'
-        exit 13
+        fail_hls_remux_registration 'unable to open the temporary MKV file for authenticated remuxing.'
     fi
     HLS_REMUX_FD_PATH="/proc/${BASHPID}/fd/${HLS_REMUX_FD}"
     # shellcheck disable=SC2310 # Failure rejects an unauthenticated remux descriptor.
     if ! hls_remux_temp_identity_matches; then
-        finish_signal_registration
-        emit_machine_postprocess error FFmpegVideoRemuxer
-        error 'unable to authenticate the temporary MKV descriptor.'
-        exit 13
+        fail_hls_remux_registration 'unable to authenticate the temporary MKV descriptor.'
     fi
     finish_signal_registration
 
@@ -5024,10 +5021,7 @@ remux_hls_result() {
         # track checks. Leave the uncertain name in place, outside cleanup.
         MEDIA_WORKSPACE_CLEANUP_SAFE=false
         forget_hls_remux_temp
-        finish_signal_registration
-        emit_machine_postprocess error FFmpegVideoRemuxer
-        error 'the temporary MKV remux changed while FFmpeg was running.'
-        exit 13
+        fail_hls_remux_registration 'the temporary MKV remux changed while FFmpeg was running.'
     fi
     finish_signal_registration
 
