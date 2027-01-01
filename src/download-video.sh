@@ -2422,7 +2422,7 @@ capture_media_probe() {
 
 probe_media_summary() {
     local summary_variable=$1 media_path=$2
-    local summary_value='' probe_status=0
+    local summary_value=''
     local probe_fields='format=start_time,duration:stream=codec_type:stream_disposition=attached_pic'
     if [[ ${ARTE_AUDIO_ONLY} == true ]]; then
         probe_fields='format=start_time,duration:stream=codec_type:stream_disposition:stream_tags'
@@ -2432,10 +2432,13 @@ probe_media_summary() {
     capture_media_probe -v error \
         -show_entries "${probe_fields}" \
         -of json \
-        "${media_path}" || probe_status=$?
-    # A child can return a timeout status before the supervisor's deadline.
-    ((probe_status != 124 && probe_status != 137)) || return 124
-    ((probe_status == 0)) || return 1
+        "${media_path}" || {
+        # A child can return a timeout status before the supervisor's deadline.
+        case $? in
+            124 | 137) return 124 ;;
+            *) return 1 ;;
+        esac
+    }
     if [[ ${ARTE_AUDIO_ONLY} == true ]]; then
         python3 -I -B "${ARTE_MEDIA_HELPER}" check-audio --probe "${PROBE_OUTPUT_FILE}" || {
             preserve_validation_interrupt "$?"
@@ -2779,7 +2782,6 @@ validate_final_media_file() {
     local duration_microseconds='-'
     # Match the probe's bound before the tail check uses Bash arithmetic.
     local magnitude='([123456789][0123456789]{0,17}|[12345678][0123456789]{18}|9000000000000000000)'
-    local media_summary_status=0
     local tail_status=0
 
     FINAL_MEDIA_VALIDATION_REASON='unknown'
@@ -2796,16 +2798,13 @@ validate_final_media_file() {
     # probe_media_summary supervises the probe before parsing; failure is
     # deliberately converted into a stable validation reason.
     # shellcheck disable=SC2310
-    probe_media_summary media_summary "${final_path}" \
-        || media_summary_status=$?
-    if ((media_summary_status != 0)); then
-        if ((media_summary_status == 124)); then
-            FINAL_MEDIA_VALIDATION_REASON='probe-timeout'
-        else
-            FINAL_MEDIA_VALIDATION_REASON='probe-error'
-        fi
+    probe_media_summary media_summary "${final_path}" || {
+        case $? in
+            124) FINAL_MEDIA_VALIDATION_REASON='probe-timeout' ;;
+            *) FINAL_MEDIA_VALIDATION_REASON='probe-error' ;;
+        esac
         return 1
-    fi
+    }
     if ! IFS=' ' read -r video_present audio_present start_microseconds duration_microseconds <<<"${media_summary}" \
         || [[ ${media_summary} != "${video_present} ${audio_present} ${start_microseconds} ${duration_microseconds}" ]] \
         || [[ ${video_present} != true && ${video_present} != false ]] \
