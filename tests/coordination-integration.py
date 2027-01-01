@@ -4411,6 +4411,7 @@ if [[ $mode == alloc-* ]]; then
         printf '%s' "$mode" >../injected || exit 93
         case $mode in
             alloc-nul) printf '%s\0\n' "$neighbor" ;;
+            alloc-nul-end) printf '%s\n\0' "$neighbor" ;;
             alloc-no-lf) printf '%s' "$neighbor" ;;
             alloc-two-lf) printf '%s\n\n' "$neighbor" ;;
             *) printf '%s\n' "$neighbor" ;;
@@ -4445,7 +4446,7 @@ exit 91
 '''
         allocations = ('alloc-short', 'alloc-parent', 'alloc-no-lf', 'alloc-nul', 'alloc-error',
                        'alloc-data', 'alloc-mode', 'alloc-link', 'alloc-symlink', 'alloc-term',
-                       'alloc-seven', 'alloc-two-lf', 'alloc-case')
+                       'alloc-seven', 'alloc-two-lf', 'alloc-case', 'alloc-nul-end')
         early = ('record-missing', 'record-invalid', 'source-lookup', 'source-lookup-term',
                  'ordinary-term', 'transfer-term', 'ordinary-record-invalid',
                  'ordinary-transfer-term', 'ordinary-start')
