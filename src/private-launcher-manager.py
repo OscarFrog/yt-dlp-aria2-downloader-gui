@@ -884,9 +884,7 @@ def finish_validator(
     wait_error: BaseException | None = None
     if not timed_out and not operation_interrupted:
         try:
-            while not validator_child_has_exited(process):
-                if shutdown_requested():
-                    break
+            while not validator_child_has_exited(process) and not shutdown_requested():
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     timed_out = True
@@ -1023,8 +1021,6 @@ def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
         raise TemporaryLauncherError(
             "desktop-file-validate exceeded the ten-second safety limit"
         )
-    if process is None:
-        raise LauncherError("desktop-file-validate did not start")
     if process.returncode == 0:
         return
 
