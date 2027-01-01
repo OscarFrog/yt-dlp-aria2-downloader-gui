@@ -177,12 +177,10 @@ try:
     if not record.startswith(f'{pid} (') or not record.endswith('\n'):
         sys.exit(refused)
     fields = record.rsplit(') ', 1)[1].split()
-    if fields[19] != start or fields[3] != session:
+    if fields[19] != start or fields[3] != session or (scope and fields[2] != pid):
         sys.exit(refused)
     signum = getattr(signal, 'SIG' + name)
     if scope:
-        if fields[2] != pid:
-            sys.exit(refused)
         # Linux UAPI <linux/pidfd.h> PIDFD_SIGNAL_PROCESS_GROUP.
         signal.pidfd_send_signal(descriptor, signum, None, 1 << 2)
     else:
