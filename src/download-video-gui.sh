@@ -1420,22 +1420,14 @@ validate_private_state_directory() {
     local output_variable=$1
     local canonical_metadata=''
     local canonical_state=''
-    local state_device=''
-    local state_inode=''
     local state_metadata=''
-    local state_mode=''
-    local state_owner=''
 
     [[ -d ${STATE_DIR} && ! -L ${STATE_DIR} &&
         -r ${STATE_DIR} && -w ${STATE_DIR} && -x ${STATE_DIR} ]] || return 1
     [[ ! ${STATE_DIR} =~ [[:cntrl:]] ]] || return 1
     state_metadata=$(stat -c '%d:%i:%u:%a' \
         -- "${STATE_DIR}" 2>/dev/null) || return 1
-    IFS=: read -r state_device state_inode state_owner state_mode \
-        <<<"${state_metadata}" || return 1
-    [[ ${state_metadata} == "${state_device}:${state_inode}:${state_owner}:${state_mode}" &&
-        ${state_device} =~ ^[0-9]+$ && ${state_inode} =~ ^[0-9]+$ ]] || return 1
-    [[ ${state_owner} == "${EUID}" && ${state_mode} == 700 ]] || return 1
+    [[ ${state_metadata} =~ ^[0-9]+:[0-9]+:"${EUID}:700"$ ]] || return 1
     canonical_state=$(realpath -e -- "${STATE_DIR}" 2>/dev/null) || return 1
     [[ ${canonical_state} == /* && ! ${canonical_state} =~ [[:cntrl:]] &&
         -d ${canonical_state} && ! -L ${canonical_state} ]] || return 1
