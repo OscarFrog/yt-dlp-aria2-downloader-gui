@@ -2525,7 +2525,8 @@ deferred while each temporary is created and registered and until each
 bounded probe has finished removing its capture. The manager invokes the
 probe directly and receives text by variable name. Each pipeline stage
 closes its inherited lock descriptor and replaces itself with the timed
-supervisor or the byte limiter. The manager disables Bash `lastpipe` so
+supervisor or the byte limiter. The manager disables job control so its
+supervisors stay in its process group. It also disables Bash `lastpipe` so
 both stages have separate processes. A writer that leaves the supervised
 session can still hold the pipe open after the producer exits. The reader
 resets and unblocks SIGALRM, arms its own real-time timer and replaces

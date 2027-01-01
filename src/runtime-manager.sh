@@ -13,7 +13,8 @@
 set -uo pipefail
 # Write to the private files just created by mktemp. Keep large probe
 # replies out of child environments even if the caller set allexport.
-set +aC
+# Keep each supervisor in our group so a group request reaches it.
+set +amC
 # Match journal fields, link names and staging globs exactly even when
 # the caller exports interactive shell options.
 set +f
