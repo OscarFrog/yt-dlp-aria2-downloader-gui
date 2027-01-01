@@ -401,6 +401,14 @@ finish_signal_registration() {
     fi
 }
 
+# Clear untrusted identities and block unsafe cleanup before this call.
+# Without a registered worker, a deferred signal exits before the diagnostic.
+fail_signal_registration() {
+    finish_signal_registration
+    error "$2"
+    exit "$1"
+}
+
 usage() {
     cat <<EOF_USAGE
 Usage:
@@ -3321,9 +3329,7 @@ initialize_runtime_dependencies() {
                 -L ${pending_attestation} || ! -f ${pending_attestation} ]] \
             || ! attestation_attributes=$(LC_ALL=C stat -c '%u:%a:%h:%s:%d:%i' -- "${pending_attestation}" 2>/dev/null) \
             || [[ ! ${attestation_attributes} =~ ^${EUID}:600:1:0:([0123456789]+:[0123456789]+)$ ]]; then
-            finish_signal_registration
-            error 'unable to create the private runtime attestation file.'
-            exit 70
+            fail_signal_registration 70 'unable to create the private runtime attestation file.'
         fi
         RUNTIME_ATTESTATION_IDENTITY=${BASH_REMATCH[1]}
         RUNTIME_ATTESTATION_TMP=${pending_attestation}
@@ -3488,9 +3494,7 @@ prepare_output_directory() {
         }
         begin_signal_registration
         if ! MEDIA_WORKSPACE=$(mktemp -d --tmpdir="${media_root}" '.media-work.XXXXXXXX'); then
-            finish_signal_registration
-            error 'unable to create a private local media workspace.'
-            exit 73
+            fail_signal_registration 73 'unable to create a private local media workspace.'
         fi
         # shellcheck disable=SC2310 # Register the new exclusive directory before replaying signals.
         if ! command exec {MEDIA_WORKSPACE_FD}<"${MEDIA_WORKSPACE}" \
@@ -3500,9 +3504,7 @@ prepare_output_directory() {
             # A pathname observed after open may identify a replacement, not
             # the allocated directory. It must not grant cleanup authority.
             MEDIA_WORKSPACE_IDENTITY=''
-            finish_signal_registration
-            error 'unable to authenticate the local media workspace.'
-            exit 73
+            fail_signal_registration 73 'unable to authenticate the local media workspace.'
         fi
         finish_signal_registration
         OUTPUT_DIR=${MEDIA_WORKSPACE}
@@ -3534,9 +3536,7 @@ prepare_private_work_files() {
     begin_signal_registration
     if ! PRIVATE_ARIA2_METADATA=$(mktemp -d \
         --tmpdir="${OUTPUT_LOCK_ROOT}" '.yt-dlp-aria2.XXXXXXXX'); then
-        finish_signal_registration
-        error 'unable to create the local private metadata directory.'
-        exit 73
+        fail_signal_registration 73 'unable to create the local private metadata directory.'
     fi
     # shellcheck disable=SC2310 # Identity is registered before signal delivery.
     if ! command exec {PRIVATE_ARIA2_METADATA_FD}<"${PRIVATE_ARIA2_METADATA}" \
@@ -3545,9 +3545,7 @@ prepare_private_work_files() {
         || ! opened_identity=$(LC_ALL=C stat -Lc '%d:%i' -- "/proc/${BASHPID}/fd/${PRIVATE_ARIA2_METADATA_FD}") \
         || [[ ${opened_identity} != "${PRIVATE_ARIA2_METADATA_IDENTITY}" ]]; then
         PRIVATE_ARIA2_METADATA_IDENTITY=''
-        finish_signal_registration
-        error 'unable to authenticate the local private metadata directory.'
-        exit 73
+        fail_signal_registration 73 'unable to authenticate the local private metadata directory.'
     fi
     finish_signal_registration
     staging_marker_path="${PRIVATE_ARIA2_METADATA}/${PRIVATE_ARIA2_STAGING_MARKER}"
@@ -3613,9 +3611,7 @@ prepare_private_work_files() {
         if ! RESULT_FILE_TMP=$(mktemp \
             --tmpdir="${result_parent}" \
             '.yt-dlp-result.XXXXXXXX' | read_media_temp_name "${result_parent}" result); then
-            finish_signal_registration
-            error 'unable to create the temporary result file.'
-            exit 13
+            fail_signal_registration 13 'unable to create the temporary result file.'
         fi
     else
         # Only a request without an external record uses the internal path.
@@ -3625,18 +3621,14 @@ prepare_private_work_files() {
             --tmpdir="${PRIVATE_ARIA2_METADATA}" \
             '.yt-dlp-path.XXXXXXXX' | read_media_temp_name "${PRIVATE_ARIA2_METADATA}" path); then
             PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
-            finish_signal_registration
-            error 'unable to create the internal result-path file.'
-            exit 13
+            fail_signal_registration 13 'unable to create the internal result-path file.'
         fi
     fi
 
     PATH_RECORD_TMP=${RESULT_FILE_TMP:-${INTERNAL_PATH_FILE_TMP}}
     # shellcheck disable=SC2310 # Failure is a fatal private-record trust check.
     if ! open_private_path_record "${PATH_RECORD_TMP}"; then
-        finish_signal_registration
-        error 'unable to authenticate the private result-path file.'
-        exit 13
+        fail_signal_registration 13 'unable to authenticate the private result-path file.'
     fi
     finish_signal_registration
 
@@ -3645,9 +3637,7 @@ prepare_private_work_files() {
     if ! batch_path=$(mktemp \
         --tmpdir="${PRIVATE_ARIA2_METADATA}" \
         '.url-batch.XXXXXXXX'); then
-        finish_signal_registration
-        error 'unable to create the private yt-dlp URL batch file.'
-        exit 13
+        fail_signal_registration 13 'unable to create the private yt-dlp URL batch file.'
     fi
     # shellcheck disable=SC2310 # Authenticate the allocated file before writing the URL.
     if [[ ${batch_path%/*} != "${PRIVATE_ARIA2_METADATA}" ]] \
@@ -3655,9 +3645,7 @@ prepare_private_work_files() {
         || [[ ${YTDLP_BATCH_PARENT_IDENTITY} != "${PRIVATE_ARIA2_METADATA_IDENTITY}" ]] \
         || ! get_path_identity YTDLP_BATCH_FILE_IDENTITY "${batch_path}" regular-file; then
         PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
-        finish_signal_registration
-        error 'unable to authenticate the private yt-dlp URL batch file.'
-        exit 13
+        fail_signal_registration 13 'unable to authenticate the private yt-dlp URL batch file.'
     fi
     YTDLP_BATCH_FILE_TMP=${batch_path}
     finish_signal_registration
@@ -3674,15 +3662,11 @@ prepare_private_work_files() {
     if ! PRIVATE_ARIA2_STAGING=$(mktemp -d \
         --tmpdir="${OUTPUT_DIR}" \
         '.yt-dlp-aria2.XXXXXXXX'); then
-        finish_signal_registration
-        error 'unable to create the private aria2 staging directory.'
-        exit 13
+        fail_signal_registration 13 'unable to create the private aria2 staging directory.'
     fi
     # Clear inherited setgid before the planner and cleanup require exactly 0700.
     if ! chmod -- 00700 "${PRIVATE_ARIA2_STAGING}"; then
-        finish_signal_registration
-        error 'unable to secure the private aria2 staging directory.'
-        exit 13
+        fail_signal_registration 13 'unable to secure the private aria2 staging directory.'
     fi
     # shellcheck disable=SC2310 # Failure rejects the newly created directory.
     if ! command exec {PRIVATE_ARIA2_STAGING_FD}<"${PRIVATE_ARIA2_STAGING}" \
@@ -3692,18 +3676,14 @@ prepare_private_work_files() {
         || ! opened_identity=$(LC_ALL=C stat -Lc '%d:%i' -- "/proc/${BASHPID}/fd/${PRIVATE_ARIA2_STAGING_FD}") \
         || [[ ${opened_identity} != "${PRIVATE_ARIA2_STAGING_IDENTITY}" ]]; then
         PRIVATE_ARIA2_STAGING_IDENTITY=''
-        finish_signal_registration
-        error 'unable to identify the private aria2 staging directory.'
-        exit 13
+        fail_signal_registration 13 'unable to identify the private aria2 staging directory.'
     fi
 
     staging_marker_path="${PRIVATE_ARIA2_STAGING}/${PRIVATE_ARIA2_STAGING_MARKER}"
     if ! printf '%s\n' "${PRIVATE_ARIA2_STAGING_MARKER_VALUE}" \
         >"${staging_marker_path}" \
         || ! chmod -- 600 "${staging_marker_path}"; then
-        finish_signal_registration
-        error 'unable to initialize private aria2 staging ownership metadata.'
-        exit 13
+        fail_signal_registration 13 'unable to initialize private aria2 staging ownership metadata.'
     fi
     finish_signal_registration
 
@@ -3933,9 +3913,7 @@ register_arte_plan() {
     # shellcheck disable=SC2310 # Bind the selected plan before any further consumer.
     if ! get_path_identity ARTE_PLAN_IDENTITY "${selected_plan}" regular-file; then
         PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
-        finish_signal_registration
-        error 'unable to authenticate the transfer plan.'
-        exit 65
+        fail_signal_registration 65 'unable to authenticate the transfer plan.'
     fi
     PRIVATE_ARIA2_PLAN=${selected_plan}
     finish_signal_registration
@@ -4303,9 +4281,7 @@ execute_selected_transport() {
             PRIVATE_ARIA2_INPUT_IDENTITY=${BASH_REMATCH[1]}
             PRIVATE_ARIA2_MANIFEST_IDENTITY=${BASH_REMATCH[2]}
         else
-            finish_signal_registration
-            error 'invalid ownership receipt for the private aria2 transfer files.'
-            exit 65
+            fail_signal_registration 65 'invalid ownership receipt for the private aria2 transfer files.'
         fi
         # Check both private modes and identities in one probe, without following links.
         if [[ -L ${PRIVATE_ARIA2_INPUT} || ! -f ${PRIVATE_ARIA2_INPUT} ||
@@ -4313,9 +4289,7 @@ execute_selected_transport() {
             || ! visible_files=$(LC_ALL=C stat -c '%d:%i:%u:%a' -- "${PRIVATE_ARIA2_INPUT}" "${PRIVATE_ARIA2_MANIFEST}") \
             || [[ ${visible_files} != "${PRIVATE_ARIA2_INPUT_IDENTITY}:${EUID}:600"$'\n'"${PRIVATE_ARIA2_MANIFEST_IDENTITY}:${EUID}:600" ]]; then
             PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
-            finish_signal_registration
-            error 'unable to authenticate the private aria2 transfer files.'
-            exit 13
+            fail_signal_registration 13 'unable to authenticate the private aria2 transfer files.'
         fi
         finish_signal_registration
 
