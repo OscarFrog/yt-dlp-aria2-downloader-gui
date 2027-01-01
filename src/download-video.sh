@@ -201,8 +201,6 @@ cleanup() {
     trap '' HUP INT TERM
     trap - EXIT
 
-    local active_staging_metadata_safe=true
-
     if [[ -n ${DOWNLOAD_WORKER_PID} || -n ${DOWNLOAD_WORKER_PGID} ]]; then
         # A descendant may still be using every private file after a
         # bounded shutdown fails. Preserve state and, after admission, keep
@@ -252,14 +250,7 @@ cleanup() {
         fi
     fi
     if [[ -n ${PATH_RECORD_TMP} ]]; then
-        # shellcheck disable=SC2310 # Cleanup preserves a changed inode.
-        if ! remove_owned_path_record_temp "${PATH_RECORD_TMP}"; then
-            if [[ -n ${PRIVATE_ARIA2_METADATA} &&
-                ${PATH_RECORD_TMP%/*} == "${PRIVATE_ARIA2_METADATA}" ]]; then
-                active_staging_metadata_safe=false
-            fi
-            engine_stderr "Warning: preserving a changed temporary path record: ${PATH_RECORD_TMP}"
-        fi
+        discard_path_record_temp
     fi
     if [[ -n ${PATH_RECORD_FD} ]]; then
         { exec {PATH_RECORD_FD}>&-; } 2>/dev/null || true
@@ -281,7 +272,7 @@ cleanup() {
     if [[ -n ${YTDLP_BATCH_FILE_TMP} ]]; then
         # shellcheck disable=SC2310 # A replacement must also survive workspace cleanup.
         if ! remove_owned_url_batch; then
-            active_staging_metadata_safe=false
+            PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
             engine_stderr 'Warning: preserving an unverified private URL batch.'
         fi
     fi
@@ -289,12 +280,11 @@ cleanup() {
         (-e ${PRIVATE_ARIA2_METADATA} || -L ${PRIVATE_ARIA2_METADATA}) ]]; then
         # shellcheck disable=SC2310 # A changed identity is the preserve path.
         if ! remove_active_private_aria2_sensitive_metadata; then
-            active_staging_metadata_safe=false
+            PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
             engine_stderr "Warning: preserving ambiguous private aria2 authentication metadata: ${PRIVATE_ARIA2_METADATA##*/}"
         fi
         # Identity changes are external state, even under a known basename.
-        if [[ ${active_staging_metadata_safe} == true &&
-            ${PRIVATE_ARIA2_METADATA_CLEANUP_SAFE} == true ]]; then
+        if [[ ${PRIVATE_ARIA2_METADATA_CLEANUP_SAFE} == true ]]; then
             if ! python3 -I -B "${PRIVATE_ARIA2_HELPER}" cleanup-workspace \
                 --path "${PRIVATE_ARIA2_METADATA}" \
                 --identity "${PRIVATE_ARIA2_METADATA_IDENTITY}"; then
@@ -1319,6 +1309,19 @@ remove_owned_path_record_temp() {
     # shellcheck disable=SC2310 # A changed pathname is external state.
     path_record_temp_identity_matches "${record_path}" || return 1
     rm -f -- "${record_path}"
+}
+
+# Check before closing any descriptor that still pins the original inode.
+# A replacement inside the metadata directory must survive its final sweep.
+discard_path_record_temp() {
+    # shellcheck disable=SC2310 # A changed pathname is deliberately preserved.
+    if ! remove_owned_path_record_temp "${PATH_RECORD_TMP}"; then
+        if [[ -n ${PRIVATE_ARIA2_METADATA} &&
+            ${PATH_RECORD_TMP%/*} == "${PRIVATE_ARIA2_METADATA}" ]]; then
+            PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
+        fi
+        engine_stderr "Warning: preserving a changed temporary path record: ${PATH_RECORD_TMP}"
+    fi
 }
 
 recover_download_pgid() {
@@ -5268,14 +5271,7 @@ validate_and_publish_result() {
 
     # The authenticated descriptor, rather than this mutable pathname, owns
     # the record. Never remove an injected replacement at the temporary name.
-    # shellcheck disable=SC2310 # A changed pathname is deliberately preserved.
-    if ! remove_owned_path_record_temp "${PATH_RECORD_TMP}"; then
-        if [[ -n ${PRIVATE_ARIA2_METADATA} &&
-            ${PATH_RECORD_TMP%/*} == "${PRIVATE_ARIA2_METADATA}" ]]; then
-            PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
-        fi
-        engine_stderr "Warning: preserving a changed temporary path record: ${PATH_RECORD_TMP}"
-    fi
+    discard_path_record_temp
     RESULT_FILE_TMP=''
     INTERNAL_PATH_FILE_TMP=''
     PATH_RECORD_TMP=''
