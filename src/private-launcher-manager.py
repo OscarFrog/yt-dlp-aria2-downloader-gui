@@ -1281,26 +1281,26 @@ def remove_matching_entries(
     raise_pending_shutdown()
 
 
-def temporary_token(
-    name: str,
-    prefix: str,
-    suffix: str,
-) -> str | None:
+def matches_temporary(name: str, prefix: str, suffix: str, token_re: re.Pattern[str]) -> bool:
     if not name.startswith(prefix) or not name.endswith(suffix):
-        return None
-    suffix_start = -len(suffix) if suffix else None
-    token = name[len(prefix) : suffix_start]
-    return token or None
+        return False
+    return token_re.fullmatch(name[len(prefix) : len(name) - len(suffix)]) is not None
 
 
-def matches_current_temporary(name: str, prefix: str, suffix: str) -> bool:
-    token = temporary_token(name, prefix, suffix)
-    return token is not None and CURRENT_TOKEN_RE.fullmatch(token) is not None
-
-
-def matches_legacy_temporary(name: str, prefix: str, suffix: str) -> bool:
-    token = temporary_token(name, prefix, suffix)
-    return token is not None and LEGACY_TOKEN_RE.fullmatch(token) is not None
+def remove_stale_managed_files(directory_fd: int | None, current_suffix: str) -> None:
+    """Sweep stale temporary files, then backups, beside one published file."""
+    prefix = f".{APP_ID}."
+    remove_matching_entries(
+        directory_fd,
+        lambda name: matches_temporary(name, prefix, current_suffix, CURRENT_TOKEN_RE)
+        or matches_temporary(name, prefix, ".tmp", LEGACY_TOKEN_RE),
+        allow_directories=False,
+    )
+    remove_matching_entries(
+        directory_fd,
+        lambda name: matches_temporary(name, prefix, ".backup", CURRENT_TOKEN_RE),
+        allow_directories=False,
+    )
 
 
 def remove_stale_artifacts(
@@ -1308,56 +1308,24 @@ def remove_stale_artifacts(
     launcher_fd: int | None,
     icon_fd: int | None,
 ) -> None:
-    remove_matching_entries(
-        applications_fd,
-        lambda name: matches_current_temporary(
-            name,
-            f".{APP_ID}.",
-            ".desktop",
-        )
-        or matches_legacy_temporary(name, f".{APP_ID}.", ".tmp"),
-        allow_directories=False,
-    )
-    remove_matching_entries(
-        applications_fd,
-        lambda name: matches_current_temporary(
-            name,
-            f".{APP_ID}.",
-            ".backup",
-        ),
-        allow_directories=False,
-    )
+    remove_stale_managed_files(applications_fd, ".desktop")
     remove_matching_entries(
         launcher_fd,
-        lambda name: matches_current_temporary(name, ".install.", "")
-        or matches_legacy_temporary(name, ".install.", ""),
+        lambda name: matches_temporary(name, ".install.", "", CURRENT_TOKEN_RE)
+        or matches_temporary(name, ".install.", "", LEGACY_TOKEN_RE),
         allow_directories=True,
     )
     remove_matching_entries(
         launcher_fd,
-        lambda name: matches_legacy_temporary(name, ".validate.", ".desktop"),
+        lambda name: matches_temporary(name, ".validate.", ".desktop", LEGACY_TOKEN_RE),
         allow_directories=False,
     )
     remove_matching_entries(
         launcher_fd,
-        lambda name: matches_current_temporary(name, ".launch.", ".backup"),
+        lambda name: matches_temporary(name, ".launch.", ".backup", CURRENT_TOKEN_RE),
         allow_directories=False,
     )
-    remove_matching_entries(
-        icon_fd,
-        lambda name: matches_current_temporary(name, f".{APP_ID}.", ".tmp")
-        or matches_legacy_temporary(name, f".{APP_ID}.", ".tmp"),
-        allow_directories=False,
-    )
-    remove_matching_entries(
-        icon_fd,
-        lambda name: matches_current_temporary(
-            name,
-            f".{APP_ID}.",
-            ".backup",
-        ),
-        allow_directories=False,
-    )
+    remove_stale_managed_files(icon_fd, ".tmp")
 
 
 def unlink_known_file(directory_fd: int | None, name: str, label: str) -> bool:
