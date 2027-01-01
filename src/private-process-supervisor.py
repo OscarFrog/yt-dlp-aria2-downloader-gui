@@ -251,10 +251,11 @@ def probe_owned_child() -> None:
 
         owned = True
 
-        def observe_child(options: int):
+        def observe_child(extra_options: int = 0):
+            # Always include exit and never reap. Retirement owns collection.
             nonlocal owned
             try:
-                return os.waitid(os.P_PID, pid, options | os.WNOWAIT)
+                return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | extra_options)
             except ChildProcessError:
                 # Even a non-consuming wait can report lost ownership.
                 owned = False
@@ -274,14 +275,14 @@ def probe_owned_child() -> None:
             signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
             # The probe can exit before STOP takes effect. Observe that exit
             # without reaping it and reject it instead of awaiting a later stop.
-            stopped = observe_child(os.WSTOPPED | os.WEXITED)
+            stopped = observe_child(os.WSTOPPED)
             if stopped is None or stopped.si_code != os.CLD_STOPPED:
                 raise OSError('unable to observe the supervision probe stop')
-            if observe_child(os.WEXITED | os.WNOHANG) is not None:
+            if observe_child(os.WNOHANG) is not None:
                 raise OSError('the stopped supervision probe unexpectedly exited')
             signal.pidfd_send_signal(descriptor, signal.SIGCONT)
             signal.pidfd_send_signal(descriptor, signal.SIGKILL)
-            if observe_child(os.WEXITED) is None:
+            if observe_child() is None:
                 raise OSError('unable to retain the supervision probe status')
 
 
