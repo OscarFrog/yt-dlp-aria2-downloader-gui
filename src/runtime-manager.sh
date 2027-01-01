@@ -1835,43 +1835,31 @@ bootstrap_deno_version() {
     finish_runtime_temp_registration
     checksum_file="${DENO_ASSET}.sha256sum"
 
+    # Stop at the first failure and share the cleanup below.
     if ! run_curl -o "${work}/${DENO_ASSET}" "${base_url}/${DENO_ASSET}" \
-        || ! run_curl -o "${work}/${checksum_file}" "${base_url}/${checksum_file}"; then
-        remove_runtime_temporary work || true
-        return 1
-    fi
-    if ! select_runtime_checksum "${work}/${checksum_file}" "${DENO_ASSET}" checksum_line Deno \
+        || ! run_curl -o "${work}/${checksum_file}" "${base_url}/${checksum_file}" \
+        || ! select_runtime_checksum "${work}/${checksum_file}" "${DENO_ASSET}" checksum_line Deno \
         || ! printf '%s\n' "${checksum_line}" >"${work}/CHECKSUM"; then
-        remove_runtime_temporary work || true
-        return 1
-    fi
-    if ! run_timed_in_dir "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" "${work}" \
+        : # Keep any diagnostic from the failed command.
+    elif ! run_timed_in_dir "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" "${work}" \
         sha256sum --check CHECKSUM >/dev/null \
         || ! run_timed_in_dir "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" "${work}" \
             unzip -q -- "${DENO_ASSET}" deno </dev/null; then
         error 'Deno bootstrap failed: checksum verification or extraction failed.'
-        remove_runtime_temporary work || true
-        return 1
-    fi
-    if [[ ! -f ${work}/deno || -L ${work}/deno ]]; then
+    elif [[ ! -f ${work}/deno || -L ${work}/deno ]]; then
         error 'Deno bootstrap failed: the extracted deno member is not a regular file.'
-        remove_runtime_temporary work || true
-        return 1
-    fi
-    chmod -- 0755 "${work}/deno" || {
-        remove_runtime_temporary work || true
-        return 1
-    }
-    if ! install_deno_candidate "${work}/deno" "${version}"; then
+    elif ! chmod -- 0755 "${work}/deno"; then
+        : # chmod reports its own error.
+    elif ! install_deno_candidate "${work}/deno" "${version}"; then
         error 'Deno bootstrap failed: downloaded runtime failed validation or activation.'
-        remove_runtime_temporary work || true
-        return 1
-    fi
-    if ! remove_runtime_temporary work; then
+    elif remove_runtime_temporary work; then
+        return 0
+    else
         error 'Deno installation completed but temporary cleanup failed.'
         return 1
     fi
-    return 0
+    remove_runtime_temporary work || true
+    return 1
 }
 
 bootstrap_deno() {
