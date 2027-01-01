@@ -481,24 +481,18 @@ initialize_zenity_command() {
     fi
     # Names are candidates, never availability assumptions. Prefer neutral
     # UTF-8 categories, then accept any installed locale proven by libc.
-    for candidate in C.UTF-8 C.utf8; do
-        # shellcheck disable=SC2310 # Locale availability is a checked predicate.
-        if zenity_locale_is_utf8 "${candidate}"; then
-            selected=${candidate}
-            break
-        fi
-    done
-    if [[ -z ${selected} ]]; then
-        if ! available=$(LC_ALL=C locale -a 2>/dev/null); then
-            gui_stderr 'Error: unable to enumerate installed locales for Zenity.'
-            return 69
-        fi
-        while IFS= read -r candidate; do
-            [[ -n ${candidate} ]] || continue
-            # shellcheck disable=SC2310 # Locale availability is a checked predicate.
-            if zenity_locale_is_utf8 "${candidate}"; then
+    # shellcheck disable=SC2310 # Locale availability is a checked predicate.
+    if zenity_locale_is_utf8 C.UTF-8; then
+        selected=C.UTF-8
+    elif zenity_locale_is_utf8 C.utf8; then
+        selected=C.utf8
+    elif ! available=$(LC_ALL=C locale -a 2>/dev/null); then
+        gui_stderr 'Error: unable to enumerate installed locales for Zenity.'
+        return 69
+    else
+        while [[ -z ${selected} ]] && IFS= read -r candidate; do
+            if [[ -n ${candidate} ]] && zenity_locale_is_utf8 "${candidate}"; then
                 selected=${candidate}
-                break
             fi
         done <<<"${available}"
     fi
