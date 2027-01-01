@@ -3178,39 +3178,31 @@ validate_mode_selection() {
         fi
         ARTE_PRESET=${ARTE_PRESET:-auto}
     fi
-    # A missing track option must not reopen an unfiltered extractor fallback.
-    # Preserve the ordinary CLI default of no subtitles.
-    if [[ -z ${ARTE_CATALOG}${ARTE_SELECTION}${ARTE_PRESET} ]]; then
-        case ${URL_HOST} in
-            arte.tv | *.arte.tv)
-                if [[ ${MODE} == audio ]]; then
-                    ARTE_AUDIO_ONLY=true
-                else
-                    ARTE_PRESET=auto
-                    ARTE_NO_SUBTITLES=true
-                fi
-                ;;
-            *) ;;
-        esac
-    fi
     if [[ -n ${ARTE_CATALOG}${ARTE_SELECTION}${ARTE_PRESET} ]]; then
         if [[ ${MODE} != video || ${YOUTUBE_HLS_FIREFOX} == true ]]; then
             error 'track selection requires the ordinary video profile.'
             exit 64
         fi
-        case ${URL_HOST} in
-            arte.tv | *.arte.tv) ;;
-            *)
-                error 'track selection is not supported for this site.'
-                exit 64
-                ;;
-        esac
+        if [[ ${URL_HOST} != arte.tv && ${URL_HOST} != *.arte.tv ]]; then
+            error 'track selection is not supported for this site.'
+            exit 64
+        fi
         if [[ -n ${ARTE_PRESET} && -n ${ARTE_SELECTION} ]] \
             || [[ -n ${ARTE_CATALOG} && -z ${ARTE_SELECTION} ]]; then
             error 'combine --track-catalog with --track-selection, or use one track preset.'
             exit 64
         fi
         ARTE_ENABLED=true
+    elif [[ ${URL_HOST} == arte.tv || ${URL_HOST} == *.arte.tv ]]; then
+        # A missing track option must not reopen an unfiltered extractor fallback.
+        # Preserve the ordinary CLI default of no subtitles.
+        if [[ ${MODE} == audio ]]; then
+            ARTE_AUDIO_ONLY=true
+        else
+            ARTE_PRESET=auto
+            ARTE_NO_SUBTITLES=true
+            ARTE_ENABLED=true
+        fi
     fi
 }
 
