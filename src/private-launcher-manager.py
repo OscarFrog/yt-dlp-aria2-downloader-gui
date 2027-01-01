@@ -533,6 +533,7 @@ def validate_directory_branch_identity(
     components: tuple[str, ...],
     anchored_fd: int | None,
 ) -> None:
+    branch = "/".join(components)
     try:
         current_fd = open_directory_branch(
             data_fd,
@@ -541,7 +542,6 @@ def validate_directory_branch_identity(
             create=False,
         )
     except LauncherError as exc:
-        branch = "/".join(components)
         raise reinspection_error(
             exc, f"managed launcher directory {branch}",
             f"managed launcher directory changed during the transaction: {branch}",
@@ -550,25 +550,14 @@ def validate_directory_branch_identity(
     if current_fd is None:
         if anchored_fd is None:
             return
-        raise LauncherError(
-            "managed launcher directory disappeared during the transaction: "
-            + "/".join(components)
-        )
+        raise LauncherError(f"managed launcher directory disappeared during the transaction: {branch}")
 
     with owned_descriptor(current_fd):
         if anchored_fd is None:
-            raise LauncherError(
-                "managed launcher directory appeared during the transaction: "
-                + "/".join(components)
-            )
-        validate_user_directory(
-            current_fd, child_display_path(data_home, "/".join(components))
-        )
+            raise LauncherError(f"managed launcher directory appeared during the transaction: {branch}")
+        validate_user_directory(current_fd, child_display_path(data_home, branch))
         if not os.path.samestat(os.fstat(anchored_fd), os.fstat(current_fd)):
-            raise LauncherError(
-                "managed launcher directory changed during the transaction: "
-                + "/".join(components)
-            )
+            raise LauncherError(f"managed launcher directory changed during the transaction: {branch}")
 
 
 def validate_managed_path_identities(
@@ -617,10 +606,7 @@ def read_bounded_regular_file(path: str, label: str) -> bytes:
 
         chunks: list[bytes] = []
         total = 0
-        while True:
-            chunk = os.read(descriptor, min(65536, MAX_ASSET_BYTES + 1 - total))
-            if not chunk:
-                break
+        while chunk := os.read(descriptor, min(65536, MAX_ASSET_BYTES + 1 - total)):
             chunks.append(chunk)
             total += len(chunk)
             if total > MAX_ASSET_BYTES:
@@ -636,7 +622,7 @@ def read_icon_content(path: str) -> bytes:
     except OSError as exc:
         raise LauncherError(f"unable to inspect icon source {filesystem_error_code(exc)}") from exc
 
-    if stat.S_ISLNK(source_stat.st_mode) or not stat.S_ISREG(source_stat.st_mode):
+    if not stat.S_ISREG(source_stat.st_mode):
         return EMBEDDED_ICON
     return read_bounded_regular_file(path, "icon source")
 
@@ -697,7 +683,7 @@ def quote_desktop_exec_path(value: str) -> str:
 
 
 def build_desktop_content(data_home: str) -> bytes:
-    launcher_path = child_display_path(child_display_path(data_home, APP_ID), "launch")
+    launcher_path = child_display_path(data_home, f"{APP_ID}/launch")
     if any(character in launcher_path for character in ("%", "=", "\n", "\r")):
         raise LauncherError(
             "the XDG data path cannot be represented safely in a desktop Exec key: "
@@ -1080,15 +1066,20 @@ def descriptor_mount_id(descriptor: int) -> int | None:
         return None
 
 
+def lstat_if_present(parent_fd: int, name: str) -> os.stat_result | None:
+    """Return None only for a missing name. Every other error propagates."""
+    try:
+        return os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
 def remove_nondirectory_at(parent_fd: int, name: str) -> None:
     # Staging owners clear their name after a successful publication.
     if not name:
         return
-    try:
-        entry_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return
-    if stat.S_ISDIR(entry_stat.st_mode):
+    entry_stat = lstat_if_present(parent_fd, name)
+    if entry_stat is None or stat.S_ISDIR(entry_stat.st_mode):
         return
     try:
         os.unlink(name, dir_fd=parent_fd)
@@ -1103,11 +1094,8 @@ def create_backup_link(
 ) -> str:
     if directory_fd is None:
         return ""
-    try:
-        source_stat = os.stat(
-            source_name, dir_fd=directory_fd, follow_symlinks=False
-        )
-    except FileNotFoundError:
+    source_stat = lstat_if_present(directory_fd, source_name)
+    if source_stat is None:
         return ""
     if stat.S_ISDIR(source_stat.st_mode):
         raise LauncherError(
@@ -1156,11 +1144,8 @@ def restore_published_leaf(
         # both in place. The transaction cleans the extra name in its finally block.
         return
 
-    try:
-        target_stat = os.stat(
-            target_name, dir_fd=directory_fd, follow_symlinks=False
-        )
-    except FileNotFoundError:
+    target_stat = lstat_if_present(directory_fd, target_name)
+    if target_stat is None:
         return
     if stat.S_ISDIR(target_stat.st_mode):
         raise LauncherError(
@@ -1217,11 +1202,8 @@ def remove_launcher_staging_directory(parent_fd: int, name: str) -> None:
                 if child_names:
                     if child_names != ["launch"]:
                         return
-                    try:
-                        launch_stat = os.stat(
-                            "launch", dir_fd=child_fd, follow_symlinks=False
-                        )
-                    except FileNotFoundError:
+                    launch_stat = lstat_if_present(child_fd, "launch")
+                    if launch_stat is None:
                         continue
                     if not stat.S_ISLNK(launch_stat.st_mode):
                         return
@@ -1230,9 +1212,8 @@ def remove_launcher_staging_directory(parent_fd: int, name: str) -> None:
                     except FileNotFoundError:
                         continue
 
-        try:
-            current_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-        except FileNotFoundError:
+        current_stat = lstat_if_present(parent_fd, name)
+        if current_stat is None:
             return
         if (
             not stat.S_ISDIR(current_stat.st_mode)
@@ -1269,9 +1250,8 @@ def remove_matching_entries(
         raise_pending_shutdown()
         if not predicate(name):
             continue
-        try:
-            entry_stat = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-        except FileNotFoundError:
+        entry_stat = lstat_if_present(directory_fd, name)
+        if entry_stat is None:
             continue
         if allow_directories:
             if stat.S_ISDIR(entry_stat.st_mode):
@@ -1281,26 +1261,26 @@ def remove_matching_entries(
     raise_pending_shutdown()
 
 
-def temporary_token(
-    name: str,
-    prefix: str,
-    suffix: str,
-) -> str | None:
+def matches_temporary(name: str, prefix: str, suffix: str, token_re: re.Pattern[str]) -> bool:
     if not name.startswith(prefix) or not name.endswith(suffix):
-        return None
-    suffix_start = -len(suffix) if suffix else None
-    token = name[len(prefix) : suffix_start]
-    return token or None
+        return False
+    return token_re.fullmatch(name[len(prefix) : len(name) - len(suffix)]) is not None
 
 
-def matches_current_temporary(name: str, prefix: str, suffix: str) -> bool:
-    token = temporary_token(name, prefix, suffix)
-    return token is not None and CURRENT_TOKEN_RE.fullmatch(token) is not None
-
-
-def matches_legacy_temporary(name: str, prefix: str, suffix: str) -> bool:
-    token = temporary_token(name, prefix, suffix)
-    return token is not None and LEGACY_TOKEN_RE.fullmatch(token) is not None
+def remove_stale_managed_files(directory_fd: int | None, current_suffix: str) -> None:
+    """Sweep stale temporary files, then backups, beside one published file."""
+    prefix = f".{APP_ID}."
+    remove_matching_entries(
+        directory_fd,
+        lambda name: matches_temporary(name, prefix, current_suffix, CURRENT_TOKEN_RE)
+        or matches_temporary(name, prefix, ".tmp", LEGACY_TOKEN_RE),
+        allow_directories=False,
+    )
+    remove_matching_entries(
+        directory_fd,
+        lambda name: matches_temporary(name, prefix, ".backup", CURRENT_TOKEN_RE),
+        allow_directories=False,
+    )
 
 
 def remove_stale_artifacts(
@@ -1308,65 +1288,32 @@ def remove_stale_artifacts(
     launcher_fd: int | None,
     icon_fd: int | None,
 ) -> None:
-    remove_matching_entries(
-        applications_fd,
-        lambda name: matches_current_temporary(
-            name,
-            f".{APP_ID}.",
-            ".desktop",
-        )
-        or matches_legacy_temporary(name, f".{APP_ID}.", ".tmp"),
-        allow_directories=False,
-    )
-    remove_matching_entries(
-        applications_fd,
-        lambda name: matches_current_temporary(
-            name,
-            f".{APP_ID}.",
-            ".backup",
-        ),
-        allow_directories=False,
-    )
+    remove_stale_managed_files(applications_fd, ".desktop")
     remove_matching_entries(
         launcher_fd,
-        lambda name: matches_current_temporary(name, ".install.", "")
-        or matches_legacy_temporary(name, ".install.", ""),
+        lambda name: matches_temporary(name, ".install.", "", CURRENT_TOKEN_RE)
+        or matches_temporary(name, ".install.", "", LEGACY_TOKEN_RE),
         allow_directories=True,
     )
     remove_matching_entries(
         launcher_fd,
-        lambda name: matches_legacy_temporary(name, ".validate.", ".desktop"),
+        lambda name: matches_temporary(name, ".validate.", ".desktop", LEGACY_TOKEN_RE),
         allow_directories=False,
     )
     remove_matching_entries(
         launcher_fd,
-        lambda name: matches_current_temporary(name, ".launch.", ".backup"),
+        lambda name: matches_temporary(name, ".launch.", ".backup", CURRENT_TOKEN_RE),
         allow_directories=False,
     )
-    remove_matching_entries(
-        icon_fd,
-        lambda name: matches_current_temporary(name, f".{APP_ID}.", ".tmp")
-        or matches_legacy_temporary(name, f".{APP_ID}.", ".tmp"),
-        allow_directories=False,
-    )
-    remove_matching_entries(
-        icon_fd,
-        lambda name: matches_current_temporary(
-            name,
-            f".{APP_ID}.",
-            ".backup",
-        ),
-        allow_directories=False,
-    )
+    remove_stale_managed_files(icon_fd, ".tmp")
 
 
 def unlink_known_file(directory_fd: int | None, name: str, label: str) -> bool:
     if directory_fd is None:
         return False
 
-    try:
-        entry_stat = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-    except FileNotFoundError:
+    entry_stat = lstat_if_present(directory_fd, name)
+    if entry_stat is None:
         return False
     if stat.S_ISDIR(entry_stat.st_mode):
         raise LauncherError(f"refusing to remove a directory at {label}")
@@ -1389,12 +1336,10 @@ def remove_anchored_directory_if_empty(
         return False
 
     descriptor_stat = os.fstat(directory_fd)
-    try:
-        path_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return False
+    path_stat = lstat_if_present(parent_fd, name)
     if (
-        not stat.S_ISDIR(path_stat.st_mode)
+        path_stat is None
+        or not stat.S_ISDIR(path_stat.st_mode)
         or path_stat.st_dev != descriptor_stat.st_dev
         or path_stat.st_ino != descriptor_stat.st_ino
     ):
@@ -1409,11 +1354,8 @@ def remove_anchored_directory_if_empty(
 
 
 def ensure_launcher_target_is_replaceable(launcher_fd: int, display_path: str) -> None:
-    try:
-        target_stat = os.stat("launch", dir_fd=launcher_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return
-    if not stat.S_ISLNK(target_stat.st_mode):
+    target_stat = lstat_if_present(launcher_fd, "launch")
+    if target_stat is not None and not stat.S_ISLNK(target_stat.st_mode):
         raise LauncherError(
             f"launcher path already exists and is not a symbolic link: {display_path}"
         )
@@ -1479,7 +1421,7 @@ def install_launcher(
         validate_managed_path_identities(
             data_home, data_fd, applications_fd, launcher_fd, icon_fd
         )
-        launch_path = child_display_path(child_display_path(data_home, APP_ID), "launch")
+        launch_path = child_display_path(data_home, f"{APP_ID}/launch")
         # Reject an existing conflict before changing permissions or clearing
         # stale files. Recheck the entry after the sweep as well.
         ensure_launcher_target_is_replaceable(launcher_fd, launch_path)
@@ -1529,7 +1471,7 @@ def install_launcher(
                 launcher_temporary_fd = open_child_directory(
                     launcher_fd,
                     launcher_temporary,
-                    child_display_path(child_display_path(data_home, APP_ID), launcher_temporary),
+                    child_display_path(data_home, f"{APP_ID}/{launcher_temporary}"),
                     create=False,
                 )
                 if launcher_temporary_fd is None:
@@ -1657,11 +1599,9 @@ def install_launcher(
                 )
 
     raise_pending_shutdown()
-    desktop_path = child_display_path(
-        child_display_path(data_home, "applications"), DESKTOP_NAME
-    )
+    desktop_path = child_display_path(data_home, f"applications/{DESKTOP_NAME}")
     icon_path = child_display_path(
-        child_display_path(data_home, "icons/hicolor/scalable/apps"), ICON_NAME
+        data_home, f"icons/hicolor/scalable/apps/{ICON_NAME}"
     )
     report_success(f"Launcher installed: {desktop_path}")
     report_success(f"Launcher target:    {launcher_target}")
@@ -1675,10 +1615,8 @@ def uninstall_launcher(
     *,
     after_anchor: AnchorHook | None = None,
 ) -> None:
-    desktop_path = child_display_path(
-        child_display_path(data_home, "applications"), DESKTOP_NAME
-    )
-    launch_path = child_display_path(child_display_path(data_home, APP_ID), "launch")
+    desktop_path = child_display_path(data_home, f"applications/{DESKTOP_NAME}")
+    launch_path = child_display_path(data_home, f"{APP_ID}/launch")
 
     with ExitStack() as stack:
         # Registered first so it runs after every descriptor callback, including
@@ -1757,11 +1695,7 @@ def uninstall_launcher(
                         icon_fd,
                         ICON_NAME,
                         child_display_path(
-                            child_display_path(
-                                data_home,
-                                "icons/hicolor/scalable/apps",
-                            ),
-                            ICON_NAME,
+                            data_home, f"icons/hicolor/scalable/apps/{ICON_NAME}"
                         ),
                     )
                     or launcher_removed
