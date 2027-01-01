@@ -3493,7 +3493,9 @@ The automated suite checks, among other things:
   on failure. Require a retained log in the successful control.
   Create state and settings directories under a setgid parent. Require
   mode 0700 on each directory, successful setup and unchanged parent mode.
-  Fail the state or expired log metadata read after assigning all fields.
+  Fail the first state directory stat after it prints valid metadata. Let
+  later calls succeed, even when the canonical name is identical. Separately
+  fail the expired log metadata read after it assigns all fields.
   Require the log to survive, a warning and continued startup. Verify normal
   removal of the same expired fixture without the injected failure.
   Fail each preference write separately after a partial write and require

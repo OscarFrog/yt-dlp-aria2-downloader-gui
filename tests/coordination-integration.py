@@ -1949,19 +1949,29 @@ exit 93
         actor = source.removesuffix('main "$@"\n') + r'''
 STATE_DIR=$PWD
 target=$1
-injected=false
+# Fail once after producing valid output, even for an already canonical path.
+stat() {
+    command stat "$@" || return
+    if [[ $target == state_stat && $2 == '%d:%i:%u:%a' && $4 == "$STATE_DIR" && ! -e injected ]]; then
+        : > injected
+        return 1
+    fi
+}
 read() {
     builtin read "$@" || exit 81
-    if [[ $2 == "$target" && $injected == false ]]; then
-        injected=true
-        printf 'injected\n'
+    if [[ $2 == "$target" && ! -e injected ]]; then
+        : > injected
         return 1
     fi
 }
 prune_old_logs
 printf 'continued\n'
 '''
-        for field in ('state_device', 'file_device', 'normal'):
+        for field, warning in (
+            ('state_stat', 'Warning: refusing to prune an untrusted state directory.\n'),
+            ('file_device', 'Warning: preserving an ambiguous retained log.\n'),
+            ('normal', ''),
+        ):
             with self.subTest(field=field), tempfile.TemporaryDirectory() as work:
                 log = Path(work) / 'download-old.log'
                 log.write_bytes(b'old log')
@@ -1970,15 +1980,13 @@ printf 'continued\n'
                 result = subprocess.run(['bash', '-s', '--', field], input=actor, text=True, capture_output=True,
                                         cwd=work, timeout=5)
                 self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+                self.assertEqual((result.stdout, result.stderr), ('continued\n', warning))
+                self.assertEqual((Path(work) / 'injected').is_file(), field != 'normal')
                 if field == 'normal':
-                    self.assertEqual((result.stdout, result.stderr), ('continued\n', ''))
                     self.assertFalse(log.exists())
                 else:
-                    self.assertEqual(result.stdout, 'injected\ncontinued\n')
                     self.assertTrue(log.is_file())
                     self.assertEqual(log.read_bytes(), b'old log')
-                    reason = 'untrusted state directory' if field == 'state_device' else 'ambiguous retained log'
-                    self.assertIn(reason, result.stderr)
 
     def test_gui_private_roots_do_not_select_a_sibling(self):
         source = (PROJECT / 'download-video-gui.sh').read_bytes()

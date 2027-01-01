@@ -1329,19 +1329,19 @@ wait_for_worker_exit() {
             # shellcheck disable=SC2310 # Lack of group presence alone is insufficient.
             if process_is_running "${WORKER_PID}" "${WORKER_PID_START_TIME}"; then
                 keep_tracking=true
-            elif (($? == 2)); then
-                worker_replaced=true
-            fi
-            # shellcheck disable=SC2310 # Check the possible session even after PID reuse.
-            if [[ ${keep_tracking} == false && -z ${WORKER_PGID} ]] \
-                && WORKER_PGID=${WORKER_PID} WORKER_PGID_START_TIME='' worker_group_may_be_alive; then
-                # The no-fork leader can exit before publishing its PGID.
-                # Its possible session vetoes cleanup only for this probe.
-                keep_tracking=true
-            elif [[ ${keep_tracking} == false ]]; then
-                # shellcheck disable=SC2310 # An unconfirmed child retains tracking.
-                collect_quiescent_child "${WORKER_PID}" "${worker_replaced}" \
-                    WAITED_WORKER_STATUS process_directory_is_absent || keep_tracking=true
+            else
+                (($? == 2)) && worker_replaced=true
+                # shellcheck disable=SC2310 # Check the possible session even after PID reuse.
+                if [[ -z ${WORKER_PGID} ]] \
+                    && WORKER_PGID=${WORKER_PID} WORKER_PGID_START_TIME='' worker_group_may_be_alive; then
+                    # The no-fork leader can exit before publishing its PGID.
+                    # Its possible session vetoes cleanup only for this probe.
+                    keep_tracking=true
+                else
+                    # shellcheck disable=SC2310 # An unconfirmed child retains tracking.
+                    collect_quiescent_child "${WORKER_PID}" "${worker_replaced}" \
+                        WAITED_WORKER_STATUS process_directory_is_absent || keep_tracking=true
+                fi
             fi
         fi
 
@@ -1420,22 +1420,14 @@ validate_private_state_directory() {
     local output_variable=$1
     local canonical_metadata=''
     local canonical_state=''
-    local state_device=''
-    local state_inode=''
     local state_metadata=''
-    local state_mode=''
-    local state_owner=''
 
     [[ -d ${STATE_DIR} && ! -L ${STATE_DIR} &&
         -r ${STATE_DIR} && -w ${STATE_DIR} && -x ${STATE_DIR} ]] || return 1
     [[ ! ${STATE_DIR} =~ [[:cntrl:]] ]] || return 1
     state_metadata=$(stat -c '%d:%i:%u:%a' \
         -- "${STATE_DIR}" 2>/dev/null) || return 1
-    IFS=: read -r state_device state_inode state_owner state_mode \
-        <<<"${state_metadata}" || return 1
-    [[ ${state_metadata} == "${state_device}:${state_inode}:${state_owner}:${state_mode}" &&
-        ${state_device} =~ ^[0-9]+$ && ${state_inode} =~ ^[0-9]+$ ]] || return 1
-    [[ ${state_owner} == "${EUID}" && ${state_mode} == 700 ]] || return 1
+    [[ ${state_metadata} =~ ^[0-9]+:[0-9]+:"${EUID}:700"$ ]] || return 1
     canonical_state=$(realpath -e -- "${STATE_DIR}" 2>/dev/null) || return 1
     [[ ${canonical_state} == /* && ! ${canonical_state} =~ [[:cntrl:]] &&
         -d ${canonical_state} && ! -L ${canonical_state} ]] || return 1
