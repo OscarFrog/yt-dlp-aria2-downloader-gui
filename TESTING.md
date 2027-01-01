@@ -4252,9 +4252,9 @@ After successful dialog completion without a catalogue, distinguish a
 confirmed engine failure (65) from a zero exit without output. Preserve GUI
 status 1 in both cases. Show the engine status only after collecting it.
 Veto the first group observation and require the second to recover status
-65. With both observations inconclusive, require the missing-catalogue
-diagnostic and leave collection to EXIT. Verify the final worker status,
-the progress events and the absence of a published catalogue in both cases.
+65. With both observations inconclusive, report that the catalogue could
+not be confirmed and leave collection to EXIT. Verify the final worker
+status, progress events and absence of a published catalogue in both cases.
 On a cleanup mismatch, show the expected and observed statuses and whether
 the engine recorded its refusal.
 For the delayed reader, require a wait for the registered Zenity PID after

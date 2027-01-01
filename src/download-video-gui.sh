@@ -3175,7 +3175,7 @@ wait_for_arte_catalogue() {
     elif [[ ${catalogue_ready} != true ]]; then
         # A failed liveness probe alone cannot establish exit. Only collect
         # after confirming quiescence of the worker and its group. Recheck
-        # once after a transient veto before reporting a missing catalogue.
+        # once after a transient veto before reporting an unconfirmed catalogue.
         # shellcheck disable=SC2310 # The bounded check handles failures explicitly.
         if [[ -n ${WORKER_PID} && -n ${WORKER_PGID} ]] \
             && wait_for_worker_exit 2 \
@@ -3184,7 +3184,7 @@ wait_for_arte_catalogue() {
                 "The download process exited during track analysis with status ${WAITED_WORKER_STATUS}."
             exit 1
         fi
-        show_error_with_log 'Track analysis failed' 'No track catalogue was produced. The programme may be unavailable; inspect the diagnostic log and retry.'
+        show_error_with_log 'Track analysis failed' 'The track catalogue could not be confirmed. Check the diagnostic log and try again.'
         exit 1
     fi
 }
