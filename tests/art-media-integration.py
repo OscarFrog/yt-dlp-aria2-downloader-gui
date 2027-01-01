@@ -2866,6 +2866,7 @@ prepare_arte_subtitles
             maximum = b",".join(b"x" * 94 + f"{index:02}".encode("ascii") for index in range(32))
             for record, status, code in (
                 (b"", 0, 65), (b"\n\n", 0, 65), (b"fr", 0, 65), (b"f\0r\n", 0, 65),
+                (b"fr\n\0", 0, 65),
                 (b"fr\nen\n", 0, 65), (b"fr,\n", 0, 65), (b"fr,,es\n", 0, 65),
                 (b"FR\n", 0, 65), (b"x" * 97 + b"\n", 0, 65), (b"x," * 32 + b"x\n", 0, 65),
                 (b"", 73, 73), (b"fr\n", 73, 73), (b"fr,es-2\n", 0, 98), (maximum + b"\n", 0, 98),

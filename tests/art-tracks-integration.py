@@ -2804,6 +2804,16 @@ select_arte_tracks
                 finally:
                     os.umask(previous)
 
+    def test_subtitle_languages_rejects_a_missing_entry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            expected = Path(directory) / "expected.json"
+            ARTE.write_json(expected, {"version": 1, "policy": ARTE.POLICY,
+                                       "subtitles": [{"id": "fr"}, None, {"id": "de"}]})
+            result = subprocess.run([sys.executable, "-IB", str(ROOT / "private-art-tracks.py"),
+                                     "subtitle-languages", "--expected", expected], capture_output=True, timeout=5)
+            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                             (65, b"", b"[TRACK_SELECTION] Subtitle identifiers are invalid\n"))
+
     def test_unmatched_extra_subtitle_is_not_silently_dropped(self):
         self.plan["subtitles"]["en"] = [{"url": BASE + "english.vtt", "ext": "vtt"}]
         self.assertIn("en", [item["id"] for item in self.catalogue()["subtitles"]])
