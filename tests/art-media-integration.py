@@ -2798,9 +2798,10 @@ class MediaValidationTests(unittest.TestCase):
                             f"Component directory cleanup also failed (errno {expected})."
                         ])
 
-    def test_no_subtitles_skips_workspace_acquisition_and_reference_builder(self) -> None:
-        source = (PROJECT / "download-video.sh").read_text().rsplit('\nmain "$@"', 1)[0]
-        program = r'''
+    def subtitle_engine(self) -> str:
+        source = (PROJECT / "download-video.sh").read_text(encoding="utf-8")
+        self.assertTrue(source.endswith('\nmain "$@"\n'))
+        return source.removesuffix('\nmain "$@"\n') + r'''
 PRIVATE_ARIA2_METADATA=$1/metadata
 PRIVATE_ARIA2_PLAN=plan
 OUTPUT_DIR=$1/output
@@ -2832,6 +2833,11 @@ python3() {
 ARTE_SUBTITLE_REFERENCE=stale
 reply_status=${3-}
 reply_file=$1/reply
+'''
+
+    def test_no_subtitles_skips_workspace_acquisition_and_reference_builder(self) -> None:
+        source = self.subtitle_engine()
+        program = r'''
 mkdir() { printf '%s\n' "${subtitle_languages}"; exit 98; }
 run_supervised_ytdlp() { exit 97; }
 run_supervised_command() { exit 96; }
@@ -2882,6 +2888,29 @@ prepare_arte_subtitles
                     self.assertEqual(reply.stdout, b"YTDLP_PREPARE|subtitles\n" + record if code == 98 else b"")
                     self.assertEqual(reply.stderr, b"Error: invalid subtitle language selection.\n" if code == 65 else b"")
                     self.assertFalse((Path(directory) / "metadata").exists())
+
+    def test_subtitle_acquisition_failure_stops_before_build(self) -> None:
+        program = r'''
+YT_DLP_OPTIONS=() YTDLP_BIN=acquire PROCESS_SUPERVISOR=unused ARTE_SUBTITLES_HELPER=subtitles
+run_supervised_ytdlp() { printf '%s\0' "$@"; DOWNLOAD_STATUS=23; }
+run_supervised_command() { printf 'build\0'; DOWNLOAD_STATUS=0; }
+prepare_arte_subtitles
+exit 99
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            metadata = Path(directory) / "metadata"
+            metadata.mkdir(mode=0o700)
+            (Path(directory) / "reply").write_bytes(b"fr\n")
+            result = subprocess.run(["bash", "-s", "--", directory, "-", "0"],
+                                    input=(self.subtitle_engine() + program).encode("utf-8"),
+                                    capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 23, result)
+            self.assertIn(b"Error: subtitle source acquisition failed; no video or audio was downloaded.\n", result.stderr)
+            arguments = result.stdout.removeprefix(b"YTDLP_PREPARE|subtitles\n").split(b"\0")
+            self.assertEqual([arg for arg in arguments if arg in (b"acquire", b"build")], [b"acquire"])
+            self.assertEqual([arguments[i + 1] for i, arg in enumerate(arguments) if arg == b"--ffmpeg-location"],
+                             [os.fsencode(metadata)])
+            self.assertNotIn(b"--no-warnings", arguments)
 
     def test_track_cli_modes_are_independent_and_reject_conflicting_intent(self) -> None:
         source = (PROJECT / "download-video.sh").read_text().rsplit('\nmain "$@"', 1)[0]

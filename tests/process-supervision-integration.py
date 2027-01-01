@@ -7594,6 +7594,12 @@ os._exit(0)
         source = self.source_without_main('download-video.sh')
         read_site = '        line = request.readline()\n'
         self.assertEqual(source.count(read_site), 1)
+        end_site = '\nPY_PRIVATE_REQUEST\n'
+        self.assertEqual(source.count(end_site), 1)
+        late_failure = '''
+with open("reached", "wb") as receipt:
+    receipt.write(record)
+raise SystemExit(1)'''
         request = self.root / 'request'
         replacement = self.root / 'replacement'
         proof = self.root / 'reached'
@@ -7617,6 +7623,7 @@ os._exit(0)
             ('switched', url + b'\n', switch, url, b'switched'),
             ('read failure', url + b'\n', interrupted, None, url[:24]),
             ('short', url + b'\n', shortened, None, b'short'),
+            ('late failure', url + b'\n', late_failure, None, url + b'\x1f'),
             ('two lines', url + b'\n\n', '', None, None),
         ):
             with self.subTest(case=name):
@@ -7625,7 +7632,8 @@ os._exit(0)
                 request.chmod(0o600)
                 replacement.write_bytes(b'https://fixture.invalid/replacement\n')
                 replacement.chmod(0o644)
-                script = source.replace(read_site, hook + read_site) + suffix
+                site = end_site if name == 'late failure' else read_site
+                script = source.replace(site, hook + site) + suffix
                 result = subprocess.run(['bash', '-s'], input=script.encode(), cwd=self.root,
                                         env=dict(PATH=os.defpath, HOME=str(self.root)), capture_output=True, timeout=10)
                 if marker is not None:

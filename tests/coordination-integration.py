@@ -23,7 +23,7 @@ import time
 import unittest
 from contextlib import ExitStack, nullcontext, redirect_stderr
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest import mock
 
 
@@ -203,6 +203,14 @@ run_supervised_ytdlp() {
 }
 run_final_ytdlp_transfer
 '''
+
+
+def load_plan_module(name: str) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(name, HELPER)
+    assert spec is not None and spec.loader is not None
+    plan = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(plan)
+    return plan
 
 
 def gui_dialog_functions():
@@ -706,7 +714,13 @@ main "$@"
         self.assertTrue(engine.endswith('main "$@"\n'))
         actor = engine.removesuffix('main "$@"\n') + r'''
 cleanup() { :; }
-run_supervised_ytdlp() { DOWNLOAD_STATUS=0; }
+run_supervised_ytdlp() {
+    if [[ $phase == check-native-final ]]; then
+        printf '%s\0' "$@"
+        exit 0
+    fi
+    DOWNLOAD_STATUS=0
+}
 python3() {
     test "$1 $2 $3 $4" = "-I -B helper $phase" || return 92
     printf 'injected %s\n' "$phase" >&2
@@ -805,6 +819,7 @@ main "$@"
             ('build', '<END-ERROR>', 65, 'unable to build'),
             ('build', '<COLLISION>', 1, 'destination already exists'),
             ('build', 'owned 1:2 3:4\n.\n', 65, 'invalid ownership receipt'),
+            ('build', 'owned 1:2 3:4\nextra\n.', 65, 'invalid ownership receipt'),
             ('classify', 'transport=DIRECT\ntransfer_count=1\n', 65, 'an invalid transport'),
             ('classify', 'transport=\ntransport=direct\ntransfer_count=1\n', 65, 'an invalid transport'),
             ('classify', 'transport=native\ntransfer_count=1\ntransport=direct\n', 65, 'duplicate transports'),
@@ -846,6 +861,30 @@ main "$@"
                     self.assertIn(diagnostic, result.stderr)
                 else:
                     self.assertEqual(result.stderr, marker)
+
+        # Collation ranges can include non-ASCII digits in a language locale.
+        locales = subprocess.check_output(['locale', '-a'], env=dict(os.environ, LC_ALL='C'), text=True).splitlines()
+        for language in ('C', 'fr_FR.utf8'):
+            if language not in locales:
+                with self.subTest(language=language):
+                    self.skipTest(f'{language} collation is unavailable')
+                continue
+            for command, payload, output, error in (
+                ('classify', 'transport=direct\ntransfer_count=12\n', 'direct 12\n', ''),
+                ('classify', 'transport=direct\ntransfer_count=1٢\n', '',
+                 'the private transfer classifier returned an invalid transfer count.'),
+                ('check-native-final', '/destination/audio.m4a\n',
+                 'unused\0--output\0/destination/audio.m4a\0--format\0(ba/b)[ext=m4a]\0'
+                 '--load-info-json\0/transfer-plan.json\0', ''),
+                ('check-native-final', '/destination/audio.m٤a\n', '', 'unable to validate the native audio extension.'),
+            ):
+                with self.subTest(language=language, command=command, payload=payload):
+                    result = subprocess.run(['bash', '-O', 'nocasematch', '-s', '--', command, payload],
+                                            input=actor.encode(), env=dict(os.environ, LC_ALL=language),
+                                            capture_output=True, timeout=5)
+                    diagnostic = f'injected {command}\n' + (f'Error: {error}\n' if error else '')
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (65 if error else 0, output.encode(), diagnostic.encode()))
 
     def test_url_whitespace_and_controls_are_locale_independent(self):
         """Keep the supplied URL private and verify what reaches the next step."""
@@ -1116,11 +1155,13 @@ exit "$code"
             valid.mkdir()
             for name in ('folder', 'folder\n', 'folder\nprofile=video', 'folder\r'):
                 (root / name).mkdir()
-            (root / 'valid').symlink_to(valid)
+            # Keep the destination valid to isolate the check before resolving a link.
+            for link in ('valid', 'valid\n', 'valid\r'):
+                (root / link).symlink_to(valid)
             (root / 'alias').symlink_to('folder\n')
             (root / 'record').symlink_to('folder\nprofile=video')
             (root / 'carriage').symlink_to('folder\r')
-            for name in ('valid', 'folder\n', 'alias', 'record', 'carriage'):
+            for name in ('valid', 'valid\n', 'valid\r', 'folder\n', 'alias', 'record', 'carriage'):
                 with self.subTest(name=name, entry='engine'):
                     result = subprocess.run(['bash', '-s', '--', name], input=cli.encode(), cwd=root,
                                             capture_output=True, timeout=5)
@@ -3605,6 +3646,8 @@ exit 86
                 ('-x=FixtureValue42', b'unknown option: -x'),
                 ('--unknown=FixtureValue42', b'unknown option: --unknown'),
                 ('-x/FixtureValue42', b'unknown option'),
+                ('-o/a/FixtureValue42', b'unknown option'),
+                ('--=FixtureValue42', b'unknown option: --'),
                 ('-x', b'unknown option: -x'),
                 ('--unknown', b'unknown option: --unknown')):
             with self.subTest(argument=argument):
@@ -4572,10 +4615,7 @@ exit 91
                 self.assertEqual(retained.read_bytes(), b'remux')
 
     def setUp(self):
-        spec = importlib.util.spec_from_file_location('workspace_cleanup_helper', HELPER)
-        assert spec is not None and spec.loader is not None
-        self.helper = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.helper)
+        self.helper = load_plan_module('workspace_cleanup_helper')
 
     def test_workspace_requires_a_child_name_before_opening_the_parent(self):
         """A syntactically valid identity cannot supply a missing child name."""
@@ -4733,10 +4773,7 @@ exit 91
 
 class CheckpointVersionTests(unittest.TestCase):
     def test_positive_resume_authority_requires_a_known_json_integer_version(self):
-        spec = importlib.util.spec_from_file_location('checkpoint_version_plan', HELPER)
-        assert spec is not None and spec.loader is not None
-        plan = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(plan)
+        plan = load_plan_module('checkpoint_version_plan')
         token = {'provider': 'linux-file-handle', 'schema': 1, 'type': 1, 'handle': '01'}
         snapshot = {'film.webm.part': [7, 9, 1, 20, 21]}
         family_key = 'a' * 64
@@ -4786,6 +4823,19 @@ class CheckpointVersionTests(unittest.TestCase):
                     write.assert_not_called()
             self.assertEqual({path: json.dumps(value, sort_keys=True) for path, value in records.items()}, before)
 
+        # A repeated registry must not duplicate writes or hide the next root.
+        with self.subTest(case='repeated registry'), mock.patch.object(
+                args, 'registry', [str(roots[0]), str(roots[0]), str(roots[1])]):
+            examine({roots[1] / name: current}, 'admit')
+
+        with self.subTest(case='listed checkpoint disappeared'), tempfile.TemporaryDirectory() as folder:
+            registry = Path(folder)
+            record = registry / name
+            self.assertEqual(plan.read_resource_record(record), {})
+            with (mock.patch.object(plan.os, 'listdir', return_value=[name]),
+                  self.assertRaisesRegex(plan.PlanError, 'resource ownership inventory changed during admission')):
+                plan.check_reservation_inventory(state, [(registry, record)], token)
+
         for key, model, accepted in ((legacy_name, legacy, (1, 2)), (name, current, (2,))):
             for wire in ('{}', '{"version":null}', '{"version":false}', '{"version":true}',
                          '{"version":1.0}', '{"version":2.0}', '{"version":"2"}', '{"version":3}'):
@@ -4811,6 +4861,11 @@ class CheckpointVersionTests(unittest.TestCase):
                               ('schema type', {'incarnation': dict(token, schema=True)})):
             with self.subTest(version=2, shape=shape):
                 examine({roots[0] / name: {**current, **fields}}, 'ambiguous')
+        with self.subTest(shape='mtime before 1970'), mock.patch.dict(
+                snapshot, {'film.webm.part': [7, 9, 1, -20, 21]}):
+            examine({roots[0] / name: dict(current, owned=snapshot.copy())}, 'admit')
+            changed = {'film.webm.part': [7, 9, 1, -19, 21]}
+            examine({roots[0] / name: dict(current, owned=changed)}, 'ambiguous')
         for size in (True, 1.0):
             malformed = {'film.webm.part': [7, 9, size, 20, 21]}
             for key, model in ((legacy_name, legacy), (name, current)):
@@ -4866,6 +4921,11 @@ class CheckpointVersionTests(unittest.TestCase):
                              ('incarnation', older['incarnation'])):
             with self.subTest(active_mismatch=field):
                 examine({roots[0] / name: current, roots[1] / name: {**active, field: value}}, 'active')
+        # Only the inventory sees a reservation under another name.
+        for family, outcome in (('film.part2', 'active'), ('film2', 'admit')):
+            with self.subTest(reserved_family=family):
+                other = dict(active, family=family)
+                examine({roots[0] / name: current, roots[1] / 'other.resume.json': other}, outcome)
         # A new observation alone cannot prove that an active owner belongs to an older directory.
         changed = older['incarnation']
         with mock.patch.dict(state, incarnation=None, binding=legacy['binding']):
@@ -4903,6 +4963,53 @@ class CoordinationTests(unittest.TestCase):
                         HOME=str(self.root / 'home'), XDG_RUNTIME_DIR=str(self.root / 'runtime'),
                         PYTHONDONTWRITEBYTECODE='1', YTDLP_ARIA2_SUPERVISED_SESSION='false')
         self.actors = []
+
+    def test_invalid_utf8_keeps_the_stream_close_error_on_the_cause(self):
+        plan = load_plan_module('plan_json')
+        path = self.root / 'invalid.json'
+        path.write_bytes(b'\xff')
+        path.chmod(0o600)
+        close_error = OSError(errno.EIO, 'injected stream close')
+        opened = os.fdopen
+
+        def faulty_reader(*args, **kwargs):
+            stream = opened(*args, **kwargs)
+            close = stream.close
+
+            def fail_close():
+                close()
+                raise close_error
+
+            stream.close = fail_close
+            return stream
+
+        with mock.patch.object(os, 'fdopen', faulty_reader), self.assertRaises(plan.PlanError) as caught:
+            plan.read_json(path, 'fixture')
+        error = caught.exception
+        self.assertEqual((error.diagnostic_id, error.errno_number), ('PLAN_INVALID', None))
+        self.assertIsInstance(error.__cause__, UnicodeDecodeError)
+        self.assertEqual(error.__cause__.__notes__, ['Private JSON stream close also failed (errno 5).'])
+
+    def test_ordinary_replay_preserves_an_escaped_surrogate(self):
+        plan = self.root / 'plan.json'
+        request = self.root / 'request'
+        state = self.root / 'resources.json'
+        request.write_bytes(b'https://example.invalid/video\n')
+        request.chmod(0o600)
+        selected = {'filename': str(self.output / 'film.webm'), 'protocol': 'http',
+                    'url': 'https://example.invalid/stream'}
+        description = 'cut emoji \ud83d'
+        plan.write_bytes(json.dumps({'description': description, 'requested_downloads': [selected]}).encode())
+        plan.chmod(0o600)
+        info = self.output.stat()
+        result = self.helper('resource-plan', '--plan', plan, '--state', state, '--url-file', request,
+                             '--output-dir', self.output, '--final-output-dir', self.output, '--mode', 'video',
+                             '--final-output-identity', f'{info.st_dev}:{info.st_ino}')
+        self.assertEqual(result.stderr, b'')
+        self.assertRegex(result.stdout, rb'^exclusive [a-f0-9]{64}\n\Z')
+        replay = json.loads((self.root / 'transfer-plan.json').read_text(encoding='utf-8'))
+        self.assertEqual(replay['description'], description)
+        self.assertEqual(json.loads(state.read_text(encoding='utf-8'))['final_name'], 'film.mkv')
 
     def test_replay_creation_and_output_failure_keep_distinct_owners(self):
         prefix, entry, _ = ACTOR.partition('\nacquire_resource_reservations\n')
@@ -6195,6 +6302,29 @@ read() {
         self.assertEqual(partial.read_bytes(), b'owned synthetic partial')
         self.finish(resumed, release=True)
 
+        # A second cleanup of the same transaction cannot adopt a later edit.
+        before = {path: path.read_bytes() for path in self.checkpoints()}
+        self.assertEqual(len(before), 2)
+        for data in before.values():
+            saved = json.loads(data)
+            self.assertIs(saved['active'], False)
+            self.assertIsNotNone(saved['binding'])
+            self.assertEqual(saved['transaction'], resumed['state']['transaction'])
+            self.assertEqual(saved['owned'], resumed['state']['owned'])
+        partial.write_bytes(b'other writer')
+        state = self.root / 'saved-state.json'
+        state.write_text(json.dumps(resumed['state']))
+        state.chmod(0o600)
+        command = ('resource-state', '--state', state, '--registry', self.registries[0],
+                   '--registry', self.registries[1], '--action')
+        self.helper(*command, 'save')
+        with self.subTest(check='passive checkpoints'):
+            self.assertEqual({path: path.read_bytes() for path in self.checkpoints()}, before)
+        state.write_text(json.dumps(dict(resumed['state'], transaction='f' * 64, owned={})))
+        refused = self.helper(*command, 'admit', expected=1)
+        self.assertIn(b'not an authorized resume', refused.stderr)
+        self.assertEqual(partial.read_bytes(), b'other writer')
+
     def test_foreign_transaction_cleanup_cannot_passivate_any_owner(self):
         owner = self.admitted(self.launch())
         records = self.checkpoints()
@@ -7011,10 +7141,7 @@ exit 7
         primary_before = snapshot(primary)
         # A second failure must neither replace the first nor erase its
         # original cause. The collision note proves the other root was tried.
-        spec = importlib.util.spec_from_file_location('checkpoint_save_plan', HELPER)
-        assert spec is not None and spec.loader is not None
-        plan = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(plan)
+        plan = load_plan_module('checkpoint_save_plan')
         missing = self.root / 'missing-registry'
         args = SimpleNamespace(action='save', state=str(owner['state_path']),
                                registry=[str(missing), str(self.registries[1])])
@@ -7071,6 +7198,18 @@ exit 7
         publish.assert_called_once()
         self.assertEqual(publish.call_args.args[0], primary)
         self.assertEqual({path: snapshot(path) for path in self.checkpoints()}, before)
+
+        # A missing publication takes precedence over a later write failure.
+        completed = self.output / owner['state']['final_name']
+        missing_media = SimpleNamespace(**vars(args), completed_path=str(completed))
+        with (mock.patch.object(plan, 'replace_private_json',
+                                side_effect=[OSError(errno.ENOSPC, 'fixture write failure'), None]) as publish,
+              self.assertRaisesRegex(plan.PlanError, 'completed media disappeared before checkpoint')):
+            plan.resource_state(missing_media)
+        first_write, second_write = publish.call_args_list
+        self.assertEqual((first_write.args[0], second_write.args[0]), (primary, second))
+        self.assertIs(second_write.args[1]['active'], False)
+        self.assertIsNone(second_write.args[1]['binding'])
 
         failed_save = self.helper('resource-state', '--state', str(owner['state_path']), '--action', 'save',
                                   '--registry', str(self.registries[0]), '--registry', str(self.registries[1]),
