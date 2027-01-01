@@ -2165,50 +2165,30 @@ remove_active_private_aria2_sensitive_metadata() {
     # creation, or a name reused after its registered file was removed.
     [[ -n ${PRIVATE_ARIA2_INPUT_IDENTITY} ]] || unowned_paths+=("${PRIVATE_ARIA2_METADATA}/aria2.input")
     [[ -n ${PRIVATE_ARIA2_MANIFEST_IDENTITY} ]] || unowned_paths+=("${PRIVATE_ARIA2_METADATA}/manifest.json")
-
-    # shellcheck disable=SC2310 # Cleanup aggregates every removal failure.
-    remove_recorded_private_aria2_sensitive_file \
-        "${PRIVATE_ARIA2_METADATA}/plan.json" "${PRIVATE_ARIA2_PLAN_IDENTITY}" \
-        || removal_status=1
-    if [[ -n ${ARTE_PLAN_IDENTITY} ]]; then
-        # shellcheck disable=SC2310 # A replacement must veto the recursive sweep.
-        remove_recorded_private_aria2_sensitive_file \
-            "${PRIVATE_ARIA2_METADATA}/arte-plan.json" "${ARTE_PLAN_IDENTITY}" \
-            || removal_status=1
-    else
-        # Atomic creation can fail because this name already belongs to someone else.
-        unowned_paths+=("${PRIVATE_ARIA2_METADATA}/arte-plan.json")
-    fi
-    if [[ -n ${PRIVATE_ARIA2_REPLAY_IDENTITY} ]]; then
-        # shellcheck disable=SC2310 # Keep cleaning independent secrets after a mismatch.
-        remove_recorded_private_aria2_sensitive_file \
-            "${PRIVATE_ARIA2_METADATA}/transfer-plan.json" "${PRIVATE_ARIA2_REPLAY_IDENTITY}" \
-            || removal_status=1
-    else
-        unowned_paths+=("${PRIVATE_ARIA2_METADATA}/transfer-plan.json")
-    fi
-    # A failed exclusive create cannot grant ownership to the EXIT sweep.
-    if [[ -n ${PUBLICATION_RECORD_IDENTITY} ]]; then
-        # shellcheck disable=SC2310 # A replaced receipt vetoes the workspace sweep.
-        remove_recorded_private_aria2_sensitive_file \
-            "${PRIVATE_ARIA2_METADATA}/published-path" "${PUBLICATION_RECORD_IDENTITY}" \
-            || removal_status=1
-    else
-        unowned_paths+=("${PRIVATE_ARIA2_METADATA}/published-path")
-    fi
+    [[ -n ${ARTE_PLAN_IDENTITY} ]] || unowned_paths+=("${PRIVATE_ARIA2_METADATA}/arte-plan.json")
+    [[ -n ${PRIVATE_ARIA2_REPLAY_IDENTITY} ]] || unowned_paths+=("${PRIVATE_ARIA2_METADATA}/transfer-plan.json")
+    [[ -n ${PUBLICATION_RECORD_IDENTITY} ]] || unowned_paths+=("${PRIVATE_ARIA2_METADATA}/published-path")
     [[ -n ${RESOURCE_STATE_FILE} ]] || unowned_paths+=("${PRIVATE_ARIA2_METADATA}/resources.json")
-    # shellcheck disable=SC2310 # Cleanup aggregates every removal failure.
-    remove_recorded_private_aria2_sensitive_file \
-        "${PRIVATE_ARIA2_COOKIE_JAR}" "${PRIVATE_ARIA2_COOKIE_JAR_IDENTITY}" \
-        || removal_status=1
-    # shellcheck disable=SC2310 # Cleanup aggregates every removal failure.
-    remove_recorded_private_aria2_sensitive_file \
-        "${PRIVATE_ARIA2_INPUT}" "${PRIVATE_ARIA2_INPUT_IDENTITY}" \
-        || removal_status=1
-    # shellcheck disable=SC2310 # Cleanup aggregates every removal failure.
-    remove_recorded_private_aria2_sensitive_file \
-        "${PRIVATE_ARIA2_MANIFEST}" "${PRIVATE_ARIA2_MANIFEST_IDENTITY}" \
-        || removal_status=1
+
+    # Each path is followed by its recorded identity. An empty identity
+    # never authorizes removal, and a mismatch must not skip later files.
+    local -a recorded_files=(
+        "${PRIVATE_ARIA2_METADATA}/plan.json" "${PRIVATE_ARIA2_PLAN_IDENTITY}"
+        "${PRIVATE_ARIA2_METADATA}/arte-plan.json" "${ARTE_PLAN_IDENTITY}"
+        "${PRIVATE_ARIA2_METADATA}/transfer-plan.json" "${PRIVATE_ARIA2_REPLAY_IDENTITY}"
+        "${PRIVATE_ARIA2_METADATA}/published-path" "${PUBLICATION_RECORD_IDENTITY}"
+        "${PRIVATE_ARIA2_COOKIE_JAR}" "${PRIVATE_ARIA2_COOKIE_JAR_IDENTITY}"
+        "${PRIVATE_ARIA2_INPUT}" "${PRIVATE_ARIA2_INPUT_IDENTITY}"
+        "${PRIVATE_ARIA2_MANIFEST}" "${PRIVATE_ARIA2_MANIFEST_IDENTITY}"
+    ) || return 1
+    local record_index || return 1
+    for ((record_index = 0; record_index < ${#recorded_files[@]}; record_index += 2)); do
+        # shellcheck disable=SC2310 # Cleanup aggregates every removal failure.
+        remove_recorded_private_aria2_sensitive_file \
+            "${recorded_files[record_index]}" "${recorded_files[record_index + 1]}" \
+            || removal_status=1
+    done
+
     # Creation precedes identity recording by a few commands. Remove only the
     # unrecorded names through the ownership marker fallback; an identity-bound
     # file that changed must stay preserved as ambiguous external state.
