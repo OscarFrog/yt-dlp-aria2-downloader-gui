@@ -2611,6 +2611,11 @@ assert_isolated_mock_transfer() {
     assert_ytdlp_option_value "${media_arguments}" '--fixup' 'force' "${scenario} media pass repair policy"
     assert_array_contains "${media_arguments}" '--embed-metadata' "${scenario} media pass metadata"
     assert_array_contains "${media_arguments}" '--print-to-file' "${scenario} media pass result record"
+
+    local -n media_argv=${media_arguments}
+    printf '%s\0' "${isolated_arguments[@]}" "${media_argv[@]}" \
+        | python3 -IB "${BASH_SOURCE[0]%/*}/mock-ytdlp-options.py" \
+            --isolated-reporting "${#isolated_arguments[@]}" "${#media_argv[@]}" || exit "$?"
 }
 
 test_mock_engine_network_failures() {

@@ -187,13 +187,29 @@ def matches(option: bytes, expected: bytes, rank: int, argv: list[bytes]) -> boo
     return bool(entries) and entries[-1] == expected
 
 
+def isolated_reporting(argv: list[bytes], isolated: int, media: int) -> bool:
+    """Check all print phases on both sides of the isolated transfer boundary."""
+    if isolated < 1 or media < 1 or isolated + media != len(argv):
+        raise ValueError
+    phases = []
+    for args in (argv[:isolated], argv[isolated:]):
+        phases.append([phased(name, values[0])[0] for name, values in option_records(args) if name == b"--print"])
+    return phases == [[b"before_dl"], [b"post_process"]]
+
+
 def main() -> int:
     try:
-        option, expected, raw_rank = map(os.fsencode, sys.argv[1:])
+        option, first, second = map(os.fsencode, sys.argv[1:])
         capture = sys.stdin.buffer.read()
         if not capture.endswith(b"\0"):
             return 2
-        return 0 if matches(option, expected, int(raw_rank), capture[:-1].split(b"\0")) else 1
+        argv = capture[:-1].split(b"\0")
+        if option == b"--isolated-reporting":
+            if not isolated_reporting(argv, int(first), int(second)):
+                print("FAIL: unexpected yt-dlp print phases across isolated and media passes", file=sys.stderr)
+                return 1
+            return 0
+        return 0 if matches(option, first, int(second), argv) else 1
     except (OSError, ValueError):
         return 2
 

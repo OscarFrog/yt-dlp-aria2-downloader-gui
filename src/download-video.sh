@@ -4310,7 +4310,7 @@ configure_download_reporting() {
             # stdout with a constant, without changing the multitrack route's
             # quiet mode or injecting a media field or synthetic percentage.
             if [[ ${PRIVATE_TRANSPORT} == isolated ]]; then
-                # A second plan record would restart the displayed components.
+                # Both passes receive YT_DLP_OPTIONS. Announce the plan only on the first pass.
                 YT_DLP_ISOLATED_OPTIONS+=(--print "${plan_record}")
             else
                 YT_DLP_OPTIONS+=(--print "${plan_record}")
