@@ -1027,7 +1027,6 @@ capture_aria2_reply() {
         private-root | coordination-roots | classify | check-native-final | media-local-safe) reply_suffix=$'\n.' ;;
         *) return 2 ;;
     esac
-    local -a statuses=()
     reply_bytes=$(
         set -o pipefail
         {
@@ -1042,11 +1041,12 @@ capture_aria2_reply() {
             fi
             printf '%s' "${reply_bytes}" || exit 65
         ) || {
-            statuses=("${PIPESTATUS[@]}")
+            # Read both in one command: the next command replaces PIPESTATUS.
+            local producer_status=${PIPESTATUS[0]:-65} reader_status=${PIPESTATUS[1]:-65}
             # A malformed response must not hide an explicit helper error.
             # A rejecting reader can itself break the producer's pipe.
-            if ((statuses[0] != 0 && (statuses[0] != 141 || statuses[1] == 0))); then
-                exit "${statuses[0]}"
+            if ((producer_status != 0 && (producer_status != 141 || reader_status == 0))); then
+                exit "${producer_status}"
             fi
             exit 65
         }
@@ -1766,9 +1766,10 @@ run_supervised_command() {
             --default-signal=TERM \
             bash -c '
             set -euo pipefail
-            # BASH_ENV can re-enable noglob in this fresh sentinel shell.
+            # BASH_ENV can re-enable noglob or monitor in this fresh sentinel shell.
             # Expand the process and thread inventories before testing them.
-            set +f
+            # Wait for the final command status even after a suspension.
+            set +fm
             [[ -z ${GLOBIGNORE-} ]] || unset GLOBIGNORE
             pgid_file=$1
             shift
@@ -2069,7 +2070,7 @@ PY_YTDLP_DIAGNOSTICS
     # The quoted program is intentionally evaluated by the supervised shell.
     # shellcheck disable=SC2016
     run_supervised_command bash -c '
-        set +e -o pipefail # Always collect PIPESTATUS, even with inherited errexit.
+        set +em -o pipefail # Wait for all final statuses despite inherited shell options.
         trap ":" HUP INT TERM
         diagnostic_filter=$1
         shift
@@ -2080,11 +2081,10 @@ PY_YTDLP_DIAGNOSTICS
             # Ignore group cancellation until producer and descendants close
             # stderr, avoiding SIGPIPE in the producer cancellation handler.
             trap "" HUP INT TERM
-            exec python3 -I -S -u -c "$diagnostic_filter" 2>/dev/null
+            exec python3 -I -S -u -c "${diagnostic_filter}" 2>/dev/null
         ) >&2
-        pipeline_statuses=("${PIPESTATUS[@]}")
-        producer_status=${pipeline_statuses[0]:-125}
-        redactor_status=${pipeline_statuses[1]:-125}
+        # Read both statuses together before another command replaces PIPESTATUS.
+        producer_status=${PIPESTATUS[0]:-125} redactor_status=${PIPESTATUS[1]:-125}
         exec 3>&-
         if ((redactor_status != 0)); then
             (printf "%s\n" "[YTDLP_DIAGNOSTIC_FILTER_FAILED] Cannot safely process yt-dlp diagnostics." >&2) || :
@@ -4289,7 +4289,7 @@ execute_selected_transport() {
         # Redact every HTTP(S) token from aria2 diagnostics.
         # shellcheck disable=SC2016 # Expanded by the intentionally nested shell.
         run_supervised_command bash -c '
-            set +e -o pipefail # Always collect PIPESTATUS, even with inherited errexit.
+            set +em -o pipefail # Wait for all final statuses despite inherited shell options.
             trap ":" HUP INT TERM
             # Keep both filters alive during cooperative cancellation so the
             # producer can finish its signal handler without a broken pipe.
@@ -4302,19 +4302,11 @@ execute_selected_transport() {
                     trap "" HUP INT TERM
                 LC_ALL=C exec sed -u -E "s#https?://[^[:space:]]+#[REDACTED_URL]#gI"
                 )
-            pipeline_statuses=("${PIPESTATUS[@]}")
-            producer_status=${pipeline_statuses[0]:-125}
-            normalizer_status=${pipeline_statuses[1]:-125}
-            redactor_status=${pipeline_statuses[2]:-125}
-            # Diagnostic normalization/redaction failures remain fatal;
-            # otherwise preserve the exact aria2c result.
-            if ((redactor_status != 0)); then
-                exit "${redactor_status}"
-            fi
-            if ((normalizer_status != 0)); then
-                exit "${normalizer_status}"
-            fi
-            exit "${producer_status}"
+            # pipefail prioritizes the last failing filter over the producer.
+            # Capture both values together before another command replaces them.
+            pipeline_status=$? status_count=${#PIPESTATUS[@]}
+            ((status_count == 3)) || exit 125
+            exit "${pipeline_status}"
         ' bash \
             aria2c \
             --input-file="${PRIVATE_ARIA2_INPUT}" \

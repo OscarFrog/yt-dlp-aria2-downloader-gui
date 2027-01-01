@@ -893,7 +893,10 @@ group, session and any expected parent before returning the start time.
 
 Each caller validates its own group ID and owns its traps, grace periods and
 cleanup decisions. The CLI sentinel runs in a separate shell and keeps its
-own thread check.
+own thread check. A Bash startup file can enable job control again in that
+shell. The sentinel disables it before launch so the command stays in its
+process group and a stop followed by a resume cannot replace the final
+exit status.
 The engine, GUI and owning runtime manager save the incoming exit status
 and ignore HUP, INT and TERM before disarming EXIT. A later request at
 that boundary cannot skip worker retirement or lock release. During
@@ -1472,10 +1475,19 @@ preserving JSON, results and progress. The pipeline captures `PIPESTATUS`
 immediately, prioritizes filter failure and otherwise preserves the producer's
 status. The unbuffered writer requires the full diagnostic byte count before
 flushing and accounting for a message. A short or missing count fails the
-filter even if the producer succeeded. Both diagnostic pipeline shells
-disable inherited `errexit` so they can
-inspect every status. The GUI and engine enable pathname expansion for procfs
-inventories, including the sentinel launched with exported `SHELLOPTS`.
+filter even if the producer succeeded.
+
+Both diagnostic pipeline shells disable job control and `errexit` so they
+can wait for every stage and inspect the final statuses. Each last filter
+runs in an explicit subshell so its `exec` cannot replace the shell that
+collects the statuses, even with `lastpipe` enabled.
+The aria2c shell captures the `pipefail` result and the number of
+entries in `PIPESTATUS` in one command. It exits with 125 unless all three
+statuses are present. Otherwise the rightmost failure wins, so a filter
+failure takes precedence over the aria2c result.
+
+The GUI and engine enable pathname expansion for procfs inventories, including
+the sentinel launched with exported `SHELLOPTS`.
 Local phase/status diagnostics and GUI log viewing remain available.
 This boundary covers stderr from supervised yt-dlp calls; it does not sanitize
 structured stdout, personal titles or local paths elsewhere in the application.
@@ -2522,7 +2534,8 @@ deferred while each temporary is created and registered and until each
 bounded probe has finished removing its capture. The manager invokes the
 probe directly and receives text by variable name. Each pipeline stage
 closes its inherited lock descriptor and replaces itself with the timed
-supervisor or the byte limiter. The manager disables Bash `lastpipe` so
+supervisor or the byte limiter. The manager disables job control so its
+supervisors stay in its process group. It also disables Bash `lastpipe` so
 both stages have separate processes. A writer that leaves the supervised
 session can still hold the pipe open after the producer exits. The reader
 resets and unblocks SIGALRM, arms its own real-time timer and replaces

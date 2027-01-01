@@ -1370,6 +1370,10 @@ Set `GLOBIGNORE='*'` before each entry point. Exercise the standalone
 sentinel with a Bash startup file that enables `noglob` and `noclobber`
 and sets the same ignore list. A successful child must still finish
 without a literal procfs pattern keeping the sentinel alive.
+Use `BASH_ENV` to enable job control in each new Bash. Count two startup
+markers for the standalone command and three for each diagnostic pipeline.
+Require the probe to share its immediate parent's process group and return
+23 through the supervisor. A missing startup marker must fail the test.
 With inherited `noclobber`, verify the engine normalizes an existing result
 record and the GUI reopens its private log without losing the worker status.
 For each entry point, admit a synthetic request with an inherited exported
