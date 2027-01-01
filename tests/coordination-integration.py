@@ -905,6 +905,7 @@ show_error() {
     case $1 in
         'The URL must not contain line breaks.') echo break ;;
         'The URL must start with http:// or https://.'*) echo syntax ;;
+        'URLs containing user information are not accepted.') echo authority ;;
         *) exit 83 ;;
     esac
 }
@@ -934,8 +935,12 @@ echo accepted
         control = 'the URL must not contain control characters.'
         line_break = 'the URL must not contain line breaks.'
         expected = 'https://media.invalid/été%20x'
+        locales = subprocess.check_output(['locale', '-a'], timeout=5).splitlines()
         for name, value, gui_status, message, cli_message in (
             ('ordinary', expected, 0, 'accepted', ''),
+            # In Big5 the last byte of this UTF-8 character can pair with the following @.
+            ('authority', 'https://两@www.arte.tv/vidéo', 2, 'authority',
+             'URLs containing user information are not accepted.'),
             ('path-at', 'https://media.invalid/@text', 0, 'accepted', ''),
             ('query-at', 'https://media.invalid?x=@text', 0, 'accepted', ''),
             ('fragment-at', 'https://media.invalid#x=@text', 0, 'accepted', ''),
@@ -948,7 +953,10 @@ echo accepted
             ('BEL', expected + '\a', 2, 'syntax', control),
             ('TAB', '\t' + expected, 2, 'syntax', control),
         ):
-            for language in ('C', 'C.UTF-8'):
+            languages = ['C', 'C.UTF-8']
+            if name == 'authority' and b'zh_TW.big5' in locales:
+                languages.append('zh_TW.big5')
+            for language in languages:
                 for actor, status, stdout, stderr in (
                     (dialog, gui_status, 'entered\n' + message + '\n', ''),
                     (cli, 2 if cli_message else 0, 'positional\n' + ('' if cli_message else 'accepted\n'),

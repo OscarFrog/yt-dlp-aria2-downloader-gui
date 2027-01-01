@@ -232,12 +232,9 @@ gui_stderr() {
 read_gui_record() {
     local record=''
 
-    if IFS= LC_ALL=C read -r -d '' -n 65536 record; then
-        return 1
-    elif (($? != 1)); then
+    if IFS= LC_ALL=C read -r -d '' -n 65536 record || (($? != 1)) || [[ ${record} != *$'\n' ]]; then
         return 1
     fi
-    [[ ${record} == *$'\n' ]] || return 1
     record=${record%$'\n'}
     [[ -n ${record} && ${record} != *$'\n'* ]] || return 1
     printf '%s' "${record}"
@@ -481,24 +478,18 @@ initialize_zenity_command() {
     fi
     # Names are candidates, never availability assumptions. Prefer neutral
     # UTF-8 categories, then accept any installed locale proven by libc.
-    for candidate in C.UTF-8 C.utf8; do
-        # shellcheck disable=SC2310 # Locale availability is a checked predicate.
-        if zenity_locale_is_utf8 "${candidate}"; then
-            selected=${candidate}
-            break
-        fi
-    done
-    if [[ -z ${selected} ]]; then
-        if ! available=$(LC_ALL=C locale -a 2>/dev/null); then
-            gui_stderr 'Error: unable to enumerate installed locales for Zenity.'
-            return 69
-        fi
-        while IFS= read -r candidate; do
-            [[ -n ${candidate} ]] || continue
-            # shellcheck disable=SC2310 # Locale availability is a checked predicate.
-            if zenity_locale_is_utf8 "${candidate}"; then
+    # shellcheck disable=SC2310 # Locale availability is a checked predicate.
+    if zenity_locale_is_utf8 C.UTF-8; then
+        selected=C.UTF-8
+    elif zenity_locale_is_utf8 C.utf8; then
+        selected=C.utf8
+    elif ! available=$(LC_ALL=C locale -a 2>/dev/null); then
+        gui_stderr 'Error: unable to enumerate installed locales for Zenity.'
+        return 69
+    else
+        while [[ -z ${selected} ]] && IFS= read -r candidate; do
+            if [[ -n ${candidate} ]] && zenity_locale_is_utf8 "${candidate}"; then
                 selected=${candidate}
-                break
             fi
         done <<<"${available}"
     fi
@@ -2391,8 +2382,8 @@ default_output_dir() {
     if command -v xdg-user-dir >/dev/null 2>&1; then
         for kind in DOWNLOAD VIDEOS; do
             # shellcheck disable=SC2310 # Reject the entire reply and try the next directory.
-            candidate=$(xdg-user-dir "${kind}" 2>/dev/null | read_gui_record) || continue
-            if [[ ${candidate} == /* && ${candidate} != *$'\r'* && -d ${candidate} ]]; then
+            if candidate=$(xdg-user-dir "${kind}" 2>/dev/null | read_gui_record) \
+                && [[ ${candidate} == /* && ${candidate} != *$'\r'* && -d ${candidate} ]]; then
                 printf '%s\n' "${candidate}"
                 return
             fi
@@ -2412,7 +2403,6 @@ default_output_dir() {
 select_url() {
     local output_variable=$1
     local entered_url
-    local entered_authority=''
     local capture_status
 
     run_zenity_capture entered_url --entry \
@@ -2432,58 +2422,48 @@ select_url() {
         return 2
     fi
 
-    # shellcheck disable=SC2310 # Distinguish invalid input from an assignment error.
+    # shellcheck disable=SC2310 # Report invalid input in the dialog locale.
     normalize_url_entry entered_url "${entered_url}" || {
-        capture_status=$?
-        ((capture_status == 2)) || return 70
-        show_error "The URL must start with http:// or https://. Encode spaces and control characters."
+        case $? in
+            2) show_error "The URL must start with http:// or https://. Encode spaces and control characters." ;;
+            3) show_error 'URLs containing user information are not accepted.' ;;
+            *) return 70 ;;
+        esac
         return 2
     }
-    entered_authority=${entered_url#*://}
-    entered_authority=${entered_authority%%[/?#]*}
-    if [[ ${entered_authority} == *@* ]]; then
-        show_error 'URLs containing user information are not accepted.'
-        return 2
-    fi
 
     printf -v "${output_variable}" '%s' "${entered_url}" || return 70
     return 0
 }
 
-url_is_youtube() {
-    (($# == 1)) || return 2
-    # Match the engine's ASCII host folding without changing the dialog locale.
+# Match the engine's ASCII host folding without changing the dialog locale.
+url_matches_site() {
+    (($# == 2)) || return 2
     local LC_ALL=C
-    local requested_url=$1
-    local url_authority=''
+    local url_authority=${2#*://}
     local url_host=''
 
-    url_authority=${requested_url#*://}
     url_authority=${url_authority%%[/?#]*}
     [[ ${url_authority} != *@* ]] || return 1
-
     url_host=${url_authority%%:*}
     url_host=${url_host,,}
     url_host=${url_host%.}
     case ${url_host} in
         youtube.com | *.youtube.com | youtu.be | *.youtu.be | \
             youtube-nocookie.com | *.youtube-nocookie.com)
-            return 0
+            [[ $1 == youtube ]]
             ;;
+        arte.tv | *.arte.tv) [[ $1 == arte ]] ;;
         *) return 1 ;;
     esac
 }
 
+url_is_youtube() {
+    url_matches_site youtube "$@"
+}
+
 url_is_arte() {
-    (($# == 1)) || return 2
-    local authority=${1#*://}
-    local host=''
-    authority=${authority%%[/?#]*}
-    [[ ${authority} != *@* ]] || return 1
-    host=${authority%%:*}
-    host=${host,,}
-    host=${host%.}
-    [[ ${host} == arte.tv || ${host} == *.arte.tv ]]
+    url_matches_site arte "$@"
 }
 
 select_profile() {
@@ -2600,9 +2580,11 @@ select_output_dir() {
 }
 
 # Match the engine's URL syntax without changing the locale of either dialog.
+# Return 2 for invalid syntax, 3 for user information and 70 on assignment failure.
 normalize_url_entry() {
     local LC_ALL=C.UTF-8
     local value=$2
+    local authority=''
     local control_pattern=$'[\001-\037\177]'
 
     [[ ! ${value} =~ ${control_pattern} ]] || return 2
@@ -2613,6 +2595,9 @@ normalize_url_entry() {
         return 2
     fi
     [[ ${value#*:} =~ ^//[^[:space:]]+$ ]] || return 2
+    authority=${value#*://}
+    authority=${authority%%[/?#]*}
+    [[ ${authority} != *@* ]] || return 3
     printf -v "$1" '%s' "${value}" || return 70
 }
 
