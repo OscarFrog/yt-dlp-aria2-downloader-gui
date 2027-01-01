@@ -1944,9 +1944,12 @@ def run_cli() -> int:
             if (not has_schema_version(expected, 1) or expected.get("policy") != POLICY
                     or not isinstance(subtitles, list) or len(subtitles) > MAX_TRACKS):
                 raise ArteError("Subtitle expectation is invalid")
-            identifiers = [item.get("id") for item in subtitles if isinstance(item, dict)]
-            if len(identifiers) != len(subtitles) or any(not isinstance(item, str) or not KEY_RE.fullmatch(item) for item in identifiers):
-                raise ArteError("Subtitle identifiers are invalid")
+            identifiers: list[str] = []
+            for item in subtitles:
+                identifier = item.get("id") if isinstance(item, dict) else None
+                if not isinstance(identifier, str) or not KEY_RE.fullmatch(identifier):
+                    raise ArteError("Subtitle identifiers are invalid")
+                identifiers.append(identifier)
             # One bounded ASCII record for Bash. Even an empty choice needs
             # an exact LF, independent of the inherited text stream encoding.
             record = ",".join(identifiers).encode("ascii") + b"\n"
