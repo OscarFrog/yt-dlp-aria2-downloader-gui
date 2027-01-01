@@ -232,12 +232,9 @@ gui_stderr() {
 read_gui_record() {
     local record=''
 
-    if IFS= LC_ALL=C read -r -d '' -n 65536 record; then
-        return 1
-    elif (($? != 1)); then
+    if IFS= LC_ALL=C read -r -d '' -n 65536 record || (($? != 1)) || [[ ${record} != *$'\n' ]]; then
         return 1
     fi
-    [[ ${record} == *$'\n' ]] || return 1
     record=${record%$'\n'}
     [[ -n ${record} && ${record} != *$'\n'* ]] || return 1
     printf '%s' "${record}"
@@ -2385,8 +2382,8 @@ default_output_dir() {
     if command -v xdg-user-dir >/dev/null 2>&1; then
         for kind in DOWNLOAD VIDEOS; do
             # shellcheck disable=SC2310 # Reject the entire reply and try the next directory.
-            candidate=$(xdg-user-dir "${kind}" 2>/dev/null | read_gui_record) || continue
-            if [[ ${candidate} == /* && ${candidate} != *$'\r'* && -d ${candidate} ]]; then
+            if candidate=$(xdg-user-dir "${kind}" 2>/dev/null | read_gui_record) \
+                && [[ ${candidate} == /* && ${candidate} != *$'\r'* && -d ${candidate} ]]; then
                 printf '%s\n' "${candidate}"
                 return
             fi
