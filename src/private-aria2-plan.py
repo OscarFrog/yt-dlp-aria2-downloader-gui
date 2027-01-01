@@ -1506,8 +1506,7 @@ def resource_state(args: argparse.Namespace) -> int:
                 previous = read_resource_record(record)
                 # Partial activation is possible. Only this exact active nonce
                 # grants cleanup authority, separately in every old registry.
-                if (not state.get('transaction') or not previous.get('active') or
-                        previous.get('transaction') != state['transaction']):
+                if not previous.get('active') or previous.get('transaction') != transaction:
                     continue
             registries.append((registry, record))
         except (OSError, PlanError) as exc:
@@ -1633,7 +1632,7 @@ def checkpoint_resources(
     args: argparse.Namespace, state_path: Path, state: dict,
     registries: list[tuple[Path, Path]],
 ) -> None:
-    """Make one decision for all admitted roots, retaining the first failed write."""
+    """Make one decision for all admitted roots, retaining the first failure."""
     failure = None
     # Keep this authenticated inode alive until checkpoint publication. Closing
     # the observation FD before the decision would permit inode recycling
@@ -1667,12 +1666,12 @@ def checkpoint_resources(
             binding = None
         if completed:
             completed = resolve_destination(completed, Path(state['final']), 'completed media').name
-        if completed and completed not in snapshot:
-            if args.action != 'save' or not in_resource_family(completed, state['family']):
-                raise PlanError('completed media escaped its reserved family')
-            # Only a successfully listed, revalidated destination proves absence.
-            binding = None
-            failure = PlanError('completed media disappeared before checkpoint')
+            if completed not in snapshot:
+                if args.action != 'save' or not in_resource_family(completed, state['family']):
+                    raise PlanError('completed media escaped its reserved family')
+                # Only a successfully listed, revalidated destination proves absence.
+                binding = None
+                failure = PlanError('completed media disappeared before checkpoint')
         checkpoint = {'version': 2, 'binding': binding, 'owned': {} if workspace_save else snapshot,
                       'completed': completed,
                       'incarnation': state.get('incarnation'),
