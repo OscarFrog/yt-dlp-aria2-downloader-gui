@@ -1155,11 +1155,13 @@ exit "$code"
             valid.mkdir()
             for name in ('folder', 'folder\n', 'folder\nprofile=video', 'folder\r'):
                 (root / name).mkdir()
-            (root / 'valid').symlink_to(valid)
+            # Keep the destination valid to isolate the check before resolving a link.
+            for link in ('valid', 'valid\n', 'valid\r'):
+                (root / link).symlink_to(valid)
             (root / 'alias').symlink_to('folder\n')
             (root / 'record').symlink_to('folder\nprofile=video')
             (root / 'carriage').symlink_to('folder\r')
-            for name in ('valid', 'folder\n', 'alias', 'record', 'carriage'):
+            for name in ('valid', 'valid\n', 'valid\r', 'folder\n', 'alias', 'record', 'carriage'):
                 with self.subTest(name=name, entry='engine'):
                     result = subprocess.run(['bash', '-s', '--', name], input=cli.encode(), cwd=root,
                                             capture_output=True, timeout=5)
@@ -3644,6 +3646,8 @@ exit 86
                 ('-x=FixtureValue42', b'unknown option: -x'),
                 ('--unknown=FixtureValue42', b'unknown option: --unknown'),
                 ('-x/FixtureValue42', b'unknown option'),
+                ('-o/a/FixtureValue42', b'unknown option'),
+                ('--=FixtureValue42', b'unknown option: --'),
                 ('-x', b'unknown option: -x'),
                 ('--unknown', b'unknown option: --unknown')):
             with self.subTest(argument=argument):

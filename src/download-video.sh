@@ -3105,18 +3105,17 @@ parse_arguments() {
                 # An unsupported spelling may contain a request URL or
                 # arbitrary text. Only echo a conventional option name.
                 local option_name=${1%%=*}
-                if [[ ${option_name} =~ ^--?[abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-]+$ ]]; then
-                    # A short option can have a value attached without an equals sign.
-                    if [[ ${option_name} != --* ]]; then
-                        option_name=${option_name:0:2}
-                        case ${option_name} in
-                            -h | -V | -m | -o) exit_usage_error "unsupported option form: ${option_name}" ;;
-                            *) ;;
-                        esac
-                    fi
-                    exit_usage_error "unknown option: ${option_name}"
+                if [[ ! ${option_name} =~ ^--?[abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-]+$ ]]; then
+                    exit_usage_error 'unknown option'
                 fi
-                exit_usage_error 'unknown option'
+                # A short option can have a value attached without an equals sign.
+                if [[ ${option_name} != --* ]]; then
+                    option_name=${option_name:0:2}
+                fi
+                case ${option_name} in
+                    -h | -V | -m | -o) exit_usage_error "unsupported option form: ${option_name}" ;;
+                    *) exit_usage_error "unknown option: ${option_name}" ;;
+                esac
                 ;;
             *)
                 POSITIONAL_ARGUMENTS+=("$1")
@@ -3196,23 +3195,17 @@ except OSError:
     raise SystemExit(1) from None
 PY_PRIVATE_REQUEST
         ) || request_status=$?
-        case ${request_status} in
-            0)
-                if [[ ${URL} != *$'\037' ]]; then
-                    error 'unable to read the complete URL file.'
-                    exit 2
-                fi
-                URL=${URL%$'\037'}
-                ;;
-            3) error 'the URL file must be owned by the current user.' ;;
-            4) error 'the URL file must not be accessible by group or other users.' ;;
-            5) error 'the URL must not contain control characters.' ;;
-            6) error 'the URL file must contain exactly one line.' ;;
-            *) error 'unable to read the complete URL file.' ;;
-        esac
-        if ((request_status != 0)); then
+        if ((request_status != 0)) || [[ ${URL} != *$'\037' ]]; then
+            case ${request_status} in
+                3) error 'the URL file must be owned by the current user.' ;;
+                4) error 'the URL file must not be accessible by group or other users.' ;;
+                5) error 'the URL must not contain control characters.' ;;
+                6) error 'the URL file must contain exactly one line.' ;;
+                *) error 'unable to read the complete URL file.' ;;
+            esac
             exit 2
         fi
+        URL=${URL%$'\037'}
     else
         if ((${#POSITIONAL_ARGUMENTS[@]} == 0)); then
             exit_usage_error 'a video URL is required.'
