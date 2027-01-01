@@ -915,8 +915,10 @@ Only the GUI requires a single-line leader name when it has no confirmed
 parent. Incomplete evidence never grants delivery authority or confirms
 that the last consumer has exited.
 
-Timed runtime and FFprobe commands use `src/private-process-supervisor.py`. It
-remains in its caller's outer SID. Its direct child resets signal dispositions
+Timed runtime and FFprobe commands use `src/private-process-supervisor.py`.
+The supervisor CLI rejects a missing or empty program name with status 2
+before probing capabilities. It preserves empty arguments after the name.
+It remains in the caller's outer SID. Its direct child resets signal dispositions
 with shutdown signals blocked, creates a private SID and checks that its owner
 is still the parent before unblocking and executing the command. Cancellation
 and timeout cover registration. If the command fork fails, the parent

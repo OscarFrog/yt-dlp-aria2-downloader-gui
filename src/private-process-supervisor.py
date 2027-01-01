@@ -549,7 +549,7 @@ def main() -> int:
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ['--'] else args.command
-    if not command or not (0 < args.timeout < 86400 and 0 < args.grace <= 60):
+    if not command or not command[0] or not (0 < args.timeout < 86400 and 0 < args.grace <= 60):
         parser.error('a bounded positive timeout, grace and command are required')
     return supervise(command, args.timeout, args.grace)
 
