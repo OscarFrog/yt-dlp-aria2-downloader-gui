@@ -1066,15 +1066,20 @@ def descriptor_mount_id(descriptor: int) -> int | None:
         return None
 
 
+def lstat_if_present(parent_fd: int, name: str) -> os.stat_result | None:
+    """Return None only for a missing name. Every other error propagates."""
+    try:
+        return os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
 def remove_nondirectory_at(parent_fd: int, name: str) -> None:
     # Staging owners clear their name after a successful publication.
     if not name:
         return
-    try:
-        entry_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return
-    if stat.S_ISDIR(entry_stat.st_mode):
+    entry_stat = lstat_if_present(parent_fd, name)
+    if entry_stat is None or stat.S_ISDIR(entry_stat.st_mode):
         return
     try:
         os.unlink(name, dir_fd=parent_fd)
@@ -1089,11 +1094,8 @@ def create_backup_link(
 ) -> str:
     if directory_fd is None:
         return ""
-    try:
-        source_stat = os.stat(
-            source_name, dir_fd=directory_fd, follow_symlinks=False
-        )
-    except FileNotFoundError:
+    source_stat = lstat_if_present(directory_fd, source_name)
+    if source_stat is None:
         return ""
     if stat.S_ISDIR(source_stat.st_mode):
         raise LauncherError(
@@ -1142,11 +1144,8 @@ def restore_published_leaf(
         # both in place. The transaction cleans the extra name in its finally block.
         return
 
-    try:
-        target_stat = os.stat(
-            target_name, dir_fd=directory_fd, follow_symlinks=False
-        )
-    except FileNotFoundError:
+    target_stat = lstat_if_present(directory_fd, target_name)
+    if target_stat is None:
         return
     if stat.S_ISDIR(target_stat.st_mode):
         raise LauncherError(
@@ -1203,11 +1202,8 @@ def remove_launcher_staging_directory(parent_fd: int, name: str) -> None:
                 if child_names:
                     if child_names != ["launch"]:
                         return
-                    try:
-                        launch_stat = os.stat(
-                            "launch", dir_fd=child_fd, follow_symlinks=False
-                        )
-                    except FileNotFoundError:
+                    launch_stat = lstat_if_present(child_fd, "launch")
+                    if launch_stat is None:
                         continue
                     if not stat.S_ISLNK(launch_stat.st_mode):
                         return
@@ -1216,9 +1212,8 @@ def remove_launcher_staging_directory(parent_fd: int, name: str) -> None:
                     except FileNotFoundError:
                         continue
 
-        try:
-            current_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-        except FileNotFoundError:
+        current_stat = lstat_if_present(parent_fd, name)
+        if current_stat is None:
             return
         if (
             not stat.S_ISDIR(current_stat.st_mode)
@@ -1255,9 +1250,8 @@ def remove_matching_entries(
         raise_pending_shutdown()
         if not predicate(name):
             continue
-        try:
-            entry_stat = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-        except FileNotFoundError:
+        entry_stat = lstat_if_present(directory_fd, name)
+        if entry_stat is None:
             continue
         if allow_directories:
             if stat.S_ISDIR(entry_stat.st_mode):
@@ -1318,9 +1312,8 @@ def unlink_known_file(directory_fd: int | None, name: str, label: str) -> bool:
     if directory_fd is None:
         return False
 
-    try:
-        entry_stat = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-    except FileNotFoundError:
+    entry_stat = lstat_if_present(directory_fd, name)
+    if entry_stat is None:
         return False
     if stat.S_ISDIR(entry_stat.st_mode):
         raise LauncherError(f"refusing to remove a directory at {label}")
@@ -1343,12 +1336,10 @@ def remove_anchored_directory_if_empty(
         return False
 
     descriptor_stat = os.fstat(directory_fd)
-    try:
-        path_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return False
+    path_stat = lstat_if_present(parent_fd, name)
     if (
-        not stat.S_ISDIR(path_stat.st_mode)
+        path_stat is None
+        or not stat.S_ISDIR(path_stat.st_mode)
         or path_stat.st_dev != descriptor_stat.st_dev
         or path_stat.st_ino != descriptor_stat.st_ino
     ):
@@ -1363,11 +1354,8 @@ def remove_anchored_directory_if_empty(
 
 
 def ensure_launcher_target_is_replaceable(launcher_fd: int, display_path: str) -> None:
-    try:
-        target_stat = os.stat("launch", dir_fd=launcher_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return
-    if not stat.S_ISLNK(target_stat.st_mode):
+    target_stat = lstat_if_present(launcher_fd, "launch")
+    if target_stat is not None and not stat.S_ISLNK(target_stat.st_mode):
         raise LauncherError(
             f"launcher path already exists and is not a symbolic link: {display_path}"
         )
