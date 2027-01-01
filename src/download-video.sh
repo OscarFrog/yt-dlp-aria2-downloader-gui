@@ -5286,6 +5286,7 @@ validate_and_publish_result() {
             error 'the remuxed media changed before validation.'
             exit 73
         fi
+        # Keep the local source if validation or publication fails.
         MEDIA_RETAINED_PATH=${final_media_path}
         MEDIA_RETAINED_IDENTITY=${current_source_identity}
         MEDIA_WORKSPACE_HANDOFF_PENDING=false
@@ -5320,8 +5321,6 @@ validate_and_publish_result() {
         local publication_record="${PRIVATE_ARIA2_METADATA}/published-path"
         local publication_fd
         local receipt_failed=false
-        # Preserve the validated local source on failed/ambiguous network publication.
-        MEDIA_RETAINED_PATH=${final_media_path}
         # shellcheck disable=SC2310 # A swapped source cannot be published or deleted.
         if ! get_path_identity current_source_identity "${final_media_path}" regular-file \
             || [[ ${current_source_identity} != "${MEDIA_RETAINED_IDENTITY}" ]]; then
