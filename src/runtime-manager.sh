@@ -1743,12 +1743,8 @@ bootstrap_ytdlp_version() {
         return 1
     fi
     finish_runtime_temp_registration
-    if ! chmod -- 700 "${gpg_home}"; then
-        cleanup_ytdlp_bootstrap_work
-        return 1
-    fi
-
-    if ! run_curl -o "${work}/${YTDLP_ASSET}" "${base_url}/${YTDLP_ASSET}" \
+    if ! chmod -- 700 "${gpg_home}" \
+        || ! run_curl -o "${work}/${YTDLP_ASSET}" "${base_url}/${YTDLP_ASSET}" \
         || ! run_curl -o "${work}/SHA2-256SUMS" "${base_url}/SHA2-256SUMS" \
         || ! run_curl -o "${work}/SHA2-256SUMS.sig" "${base_url}/SHA2-256SUMS.sig"; then
         cleanup_ytdlp_bootstrap_work
@@ -1765,42 +1761,31 @@ bootstrap_ytdlp_version() {
     fi
     # A rejected capture can leave its destination unchanged.
     gpg_output=''
+    # Stop at the first failure and share the cleanup below.
     if ! capture_bounded_timed_output gpg_output 'GnuPG signature verification' \
         "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" \
         gpg --batch --homedir "${gpg_home}" \
         --verify "${work}/SHA2-256SUMS.sig" "${work}/SHA2-256SUMS"; then
         error 'yt-dlp bootstrap failed: SHA-256 manifest signature verification failed.'
         print_probe_diagnostic "${gpg_output}"
-        cleanup_ytdlp_bootstrap_work
-        return 1
-    fi
-
-    if ! select_runtime_checksum "${work}/SHA2-256SUMS" "${YTDLP_ASSET}" sums_line yt-dlp \
+    elif ! select_runtime_checksum "${work}/SHA2-256SUMS" "${YTDLP_ASSET}" sums_line yt-dlp \
         || ! printf '%s\n' "${sums_line}" >"${work}/CHECKSUM"; then
-        cleanup_ytdlp_bootstrap_work
-        return 1
-    fi
-    if ! run_timed_in_dir "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" "${work}" \
+        : # Keep any diagnostic from the failed command.
+    elif ! run_timed_in_dir "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" "${work}" \
         sha256sum --check CHECKSUM >/dev/null; then
         error "yt-dlp bootstrap failed: SHA-256 verification failed for ${YTDLP_ASSET}."
-        cleanup_ytdlp_bootstrap_work
-        return 1
-    fi
-
-    if ! chmod -- 0755 "${work}/${YTDLP_ASSET}"; then
-        cleanup_ytdlp_bootstrap_work
-        return 1
-    fi
-    if ! install_ytdlp_candidate "${work}/${YTDLP_ASSET}" "${version}"; then
+    elif ! chmod -- 0755 "${work}/${YTDLP_ASSET}"; then
+        : # chmod reports its own error.
+    elif ! install_ytdlp_candidate "${work}/${YTDLP_ASSET}" "${version}"; then
         error 'yt-dlp bootstrap failed: downloaded runtime failed validation or activation.'
-        cleanup_ytdlp_bootstrap_work
-        return 1
-    fi
-    if ! cleanup_ytdlp_bootstrap_work; then
+    elif cleanup_ytdlp_bootstrap_work; then
+        return 0
+    else
         error 'yt-dlp installation completed but temporary cleanup failed.'
         return 1
     fi
-    return 0
+    cleanup_ytdlp_bootstrap_work
+    return 1
 }
 
 bootstrap_ytdlp() {
