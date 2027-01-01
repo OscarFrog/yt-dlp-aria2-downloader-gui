@@ -345,10 +345,10 @@ def capability_status() -> int:
 
 
 def exec_private_session(command: list[str] | tuple[str, ...], owner: int,
-                         signals: tuple[signal.Signals, ...], old_mask: set[signal.Signals | int]) -> None:
+                         old_mask: set[signal.Signals | int]) -> None:
     """Replace the forked child or exit with status 127. Never return to the parent loop."""
     try:
-        for number in (*signals, signal.SIGPIPE, signal.SIGCONT):
+        for number in (*SHUTDOWN_SIGNALS, signal.SIGPIPE, signal.SIGCONT):
             signal.signal(number, signal.SIG_DFL)
         os.setsid()
         if os.getppid() != owner:
@@ -513,7 +513,7 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
             return 128 + shutdown.requested
         raise
     if pid == 0:
-        exec_private_session(command, owner, SHUTDOWN_SIGNALS, old_mask)
+        exec_private_session(command, owner, old_mask)
     mask_failure = None
     try:
         signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
@@ -549,7 +549,7 @@ def main() -> int:
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ['--'] else args.command
-    if not command or not (0 < args.timeout < 86400 and 0 < args.grace <= 60):
+    if not command or not command[0] or not (0 < args.timeout < 86400 and 0 < args.grace <= 60):
         parser.error('a bounded positive timeout, grace and command are required')
     return supervise(command, args.timeout, args.grace)
 

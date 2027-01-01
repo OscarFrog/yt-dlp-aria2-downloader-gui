@@ -292,14 +292,14 @@ class ObservationFailureTests(unittest.TestCase):
             return mock.patch.object(sys, 'argv', [
                 'supervisor', '--timeout', timeout, '--grace', grace, '--', *command])
 
-        with (arguments('86399.5', '60', 'tool', '--flag'),
+        with (arguments('86399.5', '60', 'tool', '--flag', ''),
               mock.patch.object(module, 'supervise', return_value=23) as supervise):
             self.assertEqual(module.main(), 23)
-            supervise.assert_called_once_with(['tool', '--flag'], 86399.5, 60)
+            supervise.assert_called_once_with(['tool', '--flag', ''], 86399.5, 60)
 
-        for args in (('1', '1'), ('0', '1', 'tool'), ('1', '0', 'tool'),
-                     ('86400', '1', 'tool'), ('1', '60.1', 'tool'),
-                     ('nan', '1', 'tool'), ('1', 'nan', 'tool')):
+        for args in (('1', '1'), ('1', '1', ''), ('1', '1', '', 'tool'),
+                     ('0', '1', 'tool'), ('1', '0', 'tool'), ('86400', '1', 'tool'),
+                     ('1', '60.1', 'tool'), ('nan', '1', 'tool'), ('1', 'nan', 'tool')):
             with (self.subTest(args=args), arguments(*args),
                   mock.patch.object(module, 'supervise') as supervise,
                   redirect_stderr(io.StringIO()) as errors):

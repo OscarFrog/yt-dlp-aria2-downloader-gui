@@ -2045,13 +2045,8 @@ try:
             return b"[YTDLP_HTTP_ERROR] yt-dlp reported an HTTP error.\n"
         return b"[YTDLP_DIAGNOSTIC] yt-dlp reported an external diagnostic; details withheld for privacy.\n"
 
-    while True:
-        # Bounded reads also drain an unterminated line or unlimited chatter.
-        # After the emission ceiling there is no parsing, timeout or early EOF.
-        if limited:
-            if not sys.stdin.buffer.read(4096):
-                break
-            continue
+    # Bounded reads also drain an unterminated line or unlimited chatter.
+    while not limited:
         line = sys.stdin.buffer.readline(line_limit + 1)
         if not line:
             break
@@ -2064,6 +2059,9 @@ try:
             discarding = not terminated
         else:
             emit(classify(line))
+    # After the emission ceiling there is no parsing, timeout or early EOF.
+    while limited and sys.stdin.buffer.read(4096):
+        pass
 except BaseException:
     # Exceptions may contain external bytes. The supervising shell reports a
     # constant failure after collecting both statuses; no traceback is safe.
