@@ -1367,7 +1367,6 @@ wait_for_worker_exit() {
     local attempts=$1
     local attempt
     local keep_tracking worker_replaced
-    local completed_pid wait_status
 
     for ((attempt = 0; attempt < attempts; attempt++)); do
         # Each probe may delay collection, never clear an earlier veto.
@@ -1400,20 +1399,9 @@ wait_for_worker_exit() {
                 # Its possible session vetoes cleanup only for this probe.
                 keep_tracking=true
             elif [[ ${keep_tracking} == false ]]; then
-                wait_status=0
-                wait -p completed_pid "${WORKER_PID}" 2>/dev/null || wait_status=$?
-                if [[ ${completed_pid:-} == "${WORKER_PID}" ]]; then
-                    if [[ -z ${WAITED_WORKER_STATUS} ]]; then
-                        WAITED_WORKER_STATUS=${wait_status}
-                    fi
-                elif [[ -v completed_pid ]] || ((wait_status != 127)); then
-                    keep_tracking=true
-                elif [[ ${worker_replaced} == false ]]; then
-                    # A missing result is not an exit code. Keep the PID
-                    # unless the original worker is independently gone.
-                    # shellcheck disable=SC2310 # An uncertain lookup vetoes cleanup.
-                    process_directory_is_absent "/proc/${WORKER_PID}" || keep_tracking=true
-                fi
+                # shellcheck disable=SC2310 # An unconfirmed child retains tracking.
+                collect_quiescent_child "${WORKER_PID}" "${worker_replaced}" \
+                    WAITED_WORKER_STATUS process_directory_is_absent || keep_tracking=true
             fi
         fi
 
@@ -2794,8 +2782,8 @@ initialize_gui_environment() {
     # shellcheck source=src/private-process-signals.sh
     source "${SCRIPT_DIR}/private-process-signals.sh" || exit 66
     # An older library can load successfully but lack the shutdown checks.
-    if ! declare -F process_group_is_absent process_threads_are_quiescent \
-        read_session_leader_start read_direct_child_start worker_pid_is_running >/dev/null; then
+    if ! declare -F process_group_is_absent process_threads_are_quiescent worker_pid_is_running \
+        read_session_leader_start read_direct_child_start collect_quiescent_child >/dev/null; then
         gui_stderr 'Error: process signal library is incomplete.'
         exit 66
     fi

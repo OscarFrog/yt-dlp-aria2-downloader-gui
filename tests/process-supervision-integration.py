@@ -6300,6 +6300,7 @@ done
                  'replaced\n900006 12345 900006 group\n900005 12345 700000 direct\n'
                  '900006 12346 900006 group\nregistered 900006 12346\n'),
             ('src/download-video.sh', direct + ('download_worker_is_current', 'wait_for_download_exit',
+                                            'collect_quiescent_child',
                                             'private_paths_are_absent', 'process_directory_is_absent'), r'''
 DOWNLOAD_FORCE_STOP=false REUSE_CURRENT_SESSION=false DOWNLOAD_SESSION_ID=''
 mkdir 900004
@@ -6556,6 +6557,7 @@ done
                  'invalid ticks TERM\ninvalid ticks KILL\nchanged\n'
                  'group 0\nmember 900004\ngroup 75\nmember 900004\nmember 900005\ngroup 1\nmember 900004\n'),
             ('src/download-video-gui.sh', direct + ('worker_pid_is_current', 'wait_for_worker_exit',
+                                                'collect_quiescent_child',
                                                 'gui_child_is_confirmed_running', 'signal_gui_children',
                                                 'process_threads_are_quiescent', 'process_directory_is_absent',
                                                 'gui_children_are_running', 'reap_gui_children', 'stop_gui_children'),
@@ -8815,7 +8817,8 @@ printf '%s\n' "$status"
             shutil.copy2(SOURCE_DIR / filename, entry)
             functions = ('process_is_session_group_leader signal_owned_process escalate_owned_process '
                          'process_group_is_absent process_threads_are_quiescent '
-                         'read_session_leader_start read_direct_child_start worker_pid_is_running')
+                         'read_session_leader_start read_direct_child_start '
+                         'worker_pid_is_running collect_quiescent_child')
             probe = '' if missing or deny_probe else f'\n    declare -f {functions} || exit 43\n    exit 42'
             source, count = re.subn(r'^    source "[^"]+/private-process-signals[.]sh" [|][|] exit 66$',
                                     lambda match: ('' if omit else match[0]) + probe,
@@ -8884,7 +8887,8 @@ printf '%s\n' "$status"
                 self.loaded_signal_functions(filename)
                 self.loaded_signal_functions(filename, omit=True)
                 for name in ('process_group_is_absent', 'process_threads_are_quiescent',
-                             'read_session_leader_start', 'read_direct_child_start', 'worker_pid_is_running'):
+                             'read_session_leader_start', 'read_direct_child_start',
+                             'worker_pid_is_running', 'collect_quiescent_child'):
                     with self.subTest(missing=name):
                         self.loaded_signal_functions(filename, missing=name)
                 modes = ('managed', 'external') if filename == 'download-video.sh' else ('gui',)

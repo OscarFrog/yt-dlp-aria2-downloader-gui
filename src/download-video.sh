@@ -1614,7 +1614,6 @@ wait_for_download_exit() {
     local attempts=$1
     local attempt
     local keep_tracking worker_replaced
-    local completed_pid wait_status
 
     for ((attempt = 0; attempt < attempts; attempt++)); do
         if [[ ${DOWNLOAD_FORCE_STOP} == true ]]; then
@@ -1661,22 +1660,9 @@ wait_for_download_exit() {
         fi
 
         if [[ ${keep_tracking} != true && -n ${DOWNLOAD_WORKER_PID} ]]; then
-            # A trapped signal can interrupt wait with the same status as a
-            # terminated child. Keep the session for the next inventory too.
-            wait_status=0
-            wait -p completed_pid "${DOWNLOAD_WORKER_PID}" 2>/dev/null || wait_status=$?
-            if [[ ${completed_pid:-} == "${DOWNLOAD_WORKER_PID}" ]]; then
-                if [[ -z ${DOWNLOAD_WAITED_STATUS} ]]; then
-                    DOWNLOAD_WAITED_STATUS=${wait_status}
-                fi
-            elif [[ -v completed_pid ]] || ((wait_status != 127)); then
-                keep_tracking=true
-            elif [[ ${worker_replaced} != true ]]; then
-                # Without a result or a proven replacement, confirm absence and
-                # leave the caller's internal failure or cancellation intact.
-                # shellcheck disable=SC2310 # Uncertain absence retains tracking.
-                private_paths_are_absent "/proc/${DOWNLOAD_WORKER_PID}" || keep_tracking=true
-            fi
+            # shellcheck disable=SC2310 # An unconfirmed child retains tracking.
+            collect_quiescent_child "${DOWNLOAD_WORKER_PID}" "${worker_replaced}" \
+                DOWNLOAD_WAITED_STATUS private_paths_are_absent || keep_tracking=true
         fi
 
         if [[ ${keep_tracking} == false ]]; then
@@ -3336,8 +3322,8 @@ initialize_runtime_dependencies() {
     # shellcheck source=src/private-process-signals.sh
     source "${script_dir}/private-process-signals.sh" || exit 66
     # An older library can load successfully but lack the shutdown checks.
-    if ! declare -F process_group_is_absent process_threads_are_quiescent \
-        read_session_leader_start read_direct_child_start worker_pid_is_running >/dev/null; then
+    if ! declare -F process_group_is_absent process_threads_are_quiescent worker_pid_is_running \
+        read_session_leader_start read_direct_child_start collect_quiescent_child >/dev/null; then
         error 'process signal library is incomplete.'
         exit 66
     fi
