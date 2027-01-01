@@ -2403,7 +2403,6 @@ default_output_dir() {
 select_url() {
     local output_variable=$1
     local entered_url
-    local entered_authority=''
     local capture_status
 
     run_zenity_capture entered_url --entry \
@@ -2423,19 +2422,15 @@ select_url() {
         return 2
     fi
 
-    # shellcheck disable=SC2310 # Distinguish invalid input from an assignment error.
+    # shellcheck disable=SC2310 # Report invalid input in the dialog locale.
     normalize_url_entry entered_url "${entered_url}" || {
-        capture_status=$?
-        ((capture_status == 2)) || return 70
-        show_error "The URL must start with http:// or https://. Encode spaces and control characters."
+        case $? in
+            2) show_error "The URL must start with http:// or https://. Encode spaces and control characters." ;;
+            3) show_error 'URLs containing user information are not accepted.' ;;
+            *) return 70 ;;
+        esac
         return 2
     }
-    entered_authority=${entered_url#*://}
-    entered_authority=${entered_authority%%[/?#]*}
-    if [[ ${entered_authority} == *@* ]]; then
-        show_error 'URLs containing user information are not accepted.'
-        return 2
-    fi
 
     printf -v "${output_variable}" '%s' "${entered_url}" || return 70
     return 0
@@ -2467,6 +2462,7 @@ url_is_youtube() {
 
 url_is_arte() {
     (($# == 1)) || return 2
+    local LC_ALL=C
     local authority=${1#*://}
     local host=''
     authority=${authority%%[/?#]*}
@@ -2591,9 +2587,11 @@ select_output_dir() {
 }
 
 # Match the engine's URL syntax without changing the locale of either dialog.
+# Return 2 for invalid syntax, 3 for user information and 70 on assignment failure.
 normalize_url_entry() {
     local LC_ALL=C.UTF-8
     local value=$2
+    local authority=''
     local control_pattern=$'[\001-\037\177]'
 
     [[ ! ${value} =~ ${control_pattern} ]] || return 2
@@ -2604,6 +2602,9 @@ normalize_url_entry() {
         return 2
     fi
     [[ ${value#*:} =~ ^//[^[:space:]]+$ ]] || return 2
+    authority=${value#*://}
+    authority=${authority%%[/?#]*}
+    [[ ${authority} != *@* ]] || return 3
     printf -v "$1" '%s' "${value}" || return 70
 }
 
