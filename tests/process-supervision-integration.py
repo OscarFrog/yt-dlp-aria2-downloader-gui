@@ -7773,6 +7773,31 @@ exit "$DOWNLOAD_STATUS"
                                 env=dict(PATH=os.defpath, HOME=str(self.root)), capture_output=True, timeout=10)
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b'', b''))
 
+    def test_supervised_commands_stay_in_the_group_of_their_shell(self):
+        # Every Bash that loads BASH_ENV with monitor active adds one m. A
+        # skipped startup file must fail instead of hiding a missing reset.
+        (self.root / 'startup').write_text('set -m\nexport MONITORS+=${-//[!m]/}\n', encoding='ascii')
+        engine = self.source_without_main('download-video.sh')
+        aria2 = re.search(r"(bash -c '[^']*' bash) \\\n +aria2c ", engine)[1]
+        probe = ("import os, sys; sys.exit(22 if os.environ.get('MONITORS') != sys.argv[1] "
+                 "else 23 + (os.getpgrp() != os.getpgid(os.getppid())))")
+        for name, launcher, shells in (('sentinel', 'run_supervised_command', 'mm'),
+                                       ('yt-dlp', 'run_supervised_ytdlp', 'mmm'),
+                                       ('aria2c', f'run_supervised_command {aria2}', 'mmm')):
+            with self.subTest(launcher=name):
+                script = engine + f'''
+OUTPUT_LOCK_ROOT=$PWD
+REUSE_CURRENT_SESSION=false
+trap cleanup EXIT
+export BASH_ENV=$PWD/startup
+{launcher} python3 -I -S -c "$1" {shells}
+exit "$DOWNLOAD_STATUS"
+'''
+                result = subprocess.run(['bash', '-s', '--', probe], input=script.encode(), cwd=self.root,
+                                        env=dict(PATH=os.defpath, HOME=str(self.root)),
+                                        capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 23, result.stderr)
+
     def test_procfs_inventory_survives_inherited_noglob(self):
         # Both the entry point and the separate sentinel shell must see self.
         inventory = '''for task in /proc/[0-9]*/stat; do

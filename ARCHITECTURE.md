@@ -893,7 +893,10 @@ group, session and any expected parent before returning the start time.
 
 Each caller validates its own group ID and owns its traps, grace periods and
 cleanup decisions. The CLI sentinel runs in a separate shell and keeps its
-own thread check.
+own thread check. A Bash startup file can enable job control again in that
+shell. The sentinel disables it before launch so the command stays in its
+process group and a stop followed by a resume cannot replace the final
+exit status.
 The engine, GUI and owning runtime manager save the incoming exit status
 and ignore HUP, INT and TERM before disarming EXIT. A later request at
 that boundary cannot skip worker retirement or lock release. During

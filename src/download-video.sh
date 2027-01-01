@@ -1766,9 +1766,10 @@ run_supervised_command() {
             --default-signal=TERM \
             bash -c '
             set -euo pipefail
-            # BASH_ENV can re-enable noglob in this fresh sentinel shell.
+            # BASH_ENV can re-enable noglob or monitor in this fresh sentinel shell.
             # Expand the process and thread inventories before testing them.
-            set +f
+            # Wait for the final command status even after a suspension.
+            set +fm
             [[ -z ${GLOBIGNORE-} ]] || unset GLOBIGNORE
             pgid_file=$1
             shift
@@ -2069,7 +2070,7 @@ PY_YTDLP_DIAGNOSTICS
     # The quoted program is intentionally evaluated by the supervised shell.
     # shellcheck disable=SC2016
     run_supervised_command bash -c '
-        set +e -o pipefail # Always collect PIPESTATUS, even with inherited errexit.
+        set +em -o pipefail # Wait for all final statuses despite inherited shell options.
         trap ":" HUP INT TERM
         diagnostic_filter=$1
         shift
@@ -4289,7 +4290,7 @@ execute_selected_transport() {
         # Redact every HTTP(S) token from aria2 diagnostics.
         # shellcheck disable=SC2016 # Expanded by the intentionally nested shell.
         run_supervised_command bash -c '
-            set +e -o pipefail # Always collect PIPESTATUS, even with inherited errexit.
+            set +em -o pipefail # Wait for all final statuses despite inherited shell options.
             trap ":" HUP INT TERM
             # Keep both filters alive during cooperative cancellation so the
             # producer can finish its signal handler without a broken pipe.
