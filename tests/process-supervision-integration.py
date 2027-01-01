@@ -5565,7 +5565,7 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
     def test_procfs_identity_ignores_arbitrary_thread_name_bytes(self):
         # A modeled leader can use a multiline name without changing the host's
         # process inventory. Never send a real signal to a synthetic PID.
-        direct = ('process_is_running', 'process_is_session_group_leader',
+        direct = ('process_is_running', 'worker_pid_is_running', 'process_is_session_group_leader',
                   'read_session_leader_start', 'read_direct_child_start', 'process_is_direct_child_of')
         # A failed split may still assign a plausible prefix of the ticks.
         failed_split = r'''
@@ -8815,7 +8815,7 @@ printf '%s\n' "$status"
             shutil.copy2(SOURCE_DIR / filename, entry)
             functions = ('process_is_session_group_leader signal_owned_process escalate_owned_process '
                          'process_group_is_absent process_threads_are_quiescent '
-                         'read_session_leader_start read_direct_child_start')
+                         'read_session_leader_start read_direct_child_start worker_pid_is_running')
             probe = '' if missing or deny_probe else f'\n    declare -f {functions} || exit 43\n    exit 42'
             source, count = re.subn(r'^    source "[^"]+/private-process-signals[.]sh" [|][|] exit 66$',
                                     lambda match: ('' if omit else match[0]) + probe,
@@ -8884,7 +8884,7 @@ printf '%s\n' "$status"
                 self.loaded_signal_functions(filename)
                 self.loaded_signal_functions(filename, omit=True)
                 for name in ('process_group_is_absent', 'process_threads_are_quiescent',
-                             'read_session_leader_start', 'read_direct_child_start'):
+                             'read_session_leader_start', 'read_direct_child_start', 'worker_pid_is_running'):
                     with self.subTest(missing=name):
                         self.loaded_signal_functions(filename, missing=name)
                 modes = ('managed', 'external') if filename == 'download-video.sh' else ('gui',)

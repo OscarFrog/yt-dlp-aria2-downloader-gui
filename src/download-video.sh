@@ -1207,34 +1207,8 @@ acquire_resource_reservations() {
     return "${status}"
 }
 
-# Status 2 distinguishes a verified change of generation. It can release
-# an old wait record but never gives authority to signal the new occupant.
 process_is_running() {
-    local pid=$1
-    local expected_start=${2-}
-    local -a stat_record=() fields=()
-
-    [[ ${pid} =~ ^[1-9][0-9]*$ ]] || return 1
-    # A refused probe can still leave a readable current or recycled PID.
-    if ! kill -0 -- "${pid}" 2>/dev/null && [[ ! -d /proc/${pid} ]]; then
-        # shellcheck disable=SC2310 # Uncertainty must retain the worker.
-        process_directory_is_absent "/proc/${pid}" || return 0
-        return 1
-    fi
-
-    [[ -r /proc/${pid}/stat ]] || return 0
-    # Linux comm may contain LF. Read the entire NUL-free stat record before splitting.
-    if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
-        || [[ ${stat_record[0]-} != "${pid} ("*") "*$'\n' ]]; then
-        return 0
-    fi
-    IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
-    [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 0
-    if [[ -n ${expected_start} && ${fields[19]} != "${expected_start}" ]]; then
-        [[ ${expected_start} =~ ^[1-9][0-9]*$ ]] || return 0
-        return 2
-    fi
-    [[ ${fields[0]} != Z && ${fields[0]} != X ]]
+    worker_pid_is_running engine "$@"
 }
 
 process_is_session_group_leader() {
@@ -3363,7 +3337,7 @@ initialize_runtime_dependencies() {
     source "${script_dir}/private-process-signals.sh" || exit 66
     # An older library can load successfully but lack the shutdown checks.
     if ! declare -F process_group_is_absent process_threads_are_quiescent \
-        read_session_leader_start read_direct_child_start >/dev/null; then
+        read_session_leader_start read_direct_child_start worker_pid_is_running >/dev/null; then
         error 'process signal library is incomplete.'
         exit 66
     fi

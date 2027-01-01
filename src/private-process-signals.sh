@@ -27,6 +27,41 @@ PY_PROCESS_ABSENCE
     [[ ${absent} == 1 ]]
 }
 
+# A live or uncertain worker returns 0, a terminal or absent one returns 1.
+# A verified replacement returns 2, without authorizing a signal to it.
+worker_pid_is_running() {
+    (($# == 2 || $# == 3)) || return 0
+    [[ $1 == engine || $1 == gui ]] || return 0
+    local pid=$2 expected_start=${3-} || return 0
+    local -a stat_record=() fields=() || return 0
+
+    [[ ${pid} =~ ^[1-9][0-9]*$ ]] || return 1
+    # A refused probe can still leave a readable current or recycled PID.
+    if ! kill -0 -- "${pid}" 2>/dev/null && [[ ! -d /proc/${pid} ]]; then
+        # shellcheck disable=SC2310 # Uncertainty must retain the worker.
+        process_directory_is_absent "/proc/${pid}" || return 0
+        return 1
+    fi
+
+    [[ -r /proc/${pid}/stat ]] || return 0
+    # Linux comm may contain LF. Read the entire NUL-free stat record before splitting.
+    if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
+        || [[ ${stat_record[0]-} != "${pid} ("*") "*$'\n' ]]; then
+        return 0
+    fi
+    IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
+    [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 0
+    if [[ -n ${expected_start} && ${fields[19]} != "${expected_start}" ]]; then
+        [[ ${expected_start} =~ ^[1-9][0-9]*$ ]] || return 0
+        # Bash may also own the wait record of another direct child in the GUI.
+        if [[ $1 == gui ]]; then
+            [[ ${fields[1]} =~ ^(0|[1-9][0-9]*)$ && ${fields[1]} != "${BASHPID}" ]] || return 0
+        fi
+        return 2
+    fi
+    [[ ${fields[0]} != Z && ${fields[0]} != X ]]
+}
+
 # Both readers must reject failed local declarations. A caller's readonly
 # variable could otherwise substitute its value for an observed field.
 # Publish the start time only after checking the whole session-leader record.
