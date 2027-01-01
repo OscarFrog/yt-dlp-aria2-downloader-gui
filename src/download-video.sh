@@ -201,8 +201,6 @@ cleanup() {
     trap '' HUP INT TERM
     trap - EXIT
 
-    local active_staging_metadata_safe=true
-
     if [[ -n ${DOWNLOAD_WORKER_PID} || -n ${DOWNLOAD_WORKER_PGID} ]]; then
         # A descendant may still be using every private file after a
         # bounded shutdown fails. Preserve state and, after admission, keep
@@ -252,14 +250,7 @@ cleanup() {
         fi
     fi
     if [[ -n ${PATH_RECORD_TMP} ]]; then
-        # shellcheck disable=SC2310 # Cleanup preserves a changed inode.
-        if ! remove_owned_path_record_temp "${PATH_RECORD_TMP}"; then
-            if [[ -n ${PRIVATE_ARIA2_METADATA} &&
-                ${PATH_RECORD_TMP%/*} == "${PRIVATE_ARIA2_METADATA}" ]]; then
-                active_staging_metadata_safe=false
-            fi
-            engine_stderr "Warning: preserving a changed temporary path record: ${PATH_RECORD_TMP}"
-        fi
+        discard_path_record_temp
     fi
     if [[ -n ${PATH_RECORD_FD} ]]; then
         { exec {PATH_RECORD_FD}>&-; } 2>/dev/null || true
@@ -281,7 +272,7 @@ cleanup() {
     if [[ -n ${YTDLP_BATCH_FILE_TMP} ]]; then
         # shellcheck disable=SC2310 # A replacement must also survive workspace cleanup.
         if ! remove_owned_url_batch; then
-            active_staging_metadata_safe=false
+            PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
             engine_stderr 'Warning: preserving an unverified private URL batch.'
         fi
     fi
@@ -289,12 +280,11 @@ cleanup() {
         (-e ${PRIVATE_ARIA2_METADATA} || -L ${PRIVATE_ARIA2_METADATA}) ]]; then
         # shellcheck disable=SC2310 # A changed identity is the preserve path.
         if ! remove_active_private_aria2_sensitive_metadata; then
-            active_staging_metadata_safe=false
+            PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
             engine_stderr "Warning: preserving ambiguous private aria2 authentication metadata: ${PRIVATE_ARIA2_METADATA##*/}"
         fi
         # Identity changes are external state, even under a known basename.
-        if [[ ${active_staging_metadata_safe} == true &&
-            ${PRIVATE_ARIA2_METADATA_CLEANUP_SAFE} == true ]]; then
+        if [[ ${PRIVATE_ARIA2_METADATA_CLEANUP_SAFE} == true ]]; then
             if ! python3 -I -B "${PRIVATE_ARIA2_HELPER}" cleanup-workspace \
                 --path "${PRIVATE_ARIA2_METADATA}" \
                 --identity "${PRIVATE_ARIA2_METADATA_IDENTITY}"; then
@@ -633,7 +623,7 @@ check_deno_runtime() {
 check_ytdlp_capabilities() {
     local LC_ALL=C
     local required_option line
-    local column=-1 help_bytes=0
+    local column help_bytes=0
     local help_status=0
     local -A available=()
     local yt_dlp_help
@@ -645,19 +635,18 @@ check_ytdlp_capabilities() {
     fi
     # Only the leftmost option column declares switches. Wrapped examples
     # can begin with an exact option name much farther to the right.
+    column=${#yt_dlp_help}
     while
         IFS= read -r line || help_status=$?
         ((help_status == 0))
     do
         help_bytes=$((help_bytes + ${#line} + 1))
-        if [[ ${line} == *--* && ${line} =~ ^([[:blank:]]*)(-[^,[:space:]]+,[[:blank:]]+)?(--[a-z0-9-]+)([=[:space:]]|$) ]]; then
-            if ((column < 0 || ${#BASH_REMATCH[1]} < column)); then
-                column=${#BASH_REMATCH[1]}
-                available=()
-            fi
-            if ((${#BASH_REMATCH[1]} == column)); then
-                available[${BASH_REMATCH[3]}]=1
-            fi
+        # Test through the current column to skip deeper examples before the regex.
+        if [[ ${line} == *--* && ${line:0:column+1} == *[![:blank:]]* &&
+            ${line} =~ ^([[:blank:]]*)(-[^,[:space:]]+,[[:blank:]]+)?(--[a-z0-9-]+)([=[:space:]]|$) ]]; then
+            ((${#BASH_REMATCH[1]} == column)) || available=()
+            column=${#BASH_REMATCH[1]}
+            available[${BASH_REMATCH[3]}]=1
         fi
     done <<<"${yt_dlp_help}" || return 1
     # The here-string appends one LF. A short scan can hide a later option
@@ -1319,6 +1308,19 @@ remove_owned_path_record_temp() {
     # shellcheck disable=SC2310 # A changed pathname is external state.
     path_record_temp_identity_matches "${record_path}" || return 1
     rm -f -- "${record_path}"
+}
+
+# Check before closing any descriptor that still pins the original inode.
+# A replacement inside the metadata directory must survive its final sweep.
+discard_path_record_temp() {
+    # shellcheck disable=SC2310 # A changed pathname is deliberately preserved.
+    if ! remove_owned_path_record_temp "${PATH_RECORD_TMP}"; then
+        if [[ -n ${PRIVATE_ARIA2_METADATA} &&
+            ${PATH_RECORD_TMP%/*} == "${PRIVATE_ARIA2_METADATA}" ]]; then
+            PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
+        fi
+        engine_stderr "Warning: preserving a changed temporary path record: ${PATH_RECORD_TMP}"
+    fi
 }
 
 recover_download_pgid() {
@@ -2422,7 +2424,7 @@ capture_media_probe() {
 
 probe_media_summary() {
     local summary_variable=$1 media_path=$2
-    local summary_value='' probe_status=0
+    local summary_value=''
     local probe_fields='format=start_time,duration:stream=codec_type:stream_disposition=attached_pic'
     if [[ ${ARTE_AUDIO_ONLY} == true ]]; then
         probe_fields='format=start_time,duration:stream=codec_type:stream_disposition:stream_tags'
@@ -2432,10 +2434,13 @@ probe_media_summary() {
     capture_media_probe -v error \
         -show_entries "${probe_fields}" \
         -of json \
-        "${media_path}" || probe_status=$?
-    # A child can return a timeout status before the supervisor's deadline.
-    ((probe_status != 124 && probe_status != 137)) || return 124
-    ((probe_status == 0)) || return 1
+        "${media_path}" || {
+        # A child can return a timeout status before the supervisor's deadline.
+        case $? in
+            124 | 137) return 124 ;;
+            *) return 1 ;;
+        esac
+    }
     if [[ ${ARTE_AUDIO_ONLY} == true ]]; then
         python3 -I -B "${ARTE_MEDIA_HELPER}" check-audio --probe "${PROBE_OUTPUT_FILE}" || {
             preserve_validation_interrupt "$?"
@@ -2779,7 +2784,6 @@ validate_final_media_file() {
     local duration_microseconds='-'
     # Match the probe's bound before the tail check uses Bash arithmetic.
     local magnitude='([123456789][0123456789]{0,17}|[12345678][0123456789]{18}|9000000000000000000)'
-    local media_summary_status=0
     local tail_status=0
 
     FINAL_MEDIA_VALIDATION_REASON='unknown'
@@ -2796,16 +2800,13 @@ validate_final_media_file() {
     # probe_media_summary supervises the probe before parsing; failure is
     # deliberately converted into a stable validation reason.
     # shellcheck disable=SC2310
-    probe_media_summary media_summary "${final_path}" \
-        || media_summary_status=$?
-    if ((media_summary_status != 0)); then
-        if ((media_summary_status == 124)); then
-            FINAL_MEDIA_VALIDATION_REASON='probe-timeout'
-        else
-            FINAL_MEDIA_VALIDATION_REASON='probe-error'
-        fi
+    probe_media_summary media_summary "${final_path}" || {
+        case $? in
+            124) FINAL_MEDIA_VALIDATION_REASON='probe-timeout' ;;
+            *) FINAL_MEDIA_VALIDATION_REASON='probe-error' ;;
+        esac
         return 1
-    fi
+    }
     if ! IFS=' ' read -r video_present audio_present start_microseconds duration_microseconds <<<"${media_summary}" \
         || [[ ${media_summary} != "${video_present} ${audio_present} ${start_microseconds} ${duration_microseconds}" ]] \
         || [[ ${video_present} != true && ${video_present} != false ]] \
@@ -5269,14 +5270,7 @@ validate_and_publish_result() {
 
     # The authenticated descriptor, rather than this mutable pathname, owns
     # the record. Never remove an injected replacement at the temporary name.
-    # shellcheck disable=SC2310 # A changed pathname is deliberately preserved.
-    if ! remove_owned_path_record_temp "${PATH_RECORD_TMP}"; then
-        if [[ -n ${PRIVATE_ARIA2_METADATA} &&
-            ${PATH_RECORD_TMP%/*} == "${PRIVATE_ARIA2_METADATA}" ]]; then
-            PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
-        fi
-        engine_stderr "Warning: preserving a changed temporary path record: ${PATH_RECORD_TMP}"
-    fi
+    discard_path_record_temp
     RESULT_FILE_TMP=''
     INTERNAL_PATH_FILE_TMP=''
     PATH_RECORD_TMP=''

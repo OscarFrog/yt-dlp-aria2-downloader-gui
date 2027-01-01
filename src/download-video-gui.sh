@@ -2216,22 +2216,23 @@ load_settings() {
     ((${#lines[@]} <= CONFIG_MAX_LINES)) || return 0
 
     for line in "${lines[@]}"; do
-        [[ ${line} == *=* ]] || continue
-        line=${line%$'\r'}
-        key=${line%%=*}
-        value=${line#*=}
-        # Literal test comparisons are independent of inherited nocasematch.
-        if test "${key}" = output_dir; then
-            LAST_OUTPUT_DIR=${value}
-        elif test "${key}" = profile; then
-            if test "${value}" = audio || test "${value}" = audio-mp3 \
-                || test "${value}" = audio-m4a || test "${value}" = audio-opus; then
-                # Migrate the audio profiles written by versions 2.0.x.
-                LAST_PROFILE='audio'
-            elif test "${value}" = youtube-hls; then
-                LAST_PROFILE='youtube-hls'
-            else
-                LAST_PROFILE='video'
+        if [[ ${line} == *=* ]]; then
+            line=${line%$'\r'}
+            key=${line%%=*}
+            value=${line#*=}
+            # Literal test comparisons are independent of inherited nocasematch.
+            if test "${key}" = output_dir; then
+                LAST_OUTPUT_DIR=${value}
+            elif test "${key}" = profile; then
+                if test "${value}" = audio || test "${value}" = audio-mp3 \
+                    || test "${value}" = audio-m4a || test "${value}" = audio-opus; then
+                    # Migrate the audio profiles written by versions 2.0.x.
+                    LAST_PROFILE='audio'
+                elif test "${value}" = youtube-hls; then
+                    LAST_PROFILE='youtube-hls'
+                else
+                    LAST_PROFILE='video'
+                fi
             fi
         fi
     done
@@ -2341,21 +2342,13 @@ prune_old_logs_impl() {
     for log_file in \
         "${resolved_state}"/download-*.log \
         "${resolved_state}"/.download-*.log.part; do
-        if [[ -f ${log_file} && ! -L ${log_file} ]]; then
-            file_name=${log_file##*/}
-            case ${file_name} in
-                download-*.log)
-                    # Compatibility: releases before atomic publication used a
-                    # broader final basename. Ownership and identity checks below
-                    # retain the previous 15-day cleanup without trusting links.
-                    ;;
-                .download-*.log.part)
-                    [[ ${file_name} =~ ^\.download-[0-9]{8}-[0-9]{6}-[[:alnum:]]{8}\.log\.part$ ]] \
-                        || continue
-                    ;;
-                *) continue ;;
-            esac
-
+        file_name=${log_file##*/}
+        # Compatibility: releases before atomic publication used a
+        # broader final basename. Ownership and identity checks below
+        # retain the previous 15-day cleanup without trusting links.
+        if [[ -f ${log_file} && ! -L ${log_file} ]] \
+            && [[ ${file_name} == download-*.log ||
+                ${file_name} =~ ^\.download-[0-9]{8}-[0-9]{6}-[[:alnum:]]{8}\.log\.part$ ]]; then
             file_metadata=$(stat -c '%d:%i:%u:%a:%Y' -- "${log_file}" 2>/dev/null) \
                 || file_metadata=''
             if ! IFS=: read -r file_device file_inode file_owner file_mode modified_time <<<"${file_metadata}" \
@@ -2364,14 +2357,9 @@ prune_old_logs_impl() {
                     ${file_owner} != "${EUID}" || ${file_mode} != 600 ]]; then
                 # Legacy basenames can contain private text and line breaks.
                 gui_cleanup_warning 'preserving an ambiguous retained log.'
-                continue
-            fi
-            if [[ ! ${modified_time} =~ ^[0-9]{1,16}$ ]]; then
+            elif [[ ! ${modified_time} =~ ^[0-9]{1,16}$ ]]; then
                 gui_cleanup_warning 'invalid timestamp for retained log.'
-                continue
-            fi
-
-            if ((10#${modified_time} <= cutoff)); then
+            elif ((10#${modified_time} <= cutoff)); then
                 # Revalidate both the containing directory and target inode after
                 # the observation window. Preserve anything replaced or ambiguous.
                 # shellcheck disable=SC2310 # Failure preserves external state.
@@ -2386,9 +2374,7 @@ prune_old_logs_impl() {
                     -- "${log_file}" 2>/dev/null) || file_metadata_after=''
                 if [[ ${file_metadata_after} != "${file_metadata}" ]]; then
                     gui_cleanup_warning 'preserving a replaced retained log.'
-                    continue
-                fi
-                if ! rm -f -- "${log_file}" 2>/dev/null; then
+                elif ! rm -f -- "${log_file}" 2>/dev/null; then
                     gui_cleanup_warning 'unable to remove expired log.'
                 fi
             fi

@@ -1188,7 +1188,7 @@ validate_ytdlp() {
     local client='[[:alpha:]][[:alnum:]_.-]*-[0-9][[:alnum:]_.-]*'
     local platform='(-|[[:alnum:]][[:alnum:]_.-]*)'
     local +x option line
-    local column=-1 help_bytes=0
+    local column help_bytes=0
     local help_status=0
     local -A available=()
     local +x version_output='' identity=''
@@ -1225,19 +1225,18 @@ validate_ytdlp() {
 
     # Only the leftmost option column declares switches. Wrapped examples
     # can begin with an exact option name much farther to the right.
+    column=${#help}
     while
         IFS= read -r line || help_status=$?
         ((help_status == 0))
     do
         help_bytes=$((help_bytes + ${#line} + 1))
-        if [[ ${line} == *--* && ${line} =~ ^([[:blank:]]*)(-[^,[:space:]]+,[[:blank:]]+)?(--[a-z0-9-]+)([=[:space:]]|$) ]]; then
-            if ((column < 0 || ${#BASH_REMATCH[1]} < column)); then
-                column=${#BASH_REMATCH[1]}
-                available=()
-            fi
-            if ((${#BASH_REMATCH[1]} == column)); then
-                available[${BASH_REMATCH[3]}]=1
-            fi
+        # Test through the current column to skip deeper examples before the regex.
+        if [[ ${line} == *--* && ${line:0:column+1} == *[![:blank:]]* &&
+            ${line} =~ ^([[:blank:]]*)(-[^,[:space:]]+,[[:blank:]]+)?(--[a-z0-9-]+)([=[:space:]]|$) ]]; then
+            ((${#BASH_REMATCH[1]} == column)) || available=()
+            column=${#BASH_REMATCH[1]}
+            available[${BASH_REMATCH[3]}]=1
         fi
     done <<<"${help}" || return 1
     # The here-string appends one LF. A short scan can hide a later option
