@@ -1374,6 +1374,9 @@ Use `BASH_ENV` to enable job control in each new Bash. Count two startup
 markers for the standalone command and three for each diagnostic pipeline.
 Require the probe to share its immediate parent's process group and return
 23 through the supervisor. A missing startup marker must fail the test.
+Also check the group of `mv` before the worker takes over. Observe it in
+the standalone launches and in the extracted readiness and GUI launchers.
+The worker group alone cannot show where the marker was published.
 With inherited `noclobber`, verify the engine normalizes an existing result
 record and the GUI reopens its private log without losing the worker status.
 For each entry point, admit a synthetic request with an inherited exported
@@ -5912,11 +5915,12 @@ missing or unreadable thread, or changed task inventory, must also refuse KILL.
 Parents resume with CONT. Missing pidfd support or any failed observation must
 refuse unsafe force delivery and preserve
 unconfirmed resources; process names and UID matching are never substitutes.
-With `WORKER_ENGINE_SUPERVISION` on a real engine launch, GUI escalation sends
-CONT to the authenticated engine and its persistent force loop owns subsequent
-freezes. The GUI may freeze targets itself only on the orphan/generic-worker
-fallback, avoiding concurrent GUI/engine STOP/CONT decisions that reopen the
-fork race. These escalation deadlines do not bound closure of an
+With `WORKER_ENGINE_SUPERVISION`, a registered group and a confirmed
+engine identity, the GUI requests escalation with CONT. It leaves freezing
+to the engine for that attempt even if the send fails. If the GUI cannot
+confirm the engine's identity, it may use its own authenticated fallback
+even while the engine is escalating. Generic workers also use the fallback.
+These escalation deadlines do not bound closure of an
 uninterruptible consumer. A retained active checkpoint protects new-protocol
 admission after a crash, but an old executable cannot read it. The controlled
 legacy-lock fixture qualifies owner retention during uncertain shutdown, not

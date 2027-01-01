@@ -1726,6 +1726,8 @@ run_supervised_command() {
             --default-signal=TERM \
             bash -c '
             set -euo pipefail
+            # Wait for the final mv status even after a suspension.
+            set +m
             ready_file=$1
             shift
             ready_temporary="${ready_file}.tmp"
@@ -1782,6 +1784,8 @@ run_supervised_command() {
                 --default-signal=TERM \
                 bash -c "
                     set -euo pipefail
+                    # Wait for the final mv status even after a suspension.
+                    set +m
                     pgid_file=\$1
                     shift
                     pgid_temporary=\"\${pgid_file}.tmp\"
@@ -2415,11 +2419,8 @@ capture_media_probe() {
         exit "${REQUESTED_EXIT_STATUS}"
     fi
     ((capture_status == 0)) || return "${capture_status}"
-    if ((DOWNLOAD_STATUS != 0)); then
-        preserve_validation_interrupt "${DOWNLOAD_STATUS}"
-        return "${DOWNLOAD_STATUS}"
-    fi
-    return 0
+    preserve_validation_interrupt "${DOWNLOAD_STATUS}"
+    return "${DOWNLOAD_STATUS}"
 }
 
 probe_media_summary() {

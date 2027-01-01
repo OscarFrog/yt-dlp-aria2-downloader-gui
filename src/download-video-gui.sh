@@ -1092,7 +1092,7 @@ signal_worker_tree() {
     fi
 
     if [[ ${signal_name} == KILL ]]; then
-        # A current engine exclusively owns escalation within its session.
+        # Delegate this attempt to the identified engine even if CONT fails.
         # Concurrent STOP/CONT decisions by two supervisors would reopen the
         # fork window that the engine's frozen-child inspection closes.
         # shellcheck disable=SC2310 # Only the authenticated engine receives control.
@@ -3455,6 +3455,8 @@ start_download_worker() {
         YTDLP_ARIA2_GUI_TAIL_NOTICE=true \
         YTDLP_ARIA2_SUPERVISED_SESSION=true \
         LC_ALL=C setsid --wait bash -c '
+        # Wait for the final mv status even after a suspension.
+        set +m
         pgid_file=$1
         shift
         pgid_temporary="${pgid_file}.tmp"

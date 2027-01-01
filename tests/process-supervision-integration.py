@@ -7777,6 +7777,24 @@ exit "$DOWNLOAD_STATUS"
         # Every Bash that loads BASH_ENV with monitor active adds one m. A
         # skipped startup file must fail instead of hiding a missing reset.
         (self.root / 'startup').write_text('set -m\nexport MONITORS+=${-//[!m]/}\n', encoding='ascii')
+        # The command replaces its shell, so observing it alone cannot tell
+        # whether job control put the earlier marker publication in a new group.
+        move = self.root / 'mv'
+        move.write_text('''#!/usr/bin/python3 -IS
+import os, sys
+with open("marker-group", "x", encoding="ascii") as output:
+    print(os.environ.get("MONITORS"), os.getpgrp() == os.getpgid(os.getppid()), file=output)
+os.execv("/usr/bin/mv", sys.argv)
+''', encoding='ascii')
+        move.chmod(0o700)
+        env = dict(PATH=f'{self.root}:{os.defpath}', HOME=str(self.root))
+
+        def check_marker(monitors):
+            observed = self.root / 'marker-group'
+            record = observed.read_text(encoding='ascii')
+            observed.unlink()
+            self.assertEqual(record, f'{monitors} True\n')
+
         engine = self.source_without_main('download-video.sh')
         aria2 = re.search(r"(bash -c '[^']*' bash) \\\n +aria2c ", engine)[1]
         probe = ("import os, sys; sys.exit(22 if os.environ.get('MONITORS') != sys.argv[1] "
@@ -7794,9 +7812,20 @@ export BASH_ENV=$PWD/startup
 exit "$DOWNLOAD_STATUS"
 '''
                 result = subprocess.run(['bash', '-s', '--', probe], input=script.encode(), cwd=self.root,
-                                        env=dict(PATH=os.defpath, HOME=str(self.root)),
+                                        env=env,
                                         capture_output=True, timeout=10)
                 self.assertEqual(result.returncode, 23, result.stderr)
+                check_marker('mm')
+
+        gui = self.source_without_main('download-video-gui.sh')
+        for label, source, variable in (('ready', engine, 'DOWNLOAD_READY_FILE'), ('gui', gui, 'PGID_FILE')):
+            with self.subTest(marker=label):
+                code, = re.findall(r"bash -c '([^']*)' bash " + re.escape('"${' + variable + '}"'), source)
+                result = subprocess.run(['bash', '-c', code, 'bash', label, 'true'], cwd=self.root,
+                                        env=dict(env, BASH_ENV=str(self.root / 'startup')),
+                                        start_new_session=True, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                check_marker('m')
 
     def test_procfs_inventory_survives_inherited_noglob(self):
         # Both the entry point and the separate sentinel shell must see self.
