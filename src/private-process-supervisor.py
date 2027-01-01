@@ -461,24 +461,24 @@ def wait_until_collectible(pid: int, deadline: float, shutdown: _SessionShutdown
         # A pinned session leader authenticates signaling its private session;
         # numeric SID membership alone is never signaling authority here.
         try:
-            leader = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            exit_confirmed = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
         except (AttributeError, OSError):
             # A capability can fail after admission. Do not abandon the private
             # SID or its resources. Retry observation while retaining our child.
-            leader = None
+            exit_confirmed = False
         else:
             # A running child can only postpone the census. Always scan
             # on handoff, cancellation, expiry and before collection.
-            if leader is None and not starting and shutdown.escalation is None:
+            if not exit_confirmed and not starting and shutdown.escalation is None:
                 remaining = deadline - time.monotonic()
                 if remaining > 0 and not shutdown.pending:
                     pause_before_poll(min(POLL_INTERVAL, remaining))
                     continue
         handoff = False
         if starting:
-            starting = leader is None and child_still_starting(pid)
+            starting = not exit_confirmed and child_still_starting(pid)
             handoff = not starting and shutdown.escalation is not None
-        if not starting and session_can_be_collected(pid, exit_confirmed=leader is not None):
+        if not starting and session_can_be_collected(pid, exit_confirmed=exit_confirmed):
             return
         shutdown.deliver(pid, time.monotonic(), deadline, starting=starting, handoff=handoff)
         # If KILL cannot stop an uninterruptible consumer, stay alive and keep
