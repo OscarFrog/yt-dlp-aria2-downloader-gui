@@ -2415,11 +2415,8 @@ capture_media_probe() {
         exit "${REQUESTED_EXIT_STATUS}"
     fi
     ((capture_status == 0)) || return "${capture_status}"
-    if ((DOWNLOAD_STATUS != 0)); then
-        preserve_validation_interrupt "${DOWNLOAD_STATUS}"
-        return "${DOWNLOAD_STATUS}"
-    fi
-    return 0
+    preserve_validation_interrupt "${DOWNLOAD_STATUS}"
+    return "${DOWNLOAD_STATUS}"
 }
 
 probe_media_summary() {
