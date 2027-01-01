@@ -1329,19 +1329,19 @@ wait_for_worker_exit() {
             # shellcheck disable=SC2310 # Lack of group presence alone is insufficient.
             if process_is_running "${WORKER_PID}" "${WORKER_PID_START_TIME}"; then
                 keep_tracking=true
-            elif (($? == 2)); then
-                worker_replaced=true
-            fi
-            # shellcheck disable=SC2310 # Check the possible session even after PID reuse.
-            if [[ ${keep_tracking} == false && -z ${WORKER_PGID} ]] \
-                && WORKER_PGID=${WORKER_PID} WORKER_PGID_START_TIME='' worker_group_may_be_alive; then
-                # The no-fork leader can exit before publishing its PGID.
-                # Its possible session vetoes cleanup only for this probe.
-                keep_tracking=true
-            elif [[ ${keep_tracking} == false ]]; then
-                # shellcheck disable=SC2310 # An unconfirmed child retains tracking.
-                collect_quiescent_child "${WORKER_PID}" "${worker_replaced}" \
-                    WAITED_WORKER_STATUS process_directory_is_absent || keep_tracking=true
+            else
+                (($? == 2)) && worker_replaced=true
+                # shellcheck disable=SC2310 # Check the possible session even after PID reuse.
+                if [[ -z ${WORKER_PGID} ]] \
+                    && WORKER_PGID=${WORKER_PID} WORKER_PGID_START_TIME='' worker_group_may_be_alive; then
+                    # The no-fork leader can exit before publishing its PGID.
+                    # Its possible session vetoes cleanup only for this probe.
+                    keep_tracking=true
+                else
+                    # shellcheck disable=SC2310 # An unconfirmed child retains tracking.
+                    collect_quiescent_child "${WORKER_PID}" "${worker_replaced}" \
+                        WAITED_WORKER_STATUS process_directory_is_absent || keep_tracking=true
+                fi
             fi
         fi
 
