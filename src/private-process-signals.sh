@@ -438,10 +438,11 @@ def group_member(fields, number):
     # ambiguous foreign group cannot establish that cleanup is safe.
     if len(fields) <= 19:
         raise ValueError('incomplete process identity')
-    for identity in fields[2:4]:
+    identities = fields[2:4]
+    for identity in identities:
         if not identity.isdecimal() or (identity != '0' and identity.startswith('0')):
             raise ValueError('invalid process group or session')
-    return str(number) in fields[2:4]
+    return str(number) in identities
 
 
 def quiescent_members(number):
