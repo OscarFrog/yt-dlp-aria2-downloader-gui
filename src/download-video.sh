@@ -844,13 +844,10 @@ parse_managed_runtime_attestation() {
                 && [[ ${size} =~ ^[0-9]{1,5}$ ]] && ((size < 65536)); then
                 while
                     IFS= read -r line || read_status=$?
-                    ((read_status == 0))
+                    ((read_status == 0 && ${#fields[@]} < 5))
                 do
                     fields+=("${line}")
                     bytes=$((bytes + ${#line} + 1))
-                    if ((${#fields[@]} > 5)); then
-                        break
-                    fi
                 done
             fi
         } 2>/dev/null <"${capture}" || return 1
