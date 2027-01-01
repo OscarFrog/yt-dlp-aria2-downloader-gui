@@ -20,6 +20,8 @@ declare -g \
 # the generated command wrappers. Loading this library creates no fixtures.
 create_mock_fixtures() {
     install -m 0755 -- "${PROJECT_DIR}/src/download-video.sh" "${MANAGED_ENGINE_UNDER_TEST}"
+    install -m 0644 -- "${PROJECT_DIR}/src/private-process-signals.sh" \
+        "${PROJECT_DIR}/src/private-process-supervisor.py" "${MANAGED_ENGINE_DIR}/"
     # Observe return from the first deferred handler only in the private fixture.
     python3 -I -B - "${MANAGED_ENGINE_UNDER_TEST}" <<'PY_DEFERRED_SIGNAL_ACK'
 from pathlib import Path
@@ -103,21 +105,25 @@ probes = (
      "        DOWNLOAD_WORKER_START_TIME true || DOWNLOAD_WORKER_START_TIME=''\n"
      "    mock_trace_pre_env registered-child\n", 1),
     (exit_poll, "    mock_trace_pre_env wait-entry\n" + exit_poll, 1),
-    ('            wait -p completed_pid "${DOWNLOAD_WORKER_PID}" 2>/dev/null || wait_status=$?\n',
-     '            mock_trace_pre_env before-child-wait\n'
-     '            wait -p completed_pid "${DOWNLOAD_WORKER_PID}" 2>/dev/null || wait_status=$?\n', 1),
 )
 for before, after, expected in probes:
     if source.count(before) != expected:
         raise SystemExit("pre-env diagnostic probe no longer matches its engine transition")
     source = source.replace(before, after)
+# Trace the actual wait, after the shared collector has accepted its arguments.
+library = path.with_name("private-process-signals.sh")
+signals = library.read_text(encoding="utf-8")
+collector = signals.partition("\ncollect_quiescent_child() {\n")[2].partition("\n}\n")[0]
+wait = '    wait -p completed_pid "${pid}" 2>/dev/null || wait_status=$?\n'
+if (exit_body.count('collect_quiescent_child "${DOWNLOAD_WORKER_PID}"') != 1
+        or signals.count(wait) != 1 or wait not in collector):
+    raise SystemExit("expected one child wait in the engine's shared collector")
+library.write_text(signals.replace(wait, "    mock_trace_pre_env before-child-wait\n" + wait), encoding="utf-8")
 path.write_text(source, encoding="utf-8")
 PY_DEFERRED_SIGNAL_ACK
     install -m 0644 -- \
         "${PROJECT_DIR}/src/private-aria2-plan.py" \
         "${MANAGED_ENGINE_DIR}/private-aria2-plan.py"
-    install -m 0644 -- "${PROJECT_DIR}/src/private-process-signals.sh" \
-        "${PROJECT_DIR}/src/private-process-supervisor.py" "${MANAGED_ENGINE_DIR}/"
     cat >"${MANAGED_ENGINE_DIR}/runtime-manager.sh" <<'EOF_RUNTIME_MANAGER'
 #!/usr/bin/env bash
 set -euo pipefail
