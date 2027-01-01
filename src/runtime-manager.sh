@@ -2315,7 +2315,8 @@ def receipt(fd, component, name, evidence, current_hash=None):
         prior = os.getxattr(fd, ATTR)
     except OSError as error:
         if error.errno in (errno.ENOTSUP, errno.EPERM, errno.EACCES):
-            sys.exit(0)
+            # Stop quietly unless a removal has already been refused.
+            sys.exit(int(removal_refused))
         if error.errno != errno.ENODATA:
             raise
     old_boot = None
@@ -2352,6 +2353,7 @@ with ExitStack() as stack:
     roots = {key: directory(stack, key, root) for key in components}
     links = protected()
     epochs = set()
+    removal_refused = False
     for key, base in roots.items():
         active, asset, _ = components[key]
         active_fd = directory(stack, active, base)
@@ -2361,7 +2363,6 @@ with ExitStack() as stack:
     # not let another invocation repeat or widen this boot's deletion window.
     if action != "collect" or len(epochs) != 1 or None in epochs or boot in epochs:
         sys.exit(0)
-    removal_refused = False
     for key, base in roots.items():
         active, asset, syntax = components[key]
         with os.scandir(base) as versions:

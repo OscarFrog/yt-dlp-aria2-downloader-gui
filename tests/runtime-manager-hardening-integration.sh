@@ -2948,6 +2948,36 @@ if supported:
     assert inventory() == retained, "ambiguous mount evidence permitted runtime collection"
     for directory, prefix, asset in components:
         check_mark(directory / (prefix + "5"), ambiguous)
+    # A missing receipt facility is silent unless cleanup already failed.
+    # yt-dlp is checked before Deno, regardless of directory entry order.
+    for index, (component, active_read, warnings) in enumerate(
+            (("yt-dlp", True, 0), ("yt-dlp", False, 0), ("deno", False, 1)), 5):
+        epoch = f"00000000-0000-4000-8000-{index:012d}"
+        assert epoch not in (boot, old_boot, next_boot, ambiguous)
+        script = simulated_manager(epoch)
+        payload = script.read_bytes()
+        denied = work / f"denied-{index}"
+        refused = work / f"refused-{index}"
+        read = b"        prior = os.getxattr(fd, ATTR)"
+        unlink = b"os.unlink(asset, dir_fd=fd)"
+        assert payload.count(read) == payload.count(unlink) == 1
+        fault = f"""        if component == {component!r} and (current_hash is not None) == {active_read}:
+            Path({str(denied)!r}).touch()
+            raise PermissionError(errno.EPERM, "receipt unavailable")
+"""
+        payload = payload.replace(read, fault.encode() + read)
+        indent = payload[:payload.index(unlink)].rsplit(b"\n", 1)[-1]
+        assert not indent.strip()
+        refusal = (f"Path({str(refused)!r}).touch()\n".encode() + indent
+                   + b'raise PermissionError(errno.EACCES, "unlink refused")')
+        script.write_bytes(payload.replace(unlink, refusal))
+        result = subprocess.run([script, "ensure"], stderr=subprocess.PIPE, timeout=30, check=True)
+        assert denied.is_file() and not (work / "network").exists()
+        assert refused.exists() == bool(warnings)
+        assert inventory() == retained, "receipt refusal changed a retained version"
+        count = result.stderr.count(b"runtime retention could not be completed safely")
+        assert count == warnings, (component, active_read, count, warnings)
+
     # Local permission failures must not starve the other component.
     partial = "00000000-0000-4000-8000-000000000004"
     assert partial not in (boot, old_boot, next_boot, ambiguous)
