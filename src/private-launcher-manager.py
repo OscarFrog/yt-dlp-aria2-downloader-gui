@@ -884,9 +884,7 @@ def finish_validator(
     wait_error: BaseException | None = None
     if not timed_out and not operation_interrupted:
         try:
-            while not validator_child_has_exited(process):
-                if shutdown_requested():
-                    break
+            while not validator_child_has_exited(process) and not shutdown_requested():
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     timed_out = True
