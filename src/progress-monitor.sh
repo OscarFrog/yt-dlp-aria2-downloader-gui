@@ -401,6 +401,8 @@ resolve_native_key() {
     RESOLVED_KEY="native:$((seen_items + 1))"
     NATIVE_FORMAT_IDS+=("${format_id}")
     NATIVE_FORMAT_KEYS+=("${RESOLVED_KEY}")
+    # Every other returned key was registered when it was created.
+    register_item "${RESOLVED_KEY}"
 }
 
 resolve_aria_key() {
@@ -623,7 +625,6 @@ handle_v2_progress() {
     resolve_native_key "${format_id}"
     key=${RESOLVED_KEY}
     [[ -n ${key} ]] || return 0
-    register_item "${key}"
 
     sanitize_integer downloaded "${downloaded_text}"
     sanitize_integer total "${total_text}"
