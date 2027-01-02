@@ -1838,7 +1838,7 @@ run_supervised_command() {
                             # This standalone session leader has no sourced helpers.
                             # Like process_directory_is_absent, require a positive ENOENT.
                             if [[ -d ${process_path%/stat} ]] ||
-                                ! absent=$(python3 -I -S -B -c "
+                                ! absent=$(exec python3 -I -S -B -c "
 import os
 import sys
 
