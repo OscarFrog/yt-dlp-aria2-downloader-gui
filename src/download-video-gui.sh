@@ -3569,7 +3569,7 @@ run_progress_dialog() {
         # Closing the FIFO does not establish that its producer has exited.
         # Keep a natural status available until shutdown becomes necessary.
         # shellcheck disable=SC2310 # Uncertainty vetoes a blocking wait.
-        while gui_children_are_running; do
+        until gui_child_can_be_reaped "${PROGRESS_MONITOR_PID}"; do
             if ((attempt >= 20)) || ! sleep 0.1; then
                 monitor_failure='Could not confirm progress monitor exit after the dialog closed.'
                 break
@@ -3594,14 +3594,10 @@ run_progress_dialog() {
     # Resolve the dialog result first: closing Zenity also closes the FIFO and
     # can make an otherwise healthy progress monitor exit on SIGPIPE.
     if ((zenity_status != 0)); then
-        if ((zenity_status == 1)); then
-            # Give an engine already leaving its atomic publication path a
-            # short opportunity to finish before cancellation sends TERM.
-            # shellcheck disable=SC2310
-            wait_for_worker_exit 2 || true
-        fi
+        # Give an engine already leaving its atomic publication path a
+        # short opportunity to finish before cancellation sends TERM.
         # shellcheck disable=SC2310
-        if stop_worker; then
+        if { ((zenity_status == 1)) && wait_for_worker_exit 2; } || stop_worker; then
             worker_status=${WAITED_WORKER_STATUS}
         else
             shutdown_confirmed=false
@@ -3648,9 +3644,7 @@ run_progress_dialog() {
             : "${ignored_output}"
             exit 130
         fi
-    fi
-
-    if [[ -n ${monitor_failure} ]]; then
+    elif [[ -n ${monitor_failure} ]]; then
         # shellcheck disable=SC2310
         if ! stop_worker; then
             worker_shutdown_notice=" ${WORKER_SHUTDOWN_NOTICE}"
@@ -3661,21 +3655,20 @@ run_progress_dialog() {
             'Progress monitor diagnostic:'
         show_error_with_log 'Download failed' "${monitor_failure}${worker_shutdown_notice} ${DESTINATION_RETRY_ADVICE}"
         exit 1
-    fi
-
-    # shellcheck disable=SC2310
-    if [[ -z ${worker_status} ]] && ! wait_for_worker_exit 100; then
+    else
         # shellcheck disable=SC2310
-        if ! stop_worker; then
-            gui_cleanup_warning 'worker shutdown could not be confirmed after the progress dialog closed.'
+        if ! wait_for_worker_exit 100; then
+            # shellcheck disable=SC2310
+            if ! stop_worker; then
+                gui_cleanup_warning 'worker shutdown could not be confirmed after the progress dialog closed.'
+            fi
+            show_error_with_log \
+                'Download failed' \
+                "Worker shutdown could not be confirmed within the time limit. ${DESTINATION_RETRY_ADVICE}"
+            exit 1
         fi
-        show_error_with_log \
-            'Download failed' \
-            "Worker shutdown could not be confirmed within the time limit. ${DESTINATION_RETRY_ADVICE}"
-        exit 1
+        worker_status=${WAITED_WORKER_STATUS}
     fi
-    # Keep a status already reconciled after cancellation.
-    worker_status=${worker_status:-${WAITED_WORKER_STATUS}}
 
     if [[ -z ${worker_status} ]]; then
         show_error_with_log 'Download failed' "The download worker exit status is unavailable. ${DESTINATION_RETRY_ADVICE}"
