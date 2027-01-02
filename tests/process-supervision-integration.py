@@ -8813,7 +8813,8 @@ printf '%s\n' "$status"
                       'bad-sid', 'negative-sid', 'padded-sid', 'double-zero-sid', 'missing-tasks', 'lost-tasks')
             foreign = ('foreign', 'foreign-zero', 'foreign-ticks', 'foreign-zero-ticks')
             lookups = ('open-loop', 'open-gone', 'read-loop', 'read-gone')
-            for scenario in ('fork', 'one-pass', *foreign, 'zombie', 'quiet-task', 'empty-ifs', *faults, *lookups, 'directory-only'):
+            for scenario in ('fork', 'one-pass', *foreign, 'zombie', 'quiet-task', 'empty-ifs', *faults, *lookups,
+                             'directory-only', 'readonly-pid'):
                 with self.subTest(target=label, scenario=scenario):
                     code = probe if scenario != 'one-pass' else probe.replace(
                         'for observation in 1 2; do', 'for observation in 1; do', 1)
@@ -8824,6 +8825,9 @@ printf '%s\n' "$status"
                         # A live consumer or unreadable inventory must retain the sentinel.
                         # Stop this deterministic observation at its first wait.
                         setup += "sleep() { printf 'held\\n'; exit 64; }\n"
+                    if scenario == 'readonly-pid':
+                        # The foreign zombie has the same start ticks but no live sibling.
+                        setup += 'write_state 900000002 Z peer 900000002\nreadonly pid=900000002\nscenario=live-task\n'
                     directory = self.root / f'proc model {label} {scenario}'
                     directory.mkdir()
                     if scenario == 'directory-only':
@@ -8847,8 +8851,13 @@ printf '%s\n' "$status"
                         ['bash', '-c', program, 'bash', str(directory), label, scenario,
                          str(SOURCE_DIR / 'private-process-signals.sh')],
                         capture_output=True, text=True, timeout=5)
-                    self.assertEqual(completed.stderr, '')
-                    self.assertEqual((directory / 'changed').read_bytes(), scenario.encode('ascii'))
+                    if scenario == 'readonly-pid':
+                        self.assertIn('pid', completed.stderr)
+                        self.assertIn(b' S ', (directory / '900000001/task/900000004/stat').read_bytes())
+                        self.assertEqual((directory / 'changed').read_bytes(), b'live-task')
+                    else:
+                        self.assertEqual(completed.stderr, '')
+                        self.assertEqual((directory / 'changed').read_bytes(), scenario.encode('ascii'))
                     if scenario in faults or scenario in foreign:
                         self.assertEqual((directory / 'injected').read_bytes(), scenario.encode('ascii'))
                     if scenario in lookups:
@@ -8860,7 +8869,7 @@ printf '%s\n' "$status"
                             with self.assertRaises(OSError) as caught:
                                 os.lstat(path)
                             self.assertEqual(caught.exception.errno, expected)
-                    veto = (scenario == 'fork' or scenario in faults or scenario.endswith('-loop')
+                    veto = (scenario in ('fork', 'readonly-pid') or scenario in faults or scenario.endswith('-loop')
                             or (scenario == 'directory-only' and label == 'gui-current-leader'))
                     wanted_status = 64 if label == 'sentinel' and veto else 0
                     self.assertEqual(completed.returncode, wanted_status, completed.stdout)
