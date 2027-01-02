@@ -985,62 +985,58 @@ gui_child_is_confirmed_running() {
     read_direct_child_start stat "$1" "${BASHPID}" "${2-ignored_start}" false "${@:3}"
 }
 
-signal_gui_children() {
-    local signal_name=$1 slot
-    local current_start='' session_id=''
-    local -a pids=("${ZENITY_PID}" "${PROGRESS_MONITOR_PID}")
-    local -a starts=("${ZENITY_START_TIME}" "${PROGRESS_MONITOR_START_TIME}")
+# Try signal $1 on PID $2 with start ticks $3. Always return 0 so cleanup can continue.
+signal_gui_child() {
+    [[ -n $2 && -n $3 ]] || return 0
+    local current_start='' session_id='' || return 0
+    # The pidfd helper rechecks start and session after opening the PID.
+    # A refusal leaves the shutdown veto intact without a numeric retry.
+    # shellcheck disable=SC2310 # Identity predicates may revoke delivery.
+    if gui_child_is_confirmed_running "$2" current_start session_id \
+        && [[ ${current_start} == "$3" ]]; then
+        signal_owned_process "$2" "${current_start}" "${session_id}" "$1" || true
+    fi
+}
 
-    for slot in 0 1; do
-        # The pidfd helper rechecks start and session after opening the PID.
-        # A refusal leaves the shutdown veto intact without a numeric retry.
-        # shellcheck disable=SC2310 # Identity predicates may revoke delivery.
-        if [[ -n ${pids[slot]} && -n ${starts[slot]} ]] \
-            && gui_child_is_confirmed_running "${pids[slot]}" current_start session_id \
-            && [[ ${current_start} == "${starts[slot]}" ]]; then
-            signal_owned_process "${pids[slot]}" "${current_start}" "${session_id}" "${signal_name}" || true
-        fi
-    done
+signal_gui_children() {
+    signal_gui_child "$1" "${ZENITY_PID}" "${ZENITY_START_TIME}"
+    signal_gui_child "$1" "${PROGRESS_MONITOR_PID}" "${PROGRESS_MONITOR_START_TIME}"
+}
+
+# Return 0 only for an empty PID $1, or after proof of absence or full exit.
+gui_child_can_be_reaped() {
+    [[ -n $1 ]] || return 0
+    [[ $1 =~ ^[1-9][0-9]*$ ]] || return 1
+    # A blocking wait needs proof that every thread has stopped. A refused
+    # signal probe or the state of the main thread alone cannot supply it.
+    if ! kill -0 -- "$1" 2>/dev/null; then
+        # shellcheck disable=SC2310 # Only confirmed absence permits collection.
+        process_directory_is_absent "/proc/$1" || return 1
+        return 0
+    fi
+    local -a stat_record=() fields=() || return 1
+    { mapfile -d '' -n 1 stat_record <"/proc/$1/stat"; } 2>/dev/null || return 1
+    [[ ${stat_record[0]-} == "$1 ("*") "*$'\n' ]] || return 1
+    IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 1
+    [[ ${fields[0]-} == Z || ${fields[0]-} == X ]] || return 1
+    [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 1
+    # Live siblings and uncertain inventories veto wait.
+    process_threads_are_quiescent "$1" "${fields[19]}"
 }
 
 # Return success while any child may still be running, including on uncertainty.
 gui_children_are_running() {
-    local child_pid=''
-    local -a stat_record=() fields=()
-
-    # A blocking wait needs proof that every thread has stopped. A refused
-    # signal probe or the state of the main thread alone cannot supply it.
-    for child_pid in "${ZENITY_PID}" "${PROGRESS_MONITOR_PID}"; do
-        if [[ -n ${child_pid} ]]; then
-            [[ ${child_pid} =~ ^[1-9][0-9]*$ ]] || return 0
-            if ! kill -0 -- "${child_pid}" 2>/dev/null; then
-                # shellcheck disable=SC2310 # Only confirmed absence permits collection.
-                process_directory_is_absent "/proc/${child_pid}" || return 0
-            else
-                if ! { mapfile -d '' -n 1 stat_record <"/proc/${child_pid}/stat"; } 2>/dev/null \
-                    || [[ ${stat_record[0]-} != "${child_pid} ("*") "*$'\n' ]]; then
-                    return 0
-                fi
-                IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
-                [[ ${fields[0]-} == Z || ${fields[0]-} == X ]] || return 0
-                [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 0
-                # shellcheck disable=SC2310 # Live siblings and uncertain inventories veto wait.
-                process_threads_are_quiescent "${child_pid}" "${fields[19]}" || return 0
-            fi
-        fi
-    done
-    return 1
+    # shellcheck disable=SC2310 # Only proof for both children permits collection.
+    if gui_child_can_be_reaped "${ZENITY_PID}" && gui_child_can_be_reaped "${PROGRESS_MONITOR_PID}"; then
+        return 1
+    fi
+    return 0
 }
 
 reap_gui_children() {
-    local child_pid=''
-
-    for child_pid in "${ZENITY_PID}" "${PROGRESS_MONITOR_PID}"; do
-        # Shutdown only needs to reap both children, regardless of exit status.
-        if [[ -n ${child_pid} ]]; then
-            wait "${child_pid}" 2>/dev/null || :
-        fi
-    done
+    # Shutdown only needs to reap both children, regardless of exit status.
+    [[ -z ${ZENITY_PID} ]] || wait "${ZENITY_PID}" 2>/dev/null || :
+    [[ -z ${PROGRESS_MONITOR_PID} ]] || wait "${PROGRESS_MONITOR_PID}" 2>/dev/null || :
     ZENITY_PID=''
     ZENITY_START_TIME=''
     PROGRESS_MONITOR_PID=''
@@ -1083,15 +1079,13 @@ worker_tree_alive() {
 }
 
 signal_worker_tree() {
-    local signal_name=$1
-
     if [[ -z ${WORKER_PGID} && -n ${WORKER_PID} ]]; then
         # A missing PGID is expected while the setsid child is not yet visible.
         # shellcheck disable=SC2310 # Failed recovery leaves only authenticated direct-child fallback authority.
         recover_worker_pgid "${WORKER_PID}" || true
     fi
 
-    if [[ ${signal_name} == KILL ]]; then
+    if [[ $1 == KILL ]]; then
         # Delegate this attempt to the identified engine even if CONT fails.
         # Concurrent STOP/CONT decisions by two supervisors would reopen the
         # fork window that the engine's frozen-child inspection closes.
@@ -1109,13 +1103,13 @@ signal_worker_tree() {
 
     # shellcheck disable=SC2034 # Both passes share this request through a nameref.
     local -A uncertain=()
-    signal_worker_gracefully "${signal_name}" uncertain
+    signal_worker_gracefully "$1" uncertain
 }
 
 # One request may span two passes. Keep uncertain deliveries by PID and
 # start ticks even when the child changes sessions between those passes.
+# $1 is the signal name. $2 names the shared request map.
 signal_worker_gracefully() {
-    local signal_name=$1
     local -n prior=$2
     local prior_scope=''
     local children_file
@@ -1148,7 +1142,7 @@ signal_worker_gracefully() {
         group_status=0
         # shellcheck disable=SC2310 # A refusal allows only independently authenticated fallback.
         signal_owned_process "${WORKER_PGID}" "${WORKER_PGID_START_TIME}" \
-            "${WORKER_PGID}" "${signal_name}" group || group_status=$?
+            "${WORKER_PGID}" "$1" group || group_status=$?
     fi
 
     # timeout and timed probes can own another group in this session. A
@@ -1172,7 +1166,7 @@ signal_worker_gracefully() {
                 && [[ -z ${prior["${process_pid}:${member_start}"]-} ]] \
                 && process_has_worker_group_identity "${process_pid}" "${member_start}"; then
                 attempted[${process_pid}]=${member_start}
-                signal_owned_process "${process_pid}" "${member_start}" "${WORKER_PGID}" "${signal_name}" || true
+                signal_owned_process "${process_pid}" "${member_start}" "${WORKER_PGID}" "$1" || true
             fi
         done
     fi
@@ -1216,7 +1210,7 @@ signal_worker_gracefully() {
             worker_pid_is_current false || break
             # shellcheck disable=SC2310 # A late failure may follow delivery.
             if signal_owned_process "${candidate}" "${candidate_start_time}" \
-                "${candidate_sid}" "${signal_name}" "${group_option[@]}"; then
+                "${candidate_sid}" "$1" "${group_option[@]}"; then
                 child_delivery_confirmed=true
                 break
             elif (($? != 75)); then
@@ -1236,7 +1230,7 @@ signal_worker_gracefully() {
         wrapper_status=0
         # shellcheck disable=SC2310 # Only a refusal permits renewed discovery.
         signal_owned_process "${WORKER_PID}" "${WORKER_PID_START_TIME}" \
-            "${wrapper_sid}" "${signal_name}" || wrapper_status=$?
+            "${wrapper_sid}" "$1" || wrapper_status=$?
         # shellcheck disable=SC2310 # Failed recovery ends this request.
         if [[ ${wrapper_status} == 75 && -z ${WORKER_PGID} && ${wrapper_sid} != "${WORKER_PID}" ]] \
             && recover_worker_pgid "${WORKER_PID}"; then

@@ -6569,8 +6569,10 @@ done
                  'group 0\nmember 900004\ngroup 75\nmember 900004\nmember 900005\ngroup 1\nmember 900004\n'),
             ('src/download-video-gui.sh', direct + ('worker_pid_is_current', 'wait_for_worker_exit',
                                                 'collect_quiescent_child',
-                                                'gui_child_is_confirmed_running', 'signal_gui_children',
+                                                'gui_child_is_confirmed_running', 'signal_gui_child',
+                                                'signal_gui_children',
                                                 'process_threads_are_quiescent', 'process_directory_is_absent',
+                                                'gui_child_can_be_reaped',
                                                 'gui_children_are_running', 'reap_gui_children', 'stop_gui_children'),
              common + r'''
 status=0
@@ -6967,8 +6969,12 @@ done
                     program += self.shell_function(source, name).replace('/proc/', './')
                 # A trap can inherit the temporary IFS of an interrupted read.
                 # Keep the mock call transcripts independent of that separator.
-                for setting in ('', 'IFS=', 'IFS=:'):
-                    with self.subTest(separator=setting), tempfile.TemporaryDirectory(dir=root) as work:
+                settings = ['', 'IFS=', 'IFS=:']
+                if filename == 'src/download-video-gui.sh':
+                    # Unrelated read-only names must not redirect either child or prevent collection.
+                    settings.append('readonly -a pids=(900003) starts=(12345)\nreadonly child_pid=900003')
+                for setting in settings:
+                    with self.subTest(setting=setting), tempfile.TemporaryDirectory(dir=root) as work:
                         result = subprocess.run(['bash', '-s'], input=program + setting + '\n' + checks, cwd=work,
                                                 encoding='utf-8', capture_output=True, timeout=5)
                         self.assertEqual(result.returncode, 0, result.stderr)
