@@ -719,8 +719,8 @@ handle_aria_progress() {
 
     # Read every field from the first GID only. Leave stray brackets inside
     # a field for its validator.
-    line=${line%%'] ['*}
     line=${line%']'}
+    line=${line%%'] ['*}
     if [[ ${line} =~ [[:space:]]([^/[:space:]]+)/([^()[:space:]]+)\(([0-9]{1,3})%\) ]]; then
         downloaded_text=${BASH_REMATCH[1]}
         total_text=${BASH_REMATCH[2]}
