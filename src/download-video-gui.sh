@@ -1007,7 +1007,7 @@ signal_gui_children() {
 gui_child_can_be_reaped() {
     [[ -n $1 ]] || return 0
     [[ $1 =~ ^[1-9][0-9]*$ ]] || return 1
-    # A blocking wait needs proof that every thread has stopped. A refused
+    # A blocking wait needs proof that every thread has exited. A refused
     # signal probe or the state of the main thread alone cannot supply it.
     if ! kill -0 -- "$1" 2>/dev/null; then
         # shellcheck disable=SC2310 # Only confirmed absence permits collection.
@@ -1020,7 +1020,7 @@ gui_child_can_be_reaped() {
     IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 1
     [[ ${fields[0]-} == Z || ${fields[0]-} == X ]] || return 1
     [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 1
-    # Live siblings and uncertain inventories veto wait.
+    # Live sibling threads and uncertain inventories veto wait.
     process_threads_are_quiescent "$1" "${fields[19]}"
 }
 
