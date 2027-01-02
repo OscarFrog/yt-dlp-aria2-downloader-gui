@@ -22,17 +22,14 @@ usage() {
     monitor_stderr "Usage: ${0##*/} LOG_FILE WORKER_PID RESULT_FILE PROFILE OUTPUT_DIR [WORKER_START_TIME]"
 }
 
+# $1 is the worker PID. $2 is its expected start time, when known.
 process_is_running() {
-    local pid=$1
-    local expected_start=${2-}
-    local -a stat_record=() fields=()
-
-    if ! kill -0 -- "${pid}" 2>/dev/null && [[ ! -d /proc/${pid} ]]; then
+    if ! kill -0 -- "$1" 2>/dev/null && [[ ! -d /proc/$1 ]]; then
         # This monitor also runs standalone. Only a confirmed missing entry
         # permits the final drain after a failed presence probe.
-        local absent=''
+        local absent='' || return 2
         absent=$(
-            python3 -I -S -B - "/proc/${pid}" 2>/dev/null <<'PY_MONITOR_ABSENCE'
+            python3 -I -S -B - "/proc/$1" 2>/dev/null <<'PY_MONITOR_ABSENCE'
 import os
 import sys
 
@@ -52,16 +49,17 @@ PY_MONITOR_ABSENCE
             *) return 2 ;;
         esac
     fi
-    [[ -r /proc/${pid}/stat ]] || return 0
-    if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
-        || [[ ${stat_record[0]-} != "${pid} ("*") "*$'\n' ]]; then
+    [[ -r /proc/$1/stat ]] || return 0
+    local -a stat_record=() fields=() || return 2
+    if ! { mapfile -d '' -n 1 stat_record <"/proc/$1/stat"; } 2>/dev/null \
+        || [[ ${stat_record[0]-} != "$1 ("*") "*$'\n' ]]; then
         return 0
     fi
     IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
     [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 0
     # The expected start was validated at entry. A different generation
     # permits the final drain, never a successful worker verdict.
-    [[ -z ${expected_start} || ${fields[19]} == "${expected_start}" ]] || return 1
+    [[ -z ${2-} || ${fields[19]} == "${2-}" ]] || return 1
     [[ ${fields[0]} != Z && ${fields[0]} != X ]]
 }
 

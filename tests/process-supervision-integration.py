@@ -5646,6 +5646,9 @@ render_tick() { printf 'render\n'; }
 sleep() {
     [[ $1 == 0.4 && ! -s retry ]] || exit 98
     printf 'tick\n' >retry
+    if [[ $candidate == 900002 ]]; then
+        printf '%s\n' "${record%12345}12346" >900002/stat
+    fi
 }
 # A busy log must not turn a scheduled retry into an immediate second failure.
 for sample in '' data; do
@@ -5663,6 +5666,13 @@ for sample in '' data; do
         fi
     done
 done
+# Only the second poll sees the replacement. An inherited tick must not drain a live worker.
+candidate=900002 WORKER_PID=900002 WORKER_START_TIME=12345
+record=$(<900002/stat)
+readonly expected_start=12346
+: >retry
+: >progress.log
+monitor_worker_progress 3<progress.log
 '''
         common = monitor + r'''
 process_is_session_group_leader 900001 "$BASHPID" leader false
@@ -6433,7 +6443,8 @@ private_paths_are_absent ./900004
                  'held\nwait unavailable\n'),
             ('src/progress-monitor.sh', ('process_is_running', 'monitor_worker_progress', 'monitor_stderr'),
              monitor_retry, 'alive\nrender\ndrained\nrender\nrender\n'
-                            'read data\nrender\ndrained\nrender\nread data\nrender\n'),
+                            'read data\nrender\ndrained\nrender\nread data\nrender\n'
+                            'render\ndrained\nrender\n'),
             ('tests/progress-monitor-integration.sh', ('process_is_running', 'process_directory_is_absent'),
              refused_monitor, 'alive\n'),
             ('src/download-video.sh', ('process_threads_are_quiescent', 'signal_download_session_candidate',
