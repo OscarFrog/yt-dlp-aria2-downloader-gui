@@ -643,8 +643,10 @@ handle_v2_progress() {
             total=0
         fi
     fi
-    sanitize_integer fragment_index "${fragment_index_text}"
     sanitize_integer fragment_count "${fragment_count_text}"
+    if ((fragment_count > 0)); then
+        sanitize_integer fragment_index "${fragment_index_text}"
+    fi
 
     if [[ ${status} == finished ]]; then
         percent=100
