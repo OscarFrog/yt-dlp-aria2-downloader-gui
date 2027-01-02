@@ -2315,8 +2315,10 @@ Unknown lines and malformed plan counts leave the last progress event intact.
 A repeated completion across either kind of record cannot claim another slot.
 Consecutive duplicates are ignored.
 CR becomes a line boundary. Records exceeding 1 MiB are discarded with a
-generic progress warning. `out_time_us=N` advances only an active FFmpeg phase
-with a positive denominator; other FFmpeg keys are ignored. No progress record
+generic progress warning. During postprocessing, `out_time_us=N` advances
+the measured progress only after a positive FFmpeg duration. The duration
+remains in effect until the next duration record, even when a later processor
+changes the message. Other FFmpeg keys are ignored. No progress record
 authorizes publication, deletion or a success result.
 
 Adding fields to an existing name can therefore break older readers. Use a new
