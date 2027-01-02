@@ -1378,9 +1378,9 @@ recover_download_pgid() {
 # A lost session anchor ends the scan. A skipped member or a failed
 # delivery leaves the next candidate eligible for its own identity checks.
 signal_download_session_candidate() {
-    local signal_name=$1 session_id=$2 group_status=$3 process_path=$4
+    local signal_name=$1 session_id=$2 group_status=$3 process_path=$4 || return 0
     # $5 holds the first record. stat_record receives only the second read.
-    local -a stat_record=() fields=() current=()
+    local -a stat_record=() fields=() current=() || return 0
 
     IFS=' ' read -r -a fields <<<"${5##*) }" || return 0
     ((${#fields[@]} > 19)) || return 0
@@ -1422,9 +1422,8 @@ signal_download_session_candidate() {
 }
 
 signal_download_session_members() {
-    local signal_name=$1 session_id=$2 group_status=${3:-75}
-    local process_path
-    local -a stat_record=()
+    local signal_name=$1 session_id=$2 group_status=${3:-75} process_path || return 0
+    local -a stat_record=() || return 0
 
     for process_path in /proc/[1-9]*/stat; do
         # A matching fourth field has a space on each side. A hit still
@@ -1441,9 +1440,7 @@ signal_download_session_members() {
 }
 
 signal_download_worker() {
-    local signal_name=$1
-    local candidate_start_time=''
-    local group_status=75
+    local signal_name=$1 candidate_start_time='' group_status=75 || return 0
     [[ ${signal_name} != KILL ]] || DOWNLOAD_FORCE_STOP=true
 
     if [[ ${REUSE_CURRENT_SESSION} == true ]]; then
@@ -1510,7 +1507,7 @@ signal_download_worker() {
 
     # A wrapper may still be in the launching session before setsid.
     # Bind delivery to the observed child and SID, even for TERM.
-    local -a worker_stat=() fields=()
+    local -a worker_stat=() fields=() || return 0
     { mapfile -d '' -n 1 worker_stat <"/proc/${DOWNLOAD_WORKER_PID}/stat"; } 2>/dev/null || return 0
     [[ ${worker_stat[0]-} == "${DOWNLOAD_WORKER_PID} ("*$'\n' ]] || return 0
     IFS=' ' read -r -a fields <<<"${worker_stat[0]##*) }" || return 0
