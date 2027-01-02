@@ -895,7 +895,8 @@ EOF_OVERSIZED
     # ID. Restoring a repeated message must not finish the second slot.
     event='YTDLP_PROGRESS_V2|m|x|finished|0|0|0|0|0|100%||'
     expected=$(map_download_to_zenity "${VIDEO_FALLBACK_WEIGHT_VALUE}")
-    for scenario in oversized diagnostic '[#abnote]' 'ARIA2_PLAN|0' 'YTDLP_PLAN_V2|2|a'; do
+    for scenario in oversized diagnostic '[#abnote]' 'ARIA2_PLAN|0' 'YTDLP_PLAN_V2|2|a' \
+        'YTDLP_POSTPROCESS|started|MetadataParser'; do
         {
             printf '%s\n' 'YTDLP_PLAN|m|v+a|v|a' "${event}"
             if [[ ${scenario} == oversized ]]; then
@@ -1673,12 +1674,12 @@ ARIA_SIZES
     timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/absent" video "${dir}" >"${dir}/out"
     assert_file_has_line "${dir}/out" '95' 'exact midpoint of the remux phase'
 
-    # After a rejected record, a new time should clear the warning. An invalid
-    # timestamp in between must not replace the last usable remux update.
+    # A new time clears the warning. Neither an invalid timestamp nor a
+    # MetadataParser hook should replace the last usable remux update.
     {
         printf '%s\n' 'FFMPEG_PROGRESS_DURATION|1000' 'out_time_us=250'
         head -c 1048577 /dev/zero | tr '\0' 'X'
-        printf '\n%s\n' 'out_time_us=invalid'
+        printf '\n%s\n%s\n' 'out_time_us=invalid' 'YTDLP_POSTPROCESS|finished|MetadataParser'
     } >"${dir}/log"
     timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/absent" video "${dir}" >"${dir}/out"
     assert_file_contains "${dir}/out" 'oversized record' 'invalid time retained the warning'

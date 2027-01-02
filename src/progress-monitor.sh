@@ -777,17 +777,6 @@ handle_ffmpeg_progress() {
 handle_postprocess() {
     local processor=${1:-}
 
-    # --parse-metadata is implemented by yt-dlp as the MetadataParser
-    # postprocessor and runs at pre_process by default, before the media
-    # download starts. Its progress hook therefore uses the "postprocess"
-    # progress-template even though this is not final media post-processing.
-    # Treating it as such would jump Zenity to POSTPROCESS_START (92%) before
-    # YTDLP_PLAN/download progress arrives, and the monotonic display would
-    # then remain stuck near 92% for the whole transfer.
-    if [[ ${processor} == MetadataParser ]]; then
-        return 0
-    fi
-
     phase='postprocessing'
     if ((stable_percent < POSTPROCESS_START)); then
         stable_percent=${POSTPROCESS_START}
@@ -859,6 +848,9 @@ process_line() {
         YTDLP_POSTPROCESS\|*)
             IFS='|' read -r -a fields <<<"${line}"
             ((${#fields[@]} <= 3)) || return 0
+            # --parse-metadata can run before download. Ignore its hooks
+            # without separating repeated events or clearing a warning.
+            [[ ${fields[2]-} != MetadataParser ]] || return 0
             handle_postprocess "${fields[2]-}"
             ;;
         FFMPEG_PROGRESS_DURATION\|*)
