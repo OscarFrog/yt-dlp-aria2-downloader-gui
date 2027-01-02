@@ -353,7 +353,10 @@ resolve_native_key() {
     local key
 
     RESOLVED_KEY=''
-    sanitize_identifier "${format_id}"
+    # Reuse an exact match only for progress. Plans validate each entry.
+    if [[ ${format_id} != "${SANITIZED_IDENTIFIER}" ]]; then
+        sanitize_identifier "${format_id}"
+    fi
     format_id=${SANITIZED_IDENTIFIER}
 
     if [[ -n ${format_id} ]]; then
