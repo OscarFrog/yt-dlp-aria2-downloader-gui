@@ -1923,7 +1923,8 @@ except OSError:
     if [[ ${DOWNLOAD_REGISTRATION_READY} == true ]]; then
         while [[ ${SHUTDOWN_REQUESTED} != true ]] && ! wait_for_download_exit 10; do :; done
         if [[ ${SHUTDOWN_REQUESTED} == true ]]; then
-            # A request before or during polling gets the same grace period.
+            # Finish the current batch before the normal grace checks.
+            # Another shutdown signal can force an earlier escalation.
             # Keep tracking the worker if the final wait is inconclusive.
             # shellcheck disable=SC2310
             if ! wait_for_download_exit 100; then
