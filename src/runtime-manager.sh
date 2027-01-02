@@ -1553,12 +1553,23 @@ reuse_installed_deno_version() {
     activate_version "${DENO_ROOT}" "${version}" || return 2
 }
 
-latest_ytdlp_version() {
-    local output_variable=$1
-    local effective_url=''
-    local repository_url="https://github.com/${YTDLP_RELEASE_REPOSITORY}"
-    local expected_prefix="${repository_url}/releases/tag/"
-    local resolved_version=''
+# Keep one redirect check for both components. The tag syntax and
+# diagnostics still depend on the component and the yt-dlp channel.
+latest_release_version() {
+    local output_variable=$2
+    local effective_url='' repository_url='' expected_prefix='' resolved_version=''
+
+    case $1 in
+        yt-dlp)
+            repository_url="https://github.com/${YTDLP_RELEASE_REPOSITORY}"
+            expected_prefix="${repository_url}/releases/tag/"
+            ;;
+        Deno)
+            repository_url="https://github.com/${DENO_RELEASE_REPOSITORY}"
+            expected_prefix="${repository_url}/releases/tag/v"
+            ;;
+        *) return 1 ;;
+    esac
 
     if ! effective_url=$(run_curl --silent --show-error \
         --output /dev/null --write-out '%{url_effective}' \
@@ -1566,42 +1577,22 @@ latest_ytdlp_version() {
         return 1
     fi
     if [[ ${effective_url} != "${repository_url}" && ${effective_url} != "${repository_url}"[/?#]* ]]; then
-        error 'yt-dlp latest-release lookup escaped the expected GitHub repository.'
+        error "$1 latest-release lookup escaped the expected GitHub repository."
         return 1
     fi
     resolved_version=${effective_url#"${expected_prefix}"}
-    if [[ ${effective_url} != "${expected_prefix}"* || -z ${resolved_version} || ${resolved_version} == */* ||
-        ${resolved_version} == *\?* || ${resolved_version} == *\#* ]]; then
-        error 'yt-dlp latest-release lookup returned an invalid tag URL.'
-        return 1
-    fi
-    local LC_ALL=C
-    [[ ${resolved_version} =~ ${YTDLP_CHANNEL_VERSION_PATTERN} ]] || {
-        error "yt-dlp latest-release lookup returned an invalid ${YTDLP_CHANNEL} version tag."
-        return 1
-    }
-    printf -v "${output_variable}" '%s' "${resolved_version}" || return 1
-    return 0
-}
-
-latest_deno_version() {
-    local output_variable=$1
-    local effective_url=''
-    local repository_url="https://github.com/${DENO_RELEASE_REPOSITORY}"
-    local expected_prefix="${repository_url}/releases/tag/v"
-    local resolved_version=''
-
-    if ! effective_url=$(run_curl --silent --show-error \
-        --output /dev/null --write-out '%{url_effective}' \
-        "${repository_url}/releases/latest"); then
-        return 1
-    fi
-    if [[ ${effective_url} != "${repository_url}" && ${effective_url} != "${repository_url}"[/?#]* ]]; then
-        error 'Deno latest-release lookup escaped the expected GitHub repository.'
-        return 1
-    fi
-    resolved_version=${effective_url#"${expected_prefix}"}
-    if [[ ${effective_url} != "${expected_prefix}"* ]] || ! is_valid_deno_version "${resolved_version}"; then
+    if [[ $1 == yt-dlp ]]; then
+        if [[ ${effective_url} != "${expected_prefix}"* || -z ${resolved_version} || ${resolved_version} == */* ||
+            ${resolved_version} == *\?* || ${resolved_version} == *\#* ]]; then
+            error 'yt-dlp latest-release lookup returned an invalid tag URL.'
+            return 1
+        fi
+        local LC_ALL=C
+        [[ ${resolved_version} =~ ${YTDLP_CHANNEL_VERSION_PATTERN} ]] || {
+            error "yt-dlp latest-release lookup returned an invalid ${YTDLP_CHANNEL} version tag."
+            return 1
+        }
+    elif [[ ${effective_url} != "${expected_prefix}"* ]] || ! is_valid_deno_version "${resolved_version}"; then
         error 'Deno latest-release lookup returned an invalid stable tag URL.'
         return 1
     fi
@@ -1756,7 +1747,7 @@ bootstrap_ytdlp_version() {
 
 bootstrap_ytdlp() {
     local latest_version=''
-    latest_ytdlp_version latest_version || return 1
+    latest_release_version yt-dlp latest_version || return 1
     bootstrap_ytdlp_version "${latest_version}"
 }
 
@@ -1815,7 +1806,7 @@ bootstrap_deno_version() {
 
 bootstrap_deno() {
     local latest_version=''
-    latest_deno_version latest_version || return 1
+    latest_release_version Deno latest_version || return 1
     bootstrap_deno_version "${latest_version}"
 }
 
@@ -1852,7 +1843,7 @@ update_ytdlp() {
     runtime_validation_is_current "${current}" "${VALIDATED_YTDLP_PATH}" \
         "${VALIDATED_YTDLP_IDENTITY}" || return 1
     current_version=${VALIDATED_YTDLP_VERSION}
-    latest_ytdlp_version latest_version || return 1
+    latest_release_version yt-dlp latest_version || return 1
     [[ ${current_version} != "${latest_version}" ]] || return 0
     if release_was_rejected yt-dlp "${YTDLP_ROOT}" "${current_version}" "${latest_version}"; then
         return 0
@@ -1879,7 +1870,7 @@ update_deno() {
     runtime_validation_is_current "${current}" "${VALIDATED_DENO_PATH}" \
         "${VALIDATED_DENO_IDENTITY}" || return 1
     current_version=${VALIDATED_DENO_VERSION}
-    latest_deno_version latest_version || return 1
+    latest_release_version Deno latest_version || return 1
     [[ ${current_version} != "${latest_version}" ]] || return 0
     if release_was_rejected deno "${DENO_ROOT}" "${current_version}" "${latest_version}"; then
         return 0

@@ -1864,8 +1864,9 @@ without authenticating a coordinated rewrite of all inputs.
 
 The private catalogue retains source/provenance data. A separate public-field
 catalogue contains only bounded nonempty labels, track IDs and roles, published
-atomically into the GUI's private session. The engine waits up to 30 minutes
-for confirmation, remaining cancellable through its existing supervision.
+atomically into the GUI's private session. The 30-minute confirmation period
+starts once the public catalogue is ready. Track analysis has its own
+180-second timeout. The engine remains cancellable during both steps.
 Before rendering rows or accepting a checklist answer, the GUI reads the
 catalogue and the current selection from single-link private files, each
 limited to 65,536 bytes of UTF-8. Both paths use the engine's JSON decoder
@@ -2571,9 +2572,12 @@ session can still hold the pipe open after the producer exits. The reader
 resets and unblocks SIGALRM, arms its own real-time timer and replaces
 itself with `head`. Linux preserves this timer across exec. The reader gets
 the probe timeout plus six seconds for the producer's five-second shutdown
-grace and final output. On expiry the manager rejects the incomplete capture
-and preserves a nonzero producer status, otherwise reporting 124. It sends
-no signal to the detached writer. If the reader status matches the manager's
+grace and final output. The manager sends no signal to the detached writer.
+Reader expiry determines the result only if the capture fits the byte limit,
+contains no NUL and was read back in full and removed successfully. In that
+case the manager rejects the incomplete output and preserves a nonzero
+producer status, or returns 124 if the producer succeeded.
+If the reader status matches the manager's
 pending shutdown status, the manager omits the generic capture error before
 returning the requested status. A different reader failure still produces
 its diagnostic. GnuPG key import and signature verification

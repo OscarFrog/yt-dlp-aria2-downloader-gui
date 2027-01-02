@@ -1328,27 +1328,26 @@ recover_download_pgid() {
 
     # shellcheck disable=SC2310 # A failed launch probe cannot authorize discovery.
     download_worker_is_current false || return 1
-    if [[ -n ${DOWNLOAD_PGID_FILE} && -f ${DOWNLOAD_PGID_FILE} ]]; then
-        if { IFS= read -r candidate <"${DOWNLOAD_PGID_FILE}"; } 2>/dev/null \
-            && [[ ${candidate} =~ ^[1-9][0-9]*$ ]]; then
+    if [[ -n ${DOWNLOAD_PGID_FILE} && -f ${DOWNLOAD_PGID_FILE} ]] \
+        && { IFS= read -r candidate <"${DOWNLOAD_PGID_FILE}"; } 2>/dev/null \
+        && [[ ${candidate} =~ ^[1-9][0-9]*$ ]]; then
+        if [[ ${candidate} == "${DOWNLOAD_WORKER_PID}" ]]; then
+            expected_parent=${BASHPID}
+        else
+            expected_parent=${DOWNLOAD_WORKER_PID}
+        fi
+        # shellcheck disable=SC2310 # Failure rejects an unauthenticated PGID.
+        if process_is_session_group_leader \
+            "${candidate}" "${expected_parent}" \
+            candidate_start_time false; then
             if [[ ${candidate} == "${DOWNLOAD_WORKER_PID}" ]]; then
-                expected_parent=${BASHPID}
+                [[ ${candidate_start_time} == "${DOWNLOAD_WORKER_START_TIME}" ]] || return 1
             else
-                expected_parent=${DOWNLOAD_WORKER_PID}
+                # shellcheck disable=SC2310 # A numeric parent alone cannot authenticate a forked session.
+                download_worker_is_current false || return 1
             fi
-            # shellcheck disable=SC2310 # Failure rejects an unauthenticated PGID.
-            if process_is_session_group_leader \
-                "${candidate}" "${expected_parent}" \
-                candidate_start_time false; then
-                if [[ ${candidate} == "${DOWNLOAD_WORKER_PID}" ]]; then
-                    [[ ${candidate_start_time} == "${DOWNLOAD_WORKER_START_TIME}" ]] || return 1
-                else
-                    # shellcheck disable=SC2310 # A numeric parent alone cannot authenticate a forked session.
-                    download_worker_is_current false || return 1
-                fi
-                DOWNLOAD_WORKER_PGID=${candidate} DOWNLOAD_WORKER_PGID_START_TIME=${candidate_start_time}
-                return 0
-            fi
+            DOWNLOAD_WORKER_PGID=${candidate} DOWNLOAD_WORKER_PGID_START_TIME=${candidate_start_time}
+            return 0
         fi
     fi
 
@@ -1625,12 +1624,10 @@ wait_for_download_exit() {
         fi
 
         if [[ ${keep_tracking} == false ]]; then
-            DOWNLOAD_SESSION_ID=''
-            DOWNLOAD_REGISTRATION_READY=false
-            DOWNLOAD_WORKER_PGID=''
-            DOWNLOAD_WORKER_PGID_START_TIME=''
-            DOWNLOAD_WORKER_PID=''
-            DOWNLOAD_WORKER_START_TIME=''
+            # Retire tracking in one command after the last cleanup veto clears.
+            DOWNLOAD_SESSION_ID='' DOWNLOAD_REGISTRATION_READY=false \
+                DOWNLOAD_WORKER_PGID='' DOWNLOAD_WORKER_PGID_START_TIME='' \
+                DOWNLOAD_WORKER_PID='' DOWNLOAD_WORKER_START_TIME=''
             return 0
         fi
         # A failed pause must not spend the remaining grace attempts at once.
@@ -3825,7 +3822,6 @@ prepare_arte_selection() {
     local selected_plan="${PRIVATE_ARIA2_METADATA}/arte-plan.json"
     local options="${PRIVATE_ARIA2_METADATA}/arte-options.json"
     local arguments="${PRIVATE_ARIA2_METADATA}/arte-arguments"
-    local deadline=$((SECONDS + 1800))
     local argument=''
     local read_status=0
     local -a arte_options=()
@@ -3839,6 +3835,7 @@ prepare_arte_selection() {
     if [[ -n ${ARTE_CATALOG} ]]; then
         python3 -I -B "${ARTE_TRACKS_HELPER}" public \
             --catalogue "${catalogue}" --output "${ARTE_CATALOG}"
+        local deadline=$((SECONDS + 1800))
         print_human_line 'Waiting for audio and subtitle choices...'
         while [[ ! -e ${ARTE_SELECTION} && ! -L ${ARTE_SELECTION} ]]; do
             if ((SECONDS >= deadline)); then

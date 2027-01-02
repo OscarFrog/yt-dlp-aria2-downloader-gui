@@ -5236,7 +5236,7 @@ test_static_runtime_regression_contracts() {
         'runtime manager exposes verified rollback'
     # shellcheck disable=SC2016 # Literal shell-source assertion.
     assert_file_contains "${SCRIPT_DIR}/src/runtime-manager.sh" \
-        'latest_deno_version latest_version' \
+        'latest_release_version Deno latest_version' \
         'managed Deno resolves the exact current stable release before download'
     assert_file_contains "${SCRIPT_DIR}/src/runtime-manager.sh" \
         "releases/download/v\${version}" \
