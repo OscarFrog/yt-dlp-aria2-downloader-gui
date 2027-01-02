@@ -3484,8 +3484,6 @@ start_download_worker() {
 
 # Run the progress pipeline, map dialog outcomes, and reap the engine worker.
 run_progress_dialog() {
-    # shellcheck disable=SC2034 # Populated through resolve_confirmed_final_path's output parameter.
-    local confirmed_result=''
     local ignored_output=''
     local attempt=0
     local monitor_failure=''
@@ -3614,7 +3612,7 @@ run_progress_dialog() {
         # record cannot override a worker error or stand in for a missing wait.
         # shellcheck disable=SC2310 # Result validation intentionally selects the cancel-race outcome.
         if [[ ${shutdown_confirmed} == true && -n ${worker_status} ]] \
-            && { ((worker_status == 0)) || resolve_confirmed_final_path confirmed_result; }; then
+            && { ((worker_status == 0)) || resolve_confirmed_final_path ignored_output; }; then
             if ((worker_status == 143)); then
                 worker_status=0
             fi
