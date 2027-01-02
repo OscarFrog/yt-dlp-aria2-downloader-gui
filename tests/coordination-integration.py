@@ -2451,6 +2451,7 @@ reap_gui_children
         actor = source.removesuffix('main "$@"\n') + r'''
 source "$1"
 outcome=$2
+stop_status=$3
 dialog_pauses=0
 WORKER_PID=900001 WORKER_PID_START_TIME=12345
 PROGRESS_PIPE=$PWD/progress PROGRESS_MONITOR=$PWD/monitor PROGRESS_PROFILE=video
@@ -2483,8 +2484,8 @@ sleep() {
 stop_worker() {
     printf 'stop\n'
     # A successful fallback collection cannot erase a failed initial wait.
-    if [[ $outcome == late ]]; then WAITED_WORKER_STATUS=0; fi
-    [[ $outcome != stalled ]]
+    if [[ $outcome == late && $stop_status == 0 ]]; then WAITED_WORKER_STATUS=0; fi
+    return "$stop_status"
 }
 wait_for_worker_exit() {
     [[ $1 == 100 ]] || exit 85
@@ -2512,15 +2513,20 @@ exit "$code"
         advice = 'Check the destination folder before retrying. The file may already be there.\n'
         unconfirmed = 'stop\nCould not confirm progress monitor exit after the dialog closed. '
         notice = 'Download process shutdown could not be confirmed. A download may still be active. '
-        for outcome, receipt, status, stdout in (
-            ('0', '0', 0, 'result 0\n'),
-            ('missing', 'missing', 1, 'The download worker exit status is unavailable. ' + advice),
-            ('late', 'late', 1, 'timeout\nstop\nWorker shutdown could not be confirmed within the time limit. ' + advice),
-            ('42', '42', 1, 'stop\nThe progress monitor failed with status 42. ' + advice),
-            ('stalled', 'term', 1, unconfirmed + notice + advice),
-            ('pause-failed', 'term', 1, 'pause\n' + unconfirmed + advice),
+        for outcome, receipt, stop_status, status, stdout, stderr in (
+            ('0', '0', 0, 0, 'result 0\n', b''),
+            ('missing', 'missing', 0, 1, 'The download worker exit status is unavailable. ' + advice, b''),
+            ('late', 'late', 0, 1,
+             'timeout\nstop\nWorker shutdown could not be confirmed within the time limit. ' + advice, b''),
+            ('late', 'late', 1, 1,
+             'timeout\nstop\nTimed out waiting for the download process. ' + notice + advice,
+             b'Warning: worker shutdown could not be confirmed after the progress dialog closed.\n'),
+            ('42', '42', 0, 1, 'stop\nThe progress monitor failed with status 42. ' + advice, b''),
+            ('stalled', 'term', 1, 1, unconfirmed + notice + advice,
+             b'Warning: worker shutdown could not be confirmed after a monitor failure.\n'),
+            ('pause-failed', 'term', 0, 1, 'pause\n' + unconfirmed + advice, b''),
         ):
-            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as work:
+            with self.subTest(outcome=outcome, stop_status=stop_status), tempfile.TemporaryDirectory() as work:
                 root = Path(work).resolve()
                 os.mkfifo(root / 'progress')
                 os.mkfifo(root / 'gate')
@@ -2532,7 +2538,7 @@ exit "$code"
                     record.write_bytes(os.fsencode(media) + b'\n')
                 (root / 'monitor').write_text(monitor, encoding='utf-8')
                 completed = subprocess.run(
-                    ['bash', '-s', '--', str(PROJECT / 'private-process-signals.sh'), outcome],
+                    ['bash', '-s', '--', str(PROJECT / 'private-process-signals.sh'), outcome, str(stop_status)],
                     cwd=root, input=actor.encode(), capture_output=True, timeout=14, check=False,
                 )
                 self.assertEqual((root / 'dialog').read_bytes(), b'dialog\n')
@@ -2544,8 +2550,6 @@ exit "$code"
                 else:
                     self.assertFalse(media.exists())
                     self.assertFalse(record.exists())
-                warning = b'Warning: worker shutdown could not be confirmed after a monitor failure.\n'
-                stderr = warning if outcome == 'stalled' else b''
                 self.assertEqual((completed.returncode, completed.stdout, completed.stderr), (status, stdout.encode(), stderr))
                 self.assertEqual((root / 'monitor.err').read_bytes(), b'')
                 diagnostic = b'dialog diagnostic\n' if outcome == '0' else b''

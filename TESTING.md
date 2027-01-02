@@ -2494,7 +2494,11 @@ confirm it. Require the same monitor diagnostic in both cases and warn
 of a possibly active download only in the first, before destination advice.
 For progress dialog status 42, vary monitor and worker shutdown separately.
 Only a worker shutdown refusal adds this notice. Keep the existing Cancel
-and timeout messages when worker shutdown is unconfirmed.
+and Zenity timeout messages when worker shutdown is unconfirmed.
+After a normal dialog and monitor exit, let the worker wait expire with
+a saved file and a result record. Test both outcomes of the fallback stop.
+Require status 1 and destination advice in both cases. Only a failed stop
+adds the active download notice. Keep the file and result record intact.
 
 In the runtime dependency scenarios, use a private destination and verify
 each refusal diagnostic. For unavailable and unsupported Deno cases,

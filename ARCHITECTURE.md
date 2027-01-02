@@ -400,9 +400,10 @@ claiming post-return immutability.
    the worker wait expires or its exit status is unavailable. A later
    successful stop cannot erase the timeout. Only Cancel can be reconciled
    with a completed download.
-   When a startup group error, monitor failure or technical dialog error
-   coincides with an unconfirmed worker stop, the GUI warns that a download
-   may still be active. A monitor failure alone cannot trigger that warning.
+   When a startup group error, monitor failure, technical dialog error or
+   worker wait timeout coincides with an unconfirmed worker stop, the GUI
+   warns that a download may still be active. A monitor failure alone
+   cannot trigger that warning.
    This ordering covers signals Bash can catch, excluding forced KILL and
    dispositions already ignored on entry.
    Graceful delivery targets the authenticated session leader's group
