@@ -1055,9 +1055,10 @@ launch child has just entered its own session, the GUI authenticates that
 session as in normal registration and repeats the request once with the
 registered group. A refusal in an unchanged session stays final.
 
-For HUP, INT and TERM, the shared helper opens the leader's pidfd and
-rechecks that the PID, PGID and SID coincide and the start ticks still
-match. The Linux PIDFD_SIGNAL_PROCESS_GROUP flag selects that group.
+For a group request, the helper accepts only HUP, INT or TERM and requires
+the leader's PID to equal the SID. It opens the leader's pidfd, then checks
+the PID, SID and start ticks again and verifies that the PGID equals the PID.
+The Linux PIDFD_SIGNAL_PROCESS_GROUP flag selects that group.
 Status 75 means that a group or individual request was refused before
 delivery or by the kernel. After a group refusal it permits individual
 delivery only with separate authority.
@@ -1192,9 +1193,9 @@ and cleanup removes only state owned by the current invocation after worker
 shutdown is confirmed. If bounded termination cannot confirm shutdown, cleanup
 warns and preserves active temporary files and the original requested exit
 status. An admitted engine continues waiting with its reservation FDs; the GUI
-may report unconfirmed closure and preserve its session. Before requesting individual or group
-delivery, the supervisor revalidates the target's direct
-parent where applicable and its Linux PID, PGID, SID, and start-time identity.
+may report unconfirmed closure and preserve its session. The supervisor
+checks the direct parent where applicable. The delivery helper rechecks
+the PID, SID and start ticks. Group delivery requires matching PID, PGID and SID.
 Discovery binds the direct session leader to the launch ticks captured at
 registration. For a forked session the child has its own ticks. The parent
 must still match the launch before discovery and after the child probe.
@@ -1239,12 +1240,13 @@ is visible, the GUI needs a stat record showing a terminal state or a
 confirmed replacement. These checks do not authorize a signal.
 Unconfirmed shutdown preserves remaining readiness records and the private
 aria2 input as well as media resources; a new supervised command cannot discard
-the pending tracking. If Bash has already
-harvested the GUI's leader asynchronously, an inherited private token plus a
-fresh PID, PGID, SID, and start-time check authenticates a surviving member
-instead. Cancellation can therefore still reach a child that outlives the
-command wrapper without granting authority to a recycled numeric process
-group. Only a successful, nonempty allocation registers a record for cleanup.
+the pending tracking. If Bash has already harvested the GUI's leader
+asynchronously, the GUI can still authenticate
+a surviving member by its inherited private token, PID, SID and start ticks.
+The member can belong to a different process group in the same session.
+This lets cancellation reach a child that outlives the wrapper without
+granting authority to a recycled numeric process group.
+Only a successful, nonempty allocation registers a record for cleanup.
 The engine handles deferred cancellation after taking ownership and before
 launch. The empty reservation cannot match a PID. The wrapper replaces it
 atomically. Once readiness is in memory, the engine attempts removal before

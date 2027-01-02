@@ -1967,8 +1967,9 @@ except OSError:
     return 0
 }
 
-# Each supervised capture opens its target before admission. Redirecting
-# the call in a conditional would disable errexit throughout supervision.
+# Runtime attestation, transfer planning and publication open their output
+# before supervision. A conditional redirection would disable errexit during
+# these calls. Media probes already run in checked contexts.
 # Bash restores the extra FD after the call, so the parent still owns it.
 # Use command exec so a failed redirection cannot bypass status handling
 # when the caller exports POSIXLY_CORRECT.
