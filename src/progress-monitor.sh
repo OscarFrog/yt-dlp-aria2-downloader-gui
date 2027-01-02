@@ -436,11 +436,11 @@ resolve_aria_key() {
     if [[ -z ${key} ]]; then
         [[ ${plan_kind} == none ]] || return 0
         key="gid:${gid}"
+        register_item "${key}"
     fi
 
     ARIA_GID_ITEM[${gid}]=${key}
     ARIA_KEY_ASSIGNED[${key}]=1
-    register_item "${key}"
     RESOLVED_KEY=${key}
 }
 

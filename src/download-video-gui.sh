@@ -3643,10 +3643,11 @@ run_progress_dialog() {
             # shellcheck disable=SC2310
             if ! stop_worker; then
                 gui_cleanup_warning 'worker shutdown could not be confirmed after the progress dialog closed.'
+                dialog_failure="Timed out waiting for the download process. ${WORKER_SHUTDOWN_NOTICE}"
+            else
+                dialog_failure='Worker shutdown could not be confirmed within the time limit.'
             fi
-            show_error_with_log \
-                'Download failed' \
-                "Worker shutdown could not be confirmed within the time limit. ${DESTINATION_RETRY_ADVICE}"
+            show_error_with_log 'Download failed' "${dialog_failure} ${DESTINATION_RETRY_ADVICE}"
             exit 1
         fi
         worker_status=${WAITED_WORKER_STATUS}

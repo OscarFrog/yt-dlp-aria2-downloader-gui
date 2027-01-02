@@ -1871,11 +1871,8 @@ except OSError:
                         fi
                         [[ ${process_fields[3]} == "$$" ]] || continue
                         if [[ ! ${process_fields[19]} =~ ^[0123456789]+$ ]] \
-                            || [[ ${process_fields[0]} != Z && ${process_fields[0]} != X ]]; then
-                            group_member_alive=true
-                            break
-                        fi
-                        if ! process_threads_are_quiescent "${process_pid}" "${process_fields[19]}"; then
+                            || [[ ${process_fields[0]} != Z && ${process_fields[0]} != X ]] \
+                            || ! process_threads_are_quiescent "${process_pid}" "${process_fields[19]}"; then
                             group_member_alive=true
                             break
                         fi
@@ -1926,7 +1923,8 @@ except OSError:
     if [[ ${DOWNLOAD_REGISTRATION_READY} == true ]]; then
         while [[ ${SHUTDOWN_REQUESTED} != true ]] && ! wait_for_download_exit 10; do :; done
         if [[ ${SHUTDOWN_REQUESTED} == true ]]; then
-            # A request before or during polling gets the same grace period.
+            # Finish the current batch before the normal grace checks.
+            # Another shutdown signal can force an earlier escalation.
             # Keep tracking the worker if the final wait is inconclusive.
             # shellcheck disable=SC2310
             if ! wait_for_download_exit 100; then
