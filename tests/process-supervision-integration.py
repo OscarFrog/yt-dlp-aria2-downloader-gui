@@ -6359,7 +6359,7 @@ outcome=retry
 wait_for_download_exit 2
 [[ -z $DOWNLOAD_WORKER_PID && -z $DOWNLOAD_WORKER_START_TIME && -z $DOWNLOAD_WORKER_PGID &&
     $DOWNLOAD_WAITED_STATUS == 0 && $completed_pid == outer ]] || exit 118
-# A live member delays the first wait until a fresh inventory in the same call.
+# A live member, then an uncertain group, each delay the first wait.
 (
     DOWNLOAD_WORKER_PID=900004 DOWNLOAD_WORKER_START_TIME=12344 DOWNLOAD_WAITED_STATUS=''
     outcome=0 inventories=0
@@ -6367,7 +6367,8 @@ wait_for_download_exit 2
         printf 'inventory %s %s\n' "$DOWNLOAD_WORKER_PID" "$DOWNLOAD_WORKER_PGID"
         (( ++inventories == 1 ))
     }
-    wait_for_download_exit 2
+    download_group_is_absent() { printf 'absence %s\n' "$inventories"; (( inventories == 3 )); }
+    wait_for_download_exit 3
     [[ -z $DOWNLOAD_WORKER_PID && -z $DOWNLOAD_WORKER_START_TIME && -z $DOWNLOAD_WORKER_PGID &&
         $DOWNLOAD_WAITED_STATUS == 0 ]] || exit 119
 )
@@ -6426,6 +6427,8 @@ mv -- 900004 gone
     [[ $result == 1 && $probes == 1 && $DOWNLOAD_WORKER_PID == 900004 && -z $DOWNLOAD_WAITED_STATUS ]] || exit 117
 )
 mv -- 900004 unsearchable
+# A readonly name in the caller must not block the final absence check.
+readonly absence_probe=false
 wait_for_download_exit 1
 [[ -z $DOWNLOAD_WORKER_PID && -z $DOWNLOAD_WORKER_PGID && -z $DOWNLOAD_WAITED_STATUS ]] || exit 101
 # Correct text from a failed lookup must not prove absence.
@@ -6437,7 +6440,9 @@ probe_status=0
 private_paths_are_absent ./900004
 ''', 'held\nwait interrupted\nheld\nwait foreign\nheld\n'
                  'wait 23\nwait 143\nwait 127\nwait 0\nwait retry\nheld\nwait 0\n'
-                 'inventory 900004 900004\nheld\ninventory 900004 900004\nwait 0\n'
+                 'inventory 900004 900004\nheld\n'
+                 'inventory 900004 900004\nabsence 2\nheld\n'
+                 'inventory 900004 900004\nabsence 3\nwait 0\n'
                  'wait interrupted\nheld\nwait 23\n'
                  'wait unavailable\nheld\nwait unavailable\nwait unavailable\nheld\n'
                  'held\nwait unavailable\n'),

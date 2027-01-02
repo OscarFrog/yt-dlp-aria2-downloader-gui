@@ -1604,31 +1604,30 @@ wait_for_download_exit() {
             fi
         fi
 
-        if [[ ${keep_tracking} != true && -z ${DOWNLOAD_WORKER_PGID} &&
-            -n ${DOWNLOAD_WORKER_PID} && ${REUSE_CURRENT_SESSION} != true ]]; then
-            # In standalone no-fork topology, $! is the future session leader.
-            # It may die after forking but before readiness adoption. Keep its
-            # number only as a liveness veto, with no start-time authority.
-            DOWNLOAD_WORKER_PGID=${DOWNLOAD_WORKER_PID}
-            DOWNLOAD_WORKER_PGID_START_TIME=''
-        fi
+        if [[ ${keep_tracking} != true ]]; then
+            if [[ -z ${DOWNLOAD_WORKER_PGID} && -n ${DOWNLOAD_WORKER_PID} &&
+                ${REUSE_CURRENT_SESSION} != true ]]; then
+                # In standalone no-fork topology, $! is the future session leader.
+                # It may die after forking but before readiness adoption. Keep its
+                # number only as a liveness veto, with no start-time authority.
+                DOWNLOAD_WORKER_PGID=${DOWNLOAD_WORKER_PID}
+                DOWNLOAD_WORKER_PGID_START_TIME=''
+            fi
 
-        if [[ ${keep_tracking} != true && (-n ${DOWNLOAD_SESSION_ID} || -n ${DOWNLOAD_WORKER_PGID}) ]]; then
             # A live member vetoes cleanup in either mode. Only a separate
             # worker group also needs a current leader or confirmed absence.
             # shellcheck disable=SC2310 # Presence does not authorize signaling.
-            if download_group_has_live_member; then
+            if [[ -n ${DOWNLOAD_SESSION_ID} || -n ${DOWNLOAD_WORKER_PGID} ]] \
+                && download_group_has_live_member; then
                 keep_tracking=true
             elif [[ -n ${DOWNLOAD_WORKER_PGID} ]] \
                 && ! download_group_is_current && ! download_group_is_absent; then
                 keep_tracking=true
+            elif [[ -n ${DOWNLOAD_WORKER_PID} ]]; then
+                # shellcheck disable=SC2310 # An unconfirmed child retains tracking.
+                collect_quiescent_child "${DOWNLOAD_WORKER_PID}" "${worker_replaced}" \
+                    DOWNLOAD_WAITED_STATUS private_paths_are_absent || keep_tracking=true
             fi
-        fi
-
-        if [[ ${keep_tracking} != true && -n ${DOWNLOAD_WORKER_PID} ]]; then
-            # shellcheck disable=SC2310 # An unconfirmed child retains tracking.
-            collect_quiescent_child "${DOWNLOAD_WORKER_PID}" "${worker_replaced}" \
-                DOWNLOAD_WAITED_STATUS private_paths_are_absent || keep_tracking=true
         fi
 
         if [[ ${keep_tracking} == false ]]; then
