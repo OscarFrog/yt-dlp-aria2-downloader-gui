@@ -1624,12 +1624,10 @@ wait_for_download_exit() {
         fi
 
         if [[ ${keep_tracking} == false ]]; then
-            DOWNLOAD_SESSION_ID=''
-            DOWNLOAD_REGISTRATION_READY=false
-            DOWNLOAD_WORKER_PGID=''
-            DOWNLOAD_WORKER_PGID_START_TIME=''
-            DOWNLOAD_WORKER_PID=''
-            DOWNLOAD_WORKER_START_TIME=''
+            # Retire tracking in one command after the last cleanup veto clears.
+            DOWNLOAD_SESSION_ID='' DOWNLOAD_REGISTRATION_READY=false \
+                DOWNLOAD_WORKER_PGID='' DOWNLOAD_WORKER_PGID_START_TIME='' \
+                DOWNLOAD_WORKER_PID='' DOWNLOAD_WORKER_START_TIME=''
             return 0
         fi
         # A failed pause must not spend the remaining grace attempts at once.
