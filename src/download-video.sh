@@ -1324,11 +1324,7 @@ discard_path_record_temp() {
 }
 
 recover_download_pgid() {
-    local candidate=''
-    local candidate_start_time=''
-    local expected_parent=''
-    local children_file=''
-    local -a child_pids=()
+    local candidate='' candidate_start_time='' expected_parent='' || return 1
 
     # shellcheck disable=SC2310 # A failed launch probe cannot authorize discovery.
     download_worker_is_current false || return 1
@@ -1356,7 +1352,8 @@ recover_download_pgid() {
         fi
     fi
 
-    children_file="/proc/${DOWNLOAD_WORKER_PID}/task/${DOWNLOAD_WORKER_PID}/children"
+    local children_file="/proc/${DOWNLOAD_WORKER_PID}/task/${DOWNLOAD_WORKER_PID}/children" || return 1
+    local -a child_pids=() || return 1
     # procfs terminates each child PID with a space, including the last.
     { mapfile -d ' ' child_pids <"${children_file}"; } 2>/dev/null || return 1
 
@@ -1382,24 +1379,24 @@ recover_download_pgid() {
 # delivery leaves the next candidate eligible for its own identity checks.
 signal_download_session_candidate() {
     local signal_name=$1 session_id=$2 group_status=$3 process_path=$4
-    local process_pid start_time
-    local -a stat_record=("$5") fields=() current=()
+    # $5 holds the first record. stat_record receives only the second read.
+    local -a stat_record=() fields=() current=()
 
-    IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
+    IFS=' ' read -r -a fields <<<"${5##*) }" || return 0
     ((${#fields[@]} > 19)) || return 0
     [[ ${fields[3]} == "${session_id}" ]] || return 0
     [[ ${fields[19]} =~ ^[0123456789]+$ ]] || return 0
-    process_pid=${process_path%/stat}
+    # A refused group send permits an individual pass over the whole
+    # session. Otherwise skip the primary group, even after a close fault.
+    [[ ${group_status} == 75 || ${fields[2]} != "${session_id}" ]] || return 0
+    local process_pid=${process_path%/stat} || return 0
     process_pid=${process_pid##*/}
     # shellcheck disable=SC2310 # A zombie main thread can still own running tasks.
     if [[ ${fields[0]} == Z || ${fields[0]} == X ]] \
         && process_threads_are_quiescent "${process_pid}" "${fields[19]}"; then
         return 0
     fi
-    # A refused group send permits an individual pass over the whole
-    # session. Otherwise skip the primary group, even after a close fault.
-    [[ ${group_status} == 75 || ${fields[2]} != "${session_id}" ]] || return 0
-    start_time=${fields[19]}
+    local start_time=${fields[19]} || return 0
     if ! { mapfile -d '' -n 1 stat_record <"${process_path}"; } 2>/dev/null \
         || [[ ${stat_record[0]-} != *$'\n' ]]; then
         return 0
@@ -1970,8 +1967,9 @@ except OSError:
     return 0
 }
 
-# Each supervised capture opens its target before admission. Redirecting
-# the call in a conditional would disable errexit throughout supervision.
+# Runtime attestation, transfer planning and publication open their output
+# before supervision. A conditional redirection would disable errexit during
+# these calls. Media probes already run in checked contexts.
 # Bash restores the extra FD after the call, so the parent still owns it.
 # Use command exec so a failed redirection cannot bypass status handling
 # when the caller exports POSIXLY_CORRECT.
