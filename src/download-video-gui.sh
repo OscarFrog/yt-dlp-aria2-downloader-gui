@@ -1071,11 +1071,8 @@ worker_tree_alive() {
     if [[ -n ${WORKER_PGID} ]] && worker_group_may_be_alive; then
         return 0
     fi
-    # shellcheck disable=SC2310 # The child may be gone or have a new identity.
-    if [[ -n ${WORKER_PID} ]] && worker_pid_is_current false; then
-        return 0
-    fi
-    return 1
+    # The child may be gone or have a new identity.
+    [[ -n ${WORKER_PID} ]] && worker_pid_is_current false
 }
 
 signal_worker_tree() {
@@ -1290,15 +1287,15 @@ signal_worker_consumers_kill() {
         escalate_owned_process "${WORKER_PGID}" "${leader_start}" "${WORKER_PGID}" || true
     fi
     # The direct child may be a separate setsid wrapper or the leader itself.
+    [[ -n ${WORKER_PID} ]] || return 0
     # shellcheck disable=SC2310 # Parentage is independent of the leader token.
-    if [[ -n ${WORKER_PID} ]] && worker_pid_is_current false; then
-        if { mapfile -d '' -n 1 process_stat <"/proc/${WORKER_PID}/stat"; } 2>/dev/null \
-            && [[ ${process_stat[0]-} == *$'\n' ]]; then
-            IFS=' ' read -r -a fields <<<"${process_stat[0]##*) }" || return 0
-            [[ ${fields[19]-} == "${WORKER_PID_START_TIME}" && ${fields[3]-} =~ ^[1-9][0-9]*$ ]] || return 0
-            escalate_owned_process "${WORKER_PID}" "${WORKER_PID_START_TIME}" "${fields[3]}" || true
-        fi
-    fi
+    worker_pid_is_current false || return 0
+    { mapfile -d '' -n 1 process_stat <"/proc/${WORKER_PID}/stat"; } 2>/dev/null || return 0
+    [[ ${process_stat[0]-} == *$'\n' ]] || return 0
+    IFS=' ' read -r -a fields <<<"${process_stat[0]##*) }" || return 0
+    [[ ${fields[19]-} == "${WORKER_PID_START_TIME}" && ${fields[3]-} =~ ^[1-9][0-9]*$ ]] || return 0
+    # shellcheck disable=SC2310 # The next bounded wait decides whether shutdown is confirmed.
+    escalate_owned_process "${WORKER_PID}" "${WORKER_PID_START_TIME}" "${fields[3]}" || true
 }
 
 wait_for_worker_exit() {
