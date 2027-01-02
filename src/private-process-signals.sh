@@ -177,12 +177,10 @@ try:
     if not record.startswith(f'{pid} (') or not record.endswith('\n'):
         sys.exit(refused)
     fields = record.rsplit(') ', 1)[1].split()
-    if fields[19] != start or fields[3] != session:
+    if fields[19] != start or fields[3] != session or (scope and fields[2] != pid):
         sys.exit(refused)
     signum = getattr(signal, 'SIG' + name)
     if scope:
-        if fields[2] != pid:
-            sys.exit(refused)
         # Linux UAPI <linux/pidfd.h> PIDFD_SIGNAL_PROCESS_GROUP.
         signal.pidfd_send_signal(descriptor, signum, None, 1 << 2)
     else:
@@ -281,11 +279,12 @@ def frozen_children(pid):
 
 
 def other_session_members_quiescent(pid, session):
+    target_name = str(pid)
     previous = None
     for observation in range(2):
         members = set()
         for path in process_paths():
-            if path.parent.name == str(pid):
+            if path.parent.name == target_name:
                 continue
             try:
                 fields = process_stat(path)
@@ -304,6 +303,7 @@ def other_session_members_quiescent(pid, session):
 
 
 def retire(pid, expected_start, expected_session, parent=None):
+    """An accepted KILL does not prove exit. Callers must observe the process again."""
     descriptor = os.pidfd_open(pid)
     stopped = False
 
@@ -317,7 +317,7 @@ def retire(pid, expected_start, expected_session, parent=None):
 
     try:
         if identity() in ('Z', 'X') and process_quiescent(pid, expected_start):
-            return True
+            return
         signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
         stopped = True
         deadline = time.monotonic() + .05
@@ -333,7 +333,7 @@ def retire(pid, expected_start, expected_session, parent=None):
                     if time.monotonic() >= deadline:
                         raise
             if time.monotonic() >= deadline:
-                return False
+                return
             time.sleep(.005)
         for child in children:
             try:
@@ -345,7 +345,7 @@ def retire(pid, expected_start, expected_session, parent=None):
             if int(fields[3]) != expected_session:
                 # A timed helper pins a different SID even after its direct
                 # child becomes a zombie. Only that helper can finish its wait.
-                return False
+                return
             if not process_quiescent(child, fields[19]):
                 # Keep this parent frozen: otherwise a startup wrapper can
                 # recreate a sleep between two outer escalation attempts.
@@ -357,12 +357,11 @@ def retire(pid, expected_start, expected_session, parent=None):
                 except FileNotFoundError:
                     continue
                 if int(fields[1]) != pid or int(fields[3]) != expected_session or not process_quiescent(child, fields[19]):
-                    return False
+                    return
         if pid == expected_session and not other_session_members_quiescent(pid, expected_session):
-            return False
+            return
         signal.pidfd_send_signal(descriptor, signal.SIGKILL)
         stopped = False
-        return True
     finally:
         try:
             if stopped:
@@ -440,10 +439,11 @@ def group_member(fields, number):
     # ambiguous foreign group cannot establish that cleanup is safe.
     if len(fields) <= 19:
         raise ValueError('incomplete process identity')
-    for identity in fields[2:4]:
+    identities = fields[2:4]
+    for identity in identities:
         if not identity.isdecimal() or (identity != '0' and identity.startswith('0')):
             raise ValueError('invalid process group or session')
-    return str(number) in fields[2:4]
+    return str(number) in identities
 
 
 def quiescent_members(number):
