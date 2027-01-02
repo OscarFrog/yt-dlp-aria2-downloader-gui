@@ -983,16 +983,21 @@ render_tick() {
 }
 
 consume_log_data() {
+    local chunk=${1//$'\r'/$'\n'} offset=0 step=4096 || return 1
+
+    # Removing a record copies the rest of the block. Slice reads with delimiters,
+    # but append or discard a long unterminated fragment in one pass.
+    [[ ${chunk} == *$'\n'* ]] || step=${#chunk}
+    for ((offset = 0; offset < ${#chunk}; offset += step)); do
+        consume_log_block "${chunk:offset:step}"
+    done
+}
+
+consume_log_block() {
     local chunk=$1
     local prefix
     local line
 
-    chunk=${chunk//$'\r'/$'\n'}
-
-    # Keep pattern matching bounded to the current 64 KiB read. Accumulating an
-    # oversized logical record and then applying Bash glob substitutions to the
-    # complete >1 MiB string is unnecessarily expensive. pending_data therefore
-    # contains only a bounded unterminated prefix.
     while [[ ${chunk} == *$'\n'* ]]; do
         prefix=${chunk%%$'\n'*}
         chunk=${chunk:${#prefix}+1}
