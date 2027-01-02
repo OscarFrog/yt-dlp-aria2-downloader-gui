@@ -8334,6 +8334,17 @@ if [[ $1 == TERM && $2 == stable && $3 == member ]]; then
                 [[ $status == 1 && $member_start == old ]] || exit 104
             fi
         done
+        # Neither an inherited PID nor inherited start ticks may authenticate another target.
+        (
+            readonly pid=42010
+            status=0 member_start=old
+            process_has_worker_group_identity 42011 '' member_start 2>/dev/null || status=$?
+            printf 'pid %s %s\n' "$status" "$member_start"
+        )
+        readonly expected_start_time=12345
+        status=0
+        process_has_worker_group_identity 42010 67890 2>/dev/null || status=$?
+        printf 'start %s\n' "$status"
     )
 fi
 mkdir 900001
@@ -8555,6 +8566,8 @@ exit 143
                         observed += f'observed {scenario}\n'
                         if scenario in ('recheck', 'subgroup', 'final'):
                             observed += 'split failed\n'
+                    if (action, role, scenario) == ('TERM', 'member', 'stable'):
+                        observed = 'pid 1 old\nstart 1\n' + observed
                     # A token-only group leader still needs an unambiguous name.
                     deliver = scenario in ('stable', 'folded_exact', 'folded_thread', 'multiline', 'retired', 'retired_zero_sid',
                                            'retired_lookup') or (scenario == 'renamed' and role == 'member')

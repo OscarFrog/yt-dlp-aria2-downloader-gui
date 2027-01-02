@@ -869,36 +869,29 @@ process_has_worker_identity_token() {
 
 process_has_worker_group_identity() {
     (($# == 2 || $# == 3)) || return 2
-    local pid=$1
-    local expected_start_time=$2
     # Only a token check can return a newly authenticated start time.
-    [[ $# == 2 || (-z ${expected_start_time} && $3 == member_start) ]] || return 2
-    local observed_start_time=''
-    local process_session=''
-    local -a process_stat=()
-    local process_state=''
-    local -a process_fields=()
+    [[ $# == 2 || (-z $2 && $3 == member_start) ]] || return 2
+    local pid=$1 expected_start_time=$2 || return 1
 
     # Both IDs must be positive. The SID inventory also accepts zero.
     [[ ${pid} != @(""|0*|*[!0123456789]*) &&
         ${WORKER_PGID} != @(""|0*|*[!0123456789]*) ]] || return 1
     [[ -r /proc/${pid}/stat ]] || return 1
-    if ! { mapfile -d '' -n 1 process_stat <"/proc/${pid}/stat"; } 2>/dev/null \
-        || [[ ${process_stat[0]-} != *$'\n' ]]; then
-        return 1
-    fi
+    local -a process_stat=() || return 1
+    { mapfile -d '' -n 1 process_stat <"/proc/${pid}/stat"; } 2>/dev/null || return 1
+    [[ ${process_stat[0]-} == *$'\n' ]] || return 1
     # Every rejected record returns 1. Skip the split if the number is absent.
     # A parent can share that number, so still check the exact SID below.
     [[ ${process_stat[0]} == *" ${WORKER_PGID} "* ]] || return 1
     # A member's comm can span lines. Keep the stricter token-only
     # leader check from process_is_session_group_leader.
     [[ ${pid} != "${WORKER_PGID}" || ${process_stat[0]%$'\n'} != *$'\n'* ]] || return 1
+    local -a process_fields=() || return 1
     # stop_worker runs as a predicate. A failed split can still assign fields.
     IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || return 1
     ((${#process_fields[@]} > 19)) || return 1
-    process_state=${process_fields[0]}
-    process_session=${process_fields[3]}
-    observed_start_time=${process_fields[19]}
+    local process_state=${process_fields[0]} process_session=${process_fields[3]} \
+        observed_start_time=${process_fields[19]} || return 1
     [[ ${process_session} == "${WORKER_PGID}" &&
         ${observed_start_time} =~ ^[1-9][0-9]*$ ]] || return 1
     # shellcheck disable=SC2310 # A zombie main thread alone cannot revoke live-task identity.
