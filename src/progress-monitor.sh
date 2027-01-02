@@ -811,10 +811,6 @@ process_line() {
                 message='Preparing and verifying the selected subtitles...'
             fi
             ;;
-        'YTDLP_STORAGE|local-disk')
-            # Keep storage diagnostics in the log without changing the display.
-            return 0
-            ;;
         ARIA2_PLAN\|*)
             IFS='|' read -r -a fields <<<"${line}"
             ((${#fields[@]} == 2)) || return 0
@@ -870,7 +866,7 @@ process_line() {
             handle_aria_progress "${line}" "${BASH_REMATCH[1]}"
             ;;
         *)
-            # Unrelated tool diagnostics do not separate progress events.
+            # YTDLP_STORAGE and unrelated diagnostics do not separate progress events.
             return 0
             ;;
     esac
