@@ -401,6 +401,8 @@ resolve_native_key() {
     RESOLVED_KEY="native:$((seen_items + 1))"
     NATIVE_FORMAT_IDS+=("${format_id}")
     NATIVE_FORMAT_KEYS+=("${RESOLVED_KEY}")
+    # Every other returned key was registered when it was created.
+    register_item "${RESOLVED_KEY}"
 }
 
 resolve_aria_key() {
@@ -623,7 +625,6 @@ handle_v2_progress() {
     resolve_native_key "${format_id}"
     key=${RESOLVED_KEY}
     [[ -n ${key} ]] || return 0
-    register_item "${key}"
 
     sanitize_integer downloaded "${downloaded_text}"
     sanitize_integer total "${total_text}"
@@ -642,8 +643,17 @@ handle_v2_progress() {
     sanitize_integer fragment_index "${fragment_index_text}"
     sanitize_integer fragment_count "${fragment_count_text}"
 
-    if ((fragment_count > 1 && fragment_index == 0)) \
-        && [[ ${status} != finished ]]; then
+    if [[ ${status} == finished ]]; then
+        percent=100
+        # A final hook may omit both byte totals. A displayed percentage
+        # alone does not establish completion of a component.
+        if ((total == 0)); then
+            total=${ITEM_TOTAL[${key}]:-0}
+        fi
+        if ((total > 0)); then
+            downloaded=${total}
+        fi
+    elif ((fragment_count > 1 && fragment_index == 0)); then
         # yt-dlp's native HLS downloader can emit a tiny manifest/bootstrap
         # record as 100% before fragment 1/N starts. It is not media progress.
         downloaded=0
@@ -655,17 +665,6 @@ handle_v2_progress() {
         percent=$((fragment_index * 100 / fragment_count))
     else
         sanitize_percent percent "${percent_text}"
-    fi
-    if [[ ${status} == finished ]]; then
-        percent=100
-        # A final hook may omit both byte totals. A displayed percentage
-        # alone does not establish completion of a component.
-        if ((total == 0)); then
-            total=${ITEM_TOTAL[${key}]:-0}
-        fi
-        if ((total > 0)); then
-            downloaded=${total}
-        fi
     fi
     if ((percent > 100)); then
         percent=100
@@ -689,7 +688,7 @@ handle_aria_plan() {
 
 handle_aria_progress() {
     local line=$1
-    local gid
+    local gid=$2
     local key
     local percent=-1
     local speed=''
@@ -702,10 +701,6 @@ handle_aria_progress() {
     if [[ ${phase} == postprocessing || ${phase} == verifying ]]; then
         return 0
     fi
-    if [[ ! ${line} =~ ^\[#([[:xdigit:]]+)[[:space:]] ]]; then
-        return 0
-    fi
-    gid=${BASH_REMATCH[1]}
     resolve_aria_key "${gid}"
     key=${RESOLVED_KEY}
     [[ -n ${key} ]] || return 0
@@ -781,17 +776,6 @@ handle_ffmpeg_progress() {
 handle_postprocess() {
     local processor=${1:-}
 
-    # --parse-metadata is implemented by yt-dlp as the MetadataParser
-    # postprocessor and runs at pre_process by default, before the media
-    # download starts. Its progress hook therefore uses the "postprocess"
-    # progress-template even though this is not final media post-processing.
-    # Treating it as such would jump Zenity to POSTPROCESS_START (92%) before
-    # YTDLP_PLAN/download progress arrives, and the monotonic display would
-    # then remain stuck near 92% for the whole transfer.
-    if [[ ${processor} == MetadataParser ]]; then
-        return 0
-    fi
-
     phase='postprocessing'
     if ((stable_percent < POSTPROCESS_START)); then
         stable_percent=${POSTPROCESS_START}
@@ -863,6 +847,9 @@ process_line() {
         YTDLP_POSTPROCESS\|*)
             IFS='|' read -r -a fields <<<"${line}"
             ((${#fields[@]} <= 3)) || return 0
+            # --parse-metadata can run before download. Ignore its hooks
+            # without separating repeated events or clearing a warning.
+            [[ ${fields[2]-} != MetadataParser ]] || return 0
             handle_postprocess "${fields[2]-}"
             ;;
         FFMPEG_PROGRESS_DURATION\|*)
@@ -878,7 +865,9 @@ process_line() {
             message=${message_before_warning:-${message}}
             ;;
         \[#*)
-            handle_aria_progress "${line}"
+            # A diagnostic without a GID must not separate repeated events.
+            [[ ${line} =~ ^\[#([[:xdigit:]]+)[[:space:]] ]] || return 0
+            handle_aria_progress "${line}" "${BASH_REMATCH[1]}"
             ;;
         *)
             # Unrelated tool diagnostics do not separate progress events.
