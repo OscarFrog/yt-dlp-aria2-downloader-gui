@@ -869,36 +869,29 @@ process_has_worker_identity_token() {
 
 process_has_worker_group_identity() {
     (($# == 2 || $# == 3)) || return 2
-    local pid=$1
-    local expected_start_time=$2
     # Only a token check can return a newly authenticated start time.
-    [[ $# == 2 || (-z ${expected_start_time} && $3 == member_start) ]] || return 2
-    local observed_start_time=''
-    local process_session=''
-    local -a process_stat=()
-    local process_state=''
-    local -a process_fields=()
+    [[ $# == 2 || (-z $2 && $3 == member_start) ]] || return 2
+    local pid=$1 expected_start_time=$2 || return 1
 
     # Both IDs must be positive. The SID inventory also accepts zero.
     [[ ${pid} != @(""|0*|*[!0123456789]*) &&
         ${WORKER_PGID} != @(""|0*|*[!0123456789]*) ]] || return 1
     [[ -r /proc/${pid}/stat ]] || return 1
-    if ! { mapfile -d '' -n 1 process_stat <"/proc/${pid}/stat"; } 2>/dev/null \
-        || [[ ${process_stat[0]-} != *$'\n' ]]; then
-        return 1
-    fi
+    local -a process_stat=() || return 1
+    { mapfile -d '' -n 1 process_stat <"/proc/${pid}/stat"; } 2>/dev/null || return 1
+    [[ ${process_stat[0]-} == *$'\n' ]] || return 1
     # Every rejected record returns 1. Skip the split if the number is absent.
     # A parent can share that number, so still check the exact SID below.
     [[ ${process_stat[0]} == *" ${WORKER_PGID} "* ]] || return 1
     # A member's comm can span lines. Keep the stricter token-only
     # leader check from process_is_session_group_leader.
     [[ ${pid} != "${WORKER_PGID}" || ${process_stat[0]%$'\n'} != *$'\n'* ]] || return 1
+    local -a process_fields=() || return 1
     # stop_worker runs as a predicate. A failed split can still assign fields.
     IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || return 1
     ((${#process_fields[@]} > 19)) || return 1
-    process_state=${process_fields[0]}
-    process_session=${process_fields[3]}
-    observed_start_time=${process_fields[19]}
+    local process_state=${process_fields[0]} process_session=${process_fields[3]} \
+        observed_start_time=${process_fields[19]} || return 1
     [[ ${process_session} == "${WORKER_PGID}" &&
         ${observed_start_time} =~ ^[1-9][0-9]*$ ]] || return 1
     # shellcheck disable=SC2310 # A zombie main thread alone cannot revoke live-task identity.
@@ -1071,11 +1064,8 @@ worker_tree_alive() {
     if [[ -n ${WORKER_PGID} ]] && worker_group_may_be_alive; then
         return 0
     fi
-    # shellcheck disable=SC2310 # The child may be gone or have a new identity.
-    if [[ -n ${WORKER_PID} ]] && worker_pid_is_current false; then
-        return 0
-    fi
-    return 1
+    # The child may be gone or have a new identity.
+    [[ -n ${WORKER_PID} ]] && worker_pid_is_current false
 }
 
 signal_worker_tree() {
@@ -1290,15 +1280,15 @@ signal_worker_consumers_kill() {
         escalate_owned_process "${WORKER_PGID}" "${leader_start}" "${WORKER_PGID}" || true
     fi
     # The direct child may be a separate setsid wrapper or the leader itself.
+    [[ -n ${WORKER_PID} ]] || return 0
     # shellcheck disable=SC2310 # Parentage is independent of the leader token.
-    if [[ -n ${WORKER_PID} ]] && worker_pid_is_current false; then
-        if { mapfile -d '' -n 1 process_stat <"/proc/${WORKER_PID}/stat"; } 2>/dev/null \
-            && [[ ${process_stat[0]-} == *$'\n' ]]; then
-            IFS=' ' read -r -a fields <<<"${process_stat[0]##*) }" || return 0
-            [[ ${fields[19]-} == "${WORKER_PID_START_TIME}" && ${fields[3]-} =~ ^[1-9][0-9]*$ ]] || return 0
-            escalate_owned_process "${WORKER_PID}" "${WORKER_PID_START_TIME}" "${fields[3]}" || true
-        fi
-    fi
+    worker_pid_is_current false || return 0
+    { mapfile -d '' -n 1 process_stat <"/proc/${WORKER_PID}/stat"; } 2>/dev/null || return 0
+    [[ ${process_stat[0]-} == *$'\n' ]] || return 0
+    IFS=' ' read -r -a fields <<<"${process_stat[0]##*) }" || return 0
+    [[ ${fields[19]-} == "${WORKER_PID_START_TIME}" && ${fields[3]-} =~ ^[1-9][0-9]*$ ]] || return 0
+    # shellcheck disable=SC2310 # The next bounded wait decides whether shutdown is confirmed.
+    escalate_owned_process "${WORKER_PID}" "${WORKER_PID_START_TIME}" "${fields[3]}" || true
 }
 
 wait_for_worker_exit() {
@@ -3569,7 +3559,7 @@ run_progress_dialog() {
         # Closing the FIFO does not establish that its producer has exited.
         # Keep a natural status available until shutdown becomes necessary.
         # shellcheck disable=SC2310 # Uncertainty vetoes a blocking wait.
-        while gui_children_are_running; do
+        until gui_child_can_be_reaped "${PROGRESS_MONITOR_PID}"; do
             if ((attempt >= 20)) || ! sleep 0.1; then
                 monitor_failure='Could not confirm progress monitor exit after the dialog closed.'
                 break
@@ -3594,14 +3584,10 @@ run_progress_dialog() {
     # Resolve the dialog result first: closing Zenity also closes the FIFO and
     # can make an otherwise healthy progress monitor exit on SIGPIPE.
     if ((zenity_status != 0)); then
-        if ((zenity_status == 1)); then
-            # Give an engine already leaving its atomic publication path a
-            # short opportunity to finish before cancellation sends TERM.
-            # shellcheck disable=SC2310
-            wait_for_worker_exit 2 || true
-        fi
+        # Give an engine already leaving its atomic publication path a
+        # short opportunity to finish before cancellation sends TERM.
         # shellcheck disable=SC2310
-        if stop_worker; then
+        if { ((zenity_status == 1)) && wait_for_worker_exit 2; } || stop_worker; then
             worker_status=${WAITED_WORKER_STATUS}
         else
             shutdown_confirmed=false
@@ -3648,9 +3634,7 @@ run_progress_dialog() {
             : "${ignored_output}"
             exit 130
         fi
-    fi
-
-    if [[ -n ${monitor_failure} ]]; then
+    elif [[ -n ${monitor_failure} ]]; then
         # shellcheck disable=SC2310
         if ! stop_worker; then
             worker_shutdown_notice=" ${WORKER_SHUTDOWN_NOTICE}"
@@ -3661,21 +3645,20 @@ run_progress_dialog() {
             'Progress monitor diagnostic:'
         show_error_with_log 'Download failed' "${monitor_failure}${worker_shutdown_notice} ${DESTINATION_RETRY_ADVICE}"
         exit 1
-    fi
-
-    # shellcheck disable=SC2310
-    if [[ -z ${worker_status} ]] && ! wait_for_worker_exit 100; then
+    else
         # shellcheck disable=SC2310
-        if ! stop_worker; then
-            gui_cleanup_warning 'worker shutdown could not be confirmed after the progress dialog closed.'
+        if ! wait_for_worker_exit 100; then
+            # shellcheck disable=SC2310
+            if ! stop_worker; then
+                gui_cleanup_warning 'worker shutdown could not be confirmed after the progress dialog closed.'
+            fi
+            show_error_with_log \
+                'Download failed' \
+                "Worker shutdown could not be confirmed within the time limit. ${DESTINATION_RETRY_ADVICE}"
+            exit 1
         fi
-        show_error_with_log \
-            'Download failed' \
-            "Worker shutdown could not be confirmed within the time limit. ${DESTINATION_RETRY_ADVICE}"
-        exit 1
+        worker_status=${WAITED_WORKER_STATUS}
     fi
-    # Keep a status already reconciled after cancellation.
-    worker_status=${worker_status:-${WAITED_WORKER_STATUS}}
 
     if [[ -z ${worker_status} ]]; then
         show_error_with_log 'Download failed' "The download worker exit status is unavailable. ${DESTINATION_RETRY_ADVICE}"
