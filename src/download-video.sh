@@ -1871,11 +1871,8 @@ except OSError:
                         fi
                         [[ ${process_fields[3]} == "$$" ]] || continue
                         if [[ ! ${process_fields[19]} =~ ^[0123456789]+$ ]] \
-                            || [[ ${process_fields[0]} != Z && ${process_fields[0]} != X ]]; then
-                            group_member_alive=true
-                            break
-                        fi
-                        if ! process_threads_are_quiescent "${process_pid}" "${process_fields[19]}"; then
+                            || [[ ${process_fields[0]} != Z && ${process_fields[0]} != X ]] \
+                            || ! process_threads_are_quiescent "${process_pid}" "${process_fields[19]}"; then
                             group_member_alive=true
                             break
                         fi
