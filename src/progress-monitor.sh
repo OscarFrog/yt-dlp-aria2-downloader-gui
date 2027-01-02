@@ -643,8 +643,17 @@ handle_v2_progress() {
     sanitize_integer fragment_index "${fragment_index_text}"
     sanitize_integer fragment_count "${fragment_count_text}"
 
-    if ((fragment_count > 1 && fragment_index == 0)) \
-        && [[ ${status} != finished ]]; then
+    if [[ ${status} == finished ]]; then
+        percent=100
+        # A final hook may omit both byte totals. A displayed percentage
+        # alone does not establish completion of a component.
+        if ((total == 0)); then
+            total=${ITEM_TOTAL[${key}]:-0}
+        fi
+        if ((total > 0)); then
+            downloaded=${total}
+        fi
+    elif ((fragment_count > 1 && fragment_index == 0)); then
         # yt-dlp's native HLS downloader can emit a tiny manifest/bootstrap
         # record as 100% before fragment 1/N starts. It is not media progress.
         downloaded=0
@@ -656,17 +665,6 @@ handle_v2_progress() {
         percent=$((fragment_index * 100 / fragment_count))
     else
         sanitize_percent percent "${percent_text}"
-    fi
-    if [[ ${status} == finished ]]; then
-        percent=100
-        # A final hook may omit both byte totals. A displayed percentage
-        # alone does not establish completion of a component.
-        if ((total == 0)); then
-            total=${ITEM_TOTAL[${key}]:-0}
-        fi
-        if ((total > 0)); then
-            downloaded=${total}
-        fi
     fi
     if ((percent > 100)); then
         percent=100
