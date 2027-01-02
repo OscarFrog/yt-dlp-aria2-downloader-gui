@@ -2232,10 +2232,14 @@ Machine records include plan membership, stable format identifiers, byte or
 fragment counters, post-processing state, FFmpeg duration/progress, and the
 final result record. The monitor sanitizes untrusted fields, bounds arithmetic,
 and confirms output through the private result file rather than treating a
-progress percentage as proof of success. Complete-video plans with an explicit
-video-then-audio pair use an 80/20 fallback only while at least one byte total
-is unavailable; exact aggregate byte weighting takes priority as soon as every
-total is known. For an aria2 video transfer without a plan, the implicit
+progress percentage as proof of success. Once every component has a known size,
+the monitor weights progress by bytes. While any size is missing, the video
+profile uses 80/20 weights only for an `ARIA2_PLAN` count of two or a
+two-stream `YTDLP_PLAN` whose combined ID joins the video and audio IDs
+with a literal `+`. The weights follow slot order. `YTDLP_PLAN_V2` names
+components without assigning roles, so it averages their percentages equally
+until all sizes are known, even for one video and one audio track.
+For an aria2 video transfer without a plan, the implicit
 second item counts toward the average before its first identifier arrives.
 The stable display prevents a later plan from moving the Zenity bar backward.
 Each component contributes at most its own current total
