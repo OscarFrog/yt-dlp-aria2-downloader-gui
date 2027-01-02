@@ -3822,7 +3822,6 @@ prepare_arte_selection() {
     local selected_plan="${PRIVATE_ARIA2_METADATA}/arte-plan.json"
     local options="${PRIVATE_ARIA2_METADATA}/arte-options.json"
     local arguments="${PRIVATE_ARIA2_METADATA}/arte-arguments"
-    local deadline=$((SECONDS + 1800))
     local argument=''
     local read_status=0
     local -a arte_options=()
@@ -3836,6 +3835,7 @@ prepare_arte_selection() {
     if [[ -n ${ARTE_CATALOG} ]]; then
         python3 -I -B "${ARTE_TRACKS_HELPER}" public \
             --catalogue "${catalogue}" --output "${ARTE_CATALOG}"
+        local deadline=$((SECONDS + 1800))
         print_human_line 'Waiting for audio and subtitle choices...'
         while [[ ! -e ${ARTE_SELECTION} && ! -L ${ARTE_SELECTION} ]]; do
             if ((SECONDS >= deadline)); then
