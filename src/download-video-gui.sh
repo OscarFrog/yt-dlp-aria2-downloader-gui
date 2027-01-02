@@ -749,11 +749,7 @@ resolve_script_dir() {
 }
 
 recover_worker_pgid() {
-    local worker_pid=$1
-    local children_file="/proc/${worker_pid}/task/${worker_pid}/children"
-    local candidate
-    local candidate_start_time=''
-    local -a child_pids=()
+    local worker_pid=$1 candidate_start_time='' || return 1
 
     # With monitor mode disabled, the direct worker becomes the new session
     # leader without an intermediate setsid supervisor.
@@ -768,6 +764,8 @@ recover_worker_pgid() {
         return 0
     fi
 
+    local candidate children_file="/proc/${worker_pid}/task/${worker_pid}/children" || return 1
+    local -a child_pids=() || return 1
     # Keep the trailing space on every procfs PID so a truncated prefix cannot match.
     { mapfile -d ' ' child_pids <"${children_file}"; } 2>/dev/null || return 1
 
@@ -2578,12 +2576,8 @@ normalize_url_entry() {
 }
 
 wait_for_worker_pgid() {
-    local pgid_file=$1
-    local worker_pid=$2
-    local attempt
-    local candidate=''
-    local candidate_start_time=''
-    local expected_parent=''
+    local pgid_file=$1 worker_pid=$2 || return 3
+    local attempt candidate='' candidate_start_time='' expected_parent='' || return 3
 
     [[ ${worker_pid} == "${WORKER_PID}" ]] || return 3
     for ((attempt = 0; attempt < PGID_WAIT_ATTEMPTS; attempt++)); do
@@ -2632,9 +2626,9 @@ wait_for_worker_pgid() {
         fi
     done
 
-    # Status 1 means the worker exited before its process group was published;
-    # status 2 is the bounded publication timeout while the worker stayed live.
-    # Status 3 rejects an identity change during startup.
+    # Status 1 means an invalid or absent PID, or a Z/X main thread.
+    # Status 2 means all polls ended without adoption. No probe follows the last delay.
+    # Status 3 means local setup failed or the launch identity could not be confirmed.
     # Status 4 reports a failed polling delay.
     return 2
 }

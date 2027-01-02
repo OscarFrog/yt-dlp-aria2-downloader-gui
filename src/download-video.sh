@@ -1324,11 +1324,7 @@ discard_path_record_temp() {
 }
 
 recover_download_pgid() {
-    local candidate=''
-    local candidate_start_time=''
-    local expected_parent=''
-    local children_file=''
-    local -a child_pids=()
+    local candidate='' candidate_start_time='' expected_parent='' || return 1
 
     # shellcheck disable=SC2310 # A failed launch probe cannot authorize discovery.
     download_worker_is_current false || return 1
@@ -1356,7 +1352,8 @@ recover_download_pgid() {
         fi
     fi
 
-    children_file="/proc/${DOWNLOAD_WORKER_PID}/task/${DOWNLOAD_WORKER_PID}/children"
+    local children_file="/proc/${DOWNLOAD_WORKER_PID}/task/${DOWNLOAD_WORKER_PID}/children" || return 1
+    local -a child_pids=() || return 1
     # procfs terminates each child PID with a space, including the last.
     { mapfile -d ' ' child_pids <"${children_file}"; } 2>/dev/null || return 1
 
