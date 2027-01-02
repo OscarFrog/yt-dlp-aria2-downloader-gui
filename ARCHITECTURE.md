@@ -1061,7 +1061,9 @@ match. The Linux PIDFD_SIGNAL_PROCESS_GROUP flag selects that group.
 Status 75 means that a group or individual request was refused before
 delivery or by the kernel. After a group refusal it permits individual
 delivery only with separate authority.
-A close failure after delivery does not permit a second signal.
+If closing the pidfd fails after delivery, the same request must not
+send the signal again. A later request can try again after rechecking
+the target's identity.
 If a separate launcher exposes its child only during cancellation, the
 GUI records the recovered group and start ticks even after such a failure.
 It avoids resending to that child generation, including through its group.
@@ -1232,8 +1234,9 @@ errors or any other uncertainty preserves the state. This proves no live
 consumer remains, not that the application reaped every descendant. Before readiness
 adoption, the no-fork worker PID supplies the same observation-only candidate.
 For the GUI worker, a refused signal-zero probe alone cannot establish exit.
-A visible process directory or an inconclusive absence check blocks the wait
-without granting permission to signal the process.
+An inconclusive absence check blocks the wait. If the process directory
+is visible, the GUI needs a stat record showing a terminal state or a
+confirmed replacement. These checks do not authorize a signal.
 Unconfirmed shutdown preserves remaining readiness records and the private
 aria2 input as well as media resources; a new supervised command cannot discard
 the pending tracking. If Bash has already
