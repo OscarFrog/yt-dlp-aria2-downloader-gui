@@ -10,7 +10,8 @@
 # member directory confirms disappearance. Keep all other cases supervised.
 process_directory_is_absent() {
     (($# == 1)) || return 1
-    local absent=''
+    local absent='' || return 1
+    # Keep the subshell to isolate SIGINT sent to Python alone.
     absent=$(
         python3 -I -S -B - "$1" 2>/dev/null <<'PY_PROCESS_ABSENCE'
 import os
