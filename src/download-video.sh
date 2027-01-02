@@ -1328,27 +1328,26 @@ recover_download_pgid() {
 
     # shellcheck disable=SC2310 # A failed launch probe cannot authorize discovery.
     download_worker_is_current false || return 1
-    if [[ -n ${DOWNLOAD_PGID_FILE} && -f ${DOWNLOAD_PGID_FILE} ]]; then
-        if { IFS= read -r candidate <"${DOWNLOAD_PGID_FILE}"; } 2>/dev/null \
-            && [[ ${candidate} =~ ^[1-9][0-9]*$ ]]; then
+    if [[ -n ${DOWNLOAD_PGID_FILE} && -f ${DOWNLOAD_PGID_FILE} ]] \
+        && { IFS= read -r candidate <"${DOWNLOAD_PGID_FILE}"; } 2>/dev/null \
+        && [[ ${candidate} =~ ^[1-9][0-9]*$ ]]; then
+        if [[ ${candidate} == "${DOWNLOAD_WORKER_PID}" ]]; then
+            expected_parent=${BASHPID}
+        else
+            expected_parent=${DOWNLOAD_WORKER_PID}
+        fi
+        # shellcheck disable=SC2310 # Failure rejects an unauthenticated PGID.
+        if process_is_session_group_leader \
+            "${candidate}" "${expected_parent}" \
+            candidate_start_time false; then
             if [[ ${candidate} == "${DOWNLOAD_WORKER_PID}" ]]; then
-                expected_parent=${BASHPID}
+                [[ ${candidate_start_time} == "${DOWNLOAD_WORKER_START_TIME}" ]] || return 1
             else
-                expected_parent=${DOWNLOAD_WORKER_PID}
+                # shellcheck disable=SC2310 # A numeric parent alone cannot authenticate a forked session.
+                download_worker_is_current false || return 1
             fi
-            # shellcheck disable=SC2310 # Failure rejects an unauthenticated PGID.
-            if process_is_session_group_leader \
-                "${candidate}" "${expected_parent}" \
-                candidate_start_time false; then
-                if [[ ${candidate} == "${DOWNLOAD_WORKER_PID}" ]]; then
-                    [[ ${candidate_start_time} == "${DOWNLOAD_WORKER_START_TIME}" ]] || return 1
-                else
-                    # shellcheck disable=SC2310 # A numeric parent alone cannot authenticate a forked session.
-                    download_worker_is_current false || return 1
-                fi
-                DOWNLOAD_WORKER_PGID=${candidate} DOWNLOAD_WORKER_PGID_START_TIME=${candidate_start_time}
-                return 0
-            fi
+            DOWNLOAD_WORKER_PGID=${candidate} DOWNLOAD_WORKER_PGID_START_TIME=${candidate_start_time}
+            return 0
         fi
     fi
 
