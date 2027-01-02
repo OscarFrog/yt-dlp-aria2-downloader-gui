@@ -5543,6 +5543,15 @@ The thread witness publishes its PID marker by renaming a completed private
 file. A gated real open pauses its writer before any bytes are written: the
 final marker must remain absent. The same oracle rejects direct publication
 before releasing the writer or the consumer, without changing readiness deadlines.
+For timed zombie-leader cases, a slow startup can consume the short timeout
+before the witness publishes its PID. Keep supervision and real polling active.
+Arm the test supervisor's expiry clock only after observing the zombie leader,
+its live thread and the retained descriptor. Close the private gate's only
+writer to arm the clock, so observer failure also releases it. The consumer
+must not inherit the extra pipe across exec. Require the same 300 ms timeout,
+100 ms grace and terminal pidfd before draining the pipes. Apply the same gate
+to the premature-return mutant. Normal exits and production use the real clock
+throughout, including command registration.
 A held foreign stat descriptor produces real ESRCH after reaping: retirement must
 refuse, resume the authenticated parent and leave its sibling/pipe alive until
 the test releases its own barrier after the verdict.

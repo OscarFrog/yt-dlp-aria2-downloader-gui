@@ -4132,9 +4132,8 @@ runpy.run_path(script, run_name='__main__')
                     out, err = process.communicate(timeout=3)
                     self.assertEqual(process.returncode, 0, (out, err))
 
-    def test_timed_supervisor_retains_zombie_leader_live_thread(self):
-        module = self.supervisor_module()
-        script = self.thread_fixture()
+    def thread_supervisor_commands(self):
+        """Select the real clock for normal exits and the same expiry gate for both timed helpers."""
         supervisor = SOURCE_DIR / 'private-process-supervisor.py'
         premature = self.root / 'premature-supervisor.py'
         source = supervisor.read_text()
@@ -4143,6 +4142,37 @@ runpy.run_path(script, run_name='__main__')
         # would leave the supervisor polling the still-live consumer.
         premature.write_text(source.replace('            delivery = signal.SIGKILL\n',
                                              '            raise SystemExit(137)\n'))
+        # Keep polling during startup. Closing the only writer starts the
+        # expiry clock, even if the observer fails or exits unexpectedly.
+        launcher = self.root / 'timed-thread.py'
+        launcher.write_text(r'''import importlib.util, os, select, sys, time
+from types import SimpleNamespace
+gate = select.poll()
+gate.register(sys.stdin, select.POLLHUP)
+os.set_inheritable(sys.stdin.fileno(), False)
+sys.argv = sys.argv[1:]
+spec = importlib.util.spec_from_file_location('timed', sys.argv[0])
+timed = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(timed)
+def elapsed():
+    if not gate.poll(0):
+        return 0.0
+    start = time.monotonic()
+    timed.time.monotonic = lambda: time.monotonic() - start
+    return 0.0
+timed.time = SimpleNamespace(monotonic=elapsed, sleep=time.sleep)
+sys.exit(timed.main())
+''')
+        return {
+            (False, False): [str(supervisor)],
+            (True, False): [str(launcher), str(supervisor)],
+            (True, True): [str(launcher), str(premature)],
+        }
+
+    def test_timed_supervisor_retains_zombie_leader_live_thread(self):
+        module = self.supervisor_module()
+        script = self.thread_fixture()
+        commands = self.thread_supervisor_commands()
         cases = ((False, False, False), (True, False, False),
                  (False, True, False), (True, True, False), (False, True, True))
         for orphan, expire, mutant in cases:
@@ -4151,12 +4181,13 @@ runpy.run_path(script, run_name='__main__')
                 for name in ('thread-ready', 'thread-last-access'):
                     (self.root / name).unlink(missing_ok=True)
                 read_end, write_end = open_pipe()
+                gate_read, gate_write = open_pipe() if expire else (None, None)
                 process = subprocess.Popen(
-                    [sys.executable, '-I', '-B', str(premature if mutant else supervisor),
+                    [sys.executable, '-I', '-B', *commands[expire, mutant],
                      '--timeout', '.3' if expire else '5', '--grace', '.1', '--',
                      sys.executable, '-I', '-B', str(script), str(self.root),
                      str(read_end), 'orphan' if orphan else 'direct'],
-                    pass_fds=(read_end,), start_new_session=True,
+                    stdin=gate_read, pass_fds=(read_end,), start_new_session=True,
                     env=dict(os.environ, YTDLP_QUALIFICATION_TOKEN=self.token),
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 self.processes.append(process)
@@ -4177,7 +4208,9 @@ runpy.run_path(script, run_name='__main__')
                     time.sleep(.08)
                     self.assertIsNone(process.poll(), 'returned while sibling thread still owned its FD')
                     self.assertFalse((self.root / 'thread-last-access').exists())
-                    if not expire:
+                    if expire:
+                        close_fd(gate_write)
+                    else:
                         os.write(write_end, b'R')
                     # Wait for the helper alone. communicate() first could hide
                     # an early return by waiting for its consumer's pipe EOF.

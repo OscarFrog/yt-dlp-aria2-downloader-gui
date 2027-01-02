@@ -2264,7 +2264,7 @@ finished records retain their normal write failure handling.
 | `YTDLP_PROGRESS_V2` | media ID, format ID, status, downloaded bytes, total bytes, estimated total bytes, fragment index, fragment count, percent text, speed text, ETA text | 12; media ID ignored; `finished` completes the item. Prefer known total, then estimated total, then fragments/percent; fragment 0/N bootstrap is neutralized when N > 1 and status is not `finished` |
 | `YTDLP_PROGRESS` | status, percent text, speed text, ETA text | 5; legacy single-item model, status ignored; current engine no longer emits it |
 | `YTDLP_POSTPROCESS` | status, processor name | 3; status is diagnostic, not proof of success. `MetadataParser` is ignored because it can run before download; other processors select the postprocessing display |
-| `YTDLP_STORAGE` | `local-disk` | 2; only this exact complete record is recognized, no display transition |
+| `YTDLP_STORAGE` | `local-disk` | 2; diagnostic only. The monitor ignores it without changing the display or separating repeated events |
 | `YTDLP_PREPARE` | `subtitles` | 2; fixed preparation text before A/V transfer, without a percentage or phase jump |
 | `FFMPEG_PROGRESS_DURATION` | expected source duration in microseconds | 2; starts remux display; invalid/zero duration leaves no quantitative denominator |
 | `ARIA2_PLAN` | transfer count, integer 1–16 without leading zero | 2; reserves positions in transfer order, including already observed transfers; two video items mean video then audio |
@@ -2315,8 +2315,10 @@ Unknown lines and malformed plan counts leave the last progress event intact.
 A repeated completion across either kind of record cannot claim another slot.
 Consecutive duplicates are ignored.
 CR becomes a line boundary. Records exceeding 1 MiB are discarded with a
-generic progress warning. `out_time_us=N` advances only an active FFmpeg phase
-with a positive denominator; other FFmpeg keys are ignored. No progress record
+generic progress warning. During postprocessing, `out_time_us=N` advances
+the measured progress only after a positive FFmpeg duration. The duration
+remains in effect until the next duration record, even when a later processor
+changes the message. Other FFmpeg keys are ignored. No progress record
 authorizes publication, deletion or a success result.
 
 Adding fields to an existing name can therefore break older readers. Use a new

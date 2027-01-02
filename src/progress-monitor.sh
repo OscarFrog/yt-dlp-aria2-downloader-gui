@@ -353,7 +353,10 @@ resolve_native_key() {
     local key
 
     RESOLVED_KEY=''
-    sanitize_identifier "${format_id}"
+    # Reuse an exact match only for progress. Plans validate each entry.
+    if [[ ${format_id} != "${SANITIZED_IDENTIFIER}" ]]; then
+        sanitize_identifier "${format_id}"
+    fi
     format_id=${SANITIZED_IDENTIFIER}
 
     if [[ -n ${format_id} ]]; then
@@ -640,8 +643,10 @@ handle_v2_progress() {
             total=0
         fi
     fi
-    sanitize_integer fragment_index "${fragment_index_text}"
     sanitize_integer fragment_count "${fragment_count_text}"
+    if ((fragment_count > 0)); then
+        sanitize_integer fragment_index "${fragment_index_text}"
+    fi
 
     if [[ ${status} == finished ]]; then
         percent=100
@@ -714,8 +719,8 @@ handle_aria_progress() {
 
     # Read every field from the first GID only. Leave stray brackets inside
     # a field for its validator.
-    line=${line%%'] ['*}
     line=${line%']'}
+    line=${line%%'] ['*}
     if [[ ${line} =~ [[:space:]]([^/[:space:]]+)/([^()[:space:]]+)\(([0-9]{1,3})%\) ]]; then
         downloaded_text=${BASH_REMATCH[1]}
         total_text=${BASH_REMATCH[2]}
@@ -811,10 +816,6 @@ process_line() {
                 message='Preparing and verifying the selected subtitles...'
             fi
             ;;
-        'YTDLP_STORAGE|local-disk')
-            # Keep storage diagnostics in the log without changing the display.
-            return 0
-            ;;
         ARIA2_PLAN\|*)
             IFS='|' read -r -a fields <<<"${line}"
             ((${#fields[@]} == 2)) || return 0
@@ -870,7 +871,7 @@ process_line() {
             handle_aria_progress "${line}" "${BASH_REMATCH[1]}"
             ;;
         *)
-            # Unrelated tool diagnostics do not separate progress events.
+            # YTDLP_STORAGE and unrelated diagnostics do not separate progress events.
             return 0
             ;;
     esac
