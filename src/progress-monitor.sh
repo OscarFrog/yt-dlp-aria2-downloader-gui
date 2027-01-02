@@ -689,7 +689,7 @@ handle_aria_plan() {
 
 handle_aria_progress() {
     local line=$1
-    local gid
+    local gid=$2
     local key
     local percent=-1
     local speed=''
@@ -702,10 +702,6 @@ handle_aria_progress() {
     if [[ ${phase} == postprocessing || ${phase} == verifying ]]; then
         return 0
     fi
-    if [[ ! ${line} =~ ^\[#([[:xdigit:]]+)[[:space:]] ]]; then
-        return 0
-    fi
-    gid=${BASH_REMATCH[1]}
     resolve_aria_key "${gid}"
     key=${RESOLVED_KEY}
     [[ -n ${key} ]] || return 0
@@ -878,7 +874,9 @@ process_line() {
             message=${message_before_warning:-${message}}
             ;;
         \[#*)
-            handle_aria_progress "${line}"
+            # A diagnostic without a GID must not separate repeated events.
+            [[ ${line} =~ ^\[#([[:xdigit:]]+)[[:space:]] ]] || return 0
+            handle_aria_progress "${line}" "${BASH_REMATCH[1]}"
             ;;
         *)
             # Unrelated tool diagnostics do not separate progress events.
