@@ -1800,9 +1800,9 @@ run_supervised_command() {
             wait "${command_pid}" || command_status=$?
 
             process_threads_are_quiescent() {
-                local pid=$1 expected_start=$2 task_id task_path task_observation
-                local tasks="" previous_tasks=""
-                local -a fields=() task_stat=() task_paths=()
+                local pid=$1 expected_start=$2 task_id task_path task_observation || return 1
+                local tasks="" previous_tasks="" || return 1
+                local -a fields=() task_stat=() task_paths=() || return 1
 
                 for task_observation in 1 2; do
                     tasks=""
