@@ -1379,24 +1379,24 @@ recover_download_pgid() {
 # delivery leaves the next candidate eligible for its own identity checks.
 signal_download_session_candidate() {
     local signal_name=$1 session_id=$2 group_status=$3 process_path=$4
-    local process_pid start_time
-    local -a stat_record=("$5") fields=() current=()
+    # $5 holds the first record. stat_record receives only the second read.
+    local -a stat_record=() fields=() current=()
 
-    IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
+    IFS=' ' read -r -a fields <<<"${5##*) }" || return 0
     ((${#fields[@]} > 19)) || return 0
     [[ ${fields[3]} == "${session_id}" ]] || return 0
     [[ ${fields[19]} =~ ^[0123456789]+$ ]] || return 0
-    process_pid=${process_path%/stat}
+    # A refused group send permits an individual pass over the whole
+    # session. Otherwise skip the primary group, even after a close fault.
+    [[ ${group_status} == 75 || ${fields[2]} != "${session_id}" ]] || return 0
+    local process_pid=${process_path%/stat} || return 0
     process_pid=${process_pid##*/}
     # shellcheck disable=SC2310 # A zombie main thread can still own running tasks.
     if [[ ${fields[0]} == Z || ${fields[0]} == X ]] \
         && process_threads_are_quiescent "${process_pid}" "${fields[19]}"; then
         return 0
     fi
-    # A refused group send permits an individual pass over the whole
-    # session. Otherwise skip the primary group, even after a close fault.
-    [[ ${group_status} == 75 || ${fields[2]} != "${session_id}" ]] || return 0
-    start_time=${fields[19]}
+    local start_time=${fields[19]} || return 0
     if ! { mapfile -d '' -n 1 stat_record <"${process_path}"; } 2>/dev/null \
         || [[ ${stat_record[0]-} != *$'\n' ]]; then
         return 0
